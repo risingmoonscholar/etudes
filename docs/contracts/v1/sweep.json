@@ -60,7 +60,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 2,
+    "schema_version": 3,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -297,6 +297,32 @@
       "kind": "declaration_not_receipt",
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
+    },
+    "structured_progress": {
+      "flag": "--progress-json",
+      "stream": "stderr_ndjson_alongside_diagnostics",
+      "schema_version": 1,
+      "operations": [
+        "apply",
+        "review"
+      ],
+      "fields": [
+        "schema_version",
+        "event",
+        "tool_version",
+        "operation_id",
+        "operation",
+        "phase",
+        "planned",
+        "completed",
+        "journalled"
+      ],
+      "maximum_events": 12,
+      "planned": "entries_after_full_preflight_validation",
+      "completed": "successful_moves_including_a_move_whose_done_record_failed",
+      "journalled": "successful_durable_done_records;_zero_without_a_journal",
+      "ordering": "each_done_record_is_durable_before_callback_and_next_move",
+      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
     }
   }
 }
