@@ -60,7 +60,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 2,
+    "schema_version": 3,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -90,6 +90,7 @@
           "reads": [
             "archive_bytes",
             "archive_metadata",
+            "archive_quarantine_metadata",
             "private_archive_copy",
             "os_random_bytes"
           ],
@@ -102,15 +103,18 @@
           "reads": [
             "archive_bytes",
             "archive_metadata",
+            "archive_quarantine_metadata",
             "private_archive_copy",
             "destination_parent_metadata",
             "volume_free_space",
             "staging_tree_metadata",
+            "staging_quarantine_metadata",
             "os_random_bytes"
           ],
           "writes": [
             "private_archive_copy",
             "private_staging_tree",
+            "staging_quarantine_attributes",
             "new_destination_tree"
           ]
         }
@@ -206,6 +210,15 @@
       "kind": "declaration_not_receipt",
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
+    },
+    "quarantine": {
+      "source": "captured_from_same_nofollow_descriptor_as_archive_bytes",
+      "changed_during_copy": "refused_before_extraction",
+      "output": "captured_attribute_applied_to_every_final_file_and_directory_and_readback_verified_before_publication",
+      "unsupported_storage": "refuse_publication_and_remove_staging_if_attribute_cannot_be_stored_or_exactly_read_back",
+      "appledouble": "filesystem_generated_companions_retained_when_they_store_quarantine;_not_a_promise_of_native_xattr_storage",
+      "absent_source": "no_quarantine_attribute_added_by_unpack",
+      "disclosure": "attribute_value_never_reported"
     }
   }
 }
