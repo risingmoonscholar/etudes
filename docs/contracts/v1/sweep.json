@@ -1,92 +1,77 @@
 {
-  "schema_version": 2,
-  "tool_version": "<manifest-version>",
-  "operation_id": "<per-invocation>",
-  "status": "done",
-  "scope": {
-    "tool": "sweep",
-    "operation": "contract",
-    "domains": {
-      "operation": "contract",
-      "reads": [],
-      "writes": []
-    },
-    "startup": {
-      "operation": "contract",
-      "reads": [],
-      "writes": []
-    },
-    "evidence": "conditional declared domains; observations report actual instrumented reads"
-  },
-  "observations": {
-    "categories": [],
-    "scope": "instrumented operations on the command thread",
-    "unproven": [
-      "subprocess reads",
-      "environment access",
-      "operations outside instrumentation",
-      "absence of access when a counter is zero or missing"
-    ]
-  },
-  "effects": {
-    "outcome": "done",
-    "counters": [],
-    "unproven": [
-      "effects outside reported operation accounting; zero counters do not prove no effects"
-    ]
-  },
-  "verification": [
-    {
-      "claim": "command_completed",
-      "status": "pass"
-    },
-    {
-      "claim": "complete_read_coverage",
-      "status": "unproven"
-    },
-    {
-      "claim": "subprocess_network_absence",
-      "status": "unproven"
-    }
-  ],
-  "recovery": {
-    "mode": "no_operation_undo_needed",
-    "conditions": [],
-    "verification": "unproven; consult operation details and filesystem before retrying"
-  },
-  "disclosure": {
-    "receipt_contains": "read categories and outcomes only; no contents, keys or environment values",
-    "zero_counters": "not evidence of no access",
-    "details": "may contain operation paths; treat as sensitive"
-  },
   "details": {
-    "schema_version": 3,
-    "tool_version": "<manifest-version>",
-    "operation_id": "<per-invocation>",
-    "status": "done",
-    "tool": "sweep",
-    "kind": "capability_contract",
     "contract_query": {
       "operation": "contract",
       "reads": [],
       "writes": []
     },
-    "observation_scope": {
-      "default_user_content": "metadata_only",
-      "content_exceptions": [
-        "explicit_tty_consent_text_prefix",
-        "cross_device_copy",
-        "journal_fingerprint_prefixes"
+    "deletion": {
+      "owned_artifacts": [
+        "expired_journals_all_tools",
+        "sweep_journals_on_forget",
+        "authorized_shared_key",
+        "empty_group_directories",
+        "case_probe_files"
       ],
-      "symlinks": "refuse_or_skip",
-      "environment": [
-        "HOME",
-        "TMPDIR",
-        "ETUDE_STATE_DIR",
-        "ETUDE_JOURNAL_KEY",
-        "SWEEP_GRACE_SECS"
-      ],
-      "subprocess_environment": "inherited"
+      "source_entries": "relocation_and_size_checked_copy_unlink",
+      "user_payloads": "never"
+    },
+    "evidence": {
+      "access_verified": false,
+      "kind": "declaration_not_receipt",
+      "witness": "scripts/check-tool-contracts.py"
+    },
+    "formats": {
+      "archive_extraction": {
+        "matching": "case_insensitive_suffix",
+        "supported": [],
+        "unlisted": "unsupported",
+        "unsupported": [
+          "all"
+        ]
+      },
+      "content_inspection": {
+        "matching": "case_insensitive_suffix",
+        "supported": [
+          ".txt",
+          ".md",
+          ".csv",
+          ".log",
+          ".json",
+          ".xml",
+          ".rtf",
+          ".eml",
+          ".vcf",
+          ".ini",
+          ".conf",
+          ".yml",
+          ".yaml",
+          ".tex",
+          ".tsv"
+        ],
+        "unlisted": "unsupported",
+        "unsupported": [
+          ".pdf",
+          ".doc",
+          ".docx",
+          ".xls",
+          ".xlsx",
+          ".ppt",
+          ".pptx",
+          ".zip",
+          ".tar",
+          ".gz",
+          ".jpg",
+          ".png"
+        ]
+      },
+      "filesystem_handling": "visible_regular_files_by_metadata_any_extension"
+    },
+    "kind": "capability_contract",
+    "limits": {
+      "extraction_budget": "not_applicable",
+      "inspection_max_bytes": 1048576,
+      "platform": "macos"
     },
     "mutation_scope": {
       "operations": [
@@ -96,7 +81,8 @@
             "selected_tree_metadata",
             "ancestor_metadata",
             "project_marker_names",
-            "consented_text_prefixes"
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes"
           ],
           "writes": [
             "explicit_plan_file"
@@ -111,7 +97,8 @@
             "project_marker_names",
             "journal_key",
             "journal_fingerprint_bytes",
-            "cross_device_source_bytes"
+            "cross_device_source_bytes",
+            "sweep_existing_profile_bytes"
           ],
           "writes": [
             "selected_tree_entries",
@@ -124,7 +111,8 @@
           "reads": [
             "selected_tree_metadata",
             "ancestor_metadata",
-            "project_marker_names"
+            "project_marker_names",
+            "sweep_existing_profile_bytes"
           ],
           "writes": []
         },
@@ -134,7 +122,8 @@
             "selected_tree_metadata",
             "ancestor_metadata",
             "project_marker_names",
-            "consented_text_prefixes"
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes"
           ],
           "writes": []
         },
@@ -146,7 +135,8 @@
             "project_marker_names",
             "journal_key",
             "cross_device_source_bytes",
-            "journal_fingerprint_bytes"
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes"
           ],
           "writes": [
             "selected_tree_entries",
@@ -163,7 +153,8 @@
             "terminal_input",
             "journal_key",
             "cross_device_source_bytes",
-            "journal_fingerprint_bytes"
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes"
           ],
           "writes": [
             "selected_tree_entries",
@@ -227,28 +218,60 @@
     "network": {
       "policy": "none",
       "runtime_enforcement": "none",
+      "subprocess_network_verified": false,
       "subprocesses": [
         "/usr/bin/security"
-      ],
-      "subprocess_network_verified": false
-    },
-    "overwrite": {
-      "user_destinations": "refused",
-      "owned_state": "journal_updates_replace"
-    },
-    "deletion": {
-      "source_entries": "relocation_and_size_checked_copy_unlink",
-      "user_payloads": "never",
-      "owned_artifacts": [
-        "expired_journals_all_tools",
-        "sweep_journals_on_forget",
-        "authorized_shared_key",
-        "empty_group_directories",
-        "case_probe_files"
       ]
     },
+    "observation_scope": {
+      "content_exceptions": [
+        "explicit_tty_consent_text_prefix",
+        "cross_device_copy",
+        "journal_fingerprint_prefixes"
+      ],
+      "default_user_content": "metadata_only",
+      "environment": [
+        "HOME",
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY",
+        "SWEEP_GRACE_SECS"
+      ],
+      "subprocess_environment": "inherited",
+      "symlinks": "refuse_or_skip"
+    },
+    "operation_id": "<per-invocation>",
+    "overwrite": {
+      "owned_state": "journal_updates_replace",
+      "user_destinations": "refused"
+    },
+    "persistent_state": {
+      "journal_namespace": "sweep",
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment_or_shared_login_keychain",
+      "result_artifacts": [
+        "group_directories"
+      ]
+    },
+    "plan_binding": {
+      "artifact_schema_version": 1,
+      "concurrency": "metadata_preflight_not_an_os_filesystem_lock",
+      "digest": "sha256_metadata_configuration_and_choices",
+      "export": "explicit_mode_0600_file_outside_selected_tree",
+      "identity": [
+        "root_device_and_inode",
+        "selected_file_device_inode_size_mode_nanosecond_mtime_ctime",
+        "observed_directory_names_and_project_markers"
+      ],
+      "limit_bytes": 67108864,
+      "observation_contract": "stable_capability_declaration_digest_excluding_operation_id",
+      "opaque_units": "bound_to_observed_metadata_not_unobserved_package_or_directory_contents",
+      "profile": "sweep-metadata-v1",
+      "sensitivity": "selected_paths_and_metadata_held_names_are_commitments_no_payload_bytes",
+      "stale": "refused_before_case_probe_journal_and_moves_replan_required"
+    },
     "reversibility": {
-      "mode": "conditional_journal_restore",
       "conditions": [
         "readable_journal",
         "same_key",
@@ -260,98 +283,14 @@
       "disabled_by": [
         "--no-journal",
         "journal_or_key_loss"
-      ]
-    },
-    "persistent_state": {
-      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
-      "journal_namespace": "sweep",
-      "journal_ttl_days": 30,
-      "key": "supplied_environment_or_shared_login_keychain",
-      "result_artifacts": [
-        "group_directories"
-      ]
-    },
-    "formats": {
-      "filesystem_handling": "visible_regular_files_by_metadata_any_extension",
-      "content_inspection": {
-        "supported": [
-          ".txt",
-          ".md",
-          ".csv",
-          ".log",
-          ".json",
-          ".xml",
-          ".rtf",
-          ".eml",
-          ".vcf",
-          ".ini",
-          ".conf",
-          ".yml",
-          ".yaml",
-          ".tex",
-          ".tsv"
-        ],
-        "unsupported": [
-          ".pdf",
-          ".doc",
-          ".docx",
-          ".xls",
-          ".xlsx",
-          ".ppt",
-          ".pptx",
-          ".zip",
-          ".tar",
-          ".gz",
-          ".jpg",
-          ".png"
-        ],
-        "unlisted": "unsupported",
-        "matching": "case_insensitive_suffix"
-      },
-      "archive_extraction": {
-        "supported": [],
-        "unsupported": [
-          "all"
-        ],
-        "unlisted": "unsupported",
-        "matching": "case_insensitive_suffix"
-      }
-    },
-    "limits": {
-      "platform": "macos",
-      "inspection_max_bytes": 1048576,
-      "extraction_budget": "not_applicable"
-    },
-    "evidence": {
-      "kind": "declaration_not_receipt",
-      "access_verified": false,
-      "witness": "scripts/check-tool-contracts.py"
-    },
-    "plan_binding": {
-      "artifact_schema_version": 1,
-      "digest": "sha256_metadata_configuration_and_choices",
-      "identity": [
-        "root_device_and_inode",
-        "selected_file_device_inode_size_mode_nanosecond_mtime_ctime",
-        "observed_directory_names_and_project_markers"
       ],
-      "profile": "sweep-metadata-v1",
-      "observation_contract": "stable_capability_declaration_digest_excluding_operation_id",
-      "stale": "refused_before_case_probe_journal_and_moves_replan_required",
-      "export": "explicit_mode_0600_file_outside_selected_tree",
-      "sensitivity": "selected_paths_and_metadata_held_names_are_commitments_no_payload_bytes",
-      "limit_bytes": 67108864,
-      "opaque_units": "bound_to_observed_metadata_not_unobserved_package_or_directory_contents",
-      "concurrency": "metadata_preflight_not_an_os_filesystem_lock"
+      "mode": "conditional_journal_restore"
     },
+    "schema_version": 4,
+    "status": "done",
     "structured_progress": {
-      "flag": "--progress-json",
-      "stream": "stderr_ndjson_alongside_diagnostics",
-      "schema_version": 1,
-      "operations": [
-        "apply",
-        "review"
-      ],
+      "completed": "successful_moves_including_a_move_whose_done_record_failed",
+      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values",
       "fields": [
         "schema_version",
         "event",
@@ -363,12 +302,79 @@
         "completed",
         "journalled"
       ],
-      "maximum_events": 12,
-      "planned": "entries_after_full_preflight_validation",
-      "completed": "successful_moves_including_a_move_whose_done_record_failed",
+      "flag": "--progress-json",
       "journalled": "successful_durable_done_records;_zero_without_a_journal",
+      "maximum_events": 12,
+      "operations": [
+        "apply",
+        "review"
+      ],
       "ordering": "each_done_record_is_durable_before_callback_and_next_move",
-      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
+      "planned": "entries_after_full_preflight_validation",
+      "schema_version": 1,
+      "stream": "stderr_ndjson_alongside_diagnostics"
+    },
+    "tool": "sweep",
+    "tool_version": "<manifest-version>"
+  },
+  "disclosure": {
+    "details": "may contain operation paths; treat as sensitive",
+    "receipt_contains": "read categories and outcomes only; no contents, keys or environment values",
+    "zero_counters": "not evidence of no access"
+  },
+  "effects": {
+    "counters": [],
+    "outcome": "done",
+    "unproven": [
+      "effects outside reported operation accounting; zero counters do not prove no effects"
+    ]
+  },
+  "observations": {
+    "categories": [],
+    "scope": "instrumented operations on the command thread",
+    "unproven": [
+      "subprocess reads",
+      "environment access",
+      "operations outside instrumentation",
+      "absence of access when a counter is zero or missing"
+    ]
+  },
+  "operation_id": "<per-invocation>",
+  "recovery": {
+    "conditions": [],
+    "mode": "no_operation_undo_needed",
+    "verification": "unproven; consult operation details and filesystem before retrying"
+  },
+  "schema_version": 2,
+  "scope": {
+    "domains": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "evidence": "conditional declared domains; observations report actual instrumented reads",
+    "operation": "contract",
+    "startup": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "tool": "sweep"
+  },
+  "status": "done",
+  "tool_version": "<manifest-version>",
+  "verification": [
+    {
+      "claim": "command_completed",
+      "status": "pass"
+    },
+    {
+      "claim": "complete_read_coverage",
+      "status": "unproven"
+    },
+    {
+      "claim": "subprocess_network_absence",
+      "status": "unproven"
     }
-  }
+  ]
 }

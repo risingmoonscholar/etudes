@@ -1,0 +1,380 @@
+{
+  "details": {
+    "contract_query": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "deletion": {
+      "owned_artifacts": [
+        "expired_journals_all_tools",
+        "sweep_journals_on_forget",
+        "authorized_shared_key",
+        "empty_group_directories",
+        "case_probe_files"
+      ],
+      "source_entries": "relocation_and_size_checked_copy_unlink",
+      "user_payloads": "never"
+    },
+    "evidence": {
+      "access_verified": false,
+      "kind": "declaration_not_receipt",
+      "witness": "scripts/check-tool-contracts.py"
+    },
+    "formats": {
+      "archive_extraction": {
+        "matching": "case_insensitive_suffix",
+        "supported": [],
+        "unlisted": "unsupported",
+        "unsupported": [
+          "all"
+        ]
+      },
+      "content_inspection": {
+        "matching": "case_insensitive_suffix",
+        "supported": [
+          ".txt",
+          ".md",
+          ".csv",
+          ".log",
+          ".json",
+          ".xml",
+          ".rtf",
+          ".eml",
+          ".vcf",
+          ".ini",
+          ".conf",
+          ".yml",
+          ".yaml",
+          ".tex",
+          ".tsv"
+        ],
+        "unlisted": "unsupported",
+        "unsupported": [
+          ".pdf",
+          ".doc",
+          ".docx",
+          ".xls",
+          ".xlsx",
+          ".ppt",
+          ".pptx",
+          ".zip",
+          ".tar",
+          ".gz",
+          ".jpg",
+          ".png"
+        ]
+      },
+      "filesystem_handling": "visible_regular_files_by_metadata_any_extension"
+    },
+    "kind": "capability_contract",
+    "limits": {
+      "extraction_budget": "not_applicable",
+      "inspection_max_bytes": 1048576,
+      "platform": "macos"
+    },
+    "mutation_scope": {
+      "operations": [
+        {
+          "operation": "export_plan",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": [
+            "explicit_plan_file"
+          ]
+        },
+        {
+          "operation": "apply_exported_plan",
+          "reads": [
+            "explicit_plan_file_bytes",
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "journal_key",
+            "journal_fingerprint_bytes",
+            "cross_device_source_bytes",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "journal_store",
+            "keychain_if_no_supplied_key"
+          ]
+        },
+        {
+          "operation": "scan",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "scan_with_inspect_content",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "apply",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "journal_key",
+            "cross_device_source_bytes",
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "journal_store",
+            "keychain_if_no_supplied_key"
+          ]
+        },
+        {
+          "operation": "review",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "terminal_input",
+            "journal_key",
+            "cross_device_source_bytes",
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "journal_store",
+            "keychain_if_no_supplied_key"
+          ]
+        },
+        {
+          "operation": "undo",
+          "reads": [
+            "journal_store",
+            "journal_key",
+            "journal_recorded_paths_metadata",
+            "cross_device_source_bytes",
+            "journal_fingerprint_bytes"
+          ],
+          "writes": [
+            "journal_recorded_entries",
+            "journal_store",
+            "empty_group_directories",
+            "keychain_if_no_supplied_key"
+          ]
+        },
+        {
+          "operation": "forget",
+          "reads": [
+            "journal_store_metadata",
+            "terminal_input"
+          ],
+          "writes": [
+            "sweep_journals",
+            "shared_keychain_key_if_authorized"
+          ]
+        },
+        {
+          "operation": "verify",
+          "reads": [
+            "journal_store_metadata",
+            "ancestor_metadata"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "lesson",
+          "reads": [],
+          "writes": []
+        }
+      ],
+      "startup": {
+        "operation": "startup_except_contract",
+        "reads": [
+          "journal_store_metadata",
+          "legacy_state_metadata"
+        ],
+        "writes": [
+          "legacy_state_migration",
+          "expired_journals_all_tools"
+        ]
+      }
+    },
+    "network": {
+      "policy": "none",
+      "runtime_enforcement": "none",
+      "subprocess_network_verified": false,
+      "subprocesses": [
+        "/usr/bin/security"
+      ]
+    },
+    "observation_scope": {
+      "content_exceptions": [
+        "explicit_tty_consent_text_prefix",
+        "cross_device_copy",
+        "journal_fingerprint_prefixes"
+      ],
+      "default_user_content": "metadata_only",
+      "environment": [
+        "HOME",
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY",
+        "SWEEP_GRACE_SECS"
+      ],
+      "subprocess_environment": "inherited",
+      "symlinks": "refuse_or_skip"
+    },
+    "operation_id": "<per-invocation>",
+    "overwrite": {
+      "owned_state": "journal_updates_replace",
+      "user_destinations": "refused"
+    },
+    "persistent_state": {
+      "journal_namespace": "sweep",
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment_or_shared_login_keychain",
+      "result_artifacts": [
+        "group_directories"
+      ]
+    },
+    "plan_binding": {
+      "artifact_schema_version": 1,
+      "concurrency": "metadata_preflight_not_an_os_filesystem_lock",
+      "digest": "sha256_metadata_configuration_and_choices",
+      "export": "explicit_mode_0600_file_outside_selected_tree",
+      "identity": [
+        "root_device_and_inode",
+        "selected_file_device_inode_size_mode_nanosecond_mtime_ctime",
+        "observed_directory_names_and_project_markers"
+      ],
+      "limit_bytes": 67108864,
+      "observation_contract": "stable_capability_declaration_digest_excluding_operation_id",
+      "opaque_units": "bound_to_observed_metadata_not_unobserved_package_or_directory_contents",
+      "profile": "sweep-metadata-v1",
+      "sensitivity": "selected_paths_and_metadata_held_names_are_commitments_no_payload_bytes",
+      "stale": "refused_before_case_probe_journal_and_moves_replan_required"
+    },
+    "reversibility": {
+      "conditions": [
+        "readable_journal",
+        "same_key",
+        "unchanged_items",
+        "vacant_original_paths",
+        "journal_not_expired",
+        "journal_progress_writable"
+      ],
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss"
+      ],
+      "mode": "conditional_journal_restore"
+    },
+    "schema_version": 4,
+    "status": "done",
+    "structured_progress": {
+      "completed": "successful_moves_including_a_move_whose_done_record_failed",
+      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values",
+      "fields": [
+        "schema_version",
+        "event",
+        "tool_version",
+        "operation_id",
+        "operation",
+        "phase",
+        "planned",
+        "completed",
+        "journalled"
+      ],
+      "flag": "--progress-json",
+      "journalled": "successful_durable_done_records;_zero_without_a_journal",
+      "maximum_events": 12,
+      "operations": [
+        "apply",
+        "review"
+      ],
+      "ordering": "each_done_record_is_durable_before_callback_and_next_move",
+      "planned": "entries_after_full_preflight_validation",
+      "schema_version": 1,
+      "stream": "stderr_ndjson_alongside_diagnostics"
+    },
+    "tool": "sweep",
+    "tool_version": "<manifest-version>"
+  },
+  "disclosure": {
+    "details": "may contain operation paths; treat as sensitive",
+    "receipt_contains": "read categories and outcomes only; no contents, keys or environment values",
+    "zero_counters": "not evidence of no access"
+  },
+  "effects": {
+    "counters": [],
+    "outcome": "done",
+    "unproven": [
+      "effects outside reported operation accounting; zero counters do not prove no effects"
+    ]
+  },
+  "observations": {
+    "categories": [],
+    "scope": "instrumented operations on the command thread",
+    "unproven": [
+      "subprocess reads",
+      "environment access",
+      "operations outside instrumentation",
+      "absence of access when a counter is zero or missing"
+    ]
+  },
+  "operation_id": "<per-invocation>",
+  "recovery": {
+    "conditions": [],
+    "mode": "no_operation_undo_needed",
+    "verification": "unproven; consult operation details and filesystem before retrying"
+  },
+  "schema_version": 2,
+  "scope": {
+    "domains": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "evidence": "conditional declared domains; observations report actual instrumented reads",
+    "operation": "contract",
+    "startup": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "tool": "sweep"
+  },
+  "status": "done",
+  "tool_version": "<manifest-version>",
+  "verification": [
+    {
+      "claim": "command_completed",
+      "status": "pass"
+    },
+    {
+      "claim": "complete_read_coverage",
+      "status": "unproven"
+    },
+    {
+      "claim": "subprocess_network_absence",
+      "status": "unproven"
+    }
+  ]
+}
