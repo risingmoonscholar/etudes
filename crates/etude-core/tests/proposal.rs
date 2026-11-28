@@ -734,3 +734,258 @@ fn the_executors_identity_check_refuses_a_swapped_folder_on_its_own() {
     assert!(fixture.root.join("report.pdf").is_file());
     assert_eq!(std::fs::read_dir(&inside).unwrap().count(), 0);
 }
+
+fn create_in(id: &str, folder: &str) -> String {
+    format!(r#"{{"item":"{id}","folder":"{folder}","mode":"allow_create"}}"#)
+}
+
+// Rule: allow_create accepts a folder that is not there yet, and apply makes
+// it for the first file that moves.
+#[test]
+fn allow_create_names_a_new_folder_that_apply_creates() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let before = tree_listing(&fixture.root);
+    let proposed = proposal::propose(
+        &plan,
+        proposal_json(&plan, &create_in(&id, "Fresh")).as_bytes(),
+    )
+    .unwrap();
+    assert_eq!(proposed.created_folders, vec!["Fresh".to_string()]);
+    assert_eq!(
+        tree_listing(&fixture.root),
+        before,
+        "proposing created something"
+    );
+    let mut bound = proposed.plan;
+    for group in &mut bound.plan.groups {
+        group.accepted = true;
+    }
+    bound.finalize_choices().unwrap();
+    let report = apply::apply(&bound, &context(), None, None).unwrap();
+    assert_eq!(report.moved, 1);
+    assert!(fixture.root.join("Fresh/report.pdf").is_file());
+}
+
+// Rule: allow_create into a folder that is already there behaves exactly like
+// require_existing.
+#[test]
+fn allow_create_into_an_existing_folder_needs_the_observed_folder() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let proposed = proposal::propose(
+        &plan,
+        proposal_json(&plan, &create_in(&id, "Reading")).as_bytes(),
+    )
+    .unwrap();
+    assert!(proposed.created_folders.is_empty());
+    std::fs::create_dir(fixture.root.join("Later")).unwrap();
+    let err = refused(&plan, &proposal_json(&plan, &create_in(&id, "Later")));
+    assert!(matches!(err, Refusal::PlanStale(_)), "{err}");
+}
+
+// Rule: allow_create never widens what a proposal may name: one plain visible
+// name, no file or link holding it, and only eligible items.
+#[test]
+fn allow_create_still_refuses_traversal_hidden_names_holders_and_held_files() {
+    let fixture = Fixture::new();
+    std::fs::write(fixture.root.join("Occupied"), b"synthetic file").unwrap();
+    std::os::unix::fs::symlink(fixture.root.join("Reading"), fixture.root.join("Linked")).unwrap();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let before = tree_listing(&fixture.root);
+    for folder in ["../Outside", ".hidden", "a/b", "..", ""] {
+        let err = refused(&plan, &proposal_json(&plan, &create_in(&id, folder)));
+        assert!(
+            matches!(err, Refusal::DestinationOutsideRoot(_)),
+            "{folder}: {err}"
+        );
+    }
+    for folder in ["Occupied", "Linked"] {
+        let err = refused(&plan, &proposal_json(&plan, &create_in(&id, folder)));
+        assert!(
+            matches!(err, Refusal::DestinationExists(_)),
+            "{folder}: {err}"
+        );
+    }
+    let beyond = format!("i-{:06}", proposal::eligible_items(&plan).len());
+    let err = refused(&plan, &proposal_json(&plan, &create_in(&beyond, "Fresh")));
+    assert!(matches!(err, Refusal::UnknownItem(_)), "{err}");
+    assert_eq!(tree_listing(&fixture.root), before);
+}
+
+// Rule: a proposal teaches one rule per explicit decision that differs from
+// the plan's own grouping, by extension when every decided file of that
+// extension agrees, and nothing for a decision that matches the plan.
+#[test]
+fn a_proposal_teaches_only_where_it_overrode_the_plan() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let shots: Vec<String> = (1..=3)
+        .map(|i| {
+            id_of(
+                &plan,
+                &format!("Screenshot 2026-01-0{i} at 10.00.00 AM.png"),
+            )
+        })
+        .collect();
+    // Every screenshot to one new folder: one rule for .png.
+    let decisions = shots
+        .iter()
+        .map(|id| create_in(id, "Captures"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let proposed = proposal::propose(&plan, proposal_json(&plan, &decisions).as_bytes()).unwrap();
+    assert_eq!(
+        proposed.preference_rules(),
+        vec![plan::MemoryRule {
+            extension: Some("png".into()),
+            name_contains: None,
+            folder: Some("Captures".into()),
+        }]
+    );
+    // Agreeing with the plan teaches nothing; skipping a grouped file is a
+    // skip rule; placing an unclaimed file is a move rule.
+    let decisions = format!(
+        "{},{},{}",
+        create_in(&shots[0], "Screenshots"),
+        skip(&shots[1]),
+        move_to(&id_of(&plan, "report.pdf"), "Reading")
+    );
+    let proposed = proposal::propose(&plan, proposal_json(&plan, &decisions).as_bytes()).unwrap();
+    let rules = proposed.preference_rules();
+    assert_eq!(
+        rules,
+        vec![
+            plan::MemoryRule {
+                extension: Some("pdf".into()),
+                name_contains: None,
+                folder: Some("Reading".into()),
+            },
+            // The .png decisions disagree, so the skip is for that file only.
+            plan::MemoryRule {
+                extension: Some("png".into()),
+                name_contains: Some("screenshot 2026-01-02 at 10.00.00 am".into()),
+                folder: None,
+            },
+        ]
+    );
+    // Skipping a file with no group is not an override.
+    let decisions = skip(&id_of(&plan, "notes.xyz"));
+    let proposed = proposal::propose(&plan, proposal_json(&plan, &decisions).as_bytes()).unwrap();
+    assert!(proposed.preference_rules().is_empty());
+}
+
+fn remembered_plan(fixture: &Fixture, rules: &[plan::MemoryRule]) -> plan::Plan {
+    let outcome = scan::scan(
+        &fixture.root,
+        &ScanConfig {
+            depth: 2,
+            grace: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    plan::build_remembered(&outcome, None, &[], rules)
+}
+
+fn rule(ext: Option<&str>, text: Option<&str>, folder: Option<&str>) -> plan::MemoryRule {
+    plan::MemoryRule {
+        extension: ext.map(str::to_owned),
+        name_contains: text.map(str::to_owned),
+        folder: folder.map(str::to_owned),
+    }
+}
+
+fn members(p: &plan::Plan, group: &str) -> Vec<String> {
+    let mut out: Vec<String> = p
+        .groups
+        .iter()
+        .filter(|g| g.name == group)
+        .flat_map(|g| g.members.iter())
+        .map(|m| m.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    out.sort();
+    out
+}
+
+// Rule: saved preferences run after every safety hold. A rule matching every
+// .pdf, every .txt and every name still never takes a personal record, a file
+// in a project folder, a hidden file, a link, a download in progress or a
+// recent file.
+#[test]
+fn saved_preferences_never_reach_a_held_file() {
+    let fixture = Fixture::new();
+    let p = remembered_plan(
+        &fixture,
+        &[
+            rule(Some("pdf"), None, Some("Everything")),
+            rule(Some("txt"), None, Some("Everything")),
+            rule(Some("part"), None, Some("Everything")),
+            rule(Some("dat"), None, Some("Everything")),
+            rule(None, Some("e"), Some("Everything")),
+        ],
+    );
+    let moved = members(&p, "Everything");
+    assert!(moved.contains(&"report.pdf".to_string()), "{moved:?}");
+    for held in [
+        "tax return 2024.pdf",
+        "inner.pdf",
+        ".hidden.txt",
+        "link.txt",
+        "big.zip.part",
+        "fresh.dat",
+    ] {
+        assert!(
+            !moved.contains(&held.to_string()),
+            "{held} was placed: {moved:?}"
+        );
+    }
+    assert_eq!(p.sensitive_counts().values().sum::<usize>(), 1);
+}
+
+// Rule: the first matching rule wins, a move rule has no three-file floor, and
+// a skip rule leaves the file in place but still eligible.
+#[test]
+fn saved_preferences_come_before_built_in_groups_in_file_order() {
+    let fixture = Fixture::new();
+    let p = remembered_plan(
+        &fixture,
+        &[
+            rule(Some("png"), Some("01-02"), None),
+            rule(Some("png"), None, Some("Captures")),
+            rule(Some("pdf"), None, Some("Paperwork")),
+        ],
+    );
+    assert_eq!(
+        members(&p, "Captures"),
+        vec![
+            "Screenshot 2026-01-01 at 10.00.00 AM.png".to_string(),
+            "Screenshot 2026-01-03 at 10.00.00 AM.png".to_string()
+        ]
+    );
+    assert_eq!(members(&p, "Paperwork"), vec!["report.pdf".to_string()]);
+    assert!(members(&p, "Screenshots").is_empty());
+    assert!(
+        p.groups
+            .iter()
+            .all(|g| matches!(g.signal, plan::Signal::Remembered { .. }))
+    );
+    let skipped = fixture
+        .root
+        .join("Screenshot 2026-01-02 at 10.00.00 AM.png");
+    assert!(p.unclaimed.contains(&skipped));
+    // The plan binds and round-trips with its own signal.
+    let bound = BoundPlan::from_plan(p, context()).unwrap();
+    let file = fixture.base.join("remembered.plan");
+    bound.export(&file).unwrap();
+    let loaded = BoundPlan::load(&file, bound.digest()).unwrap();
+    assert!(
+        loaded
+            .groups
+            .iter()
+            .any(|g| g.signal == plan::Signal::Remembered { count: 2 })
+    );
+}

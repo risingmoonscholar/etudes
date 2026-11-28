@@ -141,7 +141,7 @@ pub fn declaration(
         (
             "schema_version",
             j::num(match tool {
-                Tool::Sweep => SCHEMA_VERSION + 13,
+                Tool::Sweep => SCHEMA_VERSION + 14,
                 Tool::Stash => 15,
                 Tool::Unpack => SCHEMA_VERSION + 6,
             }),
@@ -216,7 +216,9 @@ pub fn declaration(
                 ("runtime_enforcement", j::str("none")),
                 (
                     "subprocesses",
-                    strings(if custody {
+                    strings(if matches!(tool, Tool::Sweep) {
+                        &["/usr/bin/security", "caller_named_proposer_if_--proposer"]
+                    } else if custody {
                         &["/usr/bin/security"]
                     } else {
                         &["/usr/bin/unzip", "/usr/bin/tar", "/usr/bin/gunzip"]
@@ -498,7 +500,34 @@ pub fn declaration(
             ("save_policy", j::str("validated existing direct visible destinations only, checked against this tree for added routes only; conflicts refuse before moves; complete apply only; nothing new writes nothing; new routes are appended so existing text and comments stay; mode 0600 same-folder per-writer locked temporary file, fsync, rename; stale temporary files of dead writers are removed; undo keeps saved routes")),
             ("save_result", j::str("details.routes_saved: state saved|not_saved, reason null|refused_before_moves|apply_incomplete|profile_changed|write_failed, added and requested [{extension, folder}], profile, written, folder_synced; a failed save after moves is incomplete with profile_write_failed naming the profile")),
             ("hint", j::str("details.routing_hint: count, extensions (at most 3), folder, command; map advice needs three eligible files per extension and names a new folder for the person to replace, never one found in the tree; otherwise propose help; quiet suppresses text only")),
-            ("propose", j::str("sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT")),
+            ("propose", j::str("sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT, or sweep propose --plan-id ID --proposal P, which saves the new plan in the plan cache and returns its details.plan_id; a decision's mode is require_existing (the folder is there, as observed) or allow_create (also a folder that is not there yet: one plain visible name directly under the root, created by apply for the first file that moves, recorded in the journal and removed by undo when empty; a file or link holding the name refuses)")),
+        ])));
+        fields.push(("plan_cache", j::obj(&[
+            ("save", j::str("sweep PATH --plan [--json]: the bound plan is saved under ETUDE_STATE_DIR/plans/ (folder mode 0700, files mode 0600) and details.plan_id and details.plan_digest are returned; human output prints sweep apply --plan-id ID --yes")),
+            ("id", j::str("p- and the first 16 lowercase hex digits of the plan's SHA-256 digest; the full digest is kept beside the plan and checked again on load")),
+            ("apply", j::str("sweep apply --plan-id ID --yes, or sweep --apply ID --yes; the plan's digest and every observed file identity are verified first and a changed tree refuses plan_stale before anything moves; encrypted undo as for any apply; a clean apply removes that plan from the cache")),
+            ("bounds", j::str("each save removes cached plans older than 24 hours and keeps at most 64; an expired or removed id is missing_input")),
+            ("compatibility", j::str("--export-plan FILE and apply --plan FILE --plan-digest SHA work unchanged")),
+        ])));
+        fields.push(("intent", j::obj(&[
+            ("flag", j::str("--intent TEXT on a scan; 1 to 512 bytes, no control characters")),
+            ("output", j::str("details.intent in the plan result; recorded with a saved plan and passed to a proposer; it never changes sweep's own grouping")),
+        ])));
+        fields.push(("proposer", j::obj(&[
+            ("flag", j::str("--proposer EXECUTABLE with --plan; never run unless passed")),
+            ("process", j::str("the executable is run directly, never through a shell, with the inherited environment and standard error; stdin and stdout are pipes")),
+            ("request", j::str("one JSON object on stdin: schema_version 1, plan_digest, intent (string or null), existing_folders (visible direct folders of the root), items (the plan's eligible items: id, name, size, group), preferences (the saved rules in use); never file contents; at most 8 MiB")),
+            ("response", j::str("a proposal on stdout, at most 1 MiB, checked by the same rules as sweep propose; the checked plan is what is saved")),
+            ("refusals", j::str("a non-zero exit, a signal, more than 1 MiB, no answer within 120 seconds or a start failure is unsafe_input; malformed JSON is invalid_arguments; an item outside the eligible list (every personal record, project file, download in progress, recent file, symlink and hidden item is outside it) is unknown_item; nothing is moved or saved")),
+        ])));
+        fields.push(("preferences", j::obj(&[
+            ("path", j::str("ETUDE_STATE_DIR/sweep-preferences.toml; default HOME/Library/Application Support/etudes/sweep-preferences.toml")),
+            ("schema", j::str("schema_version = 1; [[rules]] extension = quoted string (optional), name_contains = quoted case-insensitive substring (optional; one of the two is required), action = \"move\" or \"skip\", folder = quoted plain visible folder name (required for move, refused for skip)")),
+            ("planning", j::str("--scheme folders only, unless --no-memory: regular files every safety hold let through are matched, first matching rule wins, before built-in grouping; skip leaves the file in place (reported with no group, still eligible for a proposal); move places it in the folder with no three-file floor, created by apply when missing; a move rule whose folder name a file or link holds is set aside; plan signal tag 9; details.memory: used, file, rules, set_aside, moved, skipped")),
+            ("precedence", j::str("safety holds (personal records, project folders and documents, packages, downloads in progress, recent files, symlinks, hidden items) always win over saved preferences and proposers")),
+            ("remember", j::str("apply --plan-id ID --remember --yes, or apply --plan F --plan-digest SHA --remember --yes for a proposal: where a proposal's explicit decision differs from the plan's own grouping (a different folder, or a skip of a file it would have moved), one deterministic rule is recorded: by extension when every decided file of that extension was decided alike, otherwise by extension and name; saved only after every planned move succeeds; a failed or partial apply saves nothing; undo keeps saved preferences")),
+            ("save_policy", j::str("mode 0600; under a lock on the state folder, a same-folder locked temporary file is written, fsynced and renamed, then the folder is fsynced; a rule with the same match replaces the saved one, others are appended and the existing text and comments stay; details.preferences_saved: state saved|nothing_new|not_saved, reason null|apply_incomplete|write_failed, added, replaced, file, written")),
+            ("learning", j::str("none: plain auditable rules; no model, weights or training")),
         ])));
         fields.push(("finder_aliases", j::obj(&[
             ("attribute", j::str("com.apple.FinderInfo")),
@@ -717,26 +746,44 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "project_marker_names",
                     "consented_text_prefixes",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "finder_tag_names",
                 ],
                 &["explicit_plan_file"],
+            ),
+            scope(
+                "save_plan",
+                &[
+                    "selected_tree_metadata",
+                    "ancestor_metadata",
+                    "project_marker_names",
+                    "consented_text_prefixes",
+                    "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
+                    "finder_tag_names",
+                    "proposer_output_bytes_if_proposer",
+                    "private_plan_cache_metadata",
+                ],
+                &["private_plan_cache"],
             ),
             scope(
                 "propose",
                 &[
                     "explicit_plan_file_bytes",
                     "explicit_proposal_file_bytes",
+                    "private_plan_cache_bytes",
                     "selected_tree_metadata",
                     "ancestor_metadata",
                     "project_marker_names",
                     "sweep_existing_profile_bytes",
                 ],
-                &["explicit_plan_file"],
+                &["explicit_plan_file", "private_plan_cache"],
             ),
             scope(
                 "apply_exported_plan",
                 &[
                     "explicit_plan_file_bytes",
+                    "private_plan_cache_bytes",
                     "selected_tree_metadata",
                     "ancestor_metadata",
                     "project_marker_names",
@@ -744,6 +791,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "finder_tag_names",
                     "expired_journal_store",
                 ],
@@ -751,6 +799,33 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "selected_tree_entries",
                     "selected_tree_route_folders_if_missing",
                     "selected_tree_finder_tags",
+                    "sweep_preferences_if_remember",
+                    "journal_store",
+                    "keychain_if_no_supplied_key",
+                    "expired_journals_that_open_except_stash",
+                ],
+            ),
+            scope(
+                "apply_saved_plan",
+                &[
+                    "private_plan_cache_bytes",
+                    "selected_tree_metadata",
+                    "ancestor_metadata",
+                    "project_marker_names",
+                    "journal_key",
+                    "journal_fingerprint_bytes",
+                    "cross_device_source_bytes",
+                    "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
+                    "finder_tag_names",
+                    "expired_journal_store",
+                ],
+                &[
+                    "selected_tree_entries",
+                    "selected_tree_route_folders_if_missing",
+                    "selected_tree_finder_tags",
+                    "private_plan_cache",
+                    "sweep_preferences_if_remember",
                     "journal_store",
                     "keychain_if_no_supplied_key",
                     "expired_journals_that_open_except_stash",
@@ -763,6 +838,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "ancestor_metadata",
                     "project_marker_names",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "finder_tag_names",
                 ],
                 &[],
@@ -775,6 +851,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "project_marker_names",
                     "consented_text_prefixes",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "finder_tag_names",
                 ],
                 &[],
@@ -789,6 +866,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "cross_device_source_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "expired_journal_store",
                 ],
                 &[
@@ -811,6 +889,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "cross_device_source_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
+                    "sweep_preferences_bytes",
                     "expired_journal_store",
                 ],
                 &[

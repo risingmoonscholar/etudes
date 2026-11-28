@@ -44,6 +44,8 @@ enum Kind {
     Words,
     /// An operation id.
     Id,
+    /// A saved sweep plan id: `p-` and 16 lowercase hex digits.
+    PlanId,
 }
 
 struct Param {
@@ -67,9 +69,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "etudes_sweep",
         about: "Organise a folder by file type without touching anything that looks personal. \
-                action \"plan\" (default) proposes groups and moves nothing; \"apply\" moves them \
-                (requires yes: true) and records undo; \"status\" reports a folder's or one id's \
-                undo records without names; \"undo\" reverses one apply.",
+                action \"plan\" (default) proposes groups and moves nothing (save_plan: true also \
+                saves it privately and returns details.plan_id); \"apply\" moves them (requires \
+                yes: true) and records undo, either live from path or exactly the saved plan_id; \
+                \"status\" reports a folder's or one id's undo records without names; \"undo\" \
+                reverses one apply.",
         params: &[
             Param {
                 name: "path",
@@ -115,6 +119,31 @@ const TOOLS: &[Tool] = &[
                 name: "yes",
                 kind: Kind::Bool,
                 about: "apply: must be true; apply moves files.",
+            },
+            Param {
+                name: "save_plan",
+                kind: Kind::Bool,
+                about: "plan: save the bound plan in sweep's private plan cache; the result's details.plan_id applies it.",
+            },
+            Param {
+                name: "plan_id",
+                kind: Kind::PlanId,
+                about: "apply: apply exactly this saved plan (p- and 16 hex digits) instead of planning path again.",
+            },
+            Param {
+                name: "intent",
+                kind: Kind::Word,
+                about: "plan: what you want, 1 to 512 bytes; recorded in the plan as details.intent.",
+            },
+            Param {
+                name: "remember",
+                kind: Kind::Bool,
+                about: "apply with plan_id: after every move succeeds, save how a proposed plan differed from sweep's grouping as plain rules in sweep-preferences.toml.",
+            },
+            Param {
+                name: "no_memory",
+                kind: Kind::Bool,
+                about: "plan/apply from path: plan without the saved preferences.",
             },
         ],
         required: &[],
@@ -276,6 +305,7 @@ const TOOLS: &[Tool] = &[
 fn param_schema(param: &Param) -> String {
     let (ty, extra): (&str, Vec<(&str, String)>) = match param.kind {
         Kind::Path | Kind::Word | Kind::Id => ("string", vec![("minLength", j::num(1))]),
+        Kind::PlanId => ("string", vec![("pattern", j::str("^p-[0-9a-f]{16}$"))]),
         Kind::Paths => (
             "array",
             vec![
@@ -414,6 +444,16 @@ fn check_text(name: &str, s: &str, kind: Kind) -> Result<(), String> {
         Kind::Id if !etude_core::journal::valid_journal_id(s) => {
             Err(format!("{name} is not an operation id"))
         }
+        Kind::PlanId
+            if !s.strip_prefix("p-").is_some_and(|hex| {
+                hex.len() == 16
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            }) =>
+        {
+            Err(format!("{name} is not a plan id (p- and 16 hex digits)"))
+        }
         _ => Ok(()),
     }
 }
@@ -421,7 +461,9 @@ fn check_text(name: &str, s: &str, kind: Kind) -> Result<(), String> {
 fn check(param: &Param, value: &Value) -> Result<(), String> {
     let name = param.name;
     match (param.kind, value) {
-        (Kind::Path | Kind::Word | Kind::Id, Value::Str(s)) => check_text(name, s, param.kind),
+        (Kind::Path | Kind::Word | Kind::Id | Kind::PlanId, Value::Str(s)) => {
+            check_text(name, s, param.kind)
+        }
         (Kind::Enum(values), Value::Str(s)) if values.contains(&s.as_str()) => Ok(()),
         (Kind::Enum(values), _) => Err(format!("{name} must be one of {}", values.join(", "))),
         (Kind::Bool, Value::Bool(_)) => Ok(()),
@@ -445,7 +487,9 @@ fn check(param: &Param, value: &Value) -> Result<(), String> {
             }
             Ok(())
         }
-        (Kind::Path | Kind::Word | Kind::Id, _) => Err(format!("{name} must be a string")),
+        (Kind::Path | Kind::Word | Kind::Id | Kind::PlanId, _) => {
+            Err(format!("{name} must be a string"))
+        }
         (Kind::Paths, _) => Err(format!("{name} must be a list of strings")),
         (Kind::Words, _) => Err(format!("{name} must be a string or a list of strings")),
         (Kind::Bool, _) => Err(format!("{name} must be true or false")),
@@ -487,13 +531,53 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
             argv.push(s("sweep"));
             let shaping = ["scheme", "depth", "since", "map"];
             match action {
+                "apply" if a.has("plan_id") => {
+                    a.only(action, &["plan_id", "only", "yes", "remember"])?;
+                    if !a.flag("yes") {
+                        return Err("action \"apply\" moves files; it requires yes: true".into());
+                    }
+                    argv.extend([s("apply"), s("--plan-id"), s(a.need("plan_id", action)?)]);
+                    if let Some(only) = a.str("only") {
+                        argv.extend([s("--only"), s(only)]);
+                    }
+                    argv.push(s("--yes"));
+                    if a.flag("remember") {
+                        argv.push(s("--remember"));
+                    }
+                }
                 "plan" | "apply" => {
                     if action == "plan" {
-                        a.only(action, &["path", "scheme", "depth", "since", "map"])?;
-                    } else {
                         a.only(
                             action,
-                            &["path", "scheme", "depth", "since", "map", "only", "yes"],
+                            &[
+                                "path",
+                                "scheme",
+                                "depth",
+                                "since",
+                                "map",
+                                "save_plan",
+                                "intent",
+                                "no_memory",
+                            ],
+                        )?;
+                    } else {
+                        if a.has("remember") {
+                            return Err(
+                                "remember applies to action \"apply\" with plan_id: it saves how a saved proposed plan differed from sweep's grouping".into(),
+                            );
+                        }
+                        a.only(
+                            action,
+                            &[
+                                "path",
+                                "scheme",
+                                "depth",
+                                "since",
+                                "map",
+                                "only",
+                                "yes",
+                                "no_memory",
+                            ],
                         )?;
                         if !a.flag("yes") {
                             return Err(
@@ -518,6 +602,15 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     }
                     if action == "apply" {
                         argv.push(s("--yes"));
+                    }
+                    if a.flag("save_plan") {
+                        argv.push(s("--plan"));
+                    }
+                    if let Some(intent) = a.str("intent") {
+                        argv.extend([s("--intent"), s(intent)]);
+                    }
+                    if a.flag("no_memory") {
+                        argv.push(s("--no-memory"));
                     }
                 }
                 _ => {
@@ -961,6 +1054,59 @@ mod tests {
             ["sweep", "undo", "--id", "1-2-3-ab", "--json"]
         );
         assert!(line("etudes_sweep", r#"{"action":"undo","id":"../x"}"#).is_err());
+        assert_eq!(
+            line(
+                "etudes_sweep",
+                r#"{"path":"/x","save_plan":true,"intent":"tidy pdfs","no_memory":true}"#
+            )
+            .unwrap(),
+            [
+                "sweep",
+                "/x",
+                "--plan",
+                "--intent",
+                "tidy pdfs",
+                "--no-memory",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            line(
+                "etudes_sweep",
+                r#"{"action":"apply","plan_id":"p-0123456789abcdef","yes":true,"remember":true}"#
+            )
+            .unwrap(),
+            [
+                "sweep",
+                "apply",
+                "--plan-id",
+                "p-0123456789abcdef",
+                "--yes",
+                "--remember",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            line(
+                "etudes_sweep",
+                r#"{"action":"apply","path":"/x","no_memory":true,"yes":true}"#
+            )
+            .unwrap(),
+            ["sweep", "apply", "/x", "--yes", "--no-memory", "--json"]
+        );
+        for bad in [
+            r#"{"action":"apply","plan_id":"p-0123456789abcdef"}"#,
+            r#"{"action":"apply","plan_id":"p-0123","yes":true}"#,
+            r#"{"action":"apply","plan_id":"p-0123456789abcdef","path":"/x","yes":true}"#,
+            r#"{"action":"apply","plan_id":"p-0123456789abcdef","no_memory":true,"yes":true}"#,
+            r#"{"action":"apply","path":"/x","remember":true,"yes":true}"#,
+            r#"{"path":"/x","plan_id":"p-0123456789abcdef"}"#,
+            r#"{"path":"/x","remember":true}"#,
+            r#"{"path":"/x","intent":"--yes"}"#,
+            r#"{"action":"undo","save_plan":true}"#,
+        ] {
+            assert!(line("etudes_sweep", bad).is_err(), "{bad}");
+        }
         assert_eq!(
             line(
                 "etudes_stash",

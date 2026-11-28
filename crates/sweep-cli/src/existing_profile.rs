@@ -268,11 +268,11 @@ const PENDING_SUFFIX: &str = ".pending";
 // creates the file, so no other process can see it unlocked while its
 // writer is alive.
 #[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x100;
+pub(crate) const O_NOFOLLOW: i32 = 0x100;
 #[cfg(target_os = "macos")]
 const O_NONBLOCK: i32 = 0x4;
 #[cfg(target_os = "macos")]
-const O_EXLOCK: i32 = 0x20;
+pub(crate) const O_EXLOCK: i32 = 0x20;
 
 #[cfg(target_os = "macos")]
 unsafe extern "C" {
@@ -339,11 +339,16 @@ fn prepare_io(what: String, dir: &std::path::Path, error: &std::io::Error) -> Pr
 /// left alone; it cannot block this run, because every writer has its own name.
 /// Only macOS can take the lock in the open call, so elsewhere nothing is
 /// removed: without the lock a live writer's file would look like a leftover.
+fn remove_stale_pending(dir: &std::path::Path) {
+    remove_stale_pending_named(dir, PENDING_PREFIX, PENDING_SUFFIX);
+}
+
+/// The same cleanup for any of sweep's locked pending-file names.
 #[cfg(not(target_os = "macos"))]
-fn remove_stale_pending(_dir: &std::path::Path) {}
+pub(crate) fn remove_stale_pending_named(_dir: &std::path::Path, _prefix: &str, _suffix: &str) {}
 
 #[cfg(target_os = "macos")]
-fn remove_stale_pending(dir: &std::path::Path) {
+pub(crate) fn remove_stale_pending_named(dir: &std::path::Path, prefix: &str, suffix: &str) {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -352,7 +357,7 @@ fn remove_stale_pending(dir: &std::path::Path) {
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if !name.starts_with(PENDING_PREFIX) || !name.ends_with(PENDING_SUFFIX) {
+        if !name.starts_with(prefix) || !name.ends_with(suffix) {
             continue;
         }
         let path = entry.path();

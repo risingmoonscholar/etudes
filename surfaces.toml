@@ -33,6 +33,18 @@ watched_by = ["cargo test --all"]
 what = "etudes --tool-schema and etudes mcp: the typed tool definitions, and the stdio JSON-RPC 2.0 server that checks a tools/call against them and runs this binary with an argument vector and --json, never a shell; only JSON-RPC on its stdout; the protocol error codes"
 watched_by = ["cargo test --all"]
 
+[surface.sweep-plan-cache]
+what = "sweep PATH --plan and sweep apply --plan-id ID (or sweep --apply ID): the private plan cache under the state folder (0700 folder, 0600 files, 24-hour and 64-plan bounds), digest and identity checks before any move, plan_stale on a changed tree, removal after a clean apply; propose --plan-id and allow_create folders that undo removes when empty"
+watched_by = ["cargo test --all"]
+
+[surface.sweep-proposer-hook]
+what = "sweep --intent and --proposer EXECUTABLE: an opt-in program run without a shell, its bounded JSON request (never file contents), and its answer checked like sweep propose, so a failing, malformed or hostile proposer moves and saves nothing and never reaches a held file"
+watched_by = ["cargo test --all"]
+
+[surface.sweep-preferences]
+what = "sweep-preferences.toml: plain deterministic rules saved by apply --remember only after a complete apply of a proposed plan, applied after every safety hold and before built-in grouping, bypassed by --no-memory, kept by undo, written 0600 through a locked temporary file and rename"
+watched_by = ["cargo test --all"]
+
 [surface.stash-ttl-gc]
 what = "stash --ttl and stash gc: the one path that deletes what a stash holds; only batches stashed with --ttl whose time has passed, never through a link or outside the batch's own holding folder; --dry-run deletes nothing; --for stays a reminder"
 watched_by = ["cargo test --all"]

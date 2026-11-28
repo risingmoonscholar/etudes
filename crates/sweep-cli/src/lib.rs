@@ -15,6 +15,9 @@ macro_rules! print {
 
 mod existing_profile;
 mod inspect;
+mod plan_cache;
+mod preferences;
+mod proposer;
 mod review;
 mod tag_output;
 
@@ -34,8 +37,14 @@ USAGE
     sweep PATH --scheme tags --map EXT=TAG --export-plan F
                                  plan Finder tags to add; nothing is moved
     sweep apply PATH --only NAME move one group
+    sweep PATH --plan [--intent TEXT] [--proposer EXE]
+                                 save the plan privately; prints its plan id
+    sweep apply --plan-id ID --yes [--remember]
+                                 apply exactly that saved plan (also written
+                                 sweep --apply ID --yes)
     sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT
-                                 check per-file decisions against an exported
+    sweep propose --plan-id ID --proposal P
+                                 check per-file decisions against a saved
                                  plan and write a new plan; moves nothing
     sweep undo [PATH]            reverse the most recent apply, or that folder's
     sweep undo --id ID           reverse exactly one apply, opening only its record
@@ -70,6 +79,16 @@ FLAGS
     apply --plan F --plan-digest SHA --yes applies that exact observed plan
                       (the only way tags are added)
     --proposal P    propose: a JSON file of per-file folder decisions
+    --plan          save the bound plan in sweep's private plan cache and
+                      print its plan id (kept 24 hours, at most 64 plans)
+    --intent TEXT   with --plan: what you want, recorded in the plan and
+                      passed to a proposer (1 to 512 bytes)
+    --proposer EXE  with --plan: run EXE (no shell), send it the eligible
+                      files as JSON, and check its proposal like `propose`
+    --remember      apply a proposed plan: save the ways it differed from
+                      sweep's grouping to sweep-preferences.toml after
+                      every move succeeds. Undo keeps saved preferences
+    --no-memory     plan without the saved preferences
     --progress-json bounded versioned progress on stderr for apply, review or undo
     --quiet         counts and signals only; never prints a filename
     --explain       print the signal trace for every file
@@ -105,6 +124,7 @@ pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
         Ok(args) => args,
         Err(code) => return code,
     };
+    let args = apply_shorthand(args);
     etude_cli_support::envelope::begin("sweep", env!("CARGO_PKG_VERSION"), &args);
     let code = std::panic::catch_unwind(|| run_main(args)).unwrap_or_else(|_| {
         set_reason(etude_cli_support::reason::Code::InternalError, None);
@@ -112,6 +132,17 @@ pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
     });
     etude_cli_support::envelope::finish(code);
     code
+}
+
+/// `sweep --apply ID ...` is `sweep apply --plan-id ID ...`. Only a leading
+/// `--apply` with a value is rewritten, so nothing else changes meaning.
+fn apply_shorthand(args: Vec<String>) -> Vec<String> {
+    if args.first().map(String::as_str) != Some("--apply") || args.len() < 2 {
+        return args;
+    }
+    let mut out = vec!["apply".to_owned(), "--plan-id".to_owned()];
+    out.extend(args.into_iter().skip(1));
+    out
 }
 
 fn run_main(args: Vec<String>) -> ExitCode {
@@ -792,6 +823,10 @@ const COMMAND_FLAGS: &[(&str, &[(&str, bool)])] = &[
             ("--since", true),
             ("--map", true),
             ("--scheme", true),
+            ("--plan", false),
+            ("--intent", true),
+            ("--proposer", true),
+            ("--no-memory", false),
         ],
     ),
     (
@@ -802,6 +837,9 @@ const COMMAND_FLAGS: &[(&str, &[(&str, bool)])] = &[
             ("--json", false),
             ("--plan", true),
             ("--plan-digest", true),
+            ("--plan-id", true),
+            ("--remember", false),
+            ("--no-memory", false),
             ("--progress-json", false),
             ("--only", true),
             ("--no-journal", false),
@@ -823,6 +861,7 @@ const COMMAND_FLAGS: &[(&str, &[(&str, bool)])] = &[
             ("--depth", true),
             ("--since", true),
             ("--scheme", true),
+            ("--no-memory", false),
         ],
     ),
     (
@@ -830,6 +869,7 @@ const COMMAND_FLAGS: &[(&str, &[(&str, bool)])] = &[
         &[
             ("--plan", true),
             ("--plan-digest", true),
+            ("--plan-id", true),
             ("--proposal", true),
             ("--export-plan", true),
             ("--json", false),
@@ -1310,6 +1350,21 @@ struct SchemeConfig {
     /// `--scheme tags` only: which extension gets which tag.
     tag_maps: Vec<plan::TagSpec>,
     profile_sha256: String,
+    /// `--scheme folders` only: the saved preferences in use, or `None` when
+    /// there is no file or `--no-memory` was given.
+    memory: Option<Memory>,
+}
+
+/// Saved preferences as one plan uses them.
+#[derive(Debug, Clone)]
+struct Memory {
+    /// The rules this folder can use, in file order.
+    rules: Vec<plan::MemoryRule>,
+    /// How many rules the file holds.
+    saved: usize,
+    /// Move rules whose folder name a file or link holds here.
+    set_aside: usize,
+    digest: String,
 }
 
 /// Why a scheme could not be set up. A saved profile that is absent and one
@@ -1366,11 +1421,33 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
             } else {
                 plan::validate_maps(&raw, root)?
             };
+            let memory = if has(args, "--no-memory") {
+                None
+            } else {
+                match preferences::load() {
+                    Ok(None) => None,
+                    Ok(Some(saved)) => {
+                        let (rules, set_aside) = preferences::usable_in(&saved.rules, root);
+                        Some(Memory {
+                            saved: saved.rules.len(),
+                            rules,
+                            set_aside,
+                            digest: saved.digest,
+                        })
+                    }
+                    Err(why) => {
+                        return Err(SchemeError::ProfileInvalid(format!(
+                            "{why}. Fix or remove that file, or plan with --no-memory."
+                        )));
+                    }
+                }
+            };
             Ok(SchemeConfig {
                 name: "folders".into(),
                 maps,
                 tag_maps: Vec::new(),
                 profile_sha256: "none".into(),
+                memory,
             })
         }
         "existing" => {
@@ -1390,6 +1467,7 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
                 maps,
                 tag_maps: Vec::new(),
                 profile_sha256: profile.digest,
+                memory: None,
             })
         }
         "tags" => {
@@ -1405,6 +1483,7 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
                 maps: Vec::new(),
                 tag_maps,
                 profile_sha256: "none".into(),
+                memory: None,
             })
         }
         _ => unreachable!("parse_scheme checked the scheme name"),
@@ -1425,8 +1504,17 @@ fn planning_profile(args: &[String], inspected: bool, scheme: &SchemeConfig) -> 
     } else {
         String::new()
     };
+    // Written only when saved preferences shaped the plan, so every other
+    // plan binds as before.
+    let memory = match &scheme.memory {
+        Some(memory) if !memory.rules.is_empty() => format!(
+            ";memory_sha256={};memory_rules={:?}",
+            memory.digest, memory.rules
+        ),
+        _ => String::new(),
+    };
     let configuration = format!(
-        "scheme={};depth={:?};sync={};grace={:?};maps={:?};content={inspected};profile_sha256={}{tagged}{tag_maps}",
+        "scheme={};depth={:?};sync={};grace={:?};maps={:?};content={inspected};profile_sha256={}{tagged}{tag_maps}{memory}",
         scheme.name,
         parse_depth(args),
         has(args, "--allow-sync"),
@@ -1502,9 +1590,18 @@ fn bound_or_refuse(
     })
 }
 
-fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
+/// What happens after a saved or exported plan applies: the cached plan is
+/// removed once it applied cleanly, and with `--remember` the preferences it
+/// taught are saved.
+struct AfterApply {
+    cache_id: Option<String>,
+    remember: Option<Vec<plan::MemoryRule>>,
+}
+
+/// A folder or a planning flag beside a saved plan changes nothing it says.
+fn refuse_plan_reshaping(args: &[String]) -> Option<ExitCode> {
     if path_arg("apply", &args[1..]).is_ok_and(|path| path.is_some()) {
-        return etude_cli_support::problems::plan_path_problem("sweep").report();
+        return Some(etude_cli_support::problems::plan_path_problem("sweep").report());
     }
     if let Some(flag) = [
         "--map",
@@ -1515,20 +1612,107 @@ fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
         "--inspect-content",
         "--export-plan",
         "--scheme",
+        "--no-memory",
+        "--save-routes",
     ]
     .iter()
     .find(|flag| has(args, flag))
     {
-        return etude_cli_support::problems::plan_flag_problem("sweep", flag).report();
+        return Some(etude_cli_support::problems::plan_flag_problem("sweep", flag).report());
+    }
+    None
+}
+
+fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
+    if let Some(code) = refuse_plan_reshaping(args) {
+        return code;
+    }
+    if has(args, "--plan-id") {
+        eprintln!("sweep: give --plan-id ID or --plan FILE --plan-digest SHA, not both");
+        return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
     let Some(digest) = value(args, "--plan-digest") else {
         eprintln!("sweep: --plan requires the digest printed with the exported plan");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     };
-    let mut bound = match load_saved_plan(Path::new(file), &digest) {
+    let bound = match load_saved_plan(Path::new(file), &digest) {
         Ok(plan) => plan,
         Err(code) => return code,
     };
+    // A proposal exported to a file leaves its taught preferences in the
+    // plan cache's record for that digest; a plain plan teaches nothing.
+    let remember = has(args, "--remember").then(|| {
+        plan_cache::meta_for_digest(&digest)
+            .map(|meta| meta.rules)
+            .unwrap_or_default()
+    });
+    apply_bound_plan(
+        args,
+        bound,
+        AfterApply {
+            cache_id: None,
+            remember,
+        },
+    )
+}
+
+/// `sweep apply --plan-id ID --yes`: the plan `sweep PATH --plan` saved.
+fn apply_cached_plan(args: &[String], id: &str) -> ExitCode {
+    use etude_cli_support::reason::Code;
+    if let Some(code) = refuse_plan_reshaping(args) {
+        return code;
+    }
+    if has(args, "--plan-digest") {
+        eprintln!("sweep: --plan-id carries its own digest; drop --plan-digest");
+        return refusal(Code::InvalidArguments, None);
+    }
+    let (file, meta) = match load_cached(id) {
+        Ok(found) => found,
+        Err(code) => return code,
+    };
+    let bound = match load_saved_plan(&file, &meta.digest) {
+        Ok(plan) => plan,
+        Err(code) => return code,
+    };
+    let remember = has(args, "--remember").then(|| meta.rules.clone());
+    apply_bound_plan(
+        args,
+        bound,
+        AfterApply {
+            cache_id: Some(id.to_owned()),
+            remember,
+        },
+    )
+}
+
+/// The plan file and record saved under `id`, or the refusal to print.
+fn load_cached(id: &str) -> Result<(PathBuf, plan_cache::Meta), ExitCode> {
+    use etude_cli_support::reason::{Code, Subject};
+    if !plan_cache::valid_id(id) {
+        eprintln!(
+            "sweep: {} is not a plan id. `sweep PATH --plan` prints one, like p-0123456789abcdef. Nothing was moved.",
+            etude_cli_support::shown_text(id)
+        );
+        return Err(refusal(Code::InvalidArguments, None));
+    }
+    plan_cache::find(id).map_err(|missing| match missing {
+        plan_cache::Missing::NotFound => {
+            eprintln!(
+                "sweep: no saved plan {id}. Saved plans last 24 hours and are removed once applied; run `sweep PATH --plan` again. Nothing was moved."
+            );
+            failure(Code::MissingInput, Some(Subject::wait("input", None)))
+        }
+        plan_cache::Missing::Damaged => {
+            eprintln!(
+                "sweep: the saved plan {id} has a damaged record; run `sweep PATH --plan` again. Nothing was moved."
+            );
+            etude_cli_support::envelope::status("refused");
+            refusal(Code::PlanStale, Some(Subject::wait("plan", None)))
+        }
+    })
+}
+
+fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApply) -> ExitCode {
     let context = current_binding_context(&bound.context().profile);
     if let Err(error) = bound.validate(&context) {
         return etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error)
@@ -1590,7 +1774,7 @@ fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
         };
         Some(sl)
     };
-    run_apply(&bound, &context, sl, "apply")
+    run_apply_with_routes(&bound, &context, sl, "apply", None, Some(after))
 }
 
 /// Load a plan file for `apply --plan` or `propose`, and refuse one that is not
@@ -1626,8 +1810,89 @@ fn plan_for(
         ("existing", Some(inspector)) => {
             plan::build_existing_with(outcome, inspector, &scheme.maps)
         }
-        (_, inspector) => plan::build_with_maps(outcome, inspector, &scheme.maps),
+        (_, inspector) => match &scheme.memory {
+            Some(memory) if !memory.rules.is_empty() => {
+                plan::build_remembered(outcome, inspector, &scheme.maps, &memory.rules)
+            }
+            _ => plan::build_with_maps(outcome, inspector, &scheme.maps),
+        },
     }
+}
+
+/// What the saved preferences did to this plan: files a rule placed, and
+/// files a skip rule left where they are.
+fn memory_counts(p: &plan::Plan, memory: &Memory) -> (usize, usize) {
+    let moved = p
+        .groups
+        .iter()
+        .map(|group| match group.signal {
+            plan::Signal::Remembered { count } => count,
+            _ => 0,
+        })
+        .sum();
+    let skipped = p
+        .unclaimed
+        .iter()
+        .filter(|path| {
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let ext = path
+                .extension()
+                .map(|e| e.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            plan::MemoryRule::first(&memory.rules, &name, &ext)
+                .is_some_and(|rule| rule.folder.is_none())
+        })
+        .count();
+    (moved, skipped)
+}
+
+/// `details.memory` for a plan, and the line a person reads, when saved
+/// preferences exist or were turned off.
+fn memory_report(
+    p: &plan::Plan,
+    scheme: &SchemeConfig,
+    args: &[String],
+) -> Option<(String, String)> {
+    use etude_core::json as j;
+    let file = preferences::path();
+    if has(args, "--no-memory") {
+        return Some((
+            j::obj(&[
+                ("used", j::bool(false)),
+                ("file", j::path(&file)),
+                ("reason", j::str("no_memory")),
+            ]),
+            "Saved preferences were not used (--no-memory).".into(),
+        ));
+    }
+    let memory = scheme.memory.as_ref()?;
+    let (moved, skipped) = memory_counts(p, memory);
+    let mut text = format!(
+        "Saved preferences ({}): {} placed, {} left in place.",
+        etude_cli_support::shown(&file),
+        etude_cli_support::counted(moved, "file", "files"),
+        skipped
+    );
+    if memory.set_aside > 0 {
+        text.push_str(&format!(
+            " {} set aside: a file or link holds the folder name here.",
+            etude_cli_support::counted(memory.set_aside, "rule was", "rules were")
+        ));
+    }
+    Some((
+        j::obj(&[
+            ("used", j::bool(true)),
+            ("file", j::path(&file)),
+            ("rules", j::num(memory.saved)),
+            ("set_aside", j::num(memory.set_aside)),
+            ("moved", j::num(moved)),
+            ("skipped", j::num(skipped)),
+        ]),
+        text,
+    ))
 }
 
 fn scan_and_plan(
@@ -1823,14 +2088,117 @@ fn routing_hint(p: &plan::Plan, path: &Path, args: &[String]) -> Option<(String,
     ))
 }
 
+/// `--intent TEXT`: 1 to 512 bytes, no control characters.
+fn intent_arg(args: &[String]) -> Result<Option<String>, String> {
+    let Some(intent) = value(args, "--intent") else {
+        return Ok(None);
+    };
+    if intent.is_empty() || intent.len() > 512 {
+        return Err("--intent must be 1 to 512 bytes".into());
+    }
+    if intent.chars().any(char::is_control) {
+        return Err("--intent must not contain control characters".into());
+    }
+    Ok(Some(intent))
+}
+
+/// The scan flags that only make sense together, checked before the scan.
+fn check_plan_flags(args: &[String]) -> Result<(), String> {
+    if has(args, "--plan") && has(args, "--export-plan") {
+        return Err(
+            "--plan saves the plan in sweep's own cache and --export-plan writes it to a file; choose one".into(),
+        );
+    }
+    if has(args, "--proposer") && !has(args, "--plan") {
+        return Err(
+            "--proposer needs --plan: its proposal is saved as a plan to apply by id".into(),
+        );
+    }
+    intent_arg(args).map(|_| ())
+}
+
+/// The refusal for a proposal `proposal::propose` turned down.
+fn proposal_refusal(why: etude_core::proposal::Refusal, written: &str) -> ExitCode {
+    use etude_cli_support::reason::{Code, Subject};
+    use etude_core::proposal::Refusal;
+    eprintln!("sweep: proposal refused: {why}. {written}");
+    etude_cli_support::envelope::status("refused");
+    let (code, subject) = match why {
+        Refusal::InvalidArguments(_) => (Code::InvalidArguments, None),
+        Refusal::PlanStale(_) => (Code::PlanStale, Some(Subject::wait("plan", None))),
+        Refusal::UnknownItem(_) => (Code::UnknownItem, Some(Subject::wait("item", None))),
+        Refusal::ItemAssignedTwice(_) => {
+            (Code::ItemAssignedTwice, Some(Subject::wait("item", None)))
+        }
+        Refusal::DestinationOutsideRoot(_) => (
+            Code::DestinationOutsideRoot,
+            Some(Subject::wait("destination", None)),
+        ),
+        Refusal::FolderMissing(_) => (Code::MissingInput, Some(Subject::wait("input", None))),
+        Refusal::DestinationExists(_) => (
+            Code::DestinationExists,
+            Some(Subject::wait("destination", None)),
+        ),
+    };
+    refusal(code, subject)
+}
+
+/// Ask the `--proposer` executable where the eligible files go, and check its
+/// answer against `bound`. Nothing is written or moved on any refusal.
+fn run_proposer(
+    bound: &plan::BoundPlan,
+    executable: &str,
+    intent: Option<&str>,
+    scheme: &SchemeConfig,
+) -> Result<etude_core::proposal::Proposed, ExitCode> {
+    use etude_cli_support::reason::{Code, Subject};
+    let items = etude_core::proposal::eligible_items(bound);
+    if items.is_empty() {
+        eprintln!("sweep: no file here can be placed by a proposer, so it was not run.");
+        etude_cli_support::envelope::no_undo_needed();
+        return Err(ExitCode::from(1));
+    }
+    let rules = scheme
+        .memory
+        .as_ref()
+        .map(|memory| memory.rules.as_slice())
+        .unwrap_or_default();
+    let request = proposer::request(
+        bound.digest(),
+        intent,
+        &proposer::existing_folders(&bound.root),
+        &etude_core::proposal::items_json(&items),
+        &etude_core::json::arr(rules.iter().map(preferences::rule_json)),
+    );
+    let answer = proposer::run(Path::new(&expand_tilde(executable)), &request).map_err(|why| {
+        eprintln!("sweep: {why}. Nothing was moved or saved.");
+        etude_cli_support::envelope::status("refused");
+        refusal(Code::UnsafeInput, Some(Subject::wait("input", None)))
+    })?;
+    let proposed = etude_core::proposal::propose(bound, &answer)
+        .map_err(|why| proposal_refusal(why, "Nothing was moved or saved."))?;
+    if proposed.moves == 0 {
+        eprintln!("sweep: the proposer's proposal moves nothing; no plan was saved.");
+        etude_cli_support::envelope::no_undo_needed();
+        return Err(ExitCode::from(1));
+    }
+    Ok(proposed)
+}
+
 fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     let quiet = has(args, "--quiet");
     let explain = has(args, "--explain");
+    if let Err(msg) = check_plan_flags(args) {
+        eprintln!("sweep: {msg}");
+        return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
+    }
+    let intent = intent_arg(args).unwrap_or_default();
 
-    let (plan, stats, scheme) = match scan_and_plan(path, args) {
+    let (mut plan, stats, scheme) = match scan_and_plan(path, args) {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let memory = memory_report(&plan, &scheme, args);
     print_include_tagged_warning(args);
     // Quiet suppresses text only; agents still get the structured hint.
     let hint = routing_hint(&plan, path, args);
@@ -1876,8 +2244,90 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
             ));
         }
     }
+    // `--plan`: the bound plan (or a proposer's checked proposal of it) is
+    // saved in the private cache under an opaque id.
+    let mut saved_plan: Option<(String, String)> = None;
+    let mut proposer_json = None;
+    if has(args, "--plan") {
+        let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
+        let bound = match bound_or_refuse(plan.clone(), context) {
+            Ok(bound) => bound,
+            Err(code) => return code,
+        };
+        let (bound, rules) = match value(args, "--proposer") {
+            Some(executable) => {
+                let proposed = match run_proposer(&bound, &executable, intent.as_deref(), &scheme) {
+                    Ok(proposed) => proposed,
+                    Err(code) => return code,
+                };
+                proposer_json = Some(etude_core::json::obj(&[
+                    ("moves", etude_core::json::num(proposed.moves)),
+                    ("skipped", etude_core::json::num(proposed.skipped)),
+                    (
+                        "created_folders",
+                        etude_core::json::arr(
+                            proposed
+                                .created_folders
+                                .iter()
+                                .map(|f| etude_core::json::str(f)),
+                        ),
+                    ),
+                ]));
+                if !quiet && !has(args, "--json") {
+                    println!(
+                        "The proposer placed {} and skipped {}; sweep checked every decision.",
+                        etude_cli_support::counted(proposed.moves, "file", "files"),
+                        proposed.skipped
+                    );
+                }
+                let rules = proposed.preference_rules();
+                (proposed.plan, rules)
+            }
+            None => (bound, Vec::new()),
+        };
+        if !bound.plan.groups.is_empty() {
+            let meta = plan_cache::Meta::new(bound.digest(), intent.as_deref(), rules);
+            let id = match plan_cache::store(&bound, &meta) {
+                Ok(id) => id,
+                Err(error) => {
+                    return etude_cli_support::problems::plan_export_problem(
+                        "sweep",
+                        &plan_cache::dir(),
+                        &bound.root,
+                        &error,
+                    )
+                    .report();
+                }
+            };
+            export_binding = Some(bound.binding_json());
+            if !bound.plan.adds_tags {
+                export_items = Some(etude_core::proposal::items_json(
+                    &etude_core::proposal::eligible_items(&bound),
+                ));
+            }
+            saved_plan = Some((id, bound.digest().to_string()));
+        }
+        plan = bound.plan.clone();
+    }
     let plan_json = || {
         let mut json = plan.to_json();
+        let mut extra = |key: &str, value: String| {
+            json.pop();
+            json.push_str(&format!(",{}:{value}}}", etude_core::json::str(key)));
+        };
+        if let Some((id, digest)) = &saved_plan {
+            extra("plan_id", etude_core::json::str(id));
+            extra("plan_digest", etude_core::json::str(digest));
+        }
+        if let Some(intent) = &intent {
+            extra("intent", etude_core::json::str(intent));
+        }
+        if let Some((memory_json, _)) = &memory {
+            extra("memory", memory_json.clone());
+        }
+        if let Some(proposer_json) = &proposer_json {
+            extra("proposer", proposer_json.clone());
+        }
         if let Some((_, hint_json)) = &hint {
             json.pop();
             json.push_str(&format!(",\"routing_hint\":{hint_json}}}"));
@@ -1938,6 +2388,9 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
         print_unreadable_warning(&plan);
         print_left_alone_notes(&plan, false);
         print_agent_named_note(&plan);
+        if !quiet && let Some((_, text)) = &memory {
+            println!("\n  {text}");
+        }
         // "Nothing here needs organising" is only true when nothing was held
         // back. Files inside the grace window or still downloading DO need
         // organising -- just not yet -- and saying otherwise sends someone
@@ -1981,10 +2434,19 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if !quiet && let Some((_, text)) = &memory {
+        println!("{text}");
+    }
     if plan.adds_tags {
         tag_output::render(&plan, quiet, explain, stats.is_some());
+        if let Some((id, _)) = &saved_plan {
+            println!("Plan saved as {id}.\nApply: sweep apply --plan-id {id} --yes");
+        }
     } else {
-        let next = next_commands(args, quiet, exported.as_ref());
+        let next = match &saved_plan {
+            Some((id, _)) => vec![format!("Apply: sweep apply --plan-id {id} --yes")],
+            None => next_commands(args, quiet, exported.as_ref()),
+        };
         render(&plan, quiet, explain, stats.is_some(), &next);
     }
     if let Some(st) = stats {
@@ -2694,11 +3156,7 @@ fn cmd_review(args: &[String]) -> ExitCode {
             return scan_exit_code(&e);
         }
     };
-    let mut p = if scheme.name == "existing" {
-        plan::build_existing(&outcome, &scheme.maps)
-    } else {
-        plan::build_mapped(&outcome, &scheme.maps)
-    };
+    let mut p = plan_for(&scheme, &outcome, None);
     // Only the refusal: a note about the folder would read as a review starting.
     if !p.groups.is_empty() && review::refuse_without_terminal() {
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
@@ -2998,7 +3456,7 @@ fn run_apply(
     sl: Option<KeychainSeal>,
     operation: &'static str,
 ) -> ExitCode {
-    run_apply_with_routes(p, context, sl, operation, None)
+    run_apply_with_routes(p, context, sl, operation, None, None)
 }
 
 fn routes_complete(r: &etude_core::apply::ApplyReport, planned: usize) -> bool {
@@ -3144,6 +3602,7 @@ fn run_apply_with_routes(
     sl: Option<KeychainSeal>,
     operation: &'static str,
     pending: Option<existing_profile::PendingRoutes>,
+    after: Option<AfterApply>,
 ) -> ExitCode {
     if let Err(code) = verify_existing_profile(&context.profile) {
         return code;
@@ -3168,7 +3627,121 @@ fn run_apply_with_routes(
     let complete = result.as_ref().is_ok_and(|r| routes_complete(r, p.moves()));
     let mut code = report_apply(result, p, operation, sl.is_some());
     code = finish_saved_routes(pending, complete, code);
+    code = finish_after_apply(after, complete, code);
     progress.finish(code);
+    code
+}
+
+fn preferences_saved_detail(
+    state: &str,
+    reason: Option<&str>,
+    added: &[plan::MemoryRule],
+    replaced: &[plan::MemoryRule],
+    written: bool,
+) {
+    use etude_core::json as j;
+    etude_cli_support::envelope::detail_field(
+        "preferences_saved",
+        j::obj(&[
+            ("state", j::str(state)),
+            ("reason", reason.map_or_else(|| "null".into(), j::str)),
+            ("added", j::arr(added.iter().map(preferences::rule_json))),
+            (
+                "replaced",
+                j::arr(replaced.iter().map(preferences::rule_json)),
+            ),
+            ("file", j::path(&preferences::path())),
+            ("written", j::bool(written)),
+        ]),
+    );
+}
+
+/// After a saved or exported plan's apply: drop the cached plan once it
+/// applied cleanly, and save what `--remember` asked for only then. A
+/// stopped or partial apply saves nothing; undo keeps what was saved.
+fn finish_after_apply(after: Option<AfterApply>, complete: bool, mut code: ExitCode) -> ExitCode {
+    let Some(after) = after else {
+        return code;
+    };
+    if complete && let Some(id) = &after.cache_id {
+        plan_cache::remove(id);
+    }
+    let Some(rules) = after.remember else {
+        return code;
+    };
+    if !complete {
+        eprintln!(
+            "sweep: preferences were not saved because apply did not move every planned file."
+        );
+        preferences_saved_detail("not_saved", Some("apply_incomplete"), &[], &[], false);
+        if code == ExitCode::SUCCESS {
+            etude_cli_support::envelope::status("incomplete");
+            code = failure(
+                etude_cli_support::reason::Code::OperationIncomplete,
+                Some(etude_cli_support::reason::Subject::wait("journal", None)),
+            );
+        }
+        return code;
+    }
+    if rules.is_empty() {
+        etude_cli_support::envelope::print(
+            "Nothing to remember: this plan did not differ from sweep's own grouping.".into(),
+        );
+        preferences_saved_detail("nothing_new", None, &[], &[], false);
+        return code;
+    }
+    let file = etude_cli_support::shown(&preferences::path());
+    match preferences::save(&rules) {
+        Ok(saved) => {
+            if saved.written {
+                for rule in saved.added.iter().chain(&saved.replaced) {
+                    etude_cli_support::envelope::print(format!(
+                        "Remembered: {}.",
+                        preferences::describe(rule)
+                    ));
+                }
+                etude_cli_support::envelope::print(format!(
+                    "Saved preferences: {file}. Undo moves the files back but keeps these preferences; edit or delete any rule there."
+                ));
+            } else {
+                etude_cli_support::envelope::print(format!(
+                    "These preferences were already saved in {file}; it was not changed."
+                ));
+            }
+            if let Some(problem) = &saved.sync_problem {
+                eprintln!(
+                    "sweep: the preferences are saved, but the disk did not confirm their folder was written: {problem}."
+                );
+            }
+            preferences_saved_detail(
+                if saved.written {
+                    "saved"
+                } else {
+                    "nothing_new"
+                },
+                None,
+                &saved.added,
+                &saved.replaced,
+                saved.written,
+            );
+        }
+        Err(why) => {
+            let lines: Vec<String> = rules
+                .iter()
+                .map(|rule| preferences::rule_block(rule).trim().to_owned())
+                .collect();
+            eprintln!(
+                "sweep: the files moved as reported above, but the preferences were not saved: {why}. To save them, add these lines to {file}:\n\n{}\n",
+                lines.join("\n\n")
+            );
+            preferences_saved_detail("not_saved", Some("write_failed"), &[], &[], false);
+            etude_cli_support::envelope::status("incomplete");
+            code = failure(
+                etude_cli_support::reason::Code::ProfileWriteFailed,
+                profile_subject(&preferences::path()),
+            );
+        }
+    }
     code
 }
 
@@ -3708,8 +4281,17 @@ fn cmd_apply(args: &[String]) -> ExitCode {
     if let Some(file) = value(args, "--plan") {
         return apply_exported_plan(args, &file);
     }
+    if let Some(id) = value(args, "--plan-id") {
+        return apply_cached_plan(args, &id);
+    }
     if has(args, "--plan-digest") {
         eprintln!("sweep: --plan-digest requires --plan FILE");
+        return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
+    }
+    if has(args, "--remember") {
+        eprintln!(
+            "sweep: --remember saves how a proposed plan differed from sweep's grouping, so it needs --plan-id ID or --plan FILE --plan-digest SHA. Nothing was moved."
+        );
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
     let path = match apply_path(&args[1..]) {
@@ -3790,11 +4372,7 @@ fn cmd_apply(args: &[String]) -> ExitCode {
             Some(etude_cli_support::reason::Subject::wait("input", None)),
         );
     }
-    let mut p = if scheme.name == "existing" {
-        plan::build_existing(&outcome, &scheme.maps)
-    } else {
-        plan::build_mapped(&outcome, &scheme.maps)
-    };
+    let mut p = plan_for(&scheme, &outcome, None);
     if let Some(msg) = only
         .as_deref()
         .and_then(|name| no_such_group(name, &p.groups, "here"))
@@ -3892,7 +4470,7 @@ fn cmd_apply(args: &[String]) -> ExitCode {
             );
         }
     };
-    run_apply_with_routes(&bound, &context, sl, "apply", pending)
+    run_apply_with_routes(&bound, &context, sl, "apply", pending, None)
 }
 
 /// `sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT`
@@ -3902,22 +4480,44 @@ fn cmd_apply(args: &[String]) -> ExitCode {
 /// files, maps a refusal to its code and prints.
 fn cmd_propose(args: &[String]) -> ExitCode {
     use etude_cli_support::reason::{Code, Subject};
-    use etude_core::proposal::Refusal;
-    let (Some(file), Some(digest), Some(proposal), Some(out)) = (
-        value(args, "--plan"),
-        value(args, "--plan-digest"),
-        value(args, "--proposal"),
-        value(args, "--export-plan"),
-    ) else {
-        eprintln!("sweep: propose needs --plan, --plan-digest, --proposal and --export-plan");
+    let by_id = value(args, "--plan-id");
+    let source_ok = match &by_id {
+        Some(_) => {
+            !has(args, "--plan") && !has(args, "--plan-digest") && !has(args, "--export-plan")
+        }
+        None => has(args, "--plan") && has(args, "--plan-digest") && has(args, "--export-plan"),
+    };
+    let Some(proposal) = value(args, "--proposal").filter(|_| source_ok) else {
+        eprintln!(
+            "sweep: propose needs --plan-id ID --proposal P, or --plan, --plan-digest, --proposal and --export-plan"
+        );
         return refusal(Code::InvalidArguments, None);
     };
     if path_arg("propose", &args[1..]).is_ok_and(|path| path.is_some()) {
         return etude_cli_support::problems::plan_path_problem("sweep").report();
     }
-    let bound = match load_saved_plan(Path::new(&file), &digest) {
-        Ok(plan) => plan,
-        Err(code) => return code,
+    let (bound, source_meta) = match &by_id {
+        Some(id) => {
+            let (file, meta) = match load_cached(id) {
+                Ok(found) => found,
+                Err(code) => return code,
+            };
+            match load_saved_plan(&file, &meta.digest) {
+                Ok(plan) => (plan, Some(meta)),
+                Err(code) => return code,
+            }
+        }
+        None => {
+            let file = value(args, "--plan").unwrap_or_default();
+            let digest = value(args, "--plan-digest").unwrap_or_default();
+            match load_saved_plan(Path::new(&file), &digest) {
+                Ok(plan) => {
+                    let meta = plan_cache::meta_for_digest(&digest);
+                    (plan, meta)
+                }
+                Err(code) => return code,
+            }
+        }
     };
     let context = current_binding_context(&bound.context().profile);
     if let Err(error) = bound.validate(&context) {
@@ -3963,58 +4563,96 @@ fn cmd_propose(args: &[String]) -> ExitCode {
     };
     let proposed = match etude_core::proposal::propose(&bound, &bytes) {
         Ok(proposed) => proposed,
-        Err(why) => {
-            eprintln!("sweep: proposal refused: {why}. Nothing was written.");
-            etude_cli_support::envelope::status("refused");
-            let (code, subject) = match why {
-                Refusal::InvalidArguments(_) => (Code::InvalidArguments, None),
-                Refusal::PlanStale(_) => (Code::PlanStale, Some(Subject::wait("plan", None))),
-                Refusal::UnknownItem(_) => (Code::UnknownItem, Some(Subject::wait("item", None))),
-                Refusal::ItemAssignedTwice(_) => {
-                    (Code::ItemAssignedTwice, Some(Subject::wait("item", None)))
-                }
-                Refusal::DestinationOutsideRoot(_) => (
-                    Code::DestinationOutsideRoot,
-                    Some(Subject::wait("destination", None)),
-                ),
-                Refusal::FolderMissing(_) => {
-                    (Code::MissingInput, Some(Subject::wait("input", None)))
-                }
-                Refusal::DestinationExists(_) => (
-                    Code::DestinationExists,
-                    Some(Subject::wait("destination", None)),
-                ),
-            };
-            return refusal(code, subject);
-        }
+        Err(why) => return proposal_refusal(why, "Nothing was written."),
     };
     if proposed.moves == 0 {
         eprintln!("sweep: the proposal moves nothing; no plan was written.");
         return ExitCode::from(1);
     }
-    if let Err(error) = proposed.plan.export(Path::new(&out)) {
-        return etude_cli_support::problems::plan_export_problem(
-            "sweep",
-            Path::new(&out),
-            &proposed.plan.root,
-            &error,
-        )
-        .report();
-    }
+    let intent = source_meta.as_ref().and_then(|meta| meta.intent.clone());
+    let meta = plan_cache::Meta::new(
+        proposed.plan.digest(),
+        intent.as_deref(),
+        proposed.preference_rules(),
+    );
+    let out = value(args, "--export-plan");
+    let plan_id = match &out {
+        Some(out) => {
+            if let Err(error) = proposed.plan.export(Path::new(out)) {
+                return etude_cli_support::problems::plan_export_problem(
+                    "sweep",
+                    Path::new(out),
+                    &proposed.plan.root,
+                    &error,
+                )
+                .report();
+            }
+            // The record alone, so `apply --plan OUT --remember` can find
+            // what this proposal taught. The plan stays only in OUT.
+            if let Err(error) = plan_cache::store_meta(&meta) {
+                eprintln!(
+                    "sweep: the plan was written, but the note of what it would teach --remember was not: {}.",
+                    etude_cli_support::plain_io_error(&error)
+                );
+            }
+            None
+        }
+        None => match plan_cache::store(&proposed.plan, &meta) {
+            Ok(id) => Some(id),
+            Err(error) => {
+                return etude_cli_support::problems::plan_export_problem(
+                    "sweep",
+                    &plan_cache::dir(),
+                    &proposed.plan.root,
+                    &error,
+                )
+                .report();
+            }
+        },
+    };
     etude_cli_support::envelope::effect("items_proposed", proposed.moves);
-    etude_cli_support::envelope::detail(etude_core::json::obj(&[
+    let mut fields = vec![
         ("kind", etude_core::json::str("proposal")),
         ("moves", etude_core::json::num(proposed.moves)),
         ("skipped", etude_core::json::num(proposed.skipped)),
+        (
+            "created_folders",
+            etude_core::json::arr(
+                proposed
+                    .created_folders
+                    .iter()
+                    .map(|f| etude_core::json::str(f)),
+            ),
+        ),
         ("binding", proposed.plan.binding_json()),
-    ]));
+    ];
+    if let Some(id) = &plan_id {
+        fields.push(("plan_id", etude_core::json::str(id)));
+        fields.push(("plan_digest", etude_core::json::str(proposed.plan.digest())));
+    }
+    etude_cli_support::envelope::detail(etude_core::json::obj(&fields));
     println!(
         "Proposal accepted: {} to move, {} skipped. Nothing has been moved.",
         etude_cli_support::counted(proposed.moves, "file", "files"),
         proposed.skipped
     );
-    println!("Plan written to {out}. Digest: {}", proposed.plan.digest());
-    println!("Apply with: sweep apply --plan {out} --plan-digest DIGEST --yes");
+    for folder in &proposed.created_folders {
+        println!(
+            "New folder sweep creates on apply: {}",
+            etude_cli_support::shown_text(folder)
+        );
+    }
+    match (&out, &plan_id) {
+        (Some(out), _) => {
+            println!("Plan written to {out}. Digest: {}", proposed.plan.digest());
+            println!("Apply with: sweep apply --plan {out} --plan-digest DIGEST --yes");
+        }
+        (None, Some(id)) => {
+            println!("Plan saved as {id}.");
+            println!("Apply with: sweep apply --plan-id {id} --yes");
+        }
+        (None, None) => {}
+    }
     ExitCode::SUCCESS
 }
 

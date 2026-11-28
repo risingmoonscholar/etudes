@@ -47,7 +47,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("sorted({by_name}['etudes_sweep']['properties'])")
         ),
-        "['action', 'depth', 'id', 'map', 'only', 'path', 'scheme', 'since', 'yes']"
+        "['action', 'depth', 'id', 'intent', 'map', 'no_memory', 'only', 'path', 'plan_id', 'remember', 'save_plan', 'scheme', 'since', 'yes']"
     );
     assert_eq!(
         query(
@@ -439,4 +439,146 @@ fn an_mcp_session_runs_reason_ttl_file_restore_gc_and_selective_unpack() {
     assert_eq!(result(8, "['isError']"), "False");
     assert!(out.join("docs/a.md").exists());
     assert!(!out.join("code.rs").exists());
+}
+
+#[test]
+fn an_mcp_session_saves_a_plan_and_applies_it_by_id_with_remember() {
+    let base = Base::new("mcp-plan-id");
+    let folder = base.sweepable("desk");
+    std::fs::create_dir(folder.join("Reading")).unwrap();
+    let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#.to_string();
+
+    // Plan, saved, with an intent.
+    let (stdout, stderr, code) = session(
+        &base,
+        &[
+            init.clone(),
+            call(
+                2,
+                "etudes_sweep",
+                &format!(
+                    r#"{{"path":{},"since":"0","save_plan":true,"intent":"papers into Reading"}}"#,
+                    path_json(&folder)
+                ),
+            ),
+            call(
+                3,
+                "etudes_sweep",
+                r#"{"action":"apply","plan_id":"p-xyz","yes":true}"#,
+            ),
+            call(
+                4,
+                "etudes_sweep",
+                &format!(
+                    r#"{{"action":"apply","path":{},"remember":true,"yes":true}}"#,
+                    path_json(&folder)
+                ),
+            ),
+            call(
+                5,
+                "etudes_sweep",
+                r#"{"action":"apply","plan_id":"p-0123456789abcdef","no_memory":true,"yes":true}"#,
+            ),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let by_id = |id: &str, expr: &str| {
+        query(
+            &all,
+            &format!("[r for r in value if r.get('id') == {id}][0]{expr}"),
+        )
+    };
+    assert_eq!(by_id("2", "['result']['isError']"), "False");
+    let plan = by_id("2", "['result']['content'][0]['text']");
+    assert_eq!(query(&plan, "value['scope']['operation']"), "save_plan");
+    assert_eq!(
+        query(&plan, "value['details']['intent']"),
+        "papers into Reading"
+    );
+    let plan_id = query(&plan, "value['details']['plan_id']");
+    let digest = query(&plan, "value['details']['plan_digest']");
+    assert!(
+        plan_id.starts_with("p-") && plan_id.len() == 18,
+        "{plan_id}"
+    );
+    assert!(
+        folder.join("secretname_1.pdf").exists(),
+        "a plan moved a file"
+    );
+    for bad in ["3", "4", "5"] {
+        assert_eq!(by_id(bad, "['error']['code']"), "-32602", "{bad}: {all}");
+    }
+
+    // A caller's proposal over the saved plan: every PDF into Reading.
+    let items = query(
+        &plan,
+        "','.join('{\"item\":\"%s\",\"folder\":\"Reading\",\"mode\":\"require_existing\"}' % i['id'] for i in value['details']['items'])",
+    );
+    let proposal = base.dir.join("proposal.json");
+    std::fs::write(
+        &proposal,
+        format!(
+            r#"{{"schema_version":1,"plan_digest":"{digest}","rest":"leave","decisions":[{items}]}}"#
+        ),
+    )
+    .unwrap();
+    let proposed = base.run(
+        Some(KEY_A),
+        &[
+            "sweep",
+            "propose",
+            "--plan-id",
+            &plan_id,
+            "--proposal",
+            proposal.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        proposed.status.code(),
+        Some(0),
+        "{}",
+        text(&proposed.stderr)
+    );
+    let proposed_id = query(&text(&proposed.stdout), "value['details']['plan_id']");
+
+    // Apply exactly that plan, and remember how it differed.
+    let (stdout, stderr, code) = session(
+        &base,
+        &[
+            init,
+            call(
+                2,
+                "etudes_sweep",
+                &format!(
+                    r#"{{"action":"apply","plan_id":"{proposed_id}","yes":true,"remember":true}}"#
+                ),
+            ),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let applied = query(
+        &all,
+        "[r for r in value if r.get('id') == 2][0]['result']['content'][0]['text']",
+    );
+    assert_eq!(query(&applied, "value['status']"), "done", "{applied}");
+    assert_eq!(
+        query(&applied, "value['scope']['operation']"),
+        "apply_saved_plan"
+    );
+    assert_eq!(query(&applied, "value['details']['moved']"), "3");
+    assert_eq!(
+        query(&applied, "value['details']['preferences_saved']['state']"),
+        "saved"
+    );
+    for i in 1..=3 {
+        assert!(folder.join(format!("Reading/secretname_{i}.pdf")).is_file());
+    }
+    let saved = std::fs::read_to_string(base.state().join("sweep-preferences.toml")).unwrap();
+    assert!(
+        saved.contains("extension = \"pdf\"\naction = \"move\"\nfolder = \"Reading\""),
+        "{saved}"
+    );
 }

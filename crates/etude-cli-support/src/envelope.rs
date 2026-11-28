@@ -67,8 +67,16 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
     } else {
         operation
     };
+    let flags = || args.iter().take_while(|arg| *arg != "--");
     let operation = if operation == "propose" {
         operation
+    } else if tool == "sweep" && operation == "apply" && flags().any(|arg| arg == "--plan-id") {
+        "apply_saved_plan".to_string()
+    } else if tool == "sweep"
+        && (operation == "scan" || operation == "scan_with_inspect_content")
+        && flags().any(|arg| arg == "--plan")
+    {
+        "save_plan".to_string()
     } else if tool != "unpack" && args.iter().any(|arg| arg == "--export-plan") {
         "export_plan".to_string()
     } else if tool != "unpack" && args.iter().any(|arg| arg == "--plan") {

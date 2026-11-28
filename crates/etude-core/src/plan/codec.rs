@@ -238,6 +238,12 @@ pub(super) fn encode(
                 w.byte(6);
                 w.count(*count)?;
             }
+            // Its own tag, so a plan written before saved preferences existed
+            // reads as it did.
+            Signal::Remembered { count } => {
+                w.byte(9);
+                w.count(*count)?;
+            }
             Signal::Tagged { ext, new, entry } => {
                 w.byte(7);
                 w.text(ext)?;
@@ -404,6 +410,7 @@ pub(super) fn decode(data: &[u8]) -> io::Result<(Plan, TreeSnapshot, BindingCont
             },
             5 => Signal::Collected { count: r.count()? },
             6 => Signal::Proposed { count: r.count()? },
+            9 => Signal::Remembered { count: r.count()? },
             7 => {
                 let ext = r.text()?;
                 let new = r.boolean()?;

@@ -33,6 +33,10 @@ Scope domains resolve as follows:
 | `ancestor_metadata` | Ancestor names and metadata used for system-location, cloud-sync and filesystem checks |
 | `project_marker_names` | Names of project markers; no parsing of marker contents |
 | `explicit_proposal_file_bytes` | The proposal file named by `sweep propose --proposal`, at most 1 MiB; its decisions are checked against the plan and never read file contents |
+| `sweep_preferences_bytes` | The versioned plain-data saved preferences, `sweep-preferences.toml`, in the configured etudes state directory; read to plan under `--scheme folders` unless `--no-memory` is given, and by `--remember` before it merges |
+| `sweep_preferences_if_remember` | `apply --remember` only: the saved preferences replaced by a mode 0600 locked temporary file, flushed and renamed, after every planned move succeeded |
+| `private_plan_cache`, `private_plan_cache_bytes`, `private_plan_cache_metadata` | Sweep's plan cache, `plans/` in the configured state directory (mode 0700, files 0600): plans saved by `--plan` or `propose --plan-id`, each with a small record of its digest, time, intent and the preferences a proposal taught; pruned past 24 hours or 64 plans on each save, and a plan removed after its clean apply |
+| `proposer_output_bytes_if_proposer` | `--proposer` only: at most 1 MiB the caller-named executable writes to its standard output, checked as a proposal |
 | `sweep_existing_profile_bytes` | The versioned plain-data routing profile in the configured etudes state directory; read to plan and verify before applying an existing-folder plan |
 | `consented_text_prefixes` | Prefix bytes of allowlisted files, after separate terminal consent; only increases refusal |
 | `journal_fingerprint_bytes` | First and last 4 KiB of regular files used by custody and restoration fingerprints; directories and links stay opaque |
@@ -118,7 +122,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v17/sweep.json`, `v15/stash.json` and `v10/unpack.json` are the
+later declaration: `v18/sweep.json`, `v15/stash.json` and `v10/unpack.json` are the
 current pins.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -505,6 +509,40 @@ it as an invalid or unsupported plan binding. `plan_binding.artifact_schema_vers
 stays 1, and the result envelope stays at version 4.
 `v17/sweep.json` pins this declaration and `v1/sweep.json` mirrors it;
 `v16/sweep.json` remains retained.
+
+**Declaration version 18 (sweep)** adds the opaque plan id workflow, `--intent`,
+the `--proposer` hook and saved preferences. `sweep PATH --plan` is the new
+operation `save_plan`: it saves the bound plan in the private plan cache and
+returns `details.plan_id` (`p-` and the first 16 hex digits of the plan digest)
+and `details.plan_digest`; `sweep apply --plan-id ID --yes`, also written
+`sweep --apply ID --yes`, is the new operation `apply_saved_plan`, which checks
+the full digest and every observed identity before anything moves, refuses a
+changed tree with `plan_stale`, records encrypted undo and removes the plan from
+the cache after a clean apply. An expired or removed id is `missing_input`.
+`sweep propose --plan-id ID --proposal P` reads from and writes back to the
+cache; `--export-plan FILE` and `--plan FILE --plan-digest SHA` are unchanged. A
+proposal decision may use `mode: "allow_create"`, which also accepts a plain
+visible folder directly under the root that is not there yet: apply creates it,
+the journal records it and undo removes it when empty. `--intent TEXT` (1 to 512
+bytes) is returned as `details.intent` and passed to a proposer.
+`--proposer EXECUTABLE` (with `--plan`, never run unless passed) runs the
+executable without a shell, writes one bounded JSON request (`schema_version`,
+`plan_digest`, `intent`, `existing_folders`, `items`, `preferences`) and checks
+its answer as a proposal; `network.subprocesses` names it. A failed or
+overlong proposer is `unsafe_input`, a malformed answer `invalid_arguments`, an
+item outside the eligible list `unknown_item`; nothing moves or is saved.
+`sweep-preferences.toml` holds plain rules (`extension`, `name_contains`,
+`action` `move` or `skip`, `folder`); under `--scheme folders` they match files
+every safety hold let through, before built-in grouping, unless `--no-memory`
+is given, and plans report `details.memory`. A saved-preference group carries
+plan signal tag 9. `apply --remember` saves one deterministic rule for each
+explicit proposal decision that differed from the plan's own grouping, only
+after every planned move succeeded, and reports `details.preferences_saved`;
+undo keeps saved preferences. Scan, review, apply and both plan exports read
+`sweep_preferences_bytes`; the new domains are listed above. The plan artifact
+schema and the result envelope (version 4) are unchanged. `v18/sweep.json`
+pins this declaration and `v1/sweep.json` mirrors it; `v17/sweep.json` remains
+retained.
 
 **Declaration version 9 (unpack)** adds the refusal code `private_copy_unopened`,
 retry `later`, subject kind `input`, for `extract` and `list`, with exit 3.

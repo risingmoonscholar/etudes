@@ -98,6 +98,13 @@ pub enum Signal {
     Proposed {
         count: usize,
     },
+    /// Files placed by the person's saved sweep preferences
+    /// (`sweep-preferences.toml`): a plain rule they taught by overriding a
+    /// plan, matched after every safety hold and before built-in grouping.
+    /// `count` is how many files a rule placed.
+    Remembered {
+        count: usize,
+    },
     /// Files that get a Finder tag (`--scheme tags`): the group's name is the
     /// tag. `new` records whether the tag was absent from the scanned folder
     /// when the plan was made; `entry` is the exact string stored in the
@@ -137,6 +144,8 @@ impl Signal {
             Signal::Collected { count } => format!("{count} items"),
             Signal::Proposed { count: 1 } => "1 item placed by a proposal".to_string(),
             Signal::Proposed { count } => format!("{count} items placed by a proposal"),
+            Signal::Remembered { count: 1 } => "1 item placed by a saved preference".to_string(),
+            Signal::Remembered { count } => format!("{count} items placed by saved preferences"),
             Signal::Tagged { ext, new, .. } => {
                 if *new {
                     format!(".{ext} (new tag)")
@@ -962,7 +971,7 @@ pub fn build(scan: &ScanOutcome) -> Plan {
 }
 
 pub fn build_mapped(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
-    build_with_policy(scan, None, maps, false)
+    build_with_policy(scan, None, maps, false, &[])
 }
 
 /// Build using the user's persistent existing-folder profile. These routes
@@ -970,7 +979,7 @@ pub fn build_mapped(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
 /// grouping rules, so the profile can express the user's taxonomy without
 /// taking a file a safety rule has already held.
 pub fn build_existing(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
-    build_with_policy(scan, None, maps, true)
+    build_with_policy(scan, None, maps, true, &[])
 }
 
 /// Existing-folder profile variant with caller-supplied content inspection.
@@ -980,7 +989,7 @@ pub fn build_existing_with(
     inspector: &mut dyn Inspector,
     maps: &[MapSpec],
 ) -> Plan {
-    build_with_policy(scan, Some(inspector), maps, true)
+    build_with_policy(scan, Some(inspector), maps, true, &[])
 }
 
 /// Build a plan, optionally inspecting contents to refuse more files.
@@ -996,7 +1005,24 @@ pub fn build_with_maps(
     inspector: Option<&mut dyn Inspector>,
     maps: &[MapSpec],
 ) -> Plan {
-    build_with_policy(scan, inspector, maps, false)
+    build_with_policy(scan, inspector, maps, false, &[])
+}
+
+/// The folders scheme with the person's saved preferences. Each rule is
+/// matched only against files every safety hold has already let through, and
+/// before any built-in grouping: a `skip` rule leaves the file where it is
+/// (reported with no group, and still eligible for a proposal), and a `move`
+/// rule places it in the rule's folder with no three-file floor. The first
+/// matching rule wins. A rule can never reach a personal record, a project
+/// file, a download in progress, a recent file, a symlink or a hidden item,
+/// because none of them is a candidate by the time rules run.
+pub fn build_remembered(
+    scan: &ScanOutcome,
+    inspector: Option<&mut dyn Inspector>,
+    maps: &[MapSpec],
+    memory: &[MemoryRule],
+) -> Plan {
+    build_with_policy(scan, inspector, maps, false, memory)
 }
 
 fn build_with_policy(
@@ -1004,13 +1030,52 @@ fn build_with_policy(
     inspector: Option<&mut dyn Inspector>,
     maps: &[MapSpec],
     profile_routes: bool,
+    memory: &[MemoryRule],
 ) -> Plan {
-    let mut plan = group_entries(scan, inspector, maps, profile_routes, false);
+    let mut plan = group_entries(scan, inspector, maps, profile_routes, false, memory);
     if plan.groups.is_empty() && plan.too_recent() > 0 {
-        let unwindowed = group_entries(scan, None, maps, profile_routes, true);
+        let unwindowed = group_entries(scan, None, maps, profile_routes, true, memory);
         plan.recent_would_group = would_group(&unwindowed);
     }
     plan
+}
+
+/// One saved preference: which files it matches and what it does with them.
+/// Plain data, read from `sweep-preferences.toml` by the CLI. Matching is
+/// deterministic and case-insensitive; nothing is learned or weighted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MemoryRule {
+    /// The file's extension, without the dot, lowercase.
+    pub extension: Option<String>,
+    /// A substring of the file's name, lowercase.
+    pub name_contains: Option<String>,
+    /// `Some(folder)` moves the file into that direct folder of the root;
+    /// `None` leaves it where it is.
+    pub folder: Option<String>,
+}
+
+impl MemoryRule {
+    /// Whether this rule names the file `name` with extension `ext`. A rule
+    /// with neither field matches nothing.
+    pub fn matches(&self, name: &str, ext: &str) -> bool {
+        if self.extension.is_none() && self.name_contains.is_none() {
+            return false;
+        }
+        let ext_ok = self
+            .extension
+            .as_deref()
+            .is_none_or(|want| !ext.is_empty() && ext.eq_ignore_ascii_case(want));
+        let name_ok = self
+            .name_contains
+            .as_deref()
+            .is_none_or(|want| name.to_lowercase().contains(&want.to_lowercase()));
+        ext_ok && name_ok
+    }
+
+    /// The first rule that matches, if any.
+    pub fn first<'a>(rules: &'a [MemoryRule], name: &str, ext: &str) -> Option<&'a MemoryRule> {
+        rules.iter().find(|rule| rule.matches(name, ext))
+    }
 }
 
 /// The same plan with the window ignored. Files still held as too recent have
@@ -1025,6 +1090,7 @@ fn group_entries(
     maps: &[MapSpec],
     profile_routes: bool,
     ignore_window: bool,
+    memory: &[MemoryRule],
 ) -> Plan {
     let mut untouched: Vec<(PathBuf, Untouched)> = scan.project_holds.clone();
     let mut remaining: Vec<&Entry> = Vec::new();
@@ -1183,6 +1249,45 @@ fn group_entries(
         }
     }
 
+    // Saved preferences: after every refusal above, before any built-in
+    // group. Regular files only; a package or folder is never matched.
+    let mut remembered: Vec<Group> = Vec::new();
+    if !memory.is_empty() {
+        for e in remaining.iter().filter(|e| !e.is_dir) {
+            if claimed.contains(&e.path) {
+                continue;
+            }
+            let Some(rule) = MemoryRule::first(memory, &e.name, &e.ext) else {
+                continue;
+            };
+            claimed.push(e.path.clone());
+            let Some(folder) = &rule.folder else {
+                untouched.push((e.path.clone(), Untouched::NoClearGroup));
+                continue;
+            };
+            if folder_observed(scan, folder)
+                && e.path.parent() == Some(scan.root.join(folder).as_path())
+            {
+                untouched.push((e.path.clone(), Untouched::AlreadyInDestination));
+                continue;
+            }
+            match remembered.iter_mut().find(|group| &group.name == folder) {
+                Some(group) => group.members.push(e.path.clone()),
+                None => remembered.push(Group {
+                    name: folder.clone(),
+                    signal: Signal::Remembered { count: 0 },
+                    members: vec![e.path.clone()],
+                    accepted: false,
+                }),
+            }
+        }
+        for group in &mut remembered {
+            group.signal = Signal::Remembered {
+                count: group.members.len(),
+            };
+        }
+    }
+
     // Pass 2: structural detectors, highest precision first.
     let shots: Vec<&Entry> = remaining
         .iter()
@@ -1334,6 +1439,21 @@ fn group_entries(
     // Everything still unclaimed is honestly reported as ungrouped.
     for e in remaining.iter().filter(|e| !claimed.contains(&e.path)) {
         untouched.push((e.path.clone(), Untouched::NoClearGroup));
+    }
+
+    // Saved-preference groups come first. A built-in group bound for the
+    // same folder joins it, so one folder is one group; the signal still
+    // counts only the files a preference placed.
+    if !remembered.is_empty() {
+        let mut rest = Vec::with_capacity(groups.len());
+        for group in groups {
+            match remembered.iter_mut().find(|r| r.name == group.name) {
+                Some(target) => target.members.extend(group.members),
+                None => rest.push(group),
+            }
+        }
+        remembered.extend(rest);
+        groups = remembered;
     }
 
     // A destination folder that already exists and carries the immutable
@@ -1491,7 +1611,7 @@ fn tag_entries(
     ignore_window: bool,
 ) -> Plan {
     use std::collections::{BTreeMap, HashSet};
-    let mut plan = group_entries(scan, inspector, &[], false, ignore_window);
+    let mut plan = group_entries(scan, inspector, &[], false, ignore_window, &[]);
     let refused: HashSet<PathBuf> = plan
         .untouched
         .iter()
