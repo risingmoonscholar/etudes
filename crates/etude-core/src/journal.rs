@@ -182,6 +182,42 @@ pub struct Journal {
     /// Not encoded: it describes the bytes that were on disk at load time,
     /// and `encode` writes a fresh base frame with no progress records.
     pub progress_tail_damaged: bool,
+    /// Caller-supplied facts about the operation, sealed in the base frame.
+    /// Journals written before this load with the default (nothing set).
+    pub metadata: Metadata,
+}
+
+/// Optional facts recorded with an operation, inside the sealed base frame.
+///
+/// Each is one line of its own kind (`reason`, `expires`). Older readers skip
+/// line kinds they do not know, so a journal carrying these still loads there,
+/// and journals written before these existed load here with nothing set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Metadata {
+    /// Why the caller made this operation, in their words. Bounded and free of
+    /// control characters; see [`valid_reason`].
+    pub reason: Option<String>,
+    /// Unix seconds after which the caller agreed the held items may be
+    /// purged by an explicit garbage collection. `None` means never.
+    pub expires_at: Option<u64>,
+}
+
+/// The longest reason accepted, in bytes.
+pub const MAX_REASON_BYTES: usize = 256;
+
+/// A reason must be non-empty after trimming, at most [`MAX_REASON_BYTES`]
+/// bytes, and contain no control characters.
+pub fn valid_reason(text: &str) -> Result<(), &'static str> {
+    if text.trim().is_empty() {
+        return Err("the reason is empty");
+    }
+    if text.len() > MAX_REASON_BYTES {
+        return Err("the reason is longer than 256 bytes");
+    }
+    if text.chars().any(char::is_control) {
+        return Err("the reason contains a control character");
+    }
+    Ok(())
 }
 
 /// Path-free, read-only counts for an operation status lookup.
@@ -582,6 +618,12 @@ impl Journal {
             s.push_str("sweep-journal 1\n");
         }
         s.push_str(&format!("root\t{}\n", esc(&self.root)));
+        if let Some(reason) = &self.metadata.reason {
+            s.push_str(&format!("reason\t{}\n", esc(Path::new(reason))));
+        }
+        if let Some(expires_at) = self.metadata.expires_at {
+            s.push_str(&format!("expires\t{expires_at}\n"));
+        }
         for directory in &self.created_directories {
             s.push_str(&format!(
                 "dir\t{}\t{}\t{}\n",
@@ -669,6 +711,17 @@ impl Journal {
             match f.first().copied() {
                 Some("root") => {
                     j.root = PathBuf::from(unesc(f.get(1).copied().unwrap_or_default()))
+                }
+                Some("reason") if f.len() == 2 => {
+                    let reason = unesc(f[1]);
+                    valid_reason(&reason).map_err(|_| JournalError::Malformed("reason"))?;
+                    j.metadata.reason = Some(reason);
+                }
+                Some("expires") if f.len() == 2 => {
+                    j.metadata.expires_at = Some(
+                        f[1].parse()
+                            .map_err(|_| JournalError::Malformed("expiry"))?,
+                    );
                 }
                 Some("dir") if f.len() == 4 => {
                     j.created_directories.push(CreatedDirectory {
@@ -1906,6 +1959,7 @@ mod tests {
                 inode: 4,
             }],
             progress_tail_damaged: false,
+            metadata: Default::default(),
         }
     }
 
@@ -2652,6 +2706,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         #[cfg(unix)]
         let before = SYNC_DIR_CALLS.load(std::sync::atomic::Ordering::SeqCst);
@@ -2693,6 +2748,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         let back = Journal::decode(&j.encode()).expect("decode");
         assert_eq!(back.entries[0].from, j.entries[0].from);
@@ -2741,6 +2797,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
 
         // a: held, b: moved then returned, c: moved then stranded, d: moved.
@@ -2850,6 +2907,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         j.save_sealed(&Identity).expect("base journal");
         j.record_done(0, Method::CopyUnlink, &Identity)
@@ -2911,6 +2969,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         j.save_sealed(&Identity).expect("base");
         j.record_done(0, Method::Rename, &Identity)
@@ -2990,6 +3049,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         j.save_sealed(&Identity).expect("base journal");
         // Both moves genuinely completed on disk. record_done is only ever
@@ -3112,6 +3172,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         j.save_sealed(&Identity).expect("base journal");
         j.record_done(0, Method::Rename, &Identity)
@@ -3187,6 +3248,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         // Pre-framing write_bytes: sealed blob only, no length prefix.
         let sealed = Identity.seal(j.encode().as_bytes()).expect("seal legacy");
@@ -3351,5 +3413,81 @@ mod tests {
             legacy_still_there,
             "an explicit ETUDE_STATE_DIR must leave the legacy directory untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod metadata_tests {
+    use super::*;
+
+    fn stash_journal(metadata: Metadata) -> Journal {
+        Journal {
+            id: "1-2-3-ab".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/tmp/root"),
+            entries: vec![Entry {
+                from: PathBuf::from("/tmp/root/a.txt"),
+                to: PathBuf::from("/tmp/root/.stash-0-x/a.txt"),
+                method: Method::Rename,
+                size: 3,
+                mtime_secs: 1,
+                inode: 2,
+                edge_hash: 4,
+                state: EntryState::Moved,
+                tag: None,
+            }],
+            metadata,
+            ..Journal::default()
+        }
+    }
+
+    #[test]
+    fn reason_and_expiry_round_trip_through_the_base_frame() {
+        let metadata = Metadata {
+            reason: Some("demo at 3pm \\ with a backslash".into()),
+            expires_at: Some(1_900_000_000),
+        };
+        let text = stash_journal(metadata.clone()).encode();
+        assert!(text.contains("\nreason\t"), "{text}");
+        assert!(text.contains("\nexpires\t1900000000\n"), "{text}");
+        let back = Journal::decode(&text).unwrap();
+        assert_eq!(back.metadata, metadata);
+        assert_eq!(back.entries.len(), 1);
+    }
+
+    #[test]
+    fn a_journal_without_metadata_encodes_exactly_as_before_and_loads_with_none() {
+        let text = stash_journal(Metadata::default()).encode();
+        assert!(!text.contains("reason\t") && !text.contains("expires\t"));
+        assert_eq!(
+            Journal::decode(&text).unwrap().metadata,
+            Metadata::default()
+        );
+        // A v1 journal, as written before metadata existed.
+        let v1 = "sweep-journal 1\nroot\t/r\nmv\t/r/a\t/r/G/a\trename\t1\t1\t1\t1\t1\n";
+        assert_eq!(Journal::decode(v1).unwrap().metadata, Metadata::default());
+    }
+
+    #[test]
+    fn a_damaged_metadata_line_refuses_the_journal() {
+        let good = stash_journal(Metadata {
+            reason: None,
+            expires_at: Some(5),
+        })
+        .encode();
+        let bad = good.replace("expires\t5", "expires\tsoon");
+        assert!(Journal::decode(&bad).is_err());
+        let control = good.replace("expires\t5", "reason\tbell\u{7}");
+        assert!(Journal::decode(&control).is_err());
+    }
+
+    #[test]
+    fn reasons_are_bounded_and_free_of_control_characters() {
+        assert!(valid_reason("screen share").is_ok());
+        assert!(valid_reason("").is_err());
+        assert!(valid_reason("   ").is_err());
+        assert!(valid_reason("tab\there").is_err());
+        assert!(valid_reason(&"x".repeat(MAX_REASON_BYTES)).is_ok());
+        assert!(valid_reason(&"x".repeat(MAX_REASON_BYTES + 1)).is_err());
     }
 }

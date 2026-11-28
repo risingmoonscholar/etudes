@@ -17,6 +17,7 @@
 //! means a hostile archive has already written outside the target, and a bomb
 //! has already filled the disk.
 
+mod glob;
 mod quarantine;
 mod safety;
 mod staging;
@@ -77,6 +78,11 @@ unpack: stop thinking about archive formats
 USAGE
     unpack ARCHIVE [--into DIR]    extract safely into its own directory
     unpack ARCHIVE --list          show what is inside, extract nothing
+    --glob PATTERN                 with --list: show only members matching it
+                                   (repeatable; * ? ** [abc] [!a-z])
+    --only PATTERN                 extract only members matching it, or inside a
+                                   folder matching it (repeatable). The whole
+                                   archive is still judged first
                                    options may also come before ARCHIVE
     unpack contract --json         print the versioned capability contract
     --max-size N[G|M]              set the size limit: a whole number above 0
@@ -607,7 +613,8 @@ impl BadArgument {
             Self::UnknownOption(option) => {
                 eprintln!(
                     "unpack: unknown option {}. It handles --list, --json, --progress-json, \
-                     --into DIR and --max-size SIZE. Run `unpack help`.",
+                     --into DIR, --max-size SIZE, --glob PATTERN and --only PATTERN. \
+                     Run `unpack help`.",
                     shown_text(option)
                 );
                 refusal(ReasonCode::UnknownOption, None)
@@ -887,7 +894,7 @@ fn archive_first(mut args: Vec<String>) -> Vec<String> {
     while i < args.len() {
         match args[i].as_str() {
             "--list" | "--json" | etude_cli_support::progress::FLAG => i += 1,
-            "--into" | "--max-size" => i += 2,
+            "--into" | "--max-size" | "--glob" | "--only" => i += 2,
             "help" | "version" | "contract" => break,
             word if word.starts_with('-') => break,
             _ => {
@@ -918,6 +925,15 @@ fn value(args: &[String], f: &str) -> Option<String> {
     args.get(i + 1).cloned()
 }
 
+/// Every value of a repeatable option, in order.
+fn values(args: &[String], f: &str) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .filter(|(_, arg)| *arg == f)
+        .filter_map(|(i, _)| args.get(i + 1).cloned())
+        .collect()
+}
+
 /// Reject typos and incomplete options before reading the archive or creating
 /// output. Every argument after the archive must be a recognized option or the
 /// value consumed by one. Without an archive, every argument must be one too.
@@ -930,6 +946,21 @@ fn validate_args(args: &[String]) -> Result<(), BadArgument> {
                  Remove the ones you do not mean."
             )));
         }
+    }
+    let listing = args.iter().any(|arg| arg == "--list");
+    if args.iter().any(|arg| arg == "--glob") && !listing {
+        return Err(BadArgument::Invalid(
+            "--glob filters a listing, so it needs --list. To extract only some members, \
+             use --only PATTERN."
+                .into(),
+        ));
+    }
+    if args.iter().any(|arg| arg == "--only") && listing {
+        return Err(BadArgument::Invalid(
+            "--only chooses what to extract, and --list extracts nothing. To see which \
+             members a pattern matches, use --list --glob PATTERN."
+                .into(),
+        ));
     }
     let no_archive = args.first().is_some_and(|first| first.starts_with('-'))
         && !matches!(args[0].as_str(), "--version" | "-V");
@@ -958,6 +989,23 @@ fn validate_args(args: &[String]) -> Result<(), BadArgument> {
             }
             // max_size_flag has already judged the value.
             "--max-size" => i += 2,
+            option @ ("--glob" | "--only") => {
+                let Some(pattern) = args.get(i + 1).filter(|value| !value.is_empty()) else {
+                    return Err(BadArgument::Invalid(format!(
+                        "{option} needs a pattern: {option} PATTERN."
+                    )));
+                };
+                if let Some(rest) = pattern.strip_prefix('-') {
+                    return Err(BadArgument::Invalid(format!(
+                        "{option} needs a pattern, got \"{}\". A pattern that starts with - \
+                         can be written as [-]{}.",
+                        shown_text(pattern),
+                        shown_text(rest)
+                    )));
+                }
+                glob::validate(pattern).map_err(BadArgument::Invalid)?;
+                i += 2;
+            }
             option if option.starts_with('-') && !option.contains(char::is_whitespace) => {
                 return Err(BadArgument::UnknownOption(option.into()));
             }
@@ -1244,6 +1292,14 @@ fn unpack_checked(
     }
     let junk = entries.iter().filter(|p| safety::is_junk(p)).count();
     let password_protected = encrypted > 0;
+    // The whole archive was judged above; a pattern only narrows what is
+    // shown or published.
+    let globs = values(args, "--glob");
+    let only = values(args, "--only");
+    let shown_entries: Vec<&String> = entries
+        .iter()
+        .filter(|path| globs.is_empty() || glob::selects(&globs, path))
+        .collect();
 
     if listing_only {
         // A listing has no parts to watch: the count arrives whole.
@@ -1270,6 +1326,8 @@ fn unpack_checked(
             j::obj(&[
                 ("archive", j::path(archive)),
                 ("entries", j::num(entries.len())),
+                ("matched", j::num(shown_entries.len())),
+                ("globs", j::arr(globs.iter().map(|g| j::str(g)))),
                 ("junk", j::num(junk)),
                 ("safe", j::bool(blocked.is_empty() && !password_protected)),
                 ("password_protected", j::bool(password_protected)),
@@ -1284,10 +1342,49 @@ fn unpack_checked(
                         .map(|w| j::str(&w))
                         .unwrap_or_else(|| "null".into())
                 ),
-                ("paths", j::arr(entries.iter().map(|p| j::str(p)))),
+                ("paths", j::arr(shown_entries.iter().map(|p| j::str(p)))),
             ])
         );
+        if !globs.is_empty() && shown_entries.is_empty() {
+            eprintln!("unpack: no member matches {}.", patterns_text(&globs));
+            return ExitCode::from(1);
+        }
         return ExitCode::SUCCESS;
+    }
+
+    if listing_only && !globs.is_empty() {
+        println!(
+            "\n{} of {} in {} {} {}",
+            shown_entries.len(),
+            counted(entries.len(), "entry", "entries"),
+            stem(archive),
+            if shown_entries.len() == 1 {
+                "matches"
+            } else {
+                "match"
+            },
+            patterns_text(&globs)
+        );
+        for p in shown_entries.iter().take(40) {
+            println!("  {}", shown_text(p));
+        }
+        if shown_entries.len() > 40 {
+            println!("  … {} more", shown_entries.len() - 40);
+        }
+        if !blocked.is_empty() {
+            println!(
+                "\n  The archive holds {}, so unpack would refuse all of it.",
+                counted(blocked.len(), "unsafe path", "unsafe paths")
+            );
+        }
+        if password_protected {
+            println!("\n  This archive is password-protected, so unpack would not extract it.");
+        }
+        return if shown_entries.is_empty() {
+            ExitCode::from(1)
+        } else {
+            ExitCode::SUCCESS
+        };
     }
 
     if listing_only {
@@ -1375,6 +1472,38 @@ fn unpack_checked(
             by_hand(fmt, archive, &dest)
         );
         return refusal(ReasonCode::UnsupportedFormat, None);
+    }
+
+    // A selection that matches nothing has nothing to extract, and nothing
+    // is created for it. Metadata files alone do not count: they are dropped.
+    let selected: Vec<&String> = entries
+        .iter()
+        .filter(|path| only.is_empty() || glob::selects(&only, path))
+        .collect();
+    let selected_kept = selected.iter().filter(|p| !safety::is_junk(p)).count();
+    if !only.is_empty() && selected_kept == 0 {
+        eprintln!(
+            "unpack: no member of {} matches {}. Nothing was extracted. \
+             See what is inside with: unpack {} --list",
+            shown(archive),
+            patterns_text(&only),
+            quoted_path(archive)
+        );
+        if flag(args, "--json") {
+            use etude_core::json as j;
+            println!(
+                "{}",
+                j::obj(&[
+                    ("archive", j::path(archive)),
+                    ("refused", j::bool(false)),
+                    ("only", j::arr(only.iter().map(|g| j::str(g)))),
+                    ("matched", j::num(0)),
+                    ("extracted", j::num(0)),
+                ])
+            );
+        }
+        etude_cli_support::envelope::status("nothing_to_do");
+        return ExitCode::from(1);
     }
 
     after_preflight_for_test();
@@ -1577,6 +1706,19 @@ fn unpack_checked(
     }
 
     // --- 5. tidy -----------------------------------------------------------
+    // The private tree now holds the whole judged archive. Remove what was not
+    // asked for before anything else looks at it, so only the selection is
+    // tidied, marked and published.
+    if !only.is_empty()
+        && let Err(error) = keep_only(
+            staging,
+            &only,
+            &selected,
+            staging::lock_path(staging).as_deref(),
+        )
+    {
+        return audit_refusal(staging, &dest, archive, &error);
+    }
     let removed = remove_junk(staging);
     let flattened = match safety::wrapper_dir(&entries) {
         Some(w) => flatten(staging, &w),
@@ -1649,7 +1791,12 @@ fn unpack_checked(
         return refusal(ReasonCode::InternalError, None);
     }
 
-    etude_cli_support::envelope::effect("entries_published", entries.len() - junk);
+    let kept = if only.is_empty() {
+        entries.len() - junk
+    } else {
+        selected_kept
+    };
+    etude_cli_support::envelope::effect("entries_published", kept);
     etude_cli_support::envelope::effect("paths_audited", audited);
     etude_cli_support::envelope::effect("metadata_files_removed", removed);
     if flag(args, "--json") {
@@ -1660,7 +1807,8 @@ fn unpack_checked(
                 ("archive", j::path(archive)),
                 ("refused", j::bool(false)),
                 ("dest", j::path(&dest)),
-                ("entries", j::num(entries.len() - junk)),
+                ("entries", j::num(kept)),
+                ("only", j::arr(only.iter().map(|g| j::str(g)))),
                 ("flattened", j::bool(flattened)),
                 ("junk_removed", j::num(removed)),
                 ("paths_checked", j::num(members.len())),
@@ -1678,9 +1826,17 @@ fn unpack_checked(
         return ExitCode::SUCCESS;
     }
 
-    let kept = entries.len() - junk;
     println!("\n  Extracted to {}/", dest.display());
-    println!("  {}", counted(kept, "entry", "entries"));
+    if only.is_empty() {
+        println!("  {}", counted(kept, "entry", "entries"));
+    } else {
+        println!(
+            "  {} of {}, chosen by {}",
+            kept,
+            counted(entries.len() - junk, "entry", "entries"),
+            patterns_text(&only)
+        );
+    }
     if flattened {
         println!("  Removed a duplicate wrapper folder");
     }
@@ -2826,6 +2982,79 @@ fn remove_junk(dest: &Path) -> usize {
     let mut n = 0;
     walk(dest, &mut n);
     n
+}
+
+/// `"a" or "b"`, for a sentence naming the patterns the caller gave.
+fn patterns_text(patterns: &[String]) -> String {
+    patterns
+        .iter()
+        .map(|pattern| format!("\"{}\"", shown_text(pattern)))
+        .collect::<Vec<_>>()
+        .join(" or ")
+}
+
+/// Remove from the private staging tree every path that is neither selected
+/// by `only` nor a folder holding something that is. Runs after the staging
+/// audit, so the tree holds only ordinary files and folders; links are still
+/// never followed. The private lock file stays.
+fn keep_only(
+    staging: &Path,
+    only: &[String],
+    selected: &[&String],
+    lock: Option<&Path>,
+) -> Result<(), String> {
+    // Every folder on the way to a selected member must stay.
+    let mut ancestors = HashSet::new();
+    for member in selected {
+        let parts: Vec<&str> = member
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .collect();
+        for len in 1..parts.len() {
+            ancestors.insert(parts[..len].join("/"));
+        }
+    }
+    fn walk(
+        dir: &Path,
+        relative: &str,
+        only: &[String],
+        ancestors: &HashSet<String>,
+        lock: Option<&Path>,
+    ) -> Result<(), String> {
+        let listing =
+            etude_core::scan::observe_read("staging_tree_enumeration", std::fs::read_dir(dir))
+                .map_err(|e| tree_error(dir, e))?;
+        for entry in listing {
+            let entry = entry.map_err(|e| tree_error(dir, e))?;
+            let path = entry.path();
+            if lock == Some(path.as_path()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let here = if relative.is_empty() {
+                name
+            } else {
+                format!("{relative}/{name}")
+            };
+            if glob::selects(only, &here) {
+                continue;
+            }
+            let metadata = path.symlink_metadata().map_err(|e| tree_error(&path, e))?;
+            let folder = metadata.is_dir() && !metadata.file_type().is_symlink();
+            if folder && ancestors.contains(&here) {
+                walk(&path, &here, only, ancestors, lock)?;
+                continue;
+            }
+            let removed = if folder {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            removed.map_err(|e| tree_error(&path, e))?;
+        }
+        Ok(())
+    }
+    walk(staging, "", only, &ancestors, lock)
 }
 
 /// Move `dest/wrapper/*` up into `dest`, then remove the wrapper.

@@ -142,8 +142,8 @@ pub fn declaration(
             "schema_version",
             j::num(match tool {
                 Tool::Sweep => SCHEMA_VERSION + 13,
-                Tool::Stash => 14,
-                Tool::Unpack => SCHEMA_VERSION + 5,
+                Tool::Stash => 15,
+                Tool::Unpack => SCHEMA_VERSION + 6,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -250,7 +250,14 @@ pub fn declaration(
                         "never"
                     }),
                 ),
-                ("user_payloads", j::str("never")),
+                (
+                    "user_payloads",
+                    j::str(if tool == Tool::Stash {
+                        "explicit_gc_of_expired_opt_in_ttl_batches_only"
+                    } else {
+                        "never"
+                    }),
+                ),
                 (
                     "owned_artifacts",
                     strings(match tool {
@@ -265,6 +272,7 @@ pub fn declaration(
                             "empty_holding_directories",
                             "case_probe_files",
                             "popped_stash_journals_past_ttl",
+                            "journals_of_batches_purged_by_gc",
                         ],
                         Tool::Unpack => &[
                             "private_archive_copy",
@@ -290,13 +298,15 @@ pub fn declaration(
                 (
                     "conditions",
                     strings(if tool == Tool::Stash {
-                        // A stash record never expires while it holds items.
+                        // A stash record never expires while it holds items;
+                        // only an opt-in --ttl lets an explicit gc purge it.
                         &[
                             "readable_journal",
                             "same_key",
                             "unchanged_items",
                             "vacant_original_paths",
                             "journal_progress_writable",
+                            "not_purged_by_gc_after_opt_in_ttl",
                         ]
                     } else if custody {
                         &[
@@ -562,6 +572,12 @@ pub fn declaration(
             ("identity", j::str("new_stash_journal_v2_authenticates_id_and_tool_before_progress_replay;_legacy_v1_filename_binding_unproven")),
             ("exact_restore", j::str("pop_--id_ID_or_current_creation_ID;_bounded_selector;_missing_or_damaged_id_never_falls_back")),
             ("partial_restore", j::str("inspect_--id_ID_lists_path_free_opaque_item_ids;_pop_--id_ID_--item_ITEM_durably_restores_one_item")),
+            ("file_restore", j::str("restore_ID_FILE_or_pop_ID_FILE_or_pop_--id_ID_--file_FILE;_whole_component_suffix_of_the_original_path_relative_to_the_journal_root_so_a_bare_name_matches_by_basename;_dot_dot_refused;_exactly_one_held_match_required;_several_refused_invalid_arguments_listing_their_item_ids")),
+            ("reason", j::str("--reason_TEXT_on_stash_and_select;_1_to_256_bytes_no_control_characters;_sealed_in_the_journal_base_frame;_shown_by_status_and_list")),
+            ("usage", j::str("status_and_list_report_bytes_of_regular_files_still_held_by_nofollow_metadata_and_a_nofollow_walk_of_held_folders,_bytes_complete_false_when_part_was_unreadable,_and_age_seconds_from_the_creation_time_in_the_id;_read_only")),
+            ("due_is_reminder", j::str("--for_never_deletes_anything")),
+            ("ttl", j::str("--ttl_DURATION_on_stash_and_select_seals_expires_at_unix_seconds_in_the_journal;_batches_without_it_never_expire")),
+            ("gc", j::str("stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible")),
             ("remaining_held", j::str("reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored")),
             ("latest", j::str("latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier")),
             ("latest_scope", j::str("no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root")),
@@ -591,6 +607,14 @@ pub fn declaration(
                 ),
             ]),
         ));
+        fields.push(("selection", j::obj(&[
+            ("list_filter", j::str("--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list")),
+            ("extract_filter", j::str("--only_PATTERN_repeatable;_a_member_is_selected_when_it_or_a_folder_it_is_inside_matches_any;_refused_with_--list")),
+            ("syntax", j::str("slash_separated;_*_and_?_within_one_segment;_a_whole_**_segment_spans_zero_or_more_segments;_[abc]_[a-z]_[!a-z]_[^a-z];_backslash_escapes;_at_most_1024_bytes")),
+            ("judgement", j::str("every_member_of_the_whole_archive_is_judged_before_any_write;_one_unsafe_member_refuses_all_of_it")),
+            ("staging", j::str("the_judged_archive_is_extracted_into_private_staging_and_audited;_unselected_paths_are_removed_from_staging_without_following_links;_then_junk_removal_quarantine_audit_and_one_rename_publish_as_without_a_filter")),
+            ("no_match", j::str("nothing_to_do_exit_1_before_any_destination_or_staging_is_created")),
+        ])));
         fields.push(("quarantine", j::obj(&[
             ("source", j::str("captured_from_same_nofollow_descriptor_as_archive_bytes")),
             ("changed_during_copy", j::str("refused_before_extraction")),
@@ -907,6 +931,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
+                    "held_tree_metadata",
                 ],
                 &["keychain_if_no_supplied_key"],
             ),
@@ -916,8 +941,24 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
+                    "held_tree_metadata",
                 ],
                 &["keychain_if_no_supplied_key"],
+            ),
+            scope(
+                "gc",
+                &[
+                    "journal_store",
+                    "journal_key",
+                    "journal_recorded_paths_metadata",
+                    "held_tree_metadata",
+                ],
+                &[
+                    "held_entries_of_expired_opt_in_ttl_batches",
+                    "empty_holding_directories",
+                    "journal_store",
+                    "keychain_if_no_supplied_key",
+                ],
             ),
         ],
         Tool::Unpack => vec![

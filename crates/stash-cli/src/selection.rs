@@ -14,6 +14,8 @@ pub struct Options {
     pub sources: Vec<PathBuf>,
     pub into: Option<PathBuf>,
     pub duration: Option<String>,
+    pub reason: Option<String>,
+    pub ttl: Option<String>,
     pub json: bool,
 }
 
@@ -23,7 +25,7 @@ pub fn receipt_arguments(args: &[String]) -> Vec<String> {
     while i < args.len() {
         match args[i].as_str() {
             "--" => break,
-            flag @ ("--for" | "--into" | "--from0") => {
+            flag @ ("--for" | "--reason" | "--ttl" | "--into" | "--from0") => {
                 // A missing value must not swallow the option after it, or a
                 // --json caller would get no result to read.
                 i += if args
@@ -63,6 +65,8 @@ pub fn parse(args: &[String]) -> Result<Options, Problem> {
         sources: vec![],
         into: None,
         duration: None,
+        reason: None,
+        ttl: None,
         json: false,
     };
     let mut from0 = None;
@@ -75,7 +79,9 @@ pub fn parse(args: &[String]) -> Result<Options, Problem> {
             i += 1;
             continue;
         }
-        if !positional && ["--for", "--into", "--from0"].contains(&token.as_str()) {
+        if !positional
+            && ["--for", "--reason", "--ttl", "--into", "--from0"].contains(&token.as_str())
+        {
             let next = args.get(i + 1);
             let value = next
                 .filter(|value| takes_as_value(token, value))
@@ -84,6 +90,8 @@ pub fn parse(args: &[String]) -> Result<Options, Problem> {
                 })?;
             match token.as_str() {
                 "--for" if options.duration.is_none() => options.duration = Some(value.clone()),
+                "--reason" if options.reason.is_none() => options.reason = Some(value.clone()),
+                "--ttl" if options.ttl.is_none() => options.ttl = Some(value.clone()),
                 "--into" if options.into.is_none() => {
                     options.into = Some(PathBuf::from(super::expand_tilde(value)))
                 }

@@ -1,0 +1,458 @@
+//! `--reason`, bytes and age in `status`/`list`, restore by file name, and
+//! opt-in `--ttl` with `stash gc`.
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "stash-ergonomics-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("tree")).unwrap();
+        fs::create_dir_all(root.join("other")).unwrap();
+        fs::create_dir_all(root.join("holding")).unwrap();
+        Self(root.canonicalize().unwrap())
+    }
+    fn path(&self, relative: &str) -> PathBuf {
+        self.0.join(relative)
+    }
+    fn write(&self, relative: &str, bytes: &[u8]) -> PathBuf {
+        let path = self.0.join(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        path
+    }
+    fn run(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_stash"))
+            .env("ETUDE_STATE_DIR", self.0.join("state"))
+            .env("ETUDE_JOURNAL_KEY", "3c".repeat(32))
+            .current_dir(&self.0)
+            .stdin(Stdio::null())
+            .args(args)
+            .output()
+            .unwrap()
+    }
+    fn stash(&self, folder: &str, extra: &[&str]) -> String {
+        let folder = self.path(folder);
+        let mut args = vec![folder.to_str().unwrap(), "--json"];
+        args.extend_from_slice(extra);
+        let out = self.run(&args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        query(&out, "value['details']['stash_id']")
+    }
+    fn journals(&self) -> Vec<PathBuf> {
+        let mut found: Vec<PathBuf> = fs::read_dir(self.0.join("state"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+            .collect();
+        found.sort();
+        found
+    }
+    /// Every path under the fixture, with its kind and file bytes.
+    fn snapshot(&self) -> String {
+        let out = Command::new("python3")
+            .args([
+                "-c",
+                "import os,sys,hashlib,json\n\
+                 root=sys.argv[1]; rows=[]\n\
+                 for d,ds,fs in os.walk(root):\n\
+                 \x20 for n in sorted(ds+fs):\n\
+                 \x20  p=os.path.join(d,n); r=os.path.relpath(p,root)\n\
+                 \x20  if os.path.islink(p): rows.append((r,'link',os.readlink(p)))\n\
+                 \x20  elif os.path.isfile(p): rows.append((r,'file',hashlib.sha256(open(p,'rb').read()).hexdigest(),os.stat(p).st_mtime_ns))\n\
+                 \x20  else: rows.append((r,'dir'))\n\
+                 print(json.dumps(sorted(rows)))",
+            ])
+            .arg(&self.0)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", text(&out.stderr));
+        text(&out.stdout)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn query(output: &Output, expression: &str) -> String {
+    let mut child = Command::new("python3")
+        .args([
+            "-c",
+            "import json,sys; value=json.load(sys.stdin); print(eval(sys.argv[1]))",
+            expression,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&output.stdout)
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{expression}: {}\non {}",
+        text(&out.stderr),
+        text(&output.stdout)
+    );
+    text(&out.stdout).trim().to_owned()
+}
+
+fn holding(folder: &Path) -> PathBuf {
+    fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".stash-")
+        })
+        .expect("a holding folder")
+}
+
+#[test]
+fn status_and_list_report_reason_bytes_and_age_and_change_nothing() {
+    let f = Fixture::new();
+    f.write("tree/five.txt", b"12345");
+    f.write("tree/folder/inner/seven.bin", b"1234567");
+    // A link is held as a link: the big file it points at is not counted.
+    f.write("other/big.bin", &[0u8; 4096]);
+    std::os::unix::fs::symlink(f.path("other/big.bin"), f.path("tree/link")).unwrap();
+    let id = f.stash("tree", &["--reason", "screen share at 3"]);
+
+    let before = f.snapshot();
+    for command in [
+        &["status", "--all", "--json"][..],
+        &["list", "--all", "--json"],
+    ] {
+        let out = f.run(command);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(
+            query(
+                &out,
+                "[(r['id'], r['reason'], r['bytes'], r['bytes_complete'], r['expires_at'], r['expired']) for r in value['details']['stashes']]"
+            ),
+            format!("[('{id}', 'screen share at 3', 12, True, None, False)]")
+        );
+        assert_eq!(
+            query(
+                &out,
+                "type(value['details']['stashes'][0]['age_seconds']).__name__"
+            ),
+            "int"
+        );
+    }
+    let out = f.run(&["status", f.path("tree").to_str().unwrap(), "--json"]);
+    assert_eq!(query(&out, "value['details']['bytes']"), "12");
+    assert_eq!(
+        query(&out, "value['details']['stashes'][0]['reason']"),
+        "screen share at 3"
+    );
+    let human = f.run(&["list", "--all"]);
+    let said = text(&human.stdout);
+    assert!(
+        said.contains(&format!("{id}: 12 bytes held, stashed ")),
+        "{said}"
+    );
+    assert!(said.contains("reason: screen share at 3"), "{said}");
+    let here = f.run(&["status", f.path("tree").to_str().unwrap()]);
+    assert!(text(&here.stdout).contains("12 bytes held"));
+    assert!(text(&here.stdout).contains(&format!("restore with stash pop --id {id}")));
+    assert_eq!(f.snapshot(), before, "status or list changed something");
+}
+
+#[test]
+fn a_stash_without_a_reason_lists_null_and_bad_reasons_or_ttls_move_nothing() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"a");
+    let before = f.snapshot();
+    let long = "x".repeat(257);
+    for bad in [
+        &["--reason", ""][..],
+        &["--reason", "   "],
+        &["--reason", "tab\there"],
+        &["--reason", long.as_str()],
+        &["--ttl", "soon"],
+        &["--ttl"],
+        &["--reason", "r", "--no-journal"],
+        &["--ttl", "1d", "--no-journal"],
+    ] {
+        let mut args = vec![f.path("tree").to_str().unwrap().to_owned(), "--json".into()];
+        args.extend(bad.iter().map(|s| s.to_string()));
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(2), "{bad:?}: {}", text(&out.stderr));
+        assert_eq!(f.snapshot(), before, "{bad:?} moved something");
+    }
+    let select = f.run(&[
+        "select",
+        f.path("tree/a.txt").to_str().unwrap(),
+        "--reason",
+        "\u{7}",
+    ]);
+    assert_eq!(select.status.code(), Some(2));
+    assert_eq!(f.snapshot(), before);
+
+    f.stash("tree", &[]);
+    let out = f.run(&["status", "--all", "--json"]);
+    assert_eq!(
+        query(
+            &out,
+            "[(r['reason'], r['expires_at']) for r in value['details']['stashes']]"
+        ),
+        "[(None, None)]"
+    );
+}
+
+#[test]
+fn restore_one_item_by_name_or_with_file_and_refuse_an_unknown_name() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"alpha");
+    f.write("tree/b.txt", b"bravo");
+    f.write("tree/c.txt", b"charlie");
+    let id = f.stash("tree", &[]);
+    let tree = f.path("tree");
+
+    let out = f.run(&["restore", &id, "a.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(tree.join("a.txt")).unwrap(), b"alpha");
+    assert!(!tree.join("b.txt").exists());
+
+    let out = f.run(&["pop", "--id", &id, "--file", "./b.txt", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['details']['remaining_held']"), "1");
+    assert_eq!(fs::read(tree.join("b.txt")).unwrap(), b"bravo");
+
+    let held = f.snapshot();
+    let out = f.run(&["pop", &id, "nope.txt", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(query(&out, "value['reason']['code']"), "unknown_item");
+    let out = f.run(&["restore", &id, "../c.txt"]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = f.run(&["pop", "--file", "c.txt"]);
+    assert_eq!(out.status.code(), Some(2), "--file needs --id");
+    let out = f.run(&["pop", "--id", &id, "--file", "c.txt", "--item", "item-0"]);
+    assert_eq!(out.status.code(), Some(2), "--file and --item together");
+    assert_eq!(f.snapshot(), held, "a refused restore moved something");
+
+    // Already restored: nothing to do.
+    let out = f.run(&["restore", &id, "a.txt"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out.stdout));
+    // The existing --item form still works.
+    let inspect = f.run(&["inspect", "--id", &id, "--json"]);
+    let item = query(
+        &inspect,
+        "[i['id'] for i in value['details']['items'] if i['held']][0]",
+    );
+    let out = f.run(&["pop", "--id", &id, "--item", &item]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(tree.join("c.txt")).unwrap(), b"charlie");
+}
+
+#[test]
+fn two_held_items_with_one_basename_are_refused_until_the_path_says_which() {
+    let f = Fixture::new();
+    let x = f.write("tree/x/same.txt", b"from x");
+    let y = f.write("tree/y/same.txt", b"from y");
+    let out = f.run(&[
+        "select",
+        x.to_str().unwrap(),
+        y.to_str().unwrap(),
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = query(&out, "value['details']['stash_id']");
+
+    let before = f.snapshot();
+    let out = f.run(&["restore", &id, "same.txt", "--json"]);
+    assert_eq!(out.status.code(), Some(2));
+    assert_eq!(query(&out, "value['reason']['code']"), "invalid_arguments");
+    assert_eq!(query(&out, "value['details']['matches']"), "2");
+    let said = text(&out.stderr);
+    assert!(said.contains("2 items in this stash match"), "{said}");
+    assert!(said.contains("--item item-"), "{said}");
+    assert_eq!(f.snapshot(), before, "an ambiguous restore moved something");
+
+    let out = f.run(&["restore", &id, "y/same.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(&y).unwrap(), b"from y");
+    assert!(!x.exists());
+    // With one of them home, the bare name is unique among held items.
+    let out = f.run(&["restore", &id, "same.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(&x).unwrap(), b"from x");
+}
+
+#[test]
+fn gc_purges_only_expired_ttl_batches_and_dry_run_touches_nothing() {
+    let f = Fixture::new();
+    f.write("tree/doomed.txt", b"0123456789");
+    f.write("tree/dir/inner.txt", b"abc");
+    f.write("other/kept.txt", b"keep");
+    let expired = f.stash("tree", &["--ttl", "0m", "--reason", "scratch"]);
+    // Overdue, but --for is only a reminder and this has no --ttl.
+    let kept = f.stash("other", &["--for", "0m"]);
+    // Expires later: not yet.
+    f.write("later/soon.txt", b"soon");
+    let later = f.stash("later", &["--ttl", "1w"]);
+    let held_tree = holding(&f.path("tree"));
+    let held_other = holding(&f.path("other"));
+    assert_eq!(f.journals().len(), 3);
+
+    let before = f.snapshot();
+    let dry = f.run(&["gc", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(0), "{}", text(&dry.stderr));
+    assert_eq!(
+        query(
+            &dry,
+            "(value['details']['dry_run'], value['details']['purged_batches'], value['details']['purged_items'], value['details']['freed_bytes'], [b['id'] for b in value['details']['batches']])"
+        ),
+        format!("(True, 1, 2, 13, ['{expired}'])")
+    );
+    assert_eq!(f.snapshot(), before, "a dry run changed something");
+    let human = f.run(&["gc", "--dry-run"]);
+    assert!(text(&human.stdout).contains("Would delete 2 items (13 bytes) from 1 expired stash."));
+    assert_eq!(f.snapshot(), before);
+
+    let out = f.run(&["gc", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        query(
+            &out,
+            "(value['status'], value['details']['purged_batches'], value['details']['purged_items'], value['details']['freed_bytes'])"
+        ),
+        "('done', 1, 2, 13)"
+    );
+    assert!(
+        !held_tree.exists(),
+        "the expired holding folder is still there"
+    );
+    assert_eq!(fs::read_dir(f.path("tree")).unwrap().count(), 0);
+    assert!(
+        !f.journals()
+            .iter()
+            .any(|path| path.to_string_lossy().contains(&expired)),
+        "the purged batch's journal is still there"
+    );
+    // The untagged batch and the unexpired one are exactly as they were.
+    assert_eq!(fs::read(held_other.join("kept.txt")).unwrap(), b"keep");
+    assert_eq!(f.journals().len(), 2);
+    let status = f.run(&["status", "--all", "--json"]);
+    assert_eq!(
+        query(
+            &status,
+            "' '.join(sorted(r['id'] for r in value['details']['stashes']))"
+        ),
+        {
+            let mut ids = [kept.clone(), later.clone()];
+            ids.sort();
+            ids.join(" ")
+        }
+    );
+
+    let again = f.run(&["gc", "--json"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(query(&again, "value['status']"), "nothing_to_do");
+    assert_eq!(query(&again, "value['details']['purged_items']"), "0");
+    // What gc left is still restorable.
+    let out = f.run(&["pop", "--id", &kept]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(f.path("other/kept.txt")).unwrap(), b"keep");
+}
+
+#[test]
+fn gc_purges_an_expired_selection_and_its_private_root() {
+    let f = Fixture::new();
+    let a = f.write("tree/a.txt", b"aaaa");
+    let out = f.run(&[
+        "select",
+        a.to_str().unwrap(),
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        "--ttl",
+        "0m",
+        "--reason",
+        "picked",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['details']['reason']"), "picked");
+    assert_eq!(
+        query(&out, "type(value['details']['expires_at']).__name__"),
+        "int"
+    );
+    assert_eq!(fs::read_dir(f.path("holding")).unwrap().count(), 1);
+    let out = f.run(&["gc", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['details']['freed_bytes']"), "4");
+    assert_eq!(fs::read_dir(f.path("holding")).unwrap().count(), 0);
+    assert!(f.journals().is_empty());
+}
+
+#[test]
+fn gc_never_follows_a_holding_folder_swapped_for_a_link() {
+    let f = Fixture::new();
+    f.write("tree/victim.txt", b"precious");
+    f.stash("tree", &["--ttl", "0m"]);
+    let held = holding(&f.path("tree"));
+    // Someone moves the holding folder away and leaves a link in its place.
+    let elsewhere = f.path("elsewhere");
+    fs::rename(&held, &elsewhere).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &held).unwrap();
+    let before = f.snapshot();
+    let out = f.run(&["gc", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['reason']['code']"), "unsafe_input");
+    assert_eq!(query(&out, "len(value['details']['skipped'])"), "1");
+    assert_eq!(fs::read(elsewhere.join("victim.txt")).unwrap(), b"precious");
+    assert_eq!(f.snapshot(), before, "gc deleted through a link");
+}
+
+#[test]
+fn gc_takes_no_folder_and_reason_ttl_are_refused_with_plans() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"a");
+    let out = f.run(&["gc", f.path("tree").to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(2));
+    let out = f.run(&["gc", "--force"]);
+    assert_eq!(out.status.code(), Some(2));
+    let plan = f.path("plan.bin");
+    let out = f.run(&[
+        f.path("tree").to_str().unwrap(),
+        "--export-plan",
+        plan.to_str().unwrap(),
+        "--reason",
+        "x",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert!(!plan.exists());
+    let out = f.run(&["gc"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(text(&out.stdout).contains("Nothing has expired"));
+}

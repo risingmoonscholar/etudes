@@ -10,6 +10,15 @@ reviewers were pointed at the tools before anyone else could be.
 
 ## [Unreleased]
 
+### Added
+
+- **stash:** `--reason TEXT` on `stash` and `stash select` records why, sealed in the undo record (1 to 256 bytes, no control characters). Records written before this load with no reason.
+- **stash:** `stash status` and `stash list` show, for each batch, the bytes it still holds (regular files, counted without following links), its age and its reason, in text and in `--json` (`bytes`, `bytes_complete`, `age_seconds`, `reason`, `expires_at`, `expired`). They still change nothing.
+- **stash:** `stash restore ID FILE` (also `stash pop ID FILE` and `stash pop --id ID --file FILE`) brings back one item named by its file name or its path inside the stashed folder. When two held items share the name, nothing is restored, and the message lists `--item` steps for each. `--item` works as before.
+- **stash:** `--ttl DURATION` on `stash` and `stash select`, and `stash gc [--dry-run]`, which permanently deletes what an expired `--ttl` batch holds and removes its record. A batch stashed without `--ttl` never expires; `--for` stays a reminder. `gc` deletes nothing through a link or outside the batch's own holding folder, skips a damaged record, reports `purged_batches`, `purged_items` and `freed_bytes`, and exits 1 when nothing has expired. Stash capability declaration version 15.
+- **unpack:** `--list --glob PATTERN` shows only matching members, and `--only PATTERN` extracts only matching members or the contents of a matching folder. Both repeat. Patterns take `*`, `?`, `**` and `[abc]`/`[!a-z]`, matched by unpack itself. The whole archive is still judged first, and a selection goes through the same private staging, audits, quarantine and one-rename publish; a selection that matches nothing exits 1 and creates nothing. Unpack capability declaration version 10.
+- **etudes:** `etudes_stash` takes `reason`, `ttl`, `file` and `action: "gc"` with `dry_run`; `etudes_unpack` takes `glob` for `list` and `only` for `extract`.
+
 ## [0.5.5] candidate — sweep, stash and unpack
 
 This version is prepared but not published. No release date or completed

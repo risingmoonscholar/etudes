@@ -580,6 +580,7 @@ fn refuse_saved_attempt(
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         if let Err(error) = journal.save_sealed(sl) {
             return ApplyError::Journal(error);
@@ -614,6 +615,7 @@ fn live_conflict(
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         if let Err(error) = journal.save_sealed(sl) {
             return ApplyError::Journal(error);
@@ -649,6 +651,7 @@ pub fn record_refused_plan_with_id(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     }
     .save_sealed(sealer)
     .map_err(ApplyError::Journal)?;
@@ -761,6 +764,7 @@ fn apply_plan_with_structured_progress(
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: plan.journal_metadata.clone(),
         };
 
         // Build the full entry list first, so the journal describes the whole
@@ -1158,6 +1162,7 @@ fn remove_folders_of_a_failed_attempt(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     let mut folders: Vec<_> = created.iter().collect();
     folders.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
@@ -1209,6 +1214,7 @@ fn apply_tags(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     let mut report = ApplyReport::default();
     let mut seen = HashSet::new();
@@ -4155,6 +4161,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         let held = moved_source(&journal, &moved, Some(now.ino())).expect("the recorded item");
         assert_eq!(held.item, Some((now.dev(), now.ino())));

@@ -54,7 +54,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("{by_name}['etudes_stash']['properties']['action']['enum']")
         ),
-        "['stash', 'select', 'list', 'inspect', 'pop']"
+        "['stash', 'select', 'list', 'inspect', 'pop', 'gc']"
     );
     assert_eq!(
         query(&json, &format!("{by_name}['etudes_stash']['required']")),
@@ -65,7 +65,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("sorted({by_name}['etudes_stash']['properties'])")
         ),
-        "['action', 'allow_home', 'for_duration', 'id', 'if_due', 'into', 'item', 'latest', 'path', 'paths']"
+        "['action', 'allow_home', 'dry_run', 'file', 'for_duration', 'id', 'if_due', 'into', 'item', 'latest', 'path', 'paths', 'reason', 'ttl']"
     );
     assert_eq!(
         query(
@@ -82,6 +82,22 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             )
         ),
         "(['archive'], ['list', 'extract'])"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("sorted({by_name}['etudes_unpack']['properties'])")
+        ),
+        "['action', 'archive', 'glob', 'into', 'max_size', 'only']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!(
+                "[{by_name}['etudes_stash']['properties'][k]['type'] for k in ('reason', 'ttl', 'file', 'dry_run')]"
+            )
+        ),
+        "['string', 'string', 'string', 'boolean']"
     );
     assert_eq!(
         query(
@@ -285,4 +301,142 @@ fn an_unknown_protocol_version_gets_the_fallback_and_eof_ends_the_session() {
     let (stdout, _, code) = session(&base, &[]);
     assert_eq!(code, Some(0));
     assert!(stdout.is_empty());
+}
+
+#[test]
+fn an_mcp_session_runs_reason_ttl_file_restore_gc_and_selective_unpack() {
+    let base = Base::new("mcp-p3p4");
+    let folder = base.dir.join("held");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("keep.txt"), "keep me").unwrap();
+    std::fs::write(folder.join("drop.txt"), "drop me").unwrap();
+    let archive_dir = base.dir.join("pack");
+    std::fs::create_dir_all(archive_dir.join("inner/docs")).unwrap();
+    std::fs::write(archive_dir.join("inner/docs/a.md"), "a").unwrap();
+    std::fs::write(archive_dir.join("inner/code.rs"), "fn main() {}").unwrap();
+    let archive = base.dir.join("pack.tar");
+    assert!(
+        Command::new("tar")
+            .arg("-cf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&archive_dir)
+            .arg("inner")
+            .status()
+            .unwrap()
+            .success()
+    );
+    let out = base.dir.join("out");
+
+    // First session: stash with a reason and an already-passed ttl, then list.
+    let (stdout, stderr, _) = session(
+        &base,
+        &[
+            call(
+                1,
+                "etudes_stash",
+                &format!(
+                    r#"{{"action":"stash","path":{},"reason":"demo","ttl":"0m"}}"#,
+                    path_json(&folder)
+                ),
+            ),
+            call(2, "etudes_stash", r#"{"action":"list"}"#),
+        ],
+    );
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let text_of = |id: u32| {
+        query(
+            &all,
+            &format!(
+                "[r for r in value if r.get('id') == {id}][0]['result']['content'][0]['text']"
+            ),
+        )
+    };
+    let stashed = text_of(1);
+    assert_eq!(
+        query(&stashed, "value['details']['reason']"),
+        "demo",
+        "{stderr}"
+    );
+    let id = query(&stashed, "value['details']['stash_id']");
+    let listed = text_of(2);
+    assert_eq!(
+        query(
+            &listed,
+            "[(r['reason'], r['bytes'], r['expired']) for r in value['details']['stashes']]"
+        ),
+        "[('demo', 14, True)]"
+    );
+
+    // Second session: restore one file by name, dry-run gc, gc, then unpack.
+    let (stdout, stderr, _) = session(
+        &base,
+        &[
+            call(
+                3,
+                "etudes_stash",
+                &format!(r#"{{"action":"pop","id":"{id}","file":"keep.txt"}}"#),
+            ),
+            call(4, "etudes_stash", r#"{"action":"gc","dry_run":true}"#),
+            call(5, "etudes_stash", r#"{"action":"gc"}"#),
+            call(6, "etudes_stash", r#"{"action":"gc"}"#),
+            call(
+                7,
+                "etudes_unpack",
+                &format!(r#"{{"archive":{},"glob":"**/*.md"}}"#, path_json(&archive)),
+            ),
+            call(
+                8,
+                "etudes_unpack",
+                &format!(
+                    r#"{{"archive":{},"action":"extract","into":{},"only":["inner/docs"]}}"#,
+                    path_json(&archive),
+                    path_json(&out)
+                ),
+            ),
+        ],
+    );
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let result = |id: u32, expr: &str| {
+        query(
+            &all,
+            &format!("[r for r in value if r.get('id') == {id}][0]['result']{expr}"),
+        )
+    };
+    assert_eq!(result(3, "['isError']"), "False", "{stderr}");
+    assert_eq!(
+        std::fs::read_to_string(folder.join("keep.txt")).unwrap(),
+        "keep me"
+    );
+    assert!(!folder.join("drop.txt").exists());
+    let dry = result(4, "['content'][0]['text']");
+    assert_eq!(
+        query(
+            &dry,
+            "(value['details']['dry_run'], value['details']['purged_items'], value['details']['freed_bytes'])"
+        ),
+        "(True, 1, 7)"
+    );
+    let purged = result(5, "['content'][0]['text']");
+    assert_eq!(
+        query(
+            &purged,
+            "(value['status'], value['details']['purged_batches'], value['details']['purged_items'])"
+        ),
+        "('done', 1, 1)"
+    );
+    // Nothing left to purge is nothing_to_do, not an MCP error.
+    assert_eq!(result(6, "['isError']"), "False");
+    let again = result(6, "['content'][0]['text']");
+    assert_eq!(query(&again, "value['status']"), "nothing_to_do");
+    assert_eq!(common::files_in(&folder), ["keep.txt"]);
+
+    let listing = result(7, "['content'][0]['text']");
+    assert_eq!(
+        query(&listing, "value['details']['paths']"),
+        "['inner/docs/a.md']"
+    );
+    assert_eq!(result(8, "['isError']"), "False");
+    assert!(out.join("docs/a.md").exists());
+    assert!(!out.join("code.rs").exists());
 }

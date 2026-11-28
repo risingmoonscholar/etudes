@@ -33,6 +33,18 @@ watched_by = ["cargo test --all"]
 what = "etudes --tool-schema and etudes mcp: the typed tool definitions, and the stdio JSON-RPC 2.0 server that checks a tools/call against them and runs this binary with an argument vector and --json, never a shell; only JSON-RPC on its stdout; the protocol error codes"
 watched_by = ["cargo test --all"]
 
+[surface.stash-ttl-gc]
+what = "stash --ttl and stash gc: the one path that deletes what a stash holds; only batches stashed with --ttl whose time has passed, never through a link or outside the batch's own holding folder; --dry-run deletes nothing; --for stays a reminder"
+watched_by = ["cargo test --all"]
+
+[surface.stash-status-usage]
+what = "stash status and stash list: bytes held, age, --reason and expiry for each batch, read-only; and stash restore ID FILE choosing one held item by name or relative path, refusing an ambiguous name"
+watched_by = ["cargo test --all"]
+
+[surface.unpack-selection]
+what = "unpack --list --glob and unpack --only: unpack's own glob matcher, a listing narrowed without extracting, and extraction of a selection that still judges the whole archive, stages, audits, propagates quarantine and publishes with one rename; no match creates nothing"
+watched_by = ["cargo test --all"]
+
 [surface.journal-key]
 what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
 watched_by = ["cargo test --all"]

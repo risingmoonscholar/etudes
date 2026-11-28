@@ -49,7 +49,9 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
         Some(
             "apply" | "undo" | "forget" | "verify" | "lesson" | "review" | "status" | "propose",
         ) if tool == "sweep" => first.unwrap(),
-        Some("pop" | "status") if tool == "stash" => first.unwrap(),
+        Some("pop" | "status" | "inspect" | "gc") if tool == "stash" => first.unwrap(),
+        Some("restore") if tool == "stash" => "pop",
+        Some("list") if tool == "stash" => "status",
         _ if tool == "unpack" && args.iter().any(|arg| arg == "--list") => "list",
         _ => match tool {
             "sweep" => "scan",
@@ -263,6 +265,7 @@ pub fn finish(code: ExitCode) {
             _ if state.no_undo_needed => "no_operation_undo_needed",
             "apply" | "stash" | "review" | "apply_exported_plan" if !state.journal_enabled => "manual_restore_required",
             "apply" | "stash" | "review" | "apply_exported_plan" => "conditional_journal_restore",
+            "gc" => "none_purged_items_are_deleted",
             "undo" | "pop" => "retry_remaining_journal_entries_after_resolving_refusals",
             "export_plan" => "explicit_plan_artifact_owner_managed",
             "extract" => "source_archive_retained_no_undo",

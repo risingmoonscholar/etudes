@@ -456,6 +456,7 @@ pub(super) fn decode(data: &[u8]) -> io::Result<(Plan, TreeSnapshot, BindingCont
         untouched.push((path, reason));
     }
     let mut plan = Plan {
+        journal_metadata: Default::default(),
         root,
         groups,
         untouched,
@@ -668,6 +669,7 @@ mod tests {
             Untouched::NearProjectDocument("project.blend".into()),
         ];
         let plan = Plan {
+            journal_metadata: Default::default(),
             root: "/synthetic/root".into(),
             groups,
             untouched: reasons

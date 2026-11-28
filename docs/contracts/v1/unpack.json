@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 9,
+    "schema_version": 10,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -389,6 +389,14 @@
     "status_lookup": {
       "support": "unsupported",
       "why": "unpack does not persist an operation journal"
+    },
+    "selection": {
+      "list_filter": "--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list",
+      "extract_filter": "--only_PATTERN_repeatable;_a_member_is_selected_when_it_or_a_folder_it_is_inside_matches_any;_refused_with_--list",
+      "syntax": "slash_separated;_*_and_?_within_one_segment;_a_whole_**_segment_spans_zero_or_more_segments;_[abc]_[a-z]_[!a-z]_[^a-z];_backslash_escapes;_at_most_1024_bytes",
+      "judgement": "every_member_of_the_whole_archive_is_judged_before_any_write;_one_unsafe_member_refuses_all_of_it",
+      "staging": "the_judged_archive_is_extracted_into_private_staging_and_audited;_unselected_paths_are_removed_from_staging_without_following_links;_then_junk_removal_quarantine_audit_and_one_rename_publish_as_without_a_filter",
+      "no_match": "nothing_to_do_exit_1_before_any_destination_or_staging_is_created"
     },
     "quarantine": {
       "source": "captured_from_same_nofollow_descriptor_as_archive_bytes",

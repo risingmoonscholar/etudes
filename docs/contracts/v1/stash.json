@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 14,
+    "schema_version": 15,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -79,7 +79,8 @@
           "inspect",
           "select",
           "export_plan",
-          "apply_exported_plan"
+          "apply_exported_plan",
+          "gc"
         ],
         "why": "The arguments do not form a supported request."
       },
@@ -94,7 +95,8 @@
           "inspect",
           "select",
           "export_plan",
-          "apply_exported_plan"
+          "apply_exported_plan",
+          "gc"
         ],
         "why": "An option is not recognized by this command."
       },
@@ -109,7 +111,8 @@
           "inspect",
           "select",
           "export_plan",
-          "apply_exported_plan"
+          "apply_exported_plan",
+          "gc"
         ],
         "why": "The requested input is absent or no longer available; choose an existing input."
       },
@@ -137,7 +140,8 @@
           "inspect",
           "select",
           "export_plan",
-          "apply_exported_plan"
+          "apply_exported_plan",
+          "gc"
         ],
         "why": "The tool stopped on an internal failure; inspect its result and local state before choosing another action."
       },
@@ -206,7 +210,8 @@
           "pop",
           "status",
           "inspect",
-          "select"
+          "select",
+          "gc"
         ],
         "why": "A saved journal cannot be read: wrong key, damaged, or denied. Waiting does not help; restore its key or access first."
       },
@@ -219,7 +224,8 @@
           "pop",
           "status",
           "inspect",
-          "select"
+          "select",
+          "gc"
         ],
         "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain."
       },
@@ -252,7 +258,8 @@
         "subject_kind": "input",
         "operations": [
           "stash",
-          "select"
+          "select",
+          "gc"
         ],
         "why": "The input violates a safety rule; change the input before retrying."
       },
@@ -267,7 +274,8 @@
           "inspect",
           "select",
           "export_plan",
-          "apply_exported_plan"
+          "apply_exported_plan",
+          "gc"
         ],
         "why": "The request lacks required access; change the relevant permissions before retrying."
       },
@@ -277,7 +285,8 @@
         "subject_kind": "journal",
         "operations": [
           "stash",
-          "pop"
+          "pop",
+          "gc"
         ],
         "why": "The operation stopped part-way; inspect its journal or filesystem and resolve the reported condition before continuing."
       },
@@ -395,7 +404,8 @@
             "selected_tree_metadata",
             "journal_store",
             "journal_key",
-            "journal_recorded_paths_metadata"
+            "journal_recorded_paths_metadata",
+            "held_tree_metadata"
           ],
           "writes": [
             "keychain_if_no_supplied_key"
@@ -406,9 +416,25 @@
           "reads": [
             "journal_store",
             "journal_key",
-            "journal_recorded_paths_metadata"
+            "journal_recorded_paths_metadata",
+            "held_tree_metadata"
           ],
           "writes": [
+            "keychain_if_no_supplied_key"
+          ]
+        },
+        {
+          "operation": "gc",
+          "reads": [
+            "journal_store",
+            "journal_key",
+            "journal_recorded_paths_metadata",
+            "held_tree_metadata"
+          ],
+          "writes": [
+            "held_entries_of_expired_opt_in_ttl_batches",
+            "empty_holding_directories",
+            "journal_store",
             "keychain_if_no_supplied_key"
           ]
         }
@@ -437,11 +463,12 @@
     },
     "deletion": {
       "source_entries": "relocation_and_size_checked_copy_unlink",
-      "user_payloads": "never",
+      "user_payloads": "explicit_gc_of_expired_opt_in_ttl_batches_only",
       "owned_artifacts": [
         "empty_holding_directories",
         "case_probe_files",
-        "popped_stash_journals_past_ttl"
+        "popped_stash_journals_past_ttl",
+        "journals_of_batches_purged_by_gc"
       ]
     },
     "reversibility": {
@@ -451,7 +478,8 @@
         "same_key",
         "unchanged_items",
         "vacant_original_paths",
-        "journal_progress_writable"
+        "journal_progress_writable",
+        "not_purged_by_gc_after_opt_in_ttl"
       ],
       "disabled_by": [
         "--no-journal",
@@ -578,6 +606,12 @@
       "identity": "new_stash_journal_v2_authenticates_id_and_tool_before_progress_replay;_legacy_v1_filename_binding_unproven",
       "exact_restore": "pop_--id_ID_or_current_creation_ID;_bounded_selector;_missing_or_damaged_id_never_falls_back",
       "partial_restore": "inspect_--id_ID_lists_path_free_opaque_item_ids;_pop_--id_ID_--item_ITEM_durably_restores_one_item",
+      "file_restore": "restore_ID_FILE_or_pop_ID_FILE_or_pop_--id_ID_--file_FILE;_whole_component_suffix_of_the_original_path_relative_to_the_journal_root_so_a_bare_name_matches_by_basename;_dot_dot_refused;_exactly_one_held_match_required;_several_refused_invalid_arguments_listing_their_item_ids",
+      "reason": "--reason_TEXT_on_stash_and_select;_1_to_256_bytes_no_control_characters;_sealed_in_the_journal_base_frame;_shown_by_status_and_list",
+      "usage": "status_and_list_report_bytes_of_regular_files_still_held_by_nofollow_metadata_and_a_nofollow_walk_of_held_folders,_bytes_complete_false_when_part_was_unreadable,_and_age_seconds_from_the_creation_time_in_the_id;_read_only",
+      "due_is_reminder": "--for_never_deletes_anything",
+      "ttl": "--ttl_DURATION_on_stash_and_select_seals_expires_at_unix_seconds_in_the_journal;_batches_without_it_never_expire",
+      "gc": "stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible",
       "remaining_held": "reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored",
       "latest": "latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier",
       "latest_scope": "no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root",

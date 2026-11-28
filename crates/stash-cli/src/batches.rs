@@ -245,6 +245,7 @@ pub fn held(journal: &Journal) -> Result<usize, JournalError> {
 pub fn row(journal: &Journal, show_paths: bool) -> Result<String, JournalError> {
     use etude_core::json as j;
     let due = due(journal)?;
+    let usage = usage(journal)?;
     Ok(j::obj(&[
         ("id", j::str(&journal.id)),
         (
@@ -270,5 +271,136 @@ pub fn row(journal: &Journal, show_paths: bool) -> Result<String, JournalError> 
             "journal_progress_damaged",
             j::bool(journal.progress_tail_damaged),
         ),
+        ("bytes", j::num(usage.bytes)),
+        ("bytes_complete", j::bool(usage.complete)),
+        (
+            "age_seconds",
+            age_seconds(journal)
+                .map(j::num)
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "reason",
+            journal
+                .metadata
+                .reason
+                .as_deref()
+                .map(j::str)
+                .unwrap_or_else(|| "null".into()),
+        ),
+        (
+            "expires_at",
+            journal
+                .metadata
+                .expires_at
+                .map(j::num)
+                .unwrap_or_else(|| "null".into()),
+        ),
+        ("expired", j::bool(expired(journal, super::now_secs()))),
     ]))
+}
+
+/// What a batch still holds on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Usage {
+    /// Bytes of regular files, counted without following any link.
+    pub bytes: u64,
+    /// False when part of a held folder could not be read, so `bytes` is a floor.
+    pub complete: bool,
+}
+
+/// Bytes held by every entry still at its destination. Read-only: one no-follow
+/// metadata read per entry, and a no-follow walk of each held folder.
+pub fn usage(journal: &Journal) -> Result<Usage, JournalError> {
+    let mut total = Usage {
+        bytes: 0,
+        complete: true,
+    };
+    for entry in &journal.entries {
+        if matches!(
+            entry.state,
+            journal::EntryState::Reversed
+                | journal::EntryState::Held
+                | journal::EntryState::Returned
+        ) {
+            continue;
+        }
+        let one = tree_usage(&entry.to)?;
+        total.bytes = total.bytes.saturating_add(one.bytes);
+        total.complete &= one.complete;
+    }
+    Ok(total)
+}
+
+/// Regular-file bytes at `path`: its own size for a file, the sum below it for
+/// a folder, nothing for a link or anything else. Links are never followed.
+/// A missing `path` holds nothing. An unreadable folder below the top is
+/// skipped and marks the count incomplete; the top itself must be readable.
+pub fn tree_usage(path: &Path) -> Result<Usage, JournalError> {
+    let metadata = match etude_core::scan::observe_read("metadata", std::fs::symlink_metadata(path))
+    {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Usage {
+                bytes: 0,
+                complete: true,
+            });
+        }
+        Err(error) => return Err(JournalError::Io(error)),
+    };
+    let kind = metadata.file_type();
+    if kind.is_symlink() || !kind.is_dir() {
+        return Ok(Usage {
+            bytes: if kind.is_file() { metadata.len() } else { 0 },
+            complete: true,
+        });
+    }
+    let mut usage = Usage {
+        bytes: 0,
+        complete: true,
+    };
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = match etude_core::scan::observe_read(
+            "holding_tree_enumeration",
+            std::fs::read_dir(&directory),
+        ) {
+            Ok(entries) => entries,
+            Err(error) if directory == path => return Err(JournalError::Io(error)),
+            Err(_) => {
+                usage.complete = false;
+                continue;
+            }
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                usage.complete = false;
+                continue;
+            };
+            // DirEntry::metadata does not follow a link.
+            let Ok(metadata) = entry.metadata() else {
+                usage.complete = false;
+                continue;
+            };
+            let kind = metadata.file_type();
+            if kind.is_dir() {
+                pending.push(entry.path());
+            } else if kind.is_file() {
+                usage.bytes = usage.bytes.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(usage)
+}
+
+/// Seconds since the batch was made, from the creation time in its id. `None`
+/// for a legacy id that does not carry one.
+pub fn age_seconds(journal: &Journal) -> Option<u64> {
+    let created = u64::try_from(creation(&journal.id)? / 1_000_000_000).ok()?;
+    Some(super::now_secs().saturating_sub(created))
+}
+
+/// Whether the batch was stashed with `--ttl` and that time has come.
+pub fn expired(journal: &Journal, now: u64) -> bool {
+    journal.metadata.expires_at.is_some_and(|at| at <= now)
 }

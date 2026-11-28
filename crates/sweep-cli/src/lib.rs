@@ -5920,6 +5920,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         assert!(journal_is_fully_undone(&undone, &TestSeal));
 
@@ -5931,6 +5932,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         assert!(!journal_is_fully_undone(&pending, &TestSeal));
     }

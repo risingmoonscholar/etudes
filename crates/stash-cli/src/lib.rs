@@ -37,11 +37,15 @@ stash: clean now, decide later
 
 USAGE
     stash [PATH] [--for DURATION]   move everything into a hidden holding folder
+    --reason TEXT                   stash/select: say why; shown by status (max 256 bytes)
+    --ttl DURATION                  stash/select: let `stash gc` purge it after DURATION
     stash select PATH...           stash exactly the chosen items; folders move whole
     stash select --from0 FILE|-     read NUL-terminated UTF-8 paths; '-' reads stdin
     --into FOLDER                   where stash select keeps what it holds
     stash pop --id ID               restore exactly one operation
     stash pop --id ID --item ITEM   restore one item from an operation
+    stash restore ID FILE           restore one item by its name or relative path
+                                    (also: stash pop ID FILE, --id ID --file FILE)
     stash pop ID                    restore an operation id directly
     stash pop [PATH]                restore the unique batch for PATH (or here)
     stash pop [PATH] --latest       restore the latest live batch; no PATH means all
@@ -52,6 +56,10 @@ USAGE
     stash inspect --id ID           inspect item ids and what remains held
     stash status --all              every stash this machine's journals know,
                                     paths redacted; --paths shows them
+    stash list                      the same as status; both show bytes held,
+                                    age and reason, and change nothing
+    stash gc [--dry-run]            permanently delete what --ttl batches hold once
+                                    expired; batches without --ttl are never purged
     stash contract --json           print the versioned capability contract
     --no-journal                    folder mode only; removes undo. stash select needs undo
     --allow-home                    stash your whole home folder; refused without it
@@ -65,6 +73,7 @@ USAGE
 
 DURATION
     30m  2h  3d  1w        default: no deadline, restore whenever
+                           --for is a reminder only and never deletes anything
 
 KEY
     ETUDE_JOURNAL_KEY  64 hex digits (32 random bytes), overrides the keychain.
@@ -172,6 +181,17 @@ fn run_main(args: Vec<String>) -> ExitCode {
                 })
             }
         },
+        Some("gc") => match check_flags("gc", &args) {
+            Ok(()) => cmd_gc(&args),
+            Err(m) => {
+                eprintln!("stash: {m}");
+                refuse(if m.contains("unknown option") {
+                    etude_cli_support::reason::Code::UnknownOption
+                } else {
+                    etude_cli_support::reason::Code::InvalidArguments
+                })
+            }
+        },
         Some("inspect") => match check_flags("inspect", &args) {
             Ok(()) => cmd_inspect(&args),
             Err(m) => {
@@ -241,6 +261,8 @@ fn stash_checked(path: &Path, args: &[String]) -> ExitCode {
 /// typo must not stash the current directory.
 const STASH_FLAGS: &[&str] = &[
     "--for",
+    "--reason",
+    "--ttl",
     "--json",
     "--no-journal",
     "--allow-home",
@@ -261,6 +283,8 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
         "",
         &[
             "--for",
+            "--reason",
+            "--ttl",
             "--json",
             "--no-journal",
             "--allow-home",
@@ -275,6 +299,7 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
         &[
             "--id",
             "--item",
+            "--file",
             "--latest",
             "--if-due",
             "--json",
@@ -282,6 +307,7 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
         ],
     ),
     ("inspect", &["--id", "--json"]),
+    ("gc", &["--dry-run", "--json"]),
     ("status", &["--json", "--all", "--paths", "--id"]),
 ];
 
@@ -424,7 +450,7 @@ fn find_stash_id_for_holding(
 /// What to say when a flag that takes a value did not get one. A negative number
 /// is a bad value, not another option.
 fn missing_value_text(flag: &str, next: Option<&str>) -> String {
-    let try_these = if flag == "--for" {
+    let try_these = if flag == "--for" || flag == "--ttl" {
         " Try 30m, 2h, 3d or 1w."
     } else {
         ""
@@ -433,8 +459,11 @@ fn missing_value_text(flag: &str, next: Option<&str>) -> String {
         .filter(|value| !value.is_empty())
         .map(etude_cli_support::shown_text)
     {
-        Some(value) if flag == "--for" && value[1..].starts_with(|c: char| c.is_ascii_digit()) => {
-            format!("--for must be a length of time, got `{value}`.{try_these}")
+        Some(value)
+            if (flag == "--for" || flag == "--ttl")
+                && value[1..].starts_with(|c: char| c.is_ascii_digit()) =>
+        {
+            format!("{flag} must be a length of time, got `{value}`.{try_these}")
         }
         Some(value) => format!("{flag} needs a value, and `{value}` is another option.{try_these}"),
         None => format!("{flag} needs a value.{try_these}"),
@@ -470,7 +499,15 @@ fn check_flags(cmd: &str, args: &[String]) -> Result<(), String> {
         }
         if matches!(
             a.as_str(),
-            "--for" | "--export-plan" | "--plan" | "--plan-digest" | "--id" | "--item"
+            "--for"
+                | "--reason"
+                | "--ttl"
+                | "--export-plan"
+                | "--plan"
+                | "--plan-digest"
+                | "--id"
+                | "--item"
+                | "--file"
         ) && allowed.contains(&a.as_str())
         {
             if args
@@ -541,7 +578,7 @@ fn positional_path(args: &[String]) -> Option<&str> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--for" | "--export-plan" | "--plan" | "--plan-digest" => i += 2,
+            "--for" | "--reason" | "--ttl" | "--export-plan" | "--plan" | "--plan-digest" => i += 2,
             "--json" => i += 1,
             a if a.starts_with('-') => i += 1,
             a => return Some(a),
@@ -563,6 +600,70 @@ pub fn parse_duration(s: &str) -> Option<u64> {
         _ => return None,
     };
     n.checked_mul(mult)
+}
+
+/// Read `--reason` and `--ttl` into what the journal records. Nothing has
+/// happened yet when this refuses.
+fn journal_metadata(
+    reason: Option<&str>,
+    ttl: Option<&str>,
+) -> Result<etude_core::journal::Metadata, ExitCode> {
+    if let Some(reason) = reason
+        && let Err(why) = etude_core::journal::valid_reason(reason)
+    {
+        eprintln!(
+            "stash: {why}. Give a short reason in plain text (at most {} bytes). Nothing was moved.",
+            etude_core::journal::MAX_REASON_BYTES
+        );
+        return Err(refuse(etude_cli_support::reason::Code::InvalidArguments));
+    }
+    let expires_at = match ttl {
+        Some(value) => {
+            match parse_duration(value).and_then(|seconds| now_secs().checked_add(seconds)) {
+                Some(at) => Some(at),
+                None => {
+                    eprintln!(
+                        "stash: cannot read --ttl {}. Try 30m, 2h, 3d or 1w. Nothing was moved.",
+                        etude_cli_support::shown_text(value)
+                    );
+                    return Err(refuse(etude_cli_support::reason::Code::InvalidArguments));
+                }
+            }
+        }
+        None => None,
+    };
+    Ok(etude_core::journal::Metadata {
+        reason: reason.map(str::to_owned),
+        expires_at,
+    })
+}
+
+fn reason_json(metadata: &etude_core::journal::Metadata) -> String {
+    metadata
+        .reason
+        .as_deref()
+        .map(etude_core::json::str)
+        .unwrap_or_else(|| "null".into())
+}
+
+fn expires_json(metadata: &etude_core::journal::Metadata) -> String {
+    metadata
+        .expires_at
+        .map(etude_core::json::num)
+        .unwrap_or_else(|| "null".into())
+}
+
+/// The reason and purge time, said once after a stash that recorded them.
+fn print_metadata_lines(metadata: &etude_core::journal::Metadata) {
+    if let Some(reason) = &metadata.reason {
+        println!("  Reason: {}", etude_cli_support::shown_text(reason));
+    }
+    if let Some(at) = metadata.expires_at {
+        println!(
+            "  Expires {}. After that, `stash gc` deletes what this stash holds.",
+            human_time(at)
+        );
+    }
 }
 
 fn now_secs() -> u64 {
@@ -663,7 +764,7 @@ fn replay_stash(args: &[String], file: &str) -> ExitCode {
         etude_cli_support::envelope::status("refused");
         return problems::plan_path_problem("stash").report();
     }
-    if let Some(name) = ["--for", "--export-plan"]
+    if let Some(name) = ["--for", "--reason", "--ttl", "--export-plan"]
         .into_iter()
         .find(|name| flag(args, name))
     {
@@ -708,6 +809,28 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
     }
     if is_home_folder(path) && !flag(args, "--allow-home") {
         return refuse_home_folder(path);
+    }
+    let metadata = match journal_metadata(
+        value(args, "--reason").as_deref(),
+        value(args, "--ttl").as_deref(),
+    ) {
+        Ok(metadata) => metadata,
+        Err(code) => return code,
+    };
+    if metadata != etude_core::journal::Metadata::default() {
+        let conflict = if flag(args, "--no-journal") {
+            Some("--no-journal keeps no undo record, so there is nowhere to keep --reason or --ttl")
+        } else if flag(args, "--export-plan") {
+            Some(
+                "an exported plan does not carry --reason or --ttl; give them when nothing is exported",
+            )
+        } else {
+            None
+        };
+        if let Some(why) = conflict {
+            eprintln!("stash: {why}. Nothing was moved.");
+            return refuse(etude_cli_support::reason::Code::InvalidArguments);
+        }
     }
     let deadline = match value(args, "--for") {
         Some(d) => match parse_duration(&d) {
@@ -826,7 +949,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
     // One group, everything in it. No detectors, no decisions.
     let members: Vec<PathBuf> = outcome.entries.iter().map(|e| e.path.clone()).collect();
     let count = members.len();
-    let proposal = Plan::with_groups(
+    let mut proposal = Plan::with_groups(
         &outcome,
         vec![Group {
             name: holding.clone(),
@@ -835,6 +958,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
             accepted: true,
         }],
     );
+    proposal.journal_metadata = metadata;
     let profile = format!(
         "stash-metadata-v1;{}",
         etude_core::plan::binding_digest(
@@ -961,6 +1085,8 @@ fn execute_stash(
                         ("holding", j::str(&bound.groups[0].name)),
                         ("binding", bound.binding_json()),
                         ("due", deadline.map(j::num).unwrap_or_else(|| "null".into())),
+                        ("reason", reason_json(&bound.plan.journal_metadata)),
+                        ("expires_at", expires_json(&bound.plan.journal_metadata)),
                         ("skipped_hidden", j::num(bound.skipped_hidden)),
                         ("skipped_unreadable", j::num(bound.skipped_unreadable)),
                     ])
@@ -1011,6 +1137,7 @@ fn execute_stash(
                     }
                     None => println!("  No deadline."),
                 }
+                print_metadata_lines(&bound.plan.journal_metadata);
             }
             if bound.skipped_hidden > 0 {
                 println!(
@@ -1213,6 +1340,10 @@ fn cmd_select(args: &[String]) -> ExitCode {
         }
         None => None,
     };
+    let metadata = match journal_metadata(options.reason.as_deref(), options.ttl.as_deref()) {
+        Ok(metadata) => metadata,
+        Err(code) => return code,
+    };
     let prepared = match selection::prepare(&options) {
         Ok(prepared) => prepared,
         Err(problem) => return refused(problem),
@@ -1229,7 +1360,8 @@ fn cmd_select(args: &[String]) -> ExitCode {
         Ok(root) => root,
         Err(problem) => return refused(problem),
     };
-    let plan = selection::plan(&prepared, root.clone(), &holding_name(deadline));
+    let mut plan = selection::plan(&prepared, root.clone(), &holding_name(deadline));
+    plan.journal_metadata = metadata.clone();
     let downloads = downloads_in_plan(&plan);
     let mut progress = etude_cli_support::progress::Reporter::for_operation("stash", "stash");
     let result = etude_core::apply::apply_with_structured_progress_outcome(
@@ -1267,7 +1399,9 @@ fn cmd_select(args: &[String]) -> ExitCode {
                         ("tagged_not_returned", j::num(report.tagged_not_returned)),
                         ("selected", j::num(prepared.sources.len())),
                         ("holding_root", j::str("<redacted>")),
-                        ("due", deadline.map(j::num).unwrap_or_else(|| "null".into()))
+                        ("due", deadline.map(j::num).unwrap_or_else(|| "null".into())),
+                        ("reason", reason_json(&metadata)),
+                        ("expires_at", expires_json(&metadata))
                     ])
                 );
             } else {
@@ -1281,6 +1415,7 @@ fn cmd_select(args: &[String]) -> ExitCode {
                         report.journal_id,
                         report.journal_id
                     );
+                    print_metadata_lines(&metadata);
                 }
                 if held > 0 {
                     print_stash_holds(
@@ -1921,7 +2056,7 @@ fn cmd_pop(args: &[String]) -> ExitCode {
     if empty_folder_word(args) {
         return refuse_empty_folder_word();
     }
-    let (selector_args, item_id) = match pop_item_args(args) {
+    let (selector_args, mut item_id, file) = match pop_item_args(args) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("stash: {error}");
@@ -2010,6 +2145,12 @@ fn cmd_pop(args: &[String]) -> ExitCode {
     // --if-due on a stash with no deadline restores: no deadline is left to wait for.
     let no_deadline = flag(args, "--if-due") && due.is_none();
     const NO_DEADLINE: &str = "This stash had no deadline, so it was restored.";
+    if let Some(file) = &file {
+        match resolve_file(&j, file) {
+            Ok(index) => item_id = Some(opaque_item_id(&j, index)),
+            Err(code) => return code,
+        }
+    }
     if let Some(item_id) = item_id {
         let code = pop_one_item(&mut j, &item_id, &sl);
         if no_deadline && code == ExitCode::SUCCESS {
@@ -2177,30 +2318,169 @@ fn cmd_pop(args: &[String]) -> ExitCode {
     code
 }
 
-fn pop_item_args(args: &[String]) -> Result<(Vec<String>, Option<String>), &'static str> {
+/// Split `--item ITEM` and `--file FILE` out of a pop's arguments, and read
+/// the positional `pop ID FILE` (and `restore ID FILE`) form as `--id ID
+/// --file FILE`. What is left goes to the batch selector unchanged.
+type PopArgs = (Vec<String>, Option<String>, Option<String>);
+fn pop_item_args(args: &[String]) -> Result<PopArgs, &'static str> {
     let mut cleaned = Vec::with_capacity(args.len());
     let mut item = None;
+    let mut file = None;
     let mut index = 0;
     while index < args.len() {
-        if args[index] == "--item" {
-            if item.is_some() {
-                return Err("--item may be supplied once");
+        let slot = match args[index].as_str() {
+            "--item" => Some((
+                &mut item,
+                "--item may be supplied once",
+                "--item requires an item id",
+            )),
+            "--file" => Some((
+                &mut file,
+                "--file may be supplied once",
+                "--file requires a file name or relative path",
+            )),
+            _ => None,
+        };
+        if let Some((slot, repeated, missing)) = slot {
+            if slot.is_some() {
+                return Err(repeated);
             }
-            let value = args.get(index + 1).ok_or("--item requires an item id")?;
-            if value.starts_with('-') {
-                return Err("--item requires an item id");
+            let value = args.get(index + 1).ok_or(missing)?;
+            if value.is_empty() || value.starts_with('-') {
+                return Err(missing);
             }
-            item = Some(value.clone());
+            *slot = Some(value.clone());
             index += 2;
         } else {
             cleaned.push(args[index].clone());
             index += 1;
         }
     }
+    // `pop ID FILE`: exactly two words, and the first is a current operation id.
+    let mut words = Vec::new();
+    let mut position = 1;
+    while position < cleaned.len() {
+        match cleaned[position].as_str() {
+            "--id" => position += 2,
+            word if word.starts_with('-') => position += 1,
+            _ => {
+                words.push(position);
+                position += 1;
+            }
+        }
+    }
+    if words.len() == 2
+        && batches::creation(&cleaned[words[0]]).is_some()
+        && !cleaned.iter().any(|arg| arg == "--id")
+    {
+        if file.is_some() || item.is_some() {
+            return Err("give the file once: stash pop ID FILE, or --id ID --file FILE");
+        }
+        file = Some(cleaned.remove(words[1]));
+        cleaned.insert(words[0], "--id".into());
+    }
+    if item.is_some() && file.is_some() {
+        return Err("--item and --file both name one item; give only one");
+    }
     if item.is_some() && !cleaned.iter().any(|arg| arg == "--id") {
         return Err("--item requires --id OPERATION");
     }
-    Ok((cleaned, item))
+    if file.is_some() && !cleaned.iter().any(|arg| arg == "--id") {
+        return Err("--file requires --id OPERATION");
+    }
+    Ok((cleaned, item, file))
+}
+
+/// The components a FILE argument names, without `.`; `None` when it climbs.
+fn file_components(path: &Path) -> Option<Vec<std::ffi::OsString>> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => return None,
+            other => parts.push(other.as_os_str().to_owned()),
+        }
+    }
+    (!parts.is_empty()).then_some(parts)
+}
+
+/// Which entry a FILE argument names: its original path relative to the
+/// stash's folder (or, for `select`, to wherever it came from), matched as a
+/// whole-component suffix, so a bare name matches by basename. Among held
+/// items exactly one must match. Nothing is read from disk here.
+fn resolve_file(journal: &etude_core::Journal, file: &str) -> Result<usize, ExitCode> {
+    let asked = Path::new(file);
+    let Some(wanted) = file_components(asked) else {
+        eprintln!(
+            "stash: {} climbs out of the stash with `..`. Name the item by its name or its path inside the folder. Nothing was restored.",
+            etude_cli_support::shown_text(file)
+        );
+        return Err(refuse(etude_cli_support::reason::Code::InvalidArguments));
+    };
+    let matches: Vec<usize> = (0..journal.entries.len())
+        .filter(|&index| {
+            let from = &journal.entries[index].from;
+            if asked.is_absolute() {
+                return from == asked;
+            }
+            let relative = from.strip_prefix(&journal.root).unwrap_or(from);
+            let have: Vec<_> = relative
+                .components()
+                .map(|c| c.as_os_str().to_owned())
+                .collect();
+            have.ends_with(&wanted)
+        })
+        .collect();
+    let held: Vec<usize> = matches
+        .iter()
+        .copied()
+        .filter(|&index| journal.entries[index].is_moved())
+        .collect();
+    let inspect = format!("stash inspect --id {}", journal.id);
+    match (held.as_slice(), matches.as_slice()) {
+        ([index], _) | ([], [index]) => Ok(*index),
+        ([], []) => {
+            eprintln!(
+                "stash: no item in this stash is named {}. Nothing was restored. List them with: {inspect}",
+                etude_cli_support::shown_text(file)
+            );
+            Err(refuse(etude_cli_support::reason::Code::UnknownItem))
+        }
+        (several, _) => {
+            let candidates = if several.is_empty() {
+                matches.as_slice()
+            } else {
+                several
+            };
+            eprintln!(
+                "stash: {} items in this stash match {}, and nothing was restored. Give more of its path, or choose one:",
+                candidates.len(),
+                etude_cli_support::shown_text(file)
+            );
+            for &index in candidates {
+                eprintln!(
+                    "  stash pop --id {} --item {}   was {}",
+                    journal.id,
+                    opaque_item_id(journal, index),
+                    etude_cli_support::shown(&journal.entries[index].from)
+                );
+            }
+            use etude_core::json as j;
+            etude_cli_support::envelope::detail(j::obj(&[
+                ("stash_id", j::str(&journal.id)),
+                ("matches", j::num(candidates.len())),
+                (
+                    "item_ids",
+                    j::arr(
+                        candidates
+                            .iter()
+                            .map(|&index| j::str(&opaque_item_id(journal, index))),
+                    ),
+                ),
+            ]));
+            Err(refuse(etude_cli_support::reason::Code::InvalidArguments))
+        }
+    }
 }
 
 fn opaque_item_id(journal: &etude_core::Journal, index: usize) -> String {
@@ -2371,6 +2651,307 @@ fn pop_one_item(
     })();
     progress.finish(code);
     code
+}
+
+/// One expired `--ttl` batch, and what purging it would delete.
+struct Expired {
+    journal: etude_core::Journal,
+    holding: PathBuf,
+    items: Vec<PathBuf>,
+    bytes: u64,
+}
+
+/// Why an expired batch cannot be purged safely, or what it would delete.
+/// Every path must sit inside the batch's own `.stash-` holding folder,
+/// directly under the stash's folder, with no link anywhere on the way.
+fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
+    if journal.progress_tail_damaged || etude_core::apply::unrecorded_moves(&journal) > 0 {
+        return Err("its undo record is damaged; restore it with stash pop first");
+    }
+    let holding = batches::holding(&journal).map_err(|_| "its holding folder is not on record")?;
+    let metadata = std::fs::symlink_metadata(&holding).map_err(|_| "its holding folder is gone")?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err("its holding folder is not an ordinary folder");
+    }
+    let real_root = journal
+        .root
+        .canonicalize()
+        .map_err(|_| "its folder cannot be found")?;
+    let real_holding = holding
+        .canonicalize()
+        .map_err(|_| "its holding folder cannot be resolved")?;
+    if real_holding.parent() != Some(real_root.as_path())
+        || !real_holding
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.starts_with(".stash-"))
+    {
+        return Err("its holding folder is not where stash made it");
+    }
+    let mut items = Vec::new();
+    let mut bytes = 0u64;
+    for entry in journal.entries.iter().filter(|entry| entry.is_moved()) {
+        let inside = entry
+            .to
+            .strip_prefix(&holding)
+            .map_err(|_| "an item is recorded outside its holding folder")?;
+        if inside.as_os_str().is_empty()
+            || inside
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return Err("an item is recorded outside its holding folder");
+        }
+        match std::fs::symlink_metadata(&entry.to) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("an item cannot be checked"),
+            Ok(_) => {}
+        }
+        let parent = entry
+            .to
+            .parent()
+            .and_then(|parent| parent.canonicalize().ok())
+            .ok_or("an item cannot be checked")?;
+        if !parent.starts_with(&real_holding) {
+            return Err("a folder on the way to an item is a link");
+        }
+        bytes = bytes.saturating_add(
+            batches::tree_usage(&entry.to)
+                .map_err(|_| "an item cannot be checked")?
+                .bytes,
+        );
+        items.push(entry.to.clone());
+    }
+    Ok(Expired {
+        journal,
+        holding,
+        items,
+        bytes,
+    })
+}
+
+/// Delete one held item without following links: a link or file is
+/// unlinked, a folder removed with everything in it.
+fn purge_item(path: &Path) -> std::io::Result<()> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_dir() && !metadata.file_type().is_symlink() {
+        std::fs::remove_dir_all(path)
+    } else {
+        std::fs::remove_file(path)
+    }
+}
+
+/// `stash gc [--dry-run]`: delete what expired `--ttl` batches hold.
+///
+/// Lazy and explicit: nothing runs in the background, and only batches the
+/// person stashed with `--ttl` can ever expire. `--dry-run` reads and reports.
+fn cmd_gc(args: &[String]) -> ExitCode {
+    use etude_core::json as j;
+    if let Some(word) = args.iter().skip(1).find(|arg| !arg.starts_with('-')) {
+        eprintln!(
+            "stash: gc takes no folder, and `{}` is one. It looks at every stash this machine's records know.",
+            etude_cli_support::shown_text(word)
+        );
+        return refuse(etude_cli_support::reason::Code::InvalidArguments);
+    }
+    let dry_run = flag(args, "--dry-run");
+    if dry_run {
+        etude_cli_support::envelope::no_undo_needed();
+    }
+    let Some(sl) = sealer(false) else {
+        return refuse(etude_cli_support::reason::Code::JournalKeyUnavailable);
+    };
+    let (live, unreadable) = match batches::survey(&sl) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                etude_cli_support::problems::record_folder_problem("stash", &error)
+            );
+            return fail(journal_reason(&error));
+        }
+    };
+    let now = now_secs();
+    let mut expired: Vec<_> = live
+        .into_iter()
+        .filter(|journal| batches::expired(journal, now))
+        .collect();
+    expired.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut planned = Vec::new();
+    let mut skipped = Vec::new();
+    for journal in expired {
+        let id = journal.id.clone();
+        match gc_plan(journal) {
+            Ok(plan) => planned.push(plan),
+            Err(why) => skipped.push((id, why)),
+        }
+    }
+    let unreadable_ids: Vec<String> = unreadable.iter().map(|record| record.id.clone()).collect();
+    if !unreadable_ids.is_empty() {
+        eprintln!(
+            "stash: {} could not be opened, so gc cannot tell whether {} expired. It was left alone.",
+            etude_cli_support::counted(unreadable_ids.len(), "undo record", "undo records"),
+            if unreadable_ids.len() == 1 {
+                "it"
+            } else {
+                "they"
+            }
+        );
+    }
+    for (id, why) in &skipped {
+        eprintln!("stash: {id} has expired, but gc left it alone: {why}.");
+    }
+
+    let mut purged_batches = 0usize;
+    let mut purged_items = 0usize;
+    let mut freed = 0u64;
+    let mut failed = 0usize;
+    let mut rows = Vec::new();
+    for plan in &planned {
+        let mut deleted = 0usize;
+        let mut bytes = 0u64;
+        let mut complete = true;
+        if dry_run {
+            deleted = plan.items.len();
+            bytes = plan.bytes;
+        } else {
+            for item in &plan.items {
+                let size = batches::tree_usage(item)
+                    .map(|usage| usage.bytes)
+                    .unwrap_or(0);
+                match purge_item(item) {
+                    Ok(()) => {
+                        deleted += 1;
+                        bytes = bytes.saturating_add(size);
+                    }
+                    Err(error) => {
+                        complete = false;
+                        eprintln!(
+                            "stash: could not delete an item of {}: {}.",
+                            plan.journal.id,
+                            etude_cli_support::plain_io_error(&error)
+                        );
+                    }
+                }
+            }
+            if complete {
+                if selection::is_selection_root(&plan.journal.root) {
+                    selection::remove_empty_root(&plan.journal);
+                } else {
+                    let _ = std::fs::remove_dir(&plan.holding);
+                }
+                if let Err(error) = plan.journal.forget() {
+                    complete = false;
+                    eprintln!(
+                        "stash: deleted what {} held, but could not remove its undo record: {}.",
+                        plan.journal.id,
+                        etude_cli_support::plain_journal_error(&error)
+                    );
+                }
+            }
+        }
+        if complete {
+            purged_batches += 1;
+        } else {
+            failed += 1;
+        }
+        purged_items += deleted;
+        freed = freed.saturating_add(bytes);
+        rows.push(j::obj(&[
+            ("id", j::str(&plan.journal.id)),
+            ("items", j::num(deleted)),
+            ("bytes", j::num(bytes)),
+            (
+                "expires_at",
+                plan.journal
+                    .metadata
+                    .expires_at
+                    .map(j::num)
+                    .unwrap_or_else(|| "null".into()),
+            ),
+            ("reason", reason_json(&plan.journal.metadata)),
+            ("complete", j::bool(complete)),
+        ]));
+        if !flag(args, "--json") {
+            let verb = if dry_run { "would delete" } else { "deleted" };
+            println!(
+                "  {}: {verb} {} ({}), expired {}",
+                plan.journal.id,
+                etude_cli_support::counted(deleted, "item", "items"),
+                human_bytes(bytes),
+                plan.journal
+                    .metadata
+                    .expires_at
+                    .map(iso_utc)
+                    .unwrap_or_default()
+            );
+            if let Some(reason) = &plan.journal.metadata.reason {
+                println!("    reason: {}", etude_cli_support::shown_text(reason));
+            }
+        }
+    }
+    if !dry_run {
+        etude_cli_support::envelope::effect("batches_purged", purged_batches);
+        etude_cli_support::envelope::effect("items_deleted", purged_items);
+    }
+    let summary = j::obj(&[
+        ("dry_run", j::bool(dry_run)),
+        ("purged_batches", j::num(purged_batches)),
+        ("purged_items", j::num(purged_items)),
+        ("freed_bytes", j::num(freed)),
+        ("batches", j::arr(rows)),
+        (
+            "skipped",
+            j::arr(
+                skipped
+                    .iter()
+                    .map(|(id, why)| j::obj(&[("id", j::str(id)), ("why", j::str(why))])),
+            ),
+        ),
+        (
+            "unreadable",
+            j::arr(unreadable_ids.iter().map(|id| j::str(id))),
+        ),
+    ]);
+    if flag(args, "--json") {
+        println!("{summary}");
+    }
+    if planned.is_empty() && !skipped.is_empty() {
+        eprintln!("Nothing was deleted.");
+        return refuse(etude_cli_support::reason::Code::UnsafeInput);
+    }
+    if planned.is_empty() {
+        if !flag(args, "--json") {
+            println!(
+                "Nothing has expired. Only stashes made with --ttl expire; nothing was deleted."
+            );
+        }
+        etude_cli_support::envelope::no_undo_needed();
+        etude_cli_support::envelope::status("nothing_to_do");
+        return ExitCode::from(1);
+    }
+    if !flag(args, "--json") {
+        if dry_run {
+            println!(
+                "Would delete {} ({}) from {}. Nothing was deleted; run `stash gc` to do it.",
+                etude_cli_support::counted(purged_items, "item", "items"),
+                human_bytes(freed),
+                etude_cli_support::counted(purged_batches, "expired stash", "expired stashes")
+            );
+        } else {
+            println!(
+                "Deleted {} ({}) from {}. This cannot be undone.",
+                etude_cli_support::counted(purged_items, "item", "items"),
+                human_bytes(freed),
+                etude_cli_support::counted(purged_batches, "expired stash", "expired stashes")
+            );
+        }
+    }
+    if failed + skipped.len() > 0 {
+        etude_cli_support::envelope::status("incomplete");
+        return fail(etude_cli_support::reason::Code::OperationIncomplete);
+    }
+    ExitCode::SUCCESS
 }
 
 fn cmd_inspect(args: &[String]) -> ExitCode {
@@ -2574,6 +3155,16 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
                 Some(value) => println!("  {}  {shown}  due {}", batch.id, iso_utc(value)),
                 None => println!("  {}  {shown}  no deadline", batch.id),
             }
+            match batch_detail_lines(batch) {
+                Ok(lines) => lines.iter().for_each(|line| println!("{line}")),
+                Err(error) => {
+                    eprintln!(
+                        "stash: cannot check what is held: {}.",
+                        etude_cli_support::plain_journal_error(&error)
+                    );
+                    return fail(journal_reason(&error));
+                }
+            }
             if let Some(note) = damage_note(batch) {
                 println!("{note}");
             }
@@ -2594,6 +3185,82 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
         ExitCode::from(1)
     } else {
         ExitCode::SUCCESS
+    }
+}
+
+/// What `status` says about one batch beyond its id and deadline: what it
+/// holds on disk, how old it is, and the reason and expiry it was given.
+fn batch_detail_lines(
+    batch: &etude_core::Journal,
+) -> Result<Vec<String>, etude_core::journal::JournalError> {
+    let usage = batches::usage(batch)?;
+    let mut size = human_bytes(usage.bytes);
+    if !usage.complete {
+        size = format!("at least {size} (part of it could not be read)");
+    }
+    let mut lines = vec![match batches::age_seconds(batch) {
+        Some(age) => format!(
+            "    {}: {size} held, stashed {} ago",
+            batch.id,
+            human_age(age)
+        ),
+        None => format!("    {}: {size} held", batch.id),
+    }];
+    if let Some(reason) = &batch.metadata.reason {
+        lines.push(format!(
+            "    {}: reason: {}",
+            batch.id,
+            etude_cli_support::shown_text(reason)
+        ));
+    }
+    if let Some(at) = batch.metadata.expires_at {
+        lines.push(if at <= now_secs() {
+            format!(
+                "    {}: expired {}; `stash gc` will delete what it holds",
+                batch.id,
+                iso_utc(at)
+            )
+        } else {
+            format!(
+                "    {}: expires {}; after that `stash gc` deletes what it holds",
+                batch.id,
+                iso_utc(at)
+            )
+        });
+    }
+    Ok(lines)
+}
+
+/// `1.5 MiB`. Binary units, one decimal past bytes.
+fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return if bytes == 1 {
+            "1 byte".into()
+        } else {
+            format!("{bytes} bytes")
+        };
+    }
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
+/// `3d 4h`, `2h 5m`, `7m`, `12s`: the two largest units that apply.
+fn human_age(seconds: u64) -> String {
+    let (days, hours, minutes) = (seconds / 86_400, seconds / 3600 % 24, seconds / 60 % 60);
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {minutes}m")
+    } else if minutes > 0 {
+        format!("{minutes}m")
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -2703,6 +3370,19 @@ fn cmd_status(args: &[String]) -> ExitCode {
                     return fail(journal_reason(&error));
                 }
             };
+            let mut bytes = 0u64;
+            for batch in &batches {
+                match batches::usage(batch) {
+                    Ok(usage) => bytes = bytes.saturating_add(usage.bytes),
+                    Err(error) => {
+                        eprintln!(
+                            "stash: cannot check what is held: {}.",
+                            etude_cli_support::plain_journal_error(&error)
+                        );
+                        return fail(journal_reason(&error));
+                    }
+                }
+            }
             let unique = batches.len() == 1;
             let due = if unique {
                 batches::due(&batches[0]).ok().flatten()
@@ -2716,6 +3396,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
                     j::obj(&[
                         ("root", j::str("<redacted>")),
                         ("stashed", j::num(counts.iter().sum::<usize>())),
+                        ("bytes", j::num(bytes)),
                         (
                             "id",
                             if unique {
@@ -2745,6 +3426,9 @@ fn cmd_status(args: &[String]) -> ExitCode {
                     etude_cli_support::counted(batches.len(), "operation", "operations"),
                 );
                 for batch in &batches {
+                    if let Ok(lines) = batch_detail_lines(batch) {
+                        lines.iter().for_each(|line| println!("{line}"));
+                    }
                     match damage_note(batch) {
                         Some(note) if etude_core::apply::unrecorded_moves(batch) > 1 => {
                             println!("{note}")
@@ -3177,6 +3861,7 @@ mod tests {
             tool: "stash".into(),
             root: PathBuf::from("/private/example"),
             progress_tail_damaged: false,
+            metadata: Default::default(),
             ..Default::default()
         };
         let payload = status_id_payload(&journal);
@@ -3281,6 +3966,8 @@ mod tests {
             STASH_FLAGS,
             &[
                 "--for",
+                "--reason",
+                "--ttl",
                 "--json",
                 "--no-journal",
                 "--allow-home",
@@ -3513,6 +4200,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         assert!(journal_is_fully_undone(&undone));
 
@@ -3524,6 +4212,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         assert!(!journal_is_fully_undone(&pending));
     }
@@ -3670,5 +4359,106 @@ mod select_command_tests {
             select_command(&args),
             r"stash select --into '/a b' '/c/d'\''s.pdf'"
         );
+    }
+}
+
+#[cfg(test)]
+mod ergonomics_tests {
+    use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split(' ').map(str::to_owned).collect()
+    }
+
+    const ID: &str = "1795900000000000000-1-0-ab";
+
+    #[test]
+    fn pop_id_file_reads_as_id_and_file() {
+        let (cleaned, item, file) = pop_item_args(&words(&format!("restore {ID} a.txt"))).unwrap();
+        assert_eq!(cleaned, words(&format!("restore --id {ID}")));
+        assert_eq!((item, file.as_deref()), (None, Some("a.txt")));
+        let (cleaned, _, file) =
+            pop_item_args(&words(&format!("pop --id {ID} --file sub/a.txt --json"))).unwrap();
+        assert_eq!(cleaned, words(&format!("pop --id {ID} --json")));
+        assert_eq!(file.as_deref(), Some("sub/a.txt"));
+        // Two folder words are still two folders, not an id and a file.
+        let (cleaned, _, file) = pop_item_args(&words("pop ~/Desktop a.txt")).unwrap();
+        assert_eq!(cleaned, words("pop ~/Desktop a.txt"));
+        assert_eq!(file, None);
+        for bad in [
+            "pop --file a.txt".to_string(),
+            format!("pop --id {ID} --file a --item i"),
+            format!("pop --id {ID} --file a --file b"),
+            format!("pop {ID} a.txt --file b"),
+            format!("pop --id {ID} --file --json"),
+        ] {
+            assert!(pop_item_args(&words(&bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_file_argument_matches_whole_trailing_components() {
+        let entry = |from: &str, state| etude_core::journal::Entry {
+            from: PathBuf::from(from),
+            to: PathBuf::from("/r/.stash-0-x").join(Path::new(from).file_name().unwrap()),
+            method: etude_core::journal::Method::Rename,
+            size: 0,
+            mtime_secs: 0,
+            inode: 0,
+            edge_hash: 0,
+            state,
+            tag: None,
+        };
+        use etude_core::journal::EntryState::{Moved, Reversed};
+        let journal = etude_core::Journal {
+            id: ID.into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/r"),
+            entries: vec![
+                entry("/r/notes.txt", Moved),
+                entry("/elsewhere/x/same.txt", Moved),
+                entry("/elsewhere/y/same.txt", Moved),
+                entry("/r/gone.txt", Reversed),
+                entry("/r/annotes.txt", Moved),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(resolve_file(&journal, "notes.txt").ok(), Some(0));
+        assert_eq!(resolve_file(&journal, "./notes.txt").ok(), Some(0));
+        assert_eq!(resolve_file(&journal, "/r/notes.txt").ok(), Some(0));
+        assert_eq!(resolve_file(&journal, "x/same.txt").ok(), Some(1));
+        assert_eq!(resolve_file(&journal, "y/same.txt").ok(), Some(2));
+        // A restored item still resolves, so pop can say it is already home.
+        assert_eq!(resolve_file(&journal, "gone.txt").ok(), Some(3));
+        assert!(resolve_file(&journal, "same.txt").is_err());
+        assert!(resolve_file(&journal, "otes.txt").is_err());
+        assert!(resolve_file(&journal, "../notes.txt").is_err());
+    }
+
+    #[test]
+    fn sizes_and_ages_read_plainly() {
+        assert_eq!(human_bytes(0), "0 bytes");
+        assert_eq!(human_bytes(1), "1 byte");
+        assert_eq!(human_bytes(1023), "1023 bytes");
+        assert_eq!(human_bytes(1536), "1.5 KiB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MiB");
+        assert_eq!(human_age(12), "12s");
+        assert_eq!(human_age(7 * 60 + 5), "7m");
+        assert_eq!(human_age(2 * 3600 + 5 * 60), "2h 5m");
+        assert_eq!(human_age(3 * 86_400 + 4 * 3600), "3d 4h");
+    }
+
+    #[test]
+    fn reason_and_ttl_are_checked_before_anything_moves() {
+        let metadata = journal_metadata(Some("demo"), Some("1h")).unwrap();
+        assert_eq!(metadata.reason.as_deref(), Some("demo"));
+        let at = metadata.expires_at.unwrap();
+        assert!(at >= now_secs() + 3599 && at <= now_secs() + 3601);
+        assert_eq!(
+            journal_metadata(None, None).unwrap(),
+            etude_core::journal::Metadata::default()
+        );
+        assert!(journal_metadata(Some(""), None).is_err());
+        assert!(journal_metadata(None, Some("forever")).is_err());
     }
 }

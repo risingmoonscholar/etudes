@@ -1546,6 +1546,7 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
 
     let r = apply::undo(&mut j, &TestSeal);
@@ -1630,6 +1631,7 @@ fn a_users_own_hard_link_is_never_deleted_by_recovery() {
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
 
     let r = apply::undo(&mut j, &TestSeal);
@@ -1729,6 +1731,7 @@ fn a_killed_undo_resumes_where_it_stopped_instead_of_starting_over() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1813,6 +1816,7 @@ fn a_reversal_survives_being_saved_and_reloaded() {
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1883,6 +1887,7 @@ fn a_skip_between_two_reversals_still_reloads() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1952,6 +1957,7 @@ fn selective_undo_records_holes_and_preserves_unselected_entries() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     journal.save_sealed(&sealer).expect("save base journal");
 
@@ -2545,6 +2551,7 @@ fn undo_refuses_a_source_folder_swapped_for_an_outside_link_just_before_the_move
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&origin)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&TestSeal).expect("save journal");
 
@@ -2748,6 +2755,7 @@ fn undo_refuses_a_moved_location_swapped_for_an_outside_link_just_before_the_mov
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&origin)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&TestSeal).expect("save journal");
 
@@ -2778,4 +2786,43 @@ fn undo_refuses_a_moved_location_swapped_for_an_outside_link_just_before_the_mov
         "{:?}",
         undo.error
     );
+}
+
+#[test]
+fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
+    let _g = lock();
+    let tag = "metadata";
+    let root = std::env::temp_dir().join(format!("sweep_au_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let _fx = fixtures::build(&root).expect("fixture");
+    let state = std::env::temp_dir().join(format!("sweep_state_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&state);
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let out = scan::scan(&root, &ScanConfig::default()).expect("scan");
+    let mut p = plan::build(&out);
+    for g in &mut p.groups {
+        g.accepted = true;
+    }
+    let metadata = etude_core::journal::Metadata {
+        reason: Some("tidy before the demo".into()),
+        expires_at: Some(4_000_000_000),
+    };
+    p.journal_metadata = metadata.clone();
+    let p = BoundPlan::from_plan(p, context()).expect("bind fixture plan");
+
+    let rep = apply::apply(&p, &context(), Some(&TestSeal), None).expect("apply");
+    let mut j = Journal::load_sealed("test", &rep.journal_id, &TestSeal).expect("journal loads");
+    assert_eq!(j.metadata, metadata);
+    let raw = fs::read(j.path()).unwrap();
+    assert!(
+        !raw.windows(b"tidy before".len())
+            .any(|w| w == b"tidy before"),
+        "the reason is stored in plain text"
+    );
+    let ur = apply::undo(&mut j, &TestSeal);
+    assert!(ur.error.is_none(), "{:?}", ur.error);
+    j.save_sealed(&TestSeal).unwrap();
+    let again = Journal::load_sealed("test", &rep.journal_id, &TestSeal).unwrap();
+    assert_eq!(again.metadata, metadata, "a rewrite dropped the metadata");
+    cleanup(&root);
 }

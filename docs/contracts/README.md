@@ -46,7 +46,9 @@ Scope domains resolve as follows:
 | `popped_stash_journals_past_ttl` | Stash journals older than the core TTL that open with the current key and hold nothing: no item still moved, no damaged progress tail, no unrecorded move on disk. Removed by `stash pop`. A stash journal that does not open with the current key is never removed by the tools, not by this prune, sweep's prune or `sweep forget`, because it may still restore files. `stash status --all` names it as unreadable; once its files are back, remove the file `stash-ID.journal` from the state directory by hand (`sweep forget` prints the `rm` step for each stash record, with or without `--yes`; without `--yes` it then stops before destroying the shared key, and with `--yes` it first says that those records will no longer open and their files stay in the hidden `.stash-` folders) |
 | `journal_key`, `keychain_if_no_supplied_key` | Supplied key or shared login keychain key; acquisition may create a key when none exists |
 | `sweep_journals`, `shared_keychain_key_if_authorized` | Forget removes sweep's journals; destroying the shared key has separate guards |
-| `empty_group_directories`, `empty_holding_directories` | Empty directories removed after restoration |
+| `empty_group_directories`, `empty_holding_directories` | Empty directories removed after restoration, or after `stash gc` purged what they held |
+| `held_tree_metadata` | No-follow metadata of items a live stash still holds, and a no-follow walk of held folders, to report the bytes held; no contents read |
+| `held_entries_of_expired_opt_in_ttl_batches` | `stash gc` only: the held items of a batch stashed with `--ttl` whose time has passed, deleted without following links, each checked to resolve inside that batch's own `.stash-` holding folder |
 | `terminal_input` | Review, inspection or key destruction consent and choices |
 | `archive_bytes`, `archive_metadata` | The requested archive's bytes and filesystem metadata |
 | `private_archive_copy`, `os_random_bytes` | A temporary private copy of the archive and /dev/urandom bytes for its name |
@@ -116,7 +118,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v17/sweep.json`, `v14/stash.json` and `v9/unpack.json` are the
+later declaration: `v17/sweep.json`, `v15/stash.json` and `v10/unpack.json` are the
 current pins.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -394,7 +396,7 @@ retained.
 ## Stash batch declaration version 5
 
 Stash's batch capability was introduced in declaration version 5. The current
-declaration is version 14 in `v14/stash.json`; `v1/stash.json` mirrors it, while
+declaration is version 15 in `v15/stash.json`; `v1/stash.json` mirrors it, while
 earlier versions remain pinned.
 Every journalled stash has a persistent `stash_id`, separate
 from the per-invocation result `operation_id`. Exact-ID restore refuses missing,
@@ -517,3 +519,37 @@ the result envelope stays at version 4. `check-tool-contracts.py` cannot stage
 the race and names the code as unproven; unpack's unit tests close the
 descriptor to reach it. `v9/unpack.json` pins this declaration and
 `v1/unpack.json` mirrors it; `v8/unpack.json` remains retained.
+
+**Declaration version 15 (stash)** adds `--reason TEXT` and `--ttl DURATION` to
+`stash` and `stash select`, sealed in the journal's base frame as `reason` and
+`expires` lines that earlier readers skip; journals written before this load
+with neither. `--for` stays a reminder and never deletes. `stash status` and
+`stash list` report each batch's `bytes` (regular-file bytes still held, by
+no-follow metadata, with `bytes_complete`), `age_seconds`, `reason`,
+`expires_at` and `expired`, and read `held_tree_metadata` to do it; they stay
+read-only. `stash restore ID FILE` (also `pop ID FILE` and `pop --id ID --file
+FILE`) restores one item named by its original relative path or basename;
+several held matches refuse with `invalid_arguments` and list their item ids.
+The new operation `gc` (`stash gc [--dry-run] [--json]`) is the only path that
+deletes held payloads: `deletion.user_payloads` is now
+`explicit_gc_of_expired_opt_in_ttl_batches_only` for stash, and the
+reversibility conditions add `not_purged_by_gc_after_opt_in_ttl`. A batch made
+without `--ttl` never expires. `gc` lists `journal_unreadable`,
+`journal_key_unavailable`, `unsafe_input` and `operation_incomplete`, reports
+`purged_batches`, `purged_items` and `freed_bytes`, and exits 1
+(`nothing_to_do`) when nothing has expired. `v15/stash.json` pins this
+declaration and `v1/stash.json` mirrors it; `v14/stash.json` remains retained.
+The result envelope stays at version 4.
+
+**Declaration version 10 (unpack)** adds `selection`: `--list --glob PATTERN`
+filters a listing, and `--only PATTERN` extracts only matching members or
+members inside a matching folder. Both are repeatable; `--glob` without `--list`
+and `--only` with `--list` refuse with `invalid_arguments`. Patterns use `*`,
+`?`, whole-segment `**` and `[abc]`/`[!a-z]` classes, matched by unpack's own
+code. The whole archive is still judged first and refused whole if any member is
+unsafe; the judged archive is extracted into private staging and audited, and
+the unselected paths are removed from staging before junk removal, quarantine,
+the second audit and the one-rename publish. A selection that matches nothing
+exits 1 (`nothing_to_do`) before any destination or staging exists. No read or
+write domain changes. `v10/unpack.json` pins this declaration and
+`v1/unpack.json` mirrors it; `v9/unpack.json` remains retained.

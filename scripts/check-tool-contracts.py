@@ -438,7 +438,8 @@ class Probe:
                 "custody metadata scope changed")
         require(self.contract["overwrite"]["user_destinations"] == "refused",
                 "custody overwrite policy changed")
-        require(self.contract["deletion"]["user_payloads"] == "never",
+        require(self.contract["deletion"]["user_payloads"] ==
+                ("explicit_gc_of_expired_opt_in_ttl_batches_only" if self.tool == "stash" else "never"),
                 "custody payload deletion policy changed")
         require(self.contract["reversibility"]["mode"] == "conditional_journal_restore",
                 "custody recovery declaration changed")
@@ -482,6 +483,12 @@ class Probe:
             self.run("status", tree, "--json")
             require(snapshot(tree) == held and snapshot(self.state) == state_before,
                     "status changed the tree or journals")
+            # A batch stashed without --ttl never expires: gc deletes nothing.
+            result = self.run("gc", "--json", codes=(1,))
+            require(json.loads(result.stdout)["details"]["purged_items"] == 0,
+                    "gc claimed to purge a batch stashed without --ttl")
+            require(snapshot(tree) == held and snapshot(self.state) == state_before,
+                    "gc touched a batch stashed without --ttl")
             self.run("pop", tree, "--if-due", codes=(2,))
             require(snapshot(tree) == held, "early pop moved files")
             collision = tree / names[0]

@@ -173,6 +173,10 @@ pub struct TagSummary {
 #[derive(Debug, Clone)]
 pub struct Plan {
     observations: Option<crate::scan::TreeSnapshot>,
+    /// Recorded in the sealed journal of the apply that runs this plan.
+    /// Not part of the plan digest and never exported: a replayed plan file
+    /// carries none.
+    pub journal_metadata: crate::journal::Metadata,
     pub root: PathBuf,
     pub groups: Vec<Group>,
     /// Files sweep declined to act on, with the reason.
@@ -264,6 +268,7 @@ impl Plan {
     pub fn display_only(root: PathBuf, groups: Vec<Group>) -> Self {
         Self {
             observations: None,
+            journal_metadata: Default::default(),
             root,
             groups,
             untouched: Vec::new(),
@@ -300,6 +305,7 @@ impl Plan {
         }
         Self {
             observations: scan.snapshot.clone(),
+            journal_metadata: Default::default(),
             root: scan.root.clone(),
             groups,
             untouched: scan.project_holds.clone(),
@@ -1358,6 +1364,7 @@ fn group_entries(
 
     let mut plan = Plan {
         observations: scan.snapshot.clone(),
+        journal_metadata: Default::default(),
         root: scan.root.clone(),
         groups,
         untouched,

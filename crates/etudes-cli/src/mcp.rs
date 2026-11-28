@@ -60,7 +60,7 @@ struct Tool {
 }
 
 const SWEEP_ACTIONS: &[&str] = &["plan", "apply", "status", "undo"];
-const STASH_ACTIONS: &[&str] = &["stash", "select", "list", "inspect", "pop"];
+const STASH_ACTIONS: &[&str] = &["stash", "select", "list", "inspect", "pop", "gc"];
 const UNPACK_ACTIONS: &[&str] = &["list", "extract"];
 
 const TOOLS: &[Tool] = &[
@@ -123,12 +123,14 @@ const TOOLS: &[Tool] = &[
         name: "etudes_stash",
         about: "Move a folder's contents (or chosen items) into one hidden holding folder and \
                 bring them back. action \"stash\" a folder, \"select\" exact items, \"list\" what is \
-                stashed, \"inspect\" one operation's items, \"pop\" to restore.",
+                stashed (bytes held, age, reason), \"inspect\" one operation's items, \"pop\" to \
+                restore (one item by id or file name), \"gc\" to permanently delete what expired \
+                ttl batches hold (dry_run first; batches without ttl never expire).",
         params: &[
             Param {
                 name: "action",
                 kind: Kind::Enum(STASH_ACTIONS),
-                about: "stash, select, list, inspect or pop.",
+                about: "stash, select, list, inspect, pop or gc.",
             },
             Param {
                 name: "path",
@@ -146,6 +148,17 @@ const TOOLS: &[Tool] = &[
                 about: "stash/select: when it is due back, e.g. \"30m\", \"2h\", \"3d\", \"1w\".",
             },
             Param {
+                name: "reason",
+                kind: Kind::Word,
+                about: "stash/select: why, in plain text (at most 256 bytes); shown by list.",
+            },
+            Param {
+                name: "ttl",
+                kind: Kind::Word,
+                about: "stash/select: after this long, e.g. \"7d\", gc may delete what it holds. \
+                        Without it nothing is ever deleted.",
+            },
+            Param {
                 name: "into",
                 kind: Kind::Path,
                 about: "select: where the holding folder goes.",
@@ -159,6 +172,16 @@ const TOOLS: &[Tool] = &[
                 name: "item",
                 kind: Kind::Word,
                 about: "pop with id: restore only this item id (see inspect).",
+            },
+            Param {
+                name: "file",
+                kind: Kind::Path,
+                about: "pop with id: restore only the item with this name or relative path.",
+            },
+            Param {
+                name: "dry_run",
+                kind: Kind::Bool,
+                about: "gc: report what would be deleted and delete nothing.",
             },
             Param {
                 name: "latest",
@@ -203,6 +226,18 @@ const TOOLS: &[Tool] = &[
                 name: "max_size",
                 kind: Kind::Word,
                 about: "extract: size limit, a whole number with G or M, e.g. \"2G\".",
+            },
+            Param {
+                name: "glob",
+                kind: Kind::Words,
+                about: "list: show only members matching one of these patterns \
+                        (* ? ** [abc] [!a-z]).",
+            },
+            Param {
+                name: "only",
+                kind: Kind::Words,
+                about: "extract: extract only members matching one of these patterns, or \
+                        inside a matching folder. The whole archive is still judged first.",
             },
         ],
         required: &["archive"],
@@ -507,20 +542,35 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
             argv.push(s("stash"));
             match action {
                 "stash" => {
-                    a.only(action, &["path", "for_duration", "allow_home"])?;
+                    a.only(
+                        action,
+                        &["path", "for_duration", "reason", "ttl", "allow_home"],
+                    )?;
                     argv.push(s(a.need("path", action)?));
                     if let Some(d) = a.str("for_duration") {
                         argv.extend([s("--for"), s(d)]);
+                    }
+                    if let Some(reason) = a.str("reason") {
+                        argv.extend([s("--reason"), s(reason)]);
+                    }
+                    if let Some(ttl) = a.str("ttl") {
+                        argv.extend([s("--ttl"), s(ttl)]);
                     }
                     if a.flag("allow_home") {
                         argv.push(s("--allow-home"));
                     }
                 }
                 "select" => {
-                    a.only(action, &["paths", "for_duration", "into"])?;
+                    a.only(action, &["paths", "for_duration", "reason", "ttl", "into"])?;
                     argv.push(s("select"));
                     if let Some(d) = a.str("for_duration") {
                         argv.extend([s("--for"), s(d)]);
+                    }
+                    if let Some(reason) = a.str("reason") {
+                        argv.extend([s("--reason"), s(reason)]);
+                    }
+                    if let Some(ttl) = a.str("ttl") {
+                        argv.extend([s("--ttl"), s(ttl)]);
                     }
                     if let Some(into) = a.str("into") {
                         argv.extend([s("--into"), s(into)]);
@@ -543,20 +593,32 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     a.only(action, &["id"])?;
                     argv.extend([s("inspect"), s("--id"), s(a.need("id", action)?)]);
                 }
+                "gc" => {
+                    a.only(action, &["dry_run"])?;
+                    argv.push(s("gc"));
+                    if a.flag("dry_run") {
+                        argv.push(s("--dry-run"));
+                    }
+                }
                 _ => {
-                    a.only(action, &["path", "id", "item", "latest", "if_due"])?;
+                    a.only(action, &["path", "id", "item", "file", "latest", "if_due"])?;
                     argv.push(s("pop"));
                     if let Some(id) = a.str("id") {
                         if a.has("path") || a.flag("latest") {
                             return Err("pop takes id, or path and latest, not both".into());
                         }
                         argv.extend([s("--id"), s(id)]);
-                        if let Some(item) = a.str("item") {
-                            argv.extend([s("--item"), s(item)]);
+                        match (a.str("item"), a.str("file")) {
+                            (Some(_), Some(_)) => {
+                                return Err("pop takes item or file, not both".into());
+                            }
+                            (Some(item), None) => argv.extend([s("--item"), s(item)]),
+                            (None, Some(file)) => argv.extend([s("--file"), s(file)]),
+                            (None, None) => {}
                         }
                     } else {
-                        if a.has("item") {
-                            return Err("item requires id".into());
+                        if a.has("item") || a.has("file") {
+                            return Err("item and file require id".into());
                         }
                         if let Some(path) = a.str("path") {
                             argv.push(s(path));
@@ -576,15 +638,21 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
             argv.push(s("unpack"));
             argv.push(s(a.need("archive", action)?));
             if action == "list" {
-                a.only(action, &["archive"])?;
+                a.only(action, &["archive", "glob"])?;
                 argv.push(s("--list"));
+                for pattern in a.strings("glob") {
+                    argv.extend([s("--glob"), s(pattern)]);
+                }
             } else {
-                a.only(action, &["archive", "into", "max_size"])?;
+                a.only(action, &["archive", "into", "max_size", "only"])?;
                 if let Some(into) = a.str("into") {
                     argv.extend([s("--into"), s(into)]);
                 }
                 if let Some(max) = a.str("max_size") {
                     argv.extend([s("--max-size"), s(max)]);
+                }
+                for pattern in a.strings("only") {
+                    argv.extend([s("--only"), s(pattern)]);
                 }
             }
         }
@@ -918,6 +986,118 @@ mod tests {
             ["history", "--limit", "3", "--tool", "stash", "--json"]
         );
         assert_eq!(line("etudes_undo", "{}").unwrap(), ["undo", "--json"]);
+    }
+
+    #[test]
+    fn stash_reason_ttl_file_and_gc_become_flags() {
+        assert_eq!(
+            line(
+                "etudes_stash",
+                r#"{"action":"stash","path":"/d","reason":"screen share","ttl":"7d"}"#
+            )
+            .unwrap(),
+            [
+                "stash",
+                "/d",
+                "--reason",
+                "screen share",
+                "--ttl",
+                "7d",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            line(
+                "etudes_stash",
+                r#"{"action":"select","paths":["/a"],"ttl":"1h","reason":"r"}"#
+            )
+            .unwrap(),
+            [
+                "stash", "select", "--reason", "r", "--ttl", "1h", "/a", "--json"
+            ]
+        );
+        assert_eq!(
+            line(
+                "etudes_stash",
+                r#"{"action":"pop","id":"1-2-3-ab","file":"notes.txt"}"#
+            )
+            .unwrap(),
+            [
+                "stash",
+                "pop",
+                "--id",
+                "1-2-3-ab",
+                "--file",
+                "notes.txt",
+                "--json"
+            ]
+        );
+        assert_eq!(
+            line("etudes_stash", r#"{"action":"gc","dry_run":true}"#).unwrap(),
+            ["stash", "gc", "--dry-run", "--json"]
+        );
+        assert_eq!(
+            line("etudes_stash", r#"{"action":"gc"}"#).unwrap(),
+            ["stash", "gc", "--json"]
+        );
+        assert!(line("etudes_stash", r#"{"action":"gc","path":"/d"}"#).is_err());
+        assert!(line("etudes_stash", r#"{"action":"pop","file":"a"}"#).is_err());
+        assert!(
+            line(
+                "etudes_stash",
+                r#"{"action":"pop","id":"1-2-3-ab","file":"a","item":"i"}"#
+            )
+            .is_err()
+        );
+        assert!(
+            line(
+                "etudes_stash",
+                r#"{"action":"pop","id":"1-2-3-ab","file":"-a"}"#
+            )
+            .is_err()
+        );
+        assert!(line("etudes_stash", r#"{"action":"list","reason":"x"}"#).is_err());
+        assert!(
+            line(
+                "etudes_stash",
+                r#"{"action":"stash","path":"/d","ttl":"-1d"}"#
+            )
+            .is_err()
+        );
+        assert!(line("etudes_stash", r#"{"action":"gc","dry_run":"yes"}"#).is_err());
+    }
+
+    #[test]
+    fn unpack_glob_and_only_become_repeated_flags() {
+        assert_eq!(
+            line(
+                "etudes_unpack",
+                r#"{"archive":"/a.zip","glob":["**/*.md","docs/*"]}"#
+            )
+            .unwrap(),
+            [
+                "unpack", "/a.zip", "--list", "--glob", "**/*.md", "--glob", "docs/*", "--json"
+            ]
+        );
+        assert_eq!(
+            line(
+                "etudes_unpack",
+                r#"{"archive":"/a.zip","action":"extract","into":"/o","only":"src"}"#
+            )
+            .unwrap(),
+            [
+                "unpack", "/a.zip", "--into", "/o", "--only", "src", "--json"
+            ]
+        );
+        assert!(line("etudes_unpack", r#"{"archive":"/a.zip","only":"src"}"#).is_err());
+        assert!(
+            line(
+                "etudes_unpack",
+                r#"{"archive":"/a.zip","action":"extract","glob":"x"}"#
+            )
+            .is_err()
+        );
+        assert!(line("etudes_unpack", r#"{"archive":"/a.zip","glob":"-x"}"#).is_err());
     }
 
     #[test]
