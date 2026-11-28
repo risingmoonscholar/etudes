@@ -135,6 +135,15 @@ jobs:
       - name: Planted progress faults make the progress tests fail
         run: bash scripts/check-progress-mutation.sh
 
+      - name: Planted journal-key faults make the etude-keep tests fail
+        run: bash scripts/check-keep-mutation.sh
+
+      - name: Planted pack faults make the pack tests fail
+        run: bash scripts/check-pack-mutation.sh
+
+      - name: Planted gc faults make the stash gc tests fail
+        run: bash scripts/check-gc-mutation.sh
+
       # The refusal demo's evidence chain. Clones a pinned public fixture,
       # builds v0.4.0 and v0.5.0 from their tags, and asserts every number the
       # demo states -- 356 files proposed, 105 of them res://-referenced, the

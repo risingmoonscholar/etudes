@@ -435,6 +435,27 @@ fn gc_never_follows_a_holding_folder_swapped_for_a_link() {
 }
 
 #[test]
+fn gc_never_follows_a_holding_folder_link_to_a_stash_shaped_folder() {
+    // The link points at a folder that passes every later check: it sits in
+    // the stash's own folder and its name starts with `.stash-`. Only the
+    // refusal of a linked holding folder stands between gc and its contents.
+    let f = Fixture::new();
+    f.write("tree/victim.txt", b"precious");
+    f.stash("tree", &["--ttl", "0m"]);
+    let held = holding(&f.path("tree"));
+    let lookalike = f.path("tree/.stash-lookalike");
+    fs::rename(&held, &lookalike).unwrap();
+    std::os::unix::fs::symlink(&lookalike, &held).unwrap();
+    let before = f.snapshot();
+    let out = f.run(&["gc", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['reason']['code']"), "unsafe_input");
+    assert_eq!(query(&out, "len(value['details']['skipped'])"), "1");
+    assert_eq!(fs::read(lookalike.join("victim.txt")).unwrap(), b"precious");
+    assert_eq!(f.snapshot(), before, "gc deleted through a link");
+}
+
+#[test]
 fn gc_takes_no_folder_and_reason_ttl_are_refused_with_plans() {
     let f = Fixture::new();
     f.write("tree/a.txt", b"a");

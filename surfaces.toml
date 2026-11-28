@@ -47,7 +47,7 @@ watched_by = ["cargo test --all"]
 
 [surface.stash-ttl-gc]
 what = "stash --ttl and stash gc: the one path that deletes what a stash holds; only batches stashed with --ttl whose time has passed, never through a link or outside the batch's own holding folder; --dry-run deletes nothing; --for stays a reminder"
-watched_by = ["cargo test --all"]
+watched_by = ["cargo test --all", "check-gc-mutation.sh"]
 
 [surface.stash-status-usage]
 what = "stash status and stash list: bytes held, age, --reason and expiry for each batch, read-only; and stash restore ID FILE choosing one held item by name or relative path, refusing an ambiguous name"
@@ -59,19 +59,19 @@ watched_by = ["cargo test --all"]
 
 [surface.pack-archive]
 what = "pack SOURCE: the deterministic ustar/PAX stream (sorted paths, mtime/uid/gid 0, empty names, modes 0755/0644, no xattrs or AppleDouble), /usr/bin/gzip -n with an empty environment for .tar.gz and .tgz, and the archive and per-file SHA-256 it reports; refusal of any other output suffix"
-watched_by = ["cargo test --all", "check-tool-contracts.py"]
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
 
 [surface.pack-walk-and-secrets]
 what = "what pack leaves out and what it refuses: .git, .DS_Store, ._* and symlinks always out; root and nested .gitignore unless --no-gitignore; --exclude; FIFOs, sockets, devices and non-UTF-8 names refused; files that look like secrets by name or a PEM private-key prefix refused with secrets_found before anything is written, dry run included"
-watched_by = ["cargo test --all", "check-tool-contracts.py"]
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
 
 [surface.pack-publication]
 what = "how pack publishes: a 0600 O_EXCL temporary file beside the destination, fsync, renamex_np(RENAME_EXCL) or link+unlink, never replacing a file; an output inside SOURCE refused; --dry-run writing nothing; --manifest written by the same rule; the --json manifest fields"
-watched_by = ["cargo test --all", "check-tool-contracts.py"]
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
 
 [surface.journal-key]
 what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
-watched_by = ["cargo test --all"]
+watched_by = ["cargo test --all", "check-keep-mutation.sh"]
 
 [surface.homebrew-formula]
 what = "packaging/homebrew/etudes.rb: installs etudes and symlinks sweep, stash, unpack and pack to it"
@@ -156,6 +156,18 @@ failable = "a claim the pattern cannot find is a FAILURE, never a skip"
 [check."check-progress-mutation.sh"]
 guards = "the progress tests reject a count of the whole tree, a partly written member, a failed walk on a vanished name, a schema change, unbounded records, done on a bad outcome, records on stdout and overstated durability"
 failable = "it is the failability check: a fault that survives or fails for an unrelated reason stops it, and so does a pattern that no longer matches"
+
+[check."check-keep-mutation.sh"]
+guards = "the etude-keep tests reject a journal.key others can read, a symlinked journal.key, a second key minted beside existing undo records, a stored key winning over ETUDE_JOURNAL_KEY, an invalid ETUDE_JOURNAL_KEY falling back, a read-only lookup that consults the stores first, and a read-only lookup that mints a key file"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
+
+[check."check-pack-mutation.sh"]
+guards = "the pack-cli tests reject an unrefused .env by name or at the call, an unrecognized PEM private-key prefix, a PEM test past its first 64 bytes, a content test never consulted, a non-zero header mtime, an executable mode other than 0755, file modes passed through unnormalized, a publish without RENAME_EXCL that replaces the destination, and a walk that takes in .git"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
+
+[check."check-gc-mutation.sh"]
+guards = "the stash gc tests reject an untagged batch counted as expired, a holding folder followed through a symlink to a stash-shaped folder, and a gc --dry-run that deletes"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
 
 [check."check-transcripts-reproduce.sh"]
 guards = "the site's captured output still comes out of these binaries"
