@@ -14,7 +14,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-source_file=crates/sweep-cli/src/main.rs
+source_file=crates/sweep-cli/src/lib.rs
 code=project_folder
 site='E::RefusedProjectRoot \{ \.\. \} => refusal\(Code::ProjectFolder, None\),'
 backup=$(mktemp "${TMPDIR:-/tmp}/etudes-refusal-mutation.XXXXXX")

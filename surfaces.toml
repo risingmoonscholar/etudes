@@ -18,8 +18,21 @@
 #   scripts/check-coverage.py fails when a surface has neither
 
 [surface.binaries]
-what = "what sweep, stash and unpack do to a user's files"
+what = "what sweep, stash and unpack do to a user's files, whether run standalone, as `etudes <tool>`, or through a sweep/stash/unpack symlink to the etudes multi-call binary"
 watched_by = ["cargo test --all", "stress-ratchet.sh"]
+
+[surface.multi-call-dispatch]
+what = "how the etudes binary picks a tool: by argv[0] name, by subcommand, help, version, and exit 2 for an unknown command"
+watched_by = ["cargo test --all"]
+
+[surface.journal-key]
+what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
+watched_by = ["cargo test --all"]
+
+[surface.homebrew-formula]
+what = "packaging/homebrew/etudes.rb: installs etudes and symlinks sweep, stash and unpack to it"
+watched_by = []
+unwatched = "a scaffold with a placeholder revision, not yet published to a tap; brew audit and brew test run by hand before it is"
 
 [surface.output-truthfulness]
 what = "whether what the tools print is true of what they did"

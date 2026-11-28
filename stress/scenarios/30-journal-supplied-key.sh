@@ -40,19 +40,43 @@ PY
 # The unavailable-keychain control. The real login keychain stays out of this:
 # inside the fence /usr/bin/security cannot start. The Rust source test
 # additionally proves that supplied keys never invoke the keychain.
+#
+# With no keychain and no undo records yet, the first run mints a local
+# journal.key (0600) and keeps undo. With undo records already present and no
+# key file, a new key would strand them, so both tools refuse.
 make_tree "$W/control"
 if keychain_fence_works; then
   out=$(keychain_fenced "$SWEEP" apply "$W/control" --yes 2>&1); code=$?
-  assert_eq 2 "$code" 'login keychain unavailable: unsupplied apply refuses'
-  [[ "$out" == *keychain* ]] && pass 'sweep refusal names the keychain' || fail "sweep refusal hides the keychain: $out"
+  assert_eq 0 "$code" 'login keychain unavailable, clean state: apply keeps undo with a local key'
+  [[ "$out" == *"created local journal key at $ETUDE_STATE_DIR/journal.key (0600)"* ]] \
+    && pass 'first run says where the local key went' || fail "first run hides the local key: $out"
+  mode=$(stat -f '%Lp' "$ETUDE_STATE_DIR/journal.key" 2>/dev/null)
+  assert_eq 600 "$mode" 'local journal key is private'
+  [ -L "$ETUDE_STATE_DIR/journal.key" ] && fail 'local journal key is a symlink' || pass 'local journal key is a regular file'
+  encrypted sweep
+  out=$(keychain_fenced "$SWEEP" undo "$W/control" 2>&1); code=$?
+  assert_eq 0 "$code" 'local-key undo without the keychain'
+  restored "$W/control" 'local-key undo restores original bytes'
+
+  # Existing undo records, key file gone, keychain unreachable: refuse.
+  out=$(keychain_fenced "$SWEEP" apply "$W/control" --yes 2>&1); code=$?
+  assert_eq 0 "$code" 'a second local-key apply leaves an undo record behind'
+  rm -f "$ETUDE_STATE_DIR/journal.key"
+  keychain_fenced "$SWEEP" undo "$W/control" >/dev/null 2>&1
+  make_tree "$W/split"
+  out=$(keychain_fenced "$SWEEP" apply "$W/split" --yes 2>&1); code=$?
+  assert_eq 2 "$code" 'existing records and no reachable key: apply refuses'
+  [[ "$out" == *keychain* && "$out" == *strand* ]] && pass 'sweep refusal names the keychain and the stranding' || fail "sweep refusal hides why: $out"
   [[ "$out" == *'only alternative is --no-journal'* && "$out" == *'removes undo'* ]] && pass 'sweep refusal names loss of undo' || fail "sweep refusal hides loss of undo: $out"
-  out=$(keychain_fenced "$STASH" "$W/control" 2>&1); code=$?
-  assert_eq 2 "$code" 'unsupplied stash refuses'
+  out=$(keychain_fenced "$STASH" "$W/split" 2>&1); code=$?
+  assert_eq 2 "$code" 'existing records and no reachable key: stash refuses'
   [[ "$out" == *'only alternative is --no-journal'* && "$out" == *'removes undo'* ]] && pass 'stash refusal names loss of undo' || fail "stash refusal hides loss of undo: $out"
-  restored "$W/control" 'keychain refusals move nothing'
+  [ -e "$ETUDE_STATE_DIR/journal.key" ] && fail 'a refusal minted a second key' || pass 'refusals mint no second key'
+  restored "$W/split" 'keychain refusals move nothing'
 else
   unproven 'keychain unavailable control' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
 fi
+rm -f "$ETUDE_STATE_DIR/journal.key"
 rm -f "$ETUDE_STATE_DIR"/*.journal
 
 make_tree "$W/sweep"

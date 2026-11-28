@@ -59,7 +59,19 @@ pub fn message(tool: &str, bad: &BadArgument) -> String {
 /// printed the message, and set `invalid_arguments`; the caller returns the
 /// code it gets back.
 pub fn collect(tool: &str, version: &str) -> Result<Vec<String>, ExitCode> {
-    let raw: Vec<OsString> = std::env::args_os().skip(1).collect();
+    collect_from(tool, version, std::env::args_os().skip(1).collect())
+}
+
+/// [`collect`] over arguments the caller already holds, past the program name.
+///
+/// The `etudes` multi-call binary strips its own name and the subcommand
+/// before handing the rest here, so a tool sees exactly what it would have
+/// seen when run on its own.
+pub fn collect_from(
+    tool: &str,
+    version: &str,
+    raw: Vec<OsString>,
+) -> Result<Vec<String>, ExitCode> {
     from_os(raw.iter().cloned()).map_err(|bad| {
         // Only the operation name and `--json` are read from this copy.
         let lossy: Vec<String> = raw

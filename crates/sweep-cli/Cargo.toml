@@ -9,6 +9,13 @@ readme = "../../README.md"
 keywords = ["cli", "files", "organise", "privacy", "macos"]
 categories = ["command-line-utilities", "filesystem"]
 
+# The code lives in the library so the standalone `sweep` binary and the
+# `etudes` multi-call binary run the same thing. Doc comments here are prose
+# written for a binary crate, never compiled as examples.
+[lib]
+path = "src/lib.rs"
+doctest = false
+
 [[bin]]
 name = "sweep"
 path = "src/main.rs"

@@ -1,0 +1,21 @@
+[package]
+name = "etudes-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "One binary for sweep, stash and unpack: run as `etudes <tool>`, or install symlinks named after each tool."
+readme = "../../README.md"
+keywords = ["cli", "files", "archive", "undo", "macos"]
+categories = ["command-line-utilities", "filesystem"]
+
+[[bin]]
+name = "etudes"
+path = "src/main.rs"
+
+# No code of its own beyond dispatch: each tool's library is the same code its
+# standalone binary runs.
+[dependencies]
+sweep-cli = { path = "../sweep-cli", version = "0.5.5" }
+stash-cli = { path = "../stash-cli", version = "0.5.5" }
+unpack-cli = { path = "../unpack-cli", version = "0.5.5" }

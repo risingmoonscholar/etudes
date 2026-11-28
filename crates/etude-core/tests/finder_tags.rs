@@ -645,12 +645,12 @@ fn the_default_holds_tagged_items_and_only_stash_overrides_it() {
             // Snapshot capture: reads no tags, only the tree layout.
             "etude-core/src/scan.rs",
             // The holder: forwards --include-tagged, defaults to holding.
-            "stash-cli/src/main.rs",
-            "sweep-cli/src/main.rs",
+            "stash-cli/src/lib.rs",
+            "sweep-cli/src/lib.rs",
         ],
         "a new consumer of ScanConfig must decide its tag policy and be named here"
     );
-    let stash = fs::read_to_string(crates.join("stash-cli/src/main.rs")).unwrap();
+    let stash = fs::read_to_string(crates.join("stash-cli/src/lib.rs")).unwrap();
     let production = production(&stash);
     assert_eq!(
         production.matches("ScanConfig {").count(),

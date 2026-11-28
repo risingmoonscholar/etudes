@@ -9,6 +9,13 @@ readme = "../../README.md"
 keywords = ["cli", "archive", "zip", "tar", "extract"]
 categories = ["command-line-utilities", "filesystem"]
 
+# The code lives in the library so the standalone `unpack` binary and the
+# `etudes` multi-call binary run the same thing. Doc comments here are prose
+# written for a binary crate, never compiled as examples.
+[lib]
+path = "src/lib.rs"
+doctest = false
+
 [[bin]]
 name = "unpack"
 path = "src/main.rs"

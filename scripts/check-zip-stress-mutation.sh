@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-source_file=crates/unpack-cli/src/main.rs
+source_file=crates/unpack-cli/src/lib.rs
 backup=$(mktemp "${TMPDIR:-/tmp}/etudes-unzip-mutation.XXXXXX")
 cp "$source_file" "$backup"
 
