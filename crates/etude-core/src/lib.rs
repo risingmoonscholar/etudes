@@ -20,6 +20,7 @@ pub mod plan;
 pub mod proposal;
 pub mod redact;
 pub mod scan;
+pub mod sha256;
 pub mod tags;
 
 pub use apply::{ApplyFailure, ApplyReport, UndoReport};

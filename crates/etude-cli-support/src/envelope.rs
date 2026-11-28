@@ -53,9 +53,18 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
         Some("restore") if tool == "stash" => "pop",
         Some("list") if tool == "stash" => "status",
         _ if tool == "unpack" && args.iter().any(|arg| arg == "--list") => "list",
+        _ if tool == "pack"
+            && args
+                .iter()
+                .take_while(|arg| *arg != "--")
+                .any(|arg| arg == "--dry-run") =>
+        {
+            "dry_run"
+        }
         _ => match tool {
             "sweep" => "scan",
             "stash" => "stash",
+            "pack" => "pack",
             _ => "extract",
         },
     }
@@ -77,9 +86,9 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
         && flags().any(|arg| arg == "--plan")
     {
         "save_plan".to_string()
-    } else if tool != "unpack" && args.iter().any(|arg| arg == "--export-plan") {
+    } else if matches!(tool, "sweep" | "stash") && args.iter().any(|arg| arg == "--export-plan") {
         "export_plan".to_string()
-    } else if tool != "unpack" && args.iter().any(|arg| arg == "--plan") {
+    } else if matches!(tool, "sweep" | "stash") && args.iter().any(|arg| arg == "--plan") {
         "apply_exported_plan".to_string()
     } else {
         operation
@@ -87,6 +96,7 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
     let tool_kind = match tool {
         "sweep" => crate::contract::Tool::Sweep,
         "stash" => crate::contract::Tool::Stash,
+        "pack" => crate::contract::Tool::Pack,
         _ => crate::contract::Tool::Unpack,
     };
     let scope = crate::contract::invocation_scope(tool_kind, &operation);
@@ -277,6 +287,7 @@ pub fn finish(code: ExitCode) {
             "undo" | "pop" => "retry_remaining_journal_entries_after_resolving_refusals",
             "export_plan" => "explicit_plan_artifact_owner_managed",
             "extract" => "source_archive_retained_no_undo",
+            "pack" => "source_retained_remove_the_new_archive_to_undo",
             _ => "no_operation_undo_needed",
         };
         let claim = |name: &str, verdict: &str| j::obj(&[("claim", j::str(name)), ("status", j::str(verdict))]);

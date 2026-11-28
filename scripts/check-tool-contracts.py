@@ -75,6 +75,7 @@ def negative_controls(tool, binary):
             ("result_schema", "without a schema_version bump"),
             ("receipt_type", "without a schema_version bump"),
             ("behaviour", "archive list left mutations behind" if tool == "unpack"
+             else "pack changed paths outside its archive" if tool == "pack"
              else "tool mutated outside its selected tree"),
         ):
             wrapper = root / f"mutant-{mutation}"
@@ -121,6 +122,8 @@ def negative_controls(tool, binary):
                 probe.query()
                 if tool == "unpack":
                     probe.unpack()
+                elif tool == "pack":
+                    probe.pack()
                 else:
                     probe.custody()
             except AssertionError as error:
@@ -203,8 +206,10 @@ class Probe:
         current_fixture = ROOT / "docs/contracts/v1" / f"{self.tool}.json"
         require(current_fixture.read_bytes() == pin.read_bytes(), "published contract fixture differs from versioned pin")
         historical_hashes = {'sweep': '9260c537fe634784dbf1230f69326ae3fd052cb4d804d973dadbe170e0d4f72d', 'stash': 'f394ed9f0b45a357c580e6394a6c6a0b5768ded1f3909edbff8efa43b8d8e0d8', 'unpack': '714024469ed4adad5b4a255ef2e1bbe629cce92f20bd8a081d167ed10213d583'}
-        historical = ROOT / "docs/contracts/history/v1" / f"{self.tool}.json"
-        require(hashlib.sha256(historical.read_bytes()).hexdigest() == historical_hashes[self.tool], "historical v1 contract pin changed")
+        # pack's first declaration is its v1 pin; it has no older history.
+        if self.tool in historical_hashes:
+            historical = ROOT / "docs/contracts/history/v1" / f"{self.tool}.json"
+            require(hashlib.sha256(historical.read_bytes()).hexdigest() == historical_hashes[self.tool], "historical v1 contract pin changed")
         self.contract = contract
         self.result_probes()
         # The query immutability probe has finished; remove its fake journals.
@@ -644,6 +649,98 @@ class Probe:
                     f"{suffix} was not named unsupported")
             require(snapshot(self.directory) == before, "unsupported format had filesystem effects")
 
+    def pack(self):
+        """Pack real trees and judge the archive with Python's own tarfile."""
+        require(self.contract["deletion"]["source_entries"] == "never",
+                "pack source deletion declaration drift")
+        require(self.contract["persistent_state"]["journal_store"] == "none",
+                "pack unexpectedly declares journals")
+        require(self.contract["overwrite"]["user_destinations"] == "refused",
+                "pack overwrite declaration drift")
+        require(self.operation("dry_run")["writes"] == [], "a dry run declares writes")
+        formats = self.contract["formats"]["archive_creation"]
+        # Independent reading modes: not generated from the production table.
+        readers = {".tar.gz": "r:gz", ".tgz": "r:gz", ".tar": "r:"}
+        require(set(formats["supported"]) == set(readers), "exact archive formats drifted")
+        outside = self.directory / "outside"
+        outside.mkdir()
+        (outside / "sentinel").write_bytes(b"outside the source and the archive")
+        source = self.directory / "source"
+        payload = {
+            "a.txt": b"synthetic private text\n",
+            "sub/b.bin": os.urandom(3000),
+            "tool.sh": b"#!/bin/sh\n",
+            ".gitignore": b"*.log\n",
+            ("d" * 70) + "/" + ("long" * 10) + ".txt": b"a pax path\n",
+        }
+        for name, data in payload.items():
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(data)
+        (source / "tool.sh").chmod(0o700)
+        (source / "sub/b.bin").chmod(0o600)
+        (source / "ignored.log").write_bytes(b"left out by .gitignore")
+        (source / ".git").mkdir()
+        (source / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (source / "link").symlink_to("a.txt")
+        expected_names = set(payload) | {"sub", "d" * 70}
+        for number, (suffix, mode) in enumerate(readers.items()):
+            archive = self.directory / f"packed-{number}{suffix}"
+            source_before = snapshot(source)
+            before = snapshot(self.directory)
+            result = self.run(source, "-o", archive, "--json")
+            self.read_category(result, "selected_tree_bytes")
+            self.read_category(result, "secret_prefix_bytes")
+            after = snapshot(self.directory)
+            changed = {key for key in before.keys() | after.keys()
+                       if before.get(key) != after.get(key)}
+            require(changed == {archive.name}, "pack changed paths outside its archive")
+            require(snapshot(source) == source_before, "pack changed its source")
+            data = archive.read_bytes()
+            details = json.loads(result.stdout)["details"]
+            require(details["sha256"] == hashlib.sha256(data).hexdigest() and details["bytes"] == len(data),
+                    "reported sha256 or size is not the archive's")
+            with tarfile.open(archive, mode) as reader:
+                members = reader.getmembers()
+                require({m.name for m in members} == expected_names,
+                        "packed members drifted: an ignored, .git or symlink entry, or a missing file")
+                require([m.name for m in members] == sorted(m.name for m in members),
+                        "members are not in path order")
+                for m in members:
+                    require((m.mtime, m.uid, m.gid, m.uname, m.gname) == (0, 0, 0, "", ""),
+                            "archive metadata is not normalized")
+                    require(m.mode == (0o755 if m.isdir() or m.name == "tool.sh" else 0o644),
+                            "archive modes are not normalized")
+                    if m.isfile():
+                        require(reader.extractfile(m).read() == payload[m.name],
+                                "a packed file's bytes differ from its source")
+            for path in source.rglob("*"):
+                if not path.is_symlink():
+                    os.utime(path, (1, 1))
+            repeat = self.directory / f"repeat-{number}{suffix}"
+            self.run(source, "-o", repeat)
+            require(repeat.read_bytes() == data, "pack is not reproducible across mtimes")
+            repeat.unlink()
+            self.run(source, "-o", archive, codes=(2,))
+            require(archive.read_bytes() == data, "pack overwrote an existing destination")
+            dry = self.directory / f"dry-{number}{suffix}"
+            before = snapshot(self.directory)
+            self.run(source, "-o", dry, "--dry-run", "--json")
+            require(snapshot(self.directory) == before, "pack changed paths outside its archive in a dry run")
+            require(not list(self.directory.glob(".*.pack-*.partial")), "a temporary archive was left behind")
+        (source / ".env").write_bytes(b"SYNTHETIC_TOKEN=1\n")
+        before = snapshot(self.directory)
+        self.run(source, "-o", self.directory / "secret.tar.gz", codes=(2,))
+        require(snapshot(self.directory) == before, "a refused secret had filesystem effects")
+        (source / ".env").unlink()
+        require(formats["unlisted"] == "unsupported", "unlisted formats are not refused")
+        for suffix in [*formats["unsupported"], ".unknown"]:
+            before = snapshot(self.directory)
+            output = self.run(source, "-o", self.directory / ("unsupported" + suffix), codes=(2,))
+            require("is not a name pack can write" in output.stderr.decode(),
+                    f"{suffix} was not named unsupported")
+            require(snapshot(self.directory) == before, "unsupported format had filesystem effects")
+        require(snapshot(self.state) == {}, "pack wrote undeclared persistent state")
+
 
 # A lookup that found nothing exits 1 with status nothing_to_do, and names
 # what was not found. These are the only refusal codes that status may carry.
@@ -953,6 +1050,54 @@ def stash_unsafe_input(probe):
     return probe.run("select", tree / "link", "--json", codes=(2,))
 
 
+def pack_source(probe, name="source"):
+    source = probe.directory / name
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"synthetic payload")
+    return source
+
+
+def pack_destination_exists(probe):
+    source = pack_source(probe)
+    (probe.directory / "taken.tar.gz").write_bytes(b"not pack's")
+    result = probe.run(source, "-o", probe.directory / "taken.tar.gz", "--json", codes=(2,))
+    require((probe.directory / "taken.tar.gz").read_bytes() == b"not pack's", "pack replaced a destination")
+    return result
+
+
+def pack_output_inside_source(probe):
+    source = pack_source(probe)
+    result = probe.run(source, "-o", source / "self.tar", "--json", codes=(2,))
+    require(not (source / "self.tar").exists(), "pack wrote inside its source")
+    return result
+
+
+def pack_special_file(probe):
+    source = pack_source(probe)
+    os.mkfifo(source / "pipe")
+    return probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(2,))
+
+
+def pack_secrets_found(probe):
+    source = pack_source(probe)
+    (source / "renamed.txt").write_bytes(b"-----BEGIN RSA PRIVATE KEY-----\nsynthetic\n")
+    result = probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(2,))
+    require(not (probe.directory / "x.tar").exists(), "a refused secret wrote an archive")
+    return result
+
+
+def pack_permission_denied(probe):
+    needs_denied_permissions()
+    source = pack_source(probe)
+    locked = source / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        return probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(3,))
+    finally:
+        locked.chmod(0o700)
+
+
 def unpack_archive(probe):
     return zip_archive(probe.directory / "payload.zip", [("payload", os.urandom(200_000))])
 
@@ -1103,6 +1248,16 @@ CODE_PROBES = {
         "permission_denied": unpack_permission_denied,
         "extraction_stopped": unpack_extraction_stopped,
     },
+    "pack": {
+        "invalid_arguments": lambda p: p.run("--json", codes=(2,)),
+        "unknown_option": lambda p: p.run("--not-an-option", "--json", codes=(2,)),
+        "missing_input": lambda p: p.run(p.directory / "absent", "--json", codes=(3,)),
+        "unsupported_format": lambda p: p.run(pack_source(p), "-o", p.directory / "x.zip", "--json", codes=(2,)),
+        "destination_exists": pack_destination_exists,
+        "unsafe_input": (pack_output_inside_source, pack_special_file),
+        "secrets_found": pack_secrets_found,
+        "permission_denied": pack_permission_denied,
+    },
 }
 
 # Listed codes this witness cannot make a tool return, and why. Each needs an
@@ -1113,6 +1268,8 @@ NO_PROBE = {
     "destination_outside_root": "needs a plan whose destination leaves its root; argument and digest checks refuse one first",
     "insufficient_space": "needs a full disk; stress scenarios 107 (sweep, stash) and 109 (unpack) fill a disk image to prove it",
     "private_copy_unopened": "needs macOS to refuse /dev/fd/N on every attempt, a race between processes this witness cannot stage; unpack's unit tests close the descriptor to prove it",
+    ("pack", "insufficient_space"): "needs a full disk while the archive is written; no stress scenario fills one for pack yet",
+    ("pack", "input_changed"): "needs a file to change between the walk and its read, a race this witness cannot stage",
 }
 
 
@@ -1134,7 +1291,7 @@ def refusal_codes(tool, binary, listed, directory):
         code = row["code"]
         attempt = CODE_PROBES[tool].get(code)
         if attempt is None:
-            why = NO_PROBE.get(code, "no probe is written for it").format(tool=tool)
+            why = NO_PROBE.get((tool, code), NO_PROBE.get(code, "no probe is written for it")).format(tool=tool)
             unproven.append(f"{code} ({why})")
             continue
         attempts = attempt if isinstance(attempt, tuple) else (attempt,)
@@ -1179,13 +1336,13 @@ def refusal_codes(tool, binary, listed, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", choices=("sweep", "stash", "unpack"))
+    parser.add_argument("--tool", choices=("sweep", "stash", "unpack", "pack"))
     parser.add_argument("--bin", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
     arguments = parser.parse_args()
     if arguments.tool is None:
         require(arguments.bin is None, "--bin requires --tool")
-        for tool in ("sweep", "stash", "unpack"):
+        for tool in ("sweep", "stash", "unpack", "pack"):
             result = subprocess.run(["python3", __file__, "--tool", tool, "--bin", str(ROOT / "target/debug" / tool)], stdin=subprocess.DEVNULL, check=False)
             require(result.returncode == 0, f"{tool} contract witness failed")
         return
@@ -1200,6 +1357,8 @@ def main():
         probe.network()
         if arguments.tool == "unpack":
             probe.unpack()
+        elif arguments.tool == "pack":
+            probe.pack()
         else:
             probe.custody()
             if arguments.tool == "sweep" and sys.platform == "darwin":

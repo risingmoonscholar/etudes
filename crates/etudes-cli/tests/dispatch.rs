@@ -26,7 +26,7 @@ impl Links {
         let dir = std::env::temp_dir().join(format!("etudes-links-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        for tool in ["sweep", "stash", "unpack"] {
+        for tool in ["sweep", "stash", "unpack", "pack"] {
             std::os::unix::fs::symlink(ETUDES, dir.join(tool)).unwrap();
         }
         Links(dir)
@@ -43,7 +43,7 @@ impl Drop for Links {
 
 #[test]
 fn each_subcommand_reports_its_own_version() {
-    for tool in ["sweep", "stash", "unpack"] {
+    for tool in ["sweep", "stash", "unpack", "pack"] {
         let out = run(ETUDES, &[tool, "--version"]);
         assert_eq!(out.status.code(), Some(0), "{tool}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout).trim(), format!("{tool} {VERSION}"));
@@ -69,6 +69,7 @@ fn help_names_every_tool() {
             "etudes sweep",
             "etudes stash",
             "etudes unpack",
+            "etudes pack",
             "etudes history",
             "etudes undo",
             "etudes mcp",
@@ -109,7 +110,7 @@ fn no_subcommand_shows_usage_and_exits_2() {
 #[test]
 fn a_symlink_named_after_a_tool_runs_that_tool() {
     let links = Links::new("argv0");
-    for tool in ["sweep", "stash", "unpack"] {
+    for tool in ["sweep", "stash", "unpack", "pack"] {
         let out = run(links.get(tool), &["--version"]);
         assert_eq!(out.status.code(), Some(0), "{tool}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout).trim(), format!("{tool} {VERSION}"));
@@ -130,7 +131,7 @@ fn a_symlinked_tool_takes_its_first_argument_as_its_own() {
 #[test]
 fn a_tool_refuses_a_bad_argument_the_same_way_either_way() {
     let links = Links::new("refusal");
-    for tool in ["sweep", "stash", "unpack"] {
+    for tool in ["sweep", "stash", "unpack", "pack"] {
         let via_sub = run(ETUDES, &[tool, "--no-such-flag"]);
         let via_link = run(links.get(tool), &["--no-such-flag"]);
         assert_eq!(via_sub.status.code(), via_link.status.code(), "{tool}");

@@ -1,7 +1,9 @@
 # Capability contracts
 
-`sweep contract --json`, `stash contract --json` and `unpack contract --json`
-return the same versioned capability declaration shape. A plain `contract`
+`sweep contract --json`, `stash contract --json`, `unpack contract --json` and
+`pack contract --json` return versioned capability declarations in one
+envelope. Pack's declaration has the common fields (described below) and its
+own sections; see [pack](#pack). A plain `contract`
 also prints JSON. Extra flags and positional arguments are refused with exit 2.
 The query returns before journal migration, expiry, key acquisition and scan;
 it reads no application files and changes no application state. Runtime loading
@@ -59,6 +61,11 @@ Scope domains resolve as follows:
 | `destination_parent_metadata`, `volume_free_space` | Destination checks and the volume measurement used for the default soft extraction budget |
 | `staging_tree_metadata`, `private_staging_tree` | Audits of the actual extracted tree and the periodic walk that measures bytes and planned members during extraction, and private extraction, junk removal and failure cleanup beside the destination |
 | `new_destination_tree` | The audited tree published by rename to a previously absent destination |
+| `gitignore_bytes` | `pack` only: the bytes of each `.gitignore` under SOURCE that is a regular file, unless `--no-gitignore` |
+| `secret_prefix_bytes` | `pack` only: at most the first 64 bytes of each file that would be packed, to refuse a PEM private key under any name |
+| `selected_tree_bytes` | `pack` only: the full bytes of each file that is packed, read without following links |
+| `private_temporary_archive` | `pack` only: the mode 0600 `.NAME.pack-NONCE.partial` file beside the destination, created exclusively and removed on any failure |
+| `new_archive_file`, `new_manifest_file_if_manifest` | `pack` only: the archive, and the `--manifest` file, each published under a previously absent name and never replacing one |
 
 `overwrite.user_destinations` covers caller-owned destinations. Journal updates
 and private staging have separate rules. `deletion.user_payloads: "never"` means
@@ -123,7 +130,8 @@ digests are checked by the witness. Canonical pins in `v2/` retain the preceding
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
 later declaration: `v18/sweep.json`, `v15/stash.json` and `v10/unpack.json` are the
-current pins.
+current pins. Pack's first declaration is version 1, pinned at `v1/pack.json`; it
+has no `history/` entry.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
 links; trust `schema_version`, not a fixture directory name. Only the per-run
@@ -591,3 +599,30 @@ the second audit and the one-rename publish. A selection that matches nothing
 exits 1 (`nothing_to_do`) before any destination or staging exists. No read or
 write domain changes. `v10/unpack.json` pins this declaration and
 `v1/unpack.json` mirrors it; `v9/unpack.json` remains retained.
+
+## pack
+
+`pack contract --json` declares schema version 1. Its operations are `pack`
+and `dry_run` (`--dry-run`); a dry run reads the same tree and writes nothing.
+It holds no journal, key or state directory, and has no undo: removing the new
+archive restores the state before the run, and the source is never changed.
+`network.subprocesses` names `/usr/bin/gzip`, which runs only for `.tar.gz` and
+`.tgz` output, with an empty environment (`observation_scope.subprocess_environment:
+"cleared"`).
+
+`formats.archive_creation` lists the output suffixes `.tar.gz`, `.tgz` and
+`.tar`; any other suffix is refused with `unsupported_format` before anything is
+read. `archive` declares the byte layout that makes the output reproducible,
+`walk` what is left out and what is refused, `secret_refusal` the name and
+content rules, `publication` the temporary file and no-replace rules, and
+`manifest` the fields of `details`.
+
+Two refusal codes are pack's own. `secrets_found` (exit 2, retry
+`after_change`, subject `input`) means a file that would be packed looks like
+a secret; `details.secrets` lists up to 100 `{path, why}` and nothing was
+written. `input_changed` (exit 2, retry `later`, subject `input`) means a file's
+identity or size changed between the walk and its read; nothing was published.
+An output inside SOURCE, a FIFO, socket or device, and a name that is not
+UTF-8 are `unsafe_input`. An existing archive or manifest name is
+`destination_exists`. A folder with no file to pack exits 1 with
+`nothing_to_do`.

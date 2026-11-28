@@ -1,0 +1,863 @@
+//! pack: a folder into one reproducible archive, leaving its secrets out.
+//!
+//! The same folder always gives the same bytes: entries in path order, every
+//! time, owner and permission detail normalized away (see tar.rs), and gzip
+//! run with `-n`. Before anything is written the whole tree is walked and
+//! judged; a file that looks like a secret refuses the run (see secrets.rs).
+//! The archive is written privately beside its destination and published
+//! with one exclusive rename, so a reader sees nothing or the whole archive,
+//! and an existing file is never replaced (see publish.rs).
+
+mod archive;
+mod ignore;
+mod publish;
+mod secrets;
+mod tar;
+mod walk;
+
+use archive::Format;
+use etude_cli_support::reason::{Code, Reason, Subject};
+use etude_cli_support::{counted, plain_io_error, shown, shown_text};
+use etude_core::json as j;
+use std::ffi::OsString;
+use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The most offending paths named in one refusal.
+const MAX_NAMED: usize = 100;
+
+const USAGE: &str = "\
+pack: a folder into one reproducible archive, with its secrets left out
+
+USAGE
+    pack SOURCE [-o FILE]          pack the folder SOURCE into FILE
+                                   (default ./SOURCE-NAME.tar.gz)
+    -o, --output FILE              .tar.gz or .tgz (gzip -n) or .tar
+    --dry-run                      walk and judge everything, list what would
+                                   be packed, write nothing
+    --exclude GLOB                 leave out matching paths (repeatable;
+                                   * ? ** [abc]; a GLOB without / matches a
+                                   name at any depth)
+    --no-gitignore                 do not read .gitignore files
+    --manifest FILE                also write the JSON manifest to FILE
+    --json                         machine-readable output (for agents)
+    --version                      print the version and exit
+    pack contract --json           print the versioned capability contract
+    pack help
+
+The same folder gives the same bytes every time: entries sorted by path,
+time, owner and group zeroed, modes 0755 for folders and executables and
+0644 for everything else, no extended attributes.
+
+Left out always: .git, .DS_Store and ._* files, and symlinks (counted, never
+followed). Left out by default: whatever .gitignore files exclude.
+
+Refused before anything is written: files that look like secrets (.env and
+.env.*, private keys such as *.pem, *.key and id_rsa, credential files such
+as .npmrc and .aws/credentials, and any file starting with a PEM private
+key), FIFOs, sockets and devices, an output inside SOURCE, and an output that
+already exists. The archive is written privately beside FILE and appears
+under its name complete, or not at all.";
+
+macro_rules! println {
+    () => { etude_cli_support::envelope::print(String::new()) };
+    ($($arg:tt)*) => { etude_cli_support::envelope::print(format!($($arg)*)) };
+}
+
+pub fn run_cli(args: Vec<OsString>) -> ExitCode {
+    let args = match etude_cli_support::args::collect_from("pack", VERSION, args) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    etude_cli_support::envelope::begin("pack", VERSION, &args);
+    let code = std::panic::catch_unwind(|| run_main(args))
+        .unwrap_or_else(|_| failure(Code::InternalError, None));
+    etude_cli_support::envelope::finish(code);
+    code
+}
+
+fn refusal(code: Code, subject: Option<Subject>) -> ExitCode {
+    etude_cli_support::envelope::reason(Reason::refusal(code, subject));
+    ExitCode::from(2)
+}
+
+fn failure(code: Code, subject: Option<Subject>) -> ExitCode {
+    etude_cli_support::envelope::reason(Reason::refusal(code, subject));
+    ExitCode::from(3)
+}
+
+fn input(path: &Path) -> Option<Subject> {
+    Some(Subject::path("input", &etude_core::redact::path(path)))
+}
+
+fn destination(path: &Path) -> Option<Subject> {
+    Some(Subject::path(
+        "destination",
+        &etude_core::redact::path(path),
+    ))
+}
+
+#[derive(Debug, Default)]
+struct Request {
+    source: Option<String>,
+    output: Option<String>,
+    manifest: Option<String>,
+    excludes: Vec<String>,
+    dry_run: bool,
+    no_gitignore: bool,
+    json: bool,
+}
+
+fn run_main(args: Vec<String>) -> ExitCode {
+    match args.first().map(String::as_str) {
+        Some("contract") => {
+            return etude_cli_support::contract::command(
+                etude_cli_support::contract::Tool::Pack,
+                VERSION,
+                &args,
+                &[],
+                None,
+            );
+        }
+        Some("help") => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Some("version") => {
+            println!("pack {VERSION}");
+            return ExitCode::SUCCESS;
+        }
+        _ => {}
+    }
+    if etude_cli_support::wants_help(&args) {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "--version" || arg == "-V")
+    {
+        println!("pack {VERSION}");
+        return ExitCode::SUCCESS;
+    }
+    let request = match parse(&args) {
+        Ok(request) => request,
+        Err((code, message)) => {
+            eprintln!("pack: {message} Nothing was written.\n      pack SOURCE [-o FILE]");
+            return refusal(code, None);
+        }
+    };
+    run(&request)
+}
+
+fn parse(args: &[String]) -> Result<Request, (Code, String)> {
+    let mut request = Request::default();
+    let mut words = args.iter();
+    let mut options_done = false;
+    let invalid = |message: String| (Code::InvalidArguments, message);
+    while let Some(arg) = words.next() {
+        if options_done || !arg.starts_with('-') || arg == "-" {
+            if request.source.is_some() {
+                return Err(invalid(format!(
+                    "takes one SOURCE folder; {} is a second.",
+                    shown_text(arg)
+                )));
+            }
+            if arg.is_empty() {
+                return Err(invalid("the SOURCE name is empty.".into()));
+            }
+            request.source = Some(arg.clone());
+            continue;
+        }
+        let mut value = |flag: &str| -> Result<String, (Code, String)> {
+            match words.next() {
+                Some(value) if !value.is_empty() => Ok(value.clone()),
+                Some(_) => Err(invalid(format!("{flag} needs a value, and it is empty."))),
+                None => Err(invalid(format!("{flag} needs a value."))),
+            }
+        };
+        match arg.as_str() {
+            "--" => options_done = true,
+            "-o" | "--output" => {
+                if request.output.replace(value("--output")?).is_some() {
+                    return Err(invalid("--output is given twice.".into()));
+                }
+            }
+            "--manifest" => {
+                if request.manifest.replace(value("--manifest")?).is_some() {
+                    return Err(invalid("--manifest is given twice.".into()));
+                }
+            }
+            "--exclude" => {
+                let glob = value("--exclude")?;
+                if ignore::Rule::exclude(&glob).is_none() {
+                    return Err(invalid(format!(
+                        "--exclude {} matches nothing.",
+                        shown_text(&glob)
+                    )));
+                }
+                request.excludes.push(glob);
+            }
+            "--dry-run" => request.dry_run = true,
+            "--no-gitignore" => request.no_gitignore = true,
+            "--json" => request.json = true,
+            other => {
+                if let Some(output) = other.strip_prefix("--output=") {
+                    request.output = Some(output.to_owned());
+                    continue;
+                }
+                return Err((
+                    Code::UnknownOption,
+                    format!("{} is not an option of pack.", shown_text(other)),
+                ));
+            }
+        }
+    }
+    if request.source.is_none() {
+        return Err(invalid("needs the folder to pack.".into()));
+    }
+    if request.dry_run && request.manifest.is_some() {
+        return Err(invalid(
+            "--dry-run writes nothing, so it cannot write --manifest.".into(),
+        ));
+    }
+    Ok(request)
+}
+
+fn expand_tilde(path: &str) -> PathBuf {
+    match (path.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ if path == "~" => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default(),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// `path` made absolute against the working folder, its parent resolved.
+/// The last component is kept as given, since it does not exist yet.
+fn resolved_output(path: &Path) -> std::io::Result<PathBuf> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let parent = std::fs::canonicalize(publish::parent_of(path))?;
+    Ok(parent.join(name))
+}
+
+fn run(request: &Request) -> ExitCode {
+    let source_text = request.source.as_deref().unwrap_or_default();
+    let source = expand_tilde(source_text);
+    let given_output = request.output.as_deref().map(expand_tilde);
+    // The format is a question about the name alone, answered first.
+    if let Some(output) = &given_output {
+        let name = output.file_name().map(|n| n.to_string_lossy().into_owned());
+        if name.as_deref().and_then(Format::of).is_none() {
+            eprintln!(
+                "pack: {} is not a name pack can write. The output must end in .tar.gz, .tgz or .tar. Nothing was written.",
+                shown(output)
+            );
+            return refusal(Code::UnsupportedFormat, None);
+        }
+    }
+    let meta = match etude_core::scan::observe_read(
+        "selected_tree_metadata",
+        std::fs::symlink_metadata(&source),
+    ) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "pack: there is no folder {}. Nothing was written.",
+                shown(&source)
+            );
+            return failure(Code::MissingInput, input(&source));
+        }
+        Err(error) => {
+            eprintln!(
+                "pack: cannot look at {}: {}. Nothing was written.",
+                shown(&source),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &source);
+        }
+    };
+    if meta.file_type().is_symlink() {
+        eprintln!(
+            "pack: {} is a symlink, and pack never follows one. Give the folder it points to. Nothing was written.",
+            shown(&source)
+        );
+        return refusal(Code::UnsafeInput, input(&source));
+    }
+    if !meta.is_dir() {
+        eprintln!(
+            "pack: {} is not a folder. pack packs a folder. Nothing was written.",
+            shown(&source)
+        );
+        return refusal(Code::InvalidArguments, None);
+    }
+    let root = match std::fs::canonicalize(&source) {
+        Ok(root) => root,
+        Err(error) => {
+            eprintln!(
+                "pack: cannot resolve {}: {}. Nothing was written.",
+                shown(&source),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &source);
+        }
+    };
+    let output = match given_output {
+        Some(output) => output,
+        None => match root.file_name() {
+            Some(name) => {
+                let mut name = name.to_os_string();
+                name.push(".tar.gz");
+                PathBuf::from(".").join(name)
+            }
+            None => {
+                eprintln!(
+                    "pack: {} has no name to give the archive. Name it with -o FILE.tar.gz. Nothing was written.",
+                    shown(&source)
+                );
+                return refusal(Code::InvalidArguments, None);
+            }
+        },
+    };
+    let format = Format::of(&output.file_name().unwrap_or_default().to_string_lossy())
+        .unwrap_or(Format::TarGz);
+    let dest = match resolved_output(&output) {
+        Ok(dest) => dest,
+        Err(error) => {
+            eprintln!(
+                "pack: the folder for {} cannot be used: {}. Nothing was written.",
+                shown(&output),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, publish::parent_of(&output));
+        }
+    };
+    if dest.starts_with(&root) {
+        eprintln!(
+            "pack: {} is inside {}, so the archive would pack itself. Write it outside: pack {} -o ../{}. Nothing was written.",
+            shown(&output),
+            shown(&source),
+            etude_cli_support::quoted_path(&source),
+            shown(Path::new(dest.file_name().unwrap_or_default()))
+        );
+        return refusal(Code::UnsafeInput, input(&dest));
+    }
+    if let Some(code) = occupied(&dest, "archive") {
+        return code;
+    }
+    let manifest = match &request.manifest {
+        Some(path) => {
+            let path = expand_tilde(path);
+            let resolved = match resolved_output(&path) {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    eprintln!(
+                        "pack: the folder for the manifest {} cannot be used: {}. Nothing was written.",
+                        shown(&path),
+                        plain_io_error(&error)
+                    );
+                    return io_failure(&error, publish::parent_of(&path));
+                }
+            };
+            if resolved == dest {
+                eprintln!("pack: --manifest and --output name the same file. Nothing was written.");
+                return refusal(Code::InvalidArguments, None);
+            }
+            if let Some(code) = occupied(&resolved, "manifest") {
+                return code;
+            }
+            Some(resolved)
+        }
+        None => None,
+    };
+
+    let options = walk::Options {
+        gitignore: !request.no_gitignore,
+        excludes: request
+            .excludes
+            .iter()
+            .filter_map(|glob| ignore::Rule::exclude(glob))
+            .collect(),
+    };
+    let walked = match walk::walk(&root, &options) {
+        Ok(walked) => walked,
+        Err(walk::WalkError { path, error }) => {
+            eprintln!(
+                "pack: cannot read {}: {}. Nothing was written.",
+                shown(&path),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &path);
+        }
+    };
+    if !walked.not_text.is_empty() {
+        eprintln!(
+            "pack: refused. {} not valid UTF-8, and a manifest names every file as text:",
+            counted(walked.not_text.len(), "name is", "names are")
+        );
+        for path in walked.not_text.iter().take(MAX_NAMED) {
+            eprintln!("  {path}");
+        }
+        eprintln!("Rename them, or leave them out with --exclude. Nothing was written.");
+        etude_cli_support::envelope::detail(j::obj(&[
+            ("refused", j::str("names_not_utf8")),
+            ("count", j::num(walked.not_text.len())),
+            (
+                "paths",
+                j::arr(walked.not_text.iter().take(MAX_NAMED).map(|p| j::str(p))),
+            ),
+        ]));
+        return refusal(Code::UnsafeInput, input(&root));
+    }
+    if !walked.special.is_empty() {
+        eprintln!(
+            "pack: refused. {} a FIFO, socket or device, which an archive of files cannot hold:",
+            counted(walked.special.len(), "entry is", "entries are")
+        );
+        for path in walked.special.iter().take(MAX_NAMED) {
+            eprintln!("  {}", shown_text(path));
+        }
+        eprintln!("Leave them out with --exclude, or add them to .gitignore. Nothing was written.");
+        etude_cli_support::envelope::detail(j::obj(&[
+            ("refused", j::str("special_files")),
+            ("count", j::num(walked.special.len())),
+            (
+                "paths",
+                j::arr(walked.special.iter().take(MAX_NAMED).map(|p| j::str(p))),
+            ),
+        ]));
+        return refusal(Code::UnsafeInput, input(&root));
+    }
+    let file_count = walked.files().count();
+    if file_count == 0 {
+        println!(
+            "pack: {} holds no file to pack{}. Nothing was written.",
+            shown(&source),
+            left_out(&walked)
+                .map(|text| format!(" ({text})"))
+                .unwrap_or_default()
+        );
+        etude_cli_support::envelope::detail(details(
+            &dest,
+            format,
+            None,
+            &walked,
+            &[],
+            request.dry_run,
+        ));
+        return ExitCode::from(1);
+    }
+    let found = match find_secrets(&walked) {
+        Ok(found) => found,
+        Err((path, error)) => {
+            eprintln!(
+                "pack: cannot read {}: {}. Nothing was written.",
+                shown_text(&path),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &root.join(&path));
+        }
+    };
+    if !found.is_empty() {
+        eprintln!(
+            "pack: refused. {} like {} and would be packed:",
+            counted(found.len(), "file looks", "files look"),
+            if found.len() == 1 {
+                "a secret"
+            } else {
+                "secrets"
+            }
+        );
+        for (path, why) in found.iter().take(MAX_NAMED) {
+            eprintln!("  {} ({why})", shown_text(path));
+        }
+        if found.len() > MAX_NAMED {
+            eprintln!("  and {} more", found.len() - MAX_NAMED);
+        }
+        let first = etude_cli_support::shell_word(&found[0].0).unwrap_or_else(|| "PATH".into());
+        eprintln!(
+            "Nothing was written. Leave them out with --exclude (pack {} --exclude {first}), or add them to .gitignore.",
+            etude_cli_support::quoted_path(&source),
+        );
+        etude_cli_support::envelope::detail(j::obj(&[
+            ("refused", j::str("secrets")),
+            ("count", j::num(found.len())),
+            (
+                "secrets",
+                j::arr(
+                    found
+                        .iter()
+                        .take(MAX_NAMED)
+                        .map(|(path, why)| j::obj(&[("path", j::str(path)), ("why", j::str(why))])),
+                ),
+            ),
+        ]));
+        return refusal(Code::SecretsFound, input(&root));
+    }
+
+    if request.dry_run {
+        let folders = walked.items.len() - file_count;
+        println!(
+            "pack: dry run, nothing was written. {} would pack {} ({}) into {}:",
+            shown(&source),
+            counted(file_count, "file", "files"),
+            counted(folders, "folder", "folders"),
+            shown(&dest)
+        );
+        for item in walked.files() {
+            println!("  {}", shown_text(&item.path));
+        }
+        if let Some(text) = left_out(&walked) {
+            println!("Left out: {text}.");
+        }
+        etude_cli_support::envelope::detail(details(&dest, format, None, &walked, &[], true));
+        return ExitCode::SUCCESS;
+    }
+
+    let mut temp = match publish::Temp::beside(&dest) {
+        Ok(temp) => temp,
+        Err(error) => {
+            eprintln!(
+                "pack: cannot write beside {}: {}. Nothing was written.",
+                shown(&dest),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &dest);
+        }
+    };
+    let written = {
+        let file = temp.file.as_mut().expect("a new temporary file is open");
+        archive::write(&walked.items, format, file)
+    };
+    let written = match written {
+        Ok(written) => written,
+        Err(error) => {
+            drop(temp);
+            return write_failure(error, &dest);
+        }
+    };
+    match temp.publish(&dest) {
+        Ok(()) => {}
+        Err(publish::PublishError::Exists) => {
+            eprintln!(
+                "pack: {} appeared while packing and was left as it is. Nothing was written.",
+                shown(&dest)
+            );
+            return refusal(Code::DestinationExists, destination(&dest));
+        }
+        Err(publish::PublishError::Io(error)) => {
+            eprintln!(
+                "pack: cannot publish {}: {}. Nothing was written.",
+                shown(&dest),
+                plain_io_error(&error)
+            );
+            return io_failure(&error, &dest);
+        }
+    }
+    etude_cli_support::envelope::effect("archives_published", 1);
+    etude_cli_support::envelope::effect("files_packed", written.files.len());
+    let manifest_json = details(
+        &dest,
+        format,
+        Some(&written),
+        &walked,
+        &written.files,
+        false,
+    );
+    if let Some(path) = &manifest {
+        match write_manifest(path, &manifest_json) {
+            Ok(()) => etude_cli_support::envelope::effect("manifests_published", 1),
+            Err(problem) => {
+                eprintln!(
+                    "pack: the archive {} was published, but the manifest {} was not: {problem}.",
+                    shown(&dest),
+                    shown(path)
+                );
+                etude_cli_support::envelope::status("incomplete");
+                etude_cli_support::envelope::detail(manifest_json);
+                return match problem {
+                    ManifestProblem::Exists => refusal(Code::DestinationExists, destination(path)),
+                    ManifestProblem::Io(error) => io_failure(&error, path),
+                };
+            }
+        }
+    }
+    let folders = walked.items.len() - file_count;
+    println!(
+        "pack: packed {} ({}) into {}",
+        counted(written.files.len(), "file", "files"),
+        counted(folders, "folder", "folders"),
+        shown(&dest)
+    );
+    println!("  {} bytes, sha256 {}", written.bytes, written.sha256);
+    if let Some(path) = &manifest {
+        println!("  manifest {}", shown(path));
+    }
+    if let Some(text) = left_out(&walked) {
+        println!("  left out: {text}");
+    }
+    etude_cli_support::envelope::detail(manifest_json);
+    ExitCode::SUCCESS
+}
+
+/// Refuse when `path` is taken, by anything, a dangling link included.
+fn occupied(path: &Path, what: &str) -> Option<ExitCode> {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => {
+            eprintln!(
+                "pack: the {what} {} already exists and pack never replaces a file. Choose another name, or move it away. Nothing was written.",
+                shown(path)
+            );
+            Some(refusal(Code::DestinationExists, destination(path)))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            eprintln!(
+                "pack: cannot check {}: {}. Nothing was written.",
+                shown(path),
+                plain_io_error(&error)
+            );
+            Some(io_failure(&error, path))
+        }
+    }
+}
+
+fn io_failure(error: &std::io::Error, path: &Path) -> ExitCode {
+    match error.kind() {
+        std::io::ErrorKind::PermissionDenied => failure(Code::PermissionDenied, input(path)),
+        std::io::ErrorKind::NotFound => failure(Code::MissingInput, input(path)),
+        std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded => {
+            failure(Code::InsufficientSpace, destination(path))
+        }
+        _ if error.raw_os_error() == Some(1) => failure(Code::PermissionDenied, input(path)),
+        _ => failure(Code::InternalError, None),
+    }
+}
+
+fn write_failure(error: archive::WriteError, dest: &Path) -> ExitCode {
+    use archive::WriteError as E;
+    match error {
+        E::Changed(path) => {
+            eprintln!(
+                "pack: {} changed while it was being packed. Nothing was written; run pack again once the folder is still.",
+                shown_text(&path)
+            );
+            refusal(Code::InputChanged, Some(Subject::path("input", &path)))
+        }
+        E::Read(path, error) => {
+            eprintln!(
+                "pack: cannot read {}: {}. Nothing was written.",
+                shown_text(&path),
+                plain_io_error(&error)
+            );
+            io_failure(&error, Path::new(&path))
+        }
+        E::Output(error) => {
+            eprintln!(
+                "pack: cannot write the archive beside {}: {}. Nothing was written.",
+                shown(dest),
+                plain_io_error(&error)
+            );
+            io_failure(&error, dest)
+        }
+        E::Compressor(problem) => {
+            eprintln!("pack: {problem}. Nothing was written.");
+            failure(Code::InternalError, None)
+        }
+    }
+}
+
+/// Each file that would be packed and looks like a secret, with why.
+fn find_secrets(
+    walked: &walk::Walk,
+) -> Result<Vec<(String, &'static str)>, (String, std::io::Error)> {
+    let mut found = Vec::new();
+    for item in walked.files() {
+        if let Some(why) = secrets::by_name(&item.path) {
+            found.push((item.path.clone(), why));
+            continue;
+        }
+        if item.size == 0 {
+            continue;
+        }
+        let mut prefix = [0u8; secrets::PREFIX_BYTES];
+        let read = etude_core::scan::observe_read(
+            "secret_prefix_bytes",
+            std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(publish::nofollow())
+                .open(&item.absolute)
+                .and_then(|file| {
+                    let mut filled = 0;
+                    let mut limited = file.take(secrets::PREFIX_BYTES as u64);
+                    loop {
+                        match limited.read(&mut prefix[filled..]) {
+                            Ok(0) => break,
+                            Ok(n) => filled += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                            Err(e) => return Err(e),
+                        }
+                        if filled == prefix.len() {
+                            break;
+                        }
+                    }
+                    Ok(filled)
+                }),
+        )
+        .map_err(|error| (item.path.clone(), error))?;
+        if secrets::by_prefix(&prefix[..read]) {
+            found.push((item.path.clone(), "private key contents"));
+        }
+    }
+    Ok(found)
+}
+
+fn left_out(walked: &walk::Walk) -> Option<String> {
+    let mut parts = Vec::new();
+    if walked.skipped_ignored > 0 {
+        parts.push(format!(
+            "{} by .gitignore",
+            counted(walked.skipped_ignored, "entry", "entries")
+        ));
+    }
+    if walked.skipped_excluded > 0 {
+        parts.push(format!(
+            "{} by --exclude",
+            counted(walked.skipped_excluded, "entry", "entries")
+        ));
+    }
+    if walked.skipped_symlinks > 0 {
+        parts.push(counted(walked.skipped_symlinks, "symlink", "symlinks"));
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+fn details(
+    dest: &Path,
+    format: Format,
+    written: Option<&archive::Written>,
+    walked: &walk::Walk,
+    records: &[archive::FileRecord],
+    dry_run: bool,
+) -> String {
+    let null = || "null".to_string();
+    let files: Vec<String> = if written.is_some() {
+        records
+            .iter()
+            .map(|record| {
+                j::obj(&[
+                    ("path", j::str(&record.path)),
+                    ("size", j::num(record.size)),
+                    ("mode", j::str(&format!("{:04o}", record.mode))),
+                    ("sha256", j::str(&record.sha256)),
+                ])
+            })
+            .collect()
+    } else {
+        walked
+            .files()
+            .map(|item| {
+                let mode = tar::normalized_mode(tar::Kind::File, item.executable);
+                j::obj(&[
+                    ("path", j::str(&item.path)),
+                    ("size", j::num(item.size)),
+                    ("mode", j::str(&format!("{mode:04o}"))),
+                    ("sha256", null()),
+                ])
+            })
+            .collect()
+    };
+    j::obj(&[
+        ("archive", j::path(dest)),
+        ("format", j::str(format.name())),
+        (
+            "sha256",
+            written.map(|w| j::str(&w.sha256)).unwrap_or_else(null),
+        ),
+        (
+            "bytes",
+            written.map(|w| j::num(w.bytes)).unwrap_or_else(null),
+        ),
+        ("entries", j::num(walked.items.len())),
+        ("files", j::arr(files)),
+        ("skipped_ignored", j::num(walked.skipped_ignored)),
+        ("skipped_excluded", j::num(walked.skipped_excluded)),
+        ("skipped_symlinks", j::num(walked.skipped_symlinks)),
+        ("dry_run", j::bool(dry_run)),
+    ])
+}
+
+enum ManifestProblem {
+    Exists,
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for ManifestProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ManifestProblem::Exists => {
+                f.write_str("it appeared while packing and was left as it is")
+            }
+            ManifestProblem::Io(error) => f.write_str(&plain_io_error(error)),
+        }
+    }
+}
+
+fn write_manifest(path: &Path, json: &str) -> Result<(), ManifestProblem> {
+    use std::io::Write;
+    let mut temp = publish::Temp::beside(path).map_err(ManifestProblem::Io)?;
+    temp.file
+        .as_mut()
+        .expect("a new temporary file is open")
+        .write_all(format!("{json}\n").as_bytes())
+        .map_err(ManifestProblem::Io)?;
+    temp.publish(path).map_err(|error| match error {
+        publish::PublishError::Exists => ManifestProblem::Exists,
+        publish::PublishError::Io(error) => ManifestProblem::Io(error),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn arguments_parse_in_any_order() {
+        let request = parse(&words(
+            "--json src -o out.tar --exclude a --exclude b/* --no-gitignore",
+        ))
+        .unwrap();
+        assert_eq!(request.source.as_deref(), Some("src"));
+        assert_eq!(request.output.as_deref(), Some("out.tar"));
+        assert_eq!(request.excludes, ["a", "b/*"]);
+        assert!(request.no_gitignore && request.json && !request.dry_run);
+        let request = parse(&words("-- --odd-name")).unwrap();
+        assert_eq!(request.source.as_deref(), Some("--odd-name"));
+    }
+
+    #[test]
+    fn bad_arguments_are_refused_with_their_codes() {
+        let code = |text: &str| parse(&words(text)).unwrap_err().0;
+        assert_eq!(code("--frobnicate src"), Code::UnknownOption);
+        assert_eq!(code(""), Code::InvalidArguments);
+        assert_eq!(code("a b"), Code::InvalidArguments);
+        assert_eq!(code("src -o"), Code::InvalidArguments);
+        assert_eq!(code("src -o a.tar -o b.tar"), Code::InvalidArguments);
+        assert_eq!(
+            code("src --dry-run --manifest m.json"),
+            Code::InvalidArguments
+        );
+    }
+}

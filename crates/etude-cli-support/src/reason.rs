@@ -53,6 +53,8 @@ pub enum Code {
     PrivateCopyUnopened,
     ProfileInvalid,
     ProfileWriteFailed,
+    SecretsFound,
+    InputChanged,
 }
 
 impl Code {
@@ -85,6 +87,8 @@ impl Code {
         Self::PrivateCopyUnopened,
         Self::ProfileInvalid,
         Self::ProfileWriteFailed,
+        Self::SecretsFound,
+        Self::InputChanged,
     ];
 }
 
@@ -128,7 +132,7 @@ pub const CODES: &[CodeSpec] = &[
         name: "unsupported_format",
         retry: RetryClass::Never,
         subject_kind: None,
-        operations: &["unpack:extract"],
+        operations: &["unpack:extract", "pack:pack", "pack:dry_run"],
         explanation: "This format is outside the tool's supported set.",
     },
     CodeSpec {
@@ -150,6 +154,7 @@ pub const CODES: &[CodeSpec] = &[
             "unpack:extract",
             "sweep:apply_saved_plan",
             "sweep:save_plan",
+            "pack:pack",
         ],
         explanation: "The destination volume lacks the working space this request needs; choose a suitable destination or reduce the input.",
     },
@@ -185,6 +190,8 @@ pub const CODES: &[CodeSpec] = &[
             "unpack:extract",
             "sweep:save_plan",
             "sweep:apply_saved_plan",
+            "pack:pack",
+            "pack:dry_run",
         ],
         explanation: "The destination is occupied; choose or make a vacant destination before retrying.",
     },
@@ -326,6 +333,8 @@ pub const CODES: &[CodeSpec] = &[
             "stash:gc",
             "unpack:extract",
             "sweep:save_plan",
+            "pack:pack",
+            "pack:dry_run",
         ],
         explanation: "The input violates a safety rule; change the input before retrying.",
     },
@@ -425,6 +434,22 @@ pub const CODES: &[CodeSpec] = &[
             "sweep:apply_exported_plan",
         ],
         explanation: "Routes could not be saved to the profile; the result says whether files moved. Fix the profile or its folder, or add the route by hand.",
+    },
+    CodeSpec {
+        code: Code::SecretsFound,
+        name: "secrets_found",
+        retry: RetryClass::AfterChange,
+        subject_kind: Some("input"),
+        operations: &["pack:pack", "pack:dry_run"],
+        explanation: "Files that look like secrets (environment files, private keys, credential files) would be packed; nothing was written. Leave them out with --exclude or .gitignore, or remove them, before retrying.",
+    },
+    CodeSpec {
+        code: Code::InputChanged,
+        name: "input_changed",
+        retry: RetryClass::Later,
+        subject_kind: Some("input"),
+        operations: &["pack:pack"],
+        explanation: "A file changed while it was being packed, so the archive would not match the folder; nothing was published. Run it again once the folder is still.",
     },
 ];
 
@@ -580,6 +605,8 @@ impl Reason {
             Code::PrivateCopyUnopened => "private_copy_unopened",
             Code::ProfileInvalid => "profile_invalid",
             Code::ProfileWriteFailed => "profile_write_failed",
+            Code::SecretsFound => "secrets_found",
+            Code::InputChanged => "input_changed",
         }
     }
 }
@@ -612,6 +639,7 @@ pub fn codes_json(tool: &str) -> String {
             "gc",
         ],
         "unpack" => &["extract", "list"],
+        "pack" => &["pack", "dry_run"],
         _ => &[],
     };
     j::arr(

@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "One binary for sweep, stash and unpack: run as `etudes <tool>`, or install symlinks named after each tool."
+description = "One binary for sweep, stash, unpack and pack: run as `etudes <tool>`, or install symlinks named after each tool."
 readme = "../../README.md"
 keywords = ["cli", "files", "archive", "undo", "macos"]
 categories = ["command-line-utilities", "filesystem"]
@@ -23,3 +23,4 @@ etude-keep = { path = "../etude-keep", version = "0.5.5" }
 sweep-cli = { path = "../sweep-cli", version = "0.5.5" }
 stash-cli = { path = "../stash-cli", version = "0.5.5" }
 unpack-cli = { path = "../unpack-cli", version = "0.5.5" }
+pack-cli = { path = "../pack-cli", version = "0.5.5" }

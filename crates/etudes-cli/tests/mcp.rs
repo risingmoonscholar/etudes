@@ -18,7 +18,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
     let json = schema();
     assert_eq!(
         query(&json, "[t['name'] for t in value]"),
-        "['etudes_sweep', 'etudes_stash', 'etudes_unpack', 'etudes_history', 'etudes_undo']"
+        "['etudes_sweep', 'etudes_stash', 'etudes_unpack', 'etudes_pack', 'etudes_history', 'etudes_undo']"
     );
     assert_eq!(
         query(
@@ -581,4 +581,129 @@ fn an_mcp_session_saves_a_plan_and_applies_it_by_id_with_remember() {
         saved.contains("extension = \"pdf\"\naction = \"move\"\nfolder = \"Reading\""),
         "{saved}"
     );
+}
+
+#[test]
+fn etudes_pack_packs_dry_runs_and_refuses_secrets_over_mcp() {
+    let base = Base::new("mcp-pack");
+    let source = base.dir.join("project");
+    std::fs::create_dir_all(source.join("src")).unwrap();
+    std::fs::write(source.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(source.join("debug.log"), "noise").unwrap();
+    std::fs::write(source.join(".gitignore"), "*.log\n").unwrap();
+    let leaky = base.dir.join("leaky");
+    std::fs::create_dir_all(&leaky).unwrap();
+    std::fs::write(leaky.join(".env"), "TOKEN=x\n").unwrap();
+    let archive = base.dir.join("project.tar.gz");
+    let refused = base.dir.join("leaky.tar.gz");
+
+    let schema = schema();
+    assert_eq!(
+        query(
+            &schema,
+            "sorted([t for t in value if t['name']=='etudes_pack'][0]['inputSchema']['properties'])"
+        ),
+        "['dry_run', 'exclude', 'no_gitignore', 'output', 'source']"
+    );
+    assert_eq!(
+        query(
+            &schema,
+            "[t for t in value if t['name']=='etudes_pack'][0]['inputSchema']['required']"
+        ),
+        "['source']"
+    );
+
+    let (stdout, stderr, code) = session(
+        &base,
+        &[
+            call(
+                1,
+                "etudes_pack",
+                &format!(
+                    r#"{{"source":{},"output":{},"dry_run":true}}"#,
+                    path_json(&source),
+                    path_json(&archive)
+                ),
+            ),
+            call(
+                2,
+                "etudes_pack",
+                &format!(
+                    r#"{{"source":{},"output":{}}}"#,
+                    path_json(&source),
+                    path_json(&archive)
+                ),
+            ),
+            call(
+                3,
+                "etudes_pack",
+                &format!(
+                    r#"{{"source":{},"output":{}}}"#,
+                    path_json(&leaky),
+                    path_json(&refused)
+                ),
+            ),
+            call(
+                4,
+                "etudes_pack",
+                &format!(
+                    r#"{{"source":{},"output":{},"exclude":".env","no_gitignore":true}}"#,
+                    path_json(&leaky),
+                    path_json(&refused)
+                ),
+            ),
+            call(5, "etudes_pack", r#"{"source":"--yes"}"#),
+        ],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let result = |id: u32, expr: &str| {
+        query(
+            &all,
+            &format!("[r for r in value if r.get('id') == {id}][0]{expr}"),
+        )
+    };
+    let text = |id: u32| result(id, "['result']['content'][0]['text']");
+
+    assert_eq!(result(1, "['result']['isError']"), "False", "{stderr}");
+    assert_eq!(
+        query(
+            &text(1),
+            "(value['scope']['operation'], value['details']['dry_run'], [f['path'] for f in value['details']['files']], value['details']['skipped_ignored'])"
+        ),
+        "('dry_run', True, ['.gitignore', 'src/main.rs'], 1)"
+    );
+
+    assert_eq!(result(2, "['result']['isError']"), "False", "{stderr}");
+    let packed = text(2);
+    assert_eq!(query(&packed, "value['status']"), "done");
+    let bytes = std::fs::read(&archive).unwrap();
+    assert_eq!(
+        query(&packed, "value['details']['sha256']"),
+        query(
+            &format!("\"{}\"", archive.display()),
+            "__import__('hashlib').sha256(open(value,'rb').read()).hexdigest()"
+        )
+    );
+    assert_eq!(
+        query(&packed, "value['details']['bytes']"),
+        bytes.len().to_string()
+    );
+
+    assert_eq!(result(3, "['result']['isError']"), "True");
+    assert_eq!(
+        query(
+            &text(3),
+            "(value['status'], value['reason']['code'], value['details']['secrets'][0]['path'])"
+        ),
+        "('refused', 'secrets_found', '.env')"
+    );
+    assert!(!refused.exists(), "a refused pack wrote an archive");
+
+    // With the secret excluded, the folder has nothing else to pack.
+    assert_eq!(result(4, "['result']['isError']"), "False");
+    assert_eq!(query(&text(4), "value['status']"), "nothing_to_do");
+    assert!(!refused.exists());
+
+    assert_eq!(result(5, "['error']['code']"), "-32602");
 }

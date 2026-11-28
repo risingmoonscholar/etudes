@@ -18,11 +18,11 @@
 #   scripts/check-coverage.py fails when a surface has neither
 
 [surface.binaries]
-what = "what sweep, stash and unpack do to a user's files, whether run standalone, as `etudes <tool>`, or through a sweep/stash/unpack symlink to the etudes multi-call binary"
+what = "what sweep, stash, unpack and pack do to a user's files, whether run standalone, as `etudes <tool>`, or through a sweep/stash/unpack/pack symlink to the etudes multi-call binary"
 watched_by = ["cargo test --all", "stress-ratchet.sh"]
 
 [surface.multi-call-dispatch]
-what = "how the etudes binary picks a tool: by argv[0] name, by subcommand, help, version, and exit 2 for an unknown command"
+what = "how the etudes binary picks a tool (sweep, stash, unpack or pack): by argv[0] name, by subcommand, help, version, and exit 2 for an unknown command"
 watched_by = ["cargo test --all"]
 
 [surface.etudes-history-undo]
@@ -57,12 +57,24 @@ watched_by = ["cargo test --all"]
 what = "unpack --list --glob and unpack --only: unpack's own glob matcher, a listing narrowed without extracting, and extraction of a selection that still judges the whole archive, stages, audits, propagates quarantine and publishes with one rename; no match creates nothing"
 watched_by = ["cargo test --all"]
 
+[surface.pack-archive]
+what = "pack SOURCE: the deterministic ustar/PAX stream (sorted paths, mtime/uid/gid 0, empty names, modes 0755/0644, no xattrs or AppleDouble), /usr/bin/gzip -n with an empty environment for .tar.gz and .tgz, and the archive and per-file SHA-256 it reports; refusal of any other output suffix"
+watched_by = ["cargo test --all", "check-tool-contracts.py"]
+
+[surface.pack-walk-and-secrets]
+what = "what pack leaves out and what it refuses: .git, .DS_Store, ._* and symlinks always out; root and nested .gitignore unless --no-gitignore; --exclude; FIFOs, sockets, devices and non-UTF-8 names refused; files that look like secrets by name or a PEM private-key prefix refused with secrets_found before anything is written, dry run included"
+watched_by = ["cargo test --all", "check-tool-contracts.py"]
+
+[surface.pack-publication]
+what = "how pack publishes: a 0600 O_EXCL temporary file beside the destination, fsync, renamex_np(RENAME_EXCL) or link+unlink, never replacing a file; an output inside SOURCE refused; --dry-run writing nothing; --manifest written by the same rule; the --json manifest fields"
+watched_by = ["cargo test --all", "check-tool-contracts.py"]
+
 [surface.journal-key]
 what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
 watched_by = ["cargo test --all"]
 
 [surface.homebrew-formula]
-what = "packaging/homebrew/etudes.rb: installs etudes and symlinks sweep, stash and unpack to it"
+what = "packaging/homebrew/etudes.rb: installs etudes and symlinks sweep, stash, unpack and pack to it"
 watched_by = []
 unwatched = "a scaffold with a placeholder revision, not yet published to a tap; brew audit and brew test run by hand before it is"
 
@@ -128,6 +140,10 @@ unwatched = "the events are written and never read back -- nothing validates the
 [check."cargo test --all"]
 guards = "the library and CLI behave as their tests describe"
 failable = "tests fail when the code they cover is reverted"
+
+[check."check-tool-contracts.py"]
+guards = "each tool's capability declaration matches its pin under docs/contracts, and real invocations on synthetic trees stay inside the declared effects; for pack, archives read back by Python's tarfile with normalized metadata, reproducible bytes across mtimes, no replaced destination, no effects from a refusal, and each listed refusal code returned with its contract's retry class"
+failable = "--negative-controls wraps the binary in mutants that drop a contract field, change a field's type, drop a result field, change a receipt's type and mutate a file outside the declared effects, and each must fail for its own reason"
 
 [check."stress-ratchet.sh"]
 guards = "the adversarial scenarios, gated on the SET of failing names"

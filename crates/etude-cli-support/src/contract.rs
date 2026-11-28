@@ -16,7 +16,15 @@ pub enum Tool {
     Sweep,
     Stash,
     Unpack,
+    Pack,
 }
+
+/// The output suffixes pack writes, by the same table its dispatch uses.
+pub const PACK_SUFFIXES: &[(&str, &str)] =
+    &[(".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar", "tar")];
+
+/// The schema version of pack's declaration.
+pub const PACK_SCHEMA_VERSION: u32 = 1;
 
 /// This table is also the unpack dispatch table. Aliases are real formats on
 /// the command surface and must be enumerated, not hidden behind a family name.
@@ -93,10 +101,13 @@ pub fn declaration(
     text_exts: &[&str],
     text_max_bytes: Option<usize>,
 ) -> String {
+    if tool == Tool::Pack {
+        return pack_declaration(version);
+    }
     let name = match tool {
         Tool::Sweep => "sweep",
         Tool::Stash => "stash",
-        Tool::Unpack => "unpack",
+        Tool::Unpack | Tool::Pack => "unpack",
     };
     let custody = !matches!(tool, Tool::Unpack);
     let operations = operation_scopes(tool);
@@ -143,7 +154,7 @@ pub fn declaration(
             j::num(match tool {
                 Tool::Sweep => SCHEMA_VERSION + 14,
                 Tool::Stash => 15,
-                Tool::Unpack => SCHEMA_VERSION + 6,
+                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 6,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -177,7 +188,9 @@ pub fn declaration(
                             "journal_fingerprint_prefixes",
                             "explicit_selection_path_list_bytes",
                         ],
-                        Tool::Unpack => &["system_extractor_reads_private_archive_copy"],
+                        Tool::Unpack | Tool::Pack => {
+                            &["system_extractor_reads_private_archive_copy"]
+                        }
                     }),
                 ),
                 (
@@ -199,7 +212,7 @@ pub fn declaration(
                             "SWEEP_GRACE_SECS",
                         ],
                         Tool::Stash => &["HOME", "TMPDIR", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"],
-                        Tool::Unpack => &["HOME", "TMPDIR"],
+                        Tool::Unpack | Tool::Pack => &["HOME", "TMPDIR"],
                     }),
                 ),
                 ("subprocess_environment", j::str("inherited")),
@@ -276,7 +289,7 @@ pub fn declaration(
                             "popped_stash_journals_past_ttl",
                             "journals_of_batches_purged_by_gc",
                         ],
-                        Tool::Unpack => &[
+                        Tool::Unpack | Tool::Pack => &[
                             "private_archive_copy",
                             "failed_staging_tree",
                             "verified_abandoned_staging_for_same_destination",
@@ -369,7 +382,7 @@ pub fn declaration(
                     strings(match tool {
                         Tool::Sweep => &["group_directories"],
                         Tool::Stash => &["holding_directory_deadline_in_name"],
-                        Tool::Unpack => &["destination_tree"],
+                        Tool::Unpack | Tool::Pack => &["destination_tree"],
                     }),
                 ),
             ]),
@@ -384,7 +397,7 @@ pub fn declaration(
                         Tool::Stash => {
                             "visible_files_directories_packages_and_links_opaque_any_extension"
                         }
-                        Tool::Unpack => "archive_suffix_allowlist",
+                        Tool::Unpack | Tool::Pack => "archive_suffix_allowlist",
                     }),
                 ),
                 ("content_inspection", content_formats),
@@ -657,6 +670,341 @@ pub fn declaration(
     j::obj(&fields)
 }
 
+/// Pack's declaration. Its own function, not branches through the custody
+/// tools' one: pack holds no journal, plan or key, and creates exactly one
+/// new file (two with --manifest) outside the folder it reads.
+fn pack_declaration(version: &str) -> String {
+    let tool = Tool::Pack;
+    let operation_id = format!(
+        "contract-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    );
+    let suffixes: Vec<&str> = PACK_SUFFIXES.iter().map(|(suffix, _)| *suffix).collect();
+    j::obj(&[
+        ("schema_version", j::num(PACK_SCHEMA_VERSION)),
+        ("tool_version", j::str(version)),
+        ("operation_id", j::str(&operation_id)),
+        ("status", j::str("done")),
+        ("tool", j::str("pack")),
+        ("kind", j::str("capability_contract")),
+        ("refusal_codes", crate::reason::codes_json("pack")),
+        ("contract_query", scope("contract", &[], &[])),
+        (
+            "observation_scope",
+            j::obj(&[
+                ("default_user_content", j::str("selected_tree_bytes")),
+                (
+                    "content_exceptions",
+                    strings(&["first_64_bytes_of_each_candidate_file_for_private_key_refusal"]),
+                ),
+                ("symlinks", j::str("skipped_and_counted_never_followed")),
+                ("environment", strings(&["HOME"])),
+                ("subprocess_environment", j::str("cleared")),
+            ]),
+        ),
+        (
+            "mutation_scope",
+            j::obj(&[
+                ("operations", j::arr(operation_scopes(tool))),
+                ("startup", startup_scope(tool)),
+            ]),
+        ),
+        (
+            "network",
+            j::obj(&[
+                ("policy", j::str("none")),
+                ("runtime_enforcement", j::str("none")),
+                (
+                    "subprocesses",
+                    strings(&["/usr/bin/gzip_for_tar.gz_and_tgz_only"]),
+                ),
+                ("subprocess_network_verified", j::bool(false)),
+            ]),
+        ),
+        (
+            "overwrite",
+            j::obj(&[
+                ("user_destinations", j::str("refused")),
+                ("owned_state", j::str("private_temporary_archive_only")),
+            ]),
+        ),
+        (
+            "deletion",
+            j::obj(&[
+                ("source_entries", j::str("never")),
+                ("user_payloads", j::str("never")),
+                ("owned_artifacts", strings(&["private_temporary_archive"])),
+            ]),
+        ),
+        (
+            "reversibility",
+            j::obj(&[
+                ("mode", j::str("no_undo")),
+                ("conditions", strings(&["source_tree_retained"])),
+                ("disabled_by", strings(&[])),
+            ]),
+        ),
+        (
+            "persistent_state",
+            j::obj(&[
+                ("journal_store", j::str("none")),
+                ("journal_namespace", j::str("none")),
+                ("journal_ttl_days", "null".into()),
+                ("key", j::str("none")),
+                (
+                    "result_artifacts",
+                    strings(&["archive_file", "manifest_file_if_manifest"]),
+                ),
+            ]),
+        ),
+        (
+            "formats",
+            j::obj(&[
+                (
+                    "filesystem_handling",
+                    j::str("regular_files_and_directories_any_extension"),
+                ),
+                ("content_inspection", formats(&[], &["all"])),
+                ("archive_extraction", formats(&[], &["all"])),
+                (
+                    "archive_creation",
+                    formats(
+                        &suffixes,
+                        &[".zip", ".tar.bz2", ".tar.xz", ".gz", ".7z", ".dmg"],
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "limits",
+            j::obj(&[
+                ("platform", j::str("macos")),
+                ("inspection_max_bytes", j::num(64)),
+                ("extraction_budget", j::str("not_applicable")),
+            ]),
+        ),
+        (
+            "evidence",
+            j::obj(&[
+                ("kind", j::str("declaration_not_receipt")),
+                ("access_verified", j::bool(false)),
+                ("witness", j::str("scripts/check-tool-contracts.py")),
+            ]),
+        ),
+        (
+            "status_lookup",
+            j::obj(&[
+                ("support", j::str("unsupported")),
+                ("why", j::str("pack does not persist an operation journal")),
+            ]),
+        ),
+        (
+            "structured_progress",
+            j::obj(&[
+                ("support", j::str("unsupported")),
+                ("why", j::str("pack reports once, when it is done")),
+            ]),
+        ),
+        (
+            "archive",
+            j::obj(&[
+                (
+                    "layout",
+                    j::str(
+                        "posix_ustar;_pax_x_header_for_a_name_over_100_bytes_or_a_size_over_8_gib_minus_1;_prefix_field_unused;_two_zero_blocks_at_the_end",
+                    ),
+                ),
+                (
+                    "order",
+                    j::str(
+                        "entries_sorted_by_utf8_bytes_of_the_slash_separated_path_relative_to_source;_a_folder_before_its_contents;_no_top_level_folder",
+                    ),
+                ),
+                (
+                    "metadata",
+                    j::str(
+                        "mtime_0;_uid_0;_gid_0;_empty_uname_and_gname;_no_xattrs_acls_or_appledouble;_mode_0755_for_folders_and_files_with_any_execute_bit_else_0644",
+                    ),
+                ),
+                ("entry_types", strings(&["regular_file", "directory"])),
+                (
+                    "compression",
+                    j::str(
+                        "tar.gz_and_tgz:_/usr/bin/gzip_-n_-6_-c_with_an_empty_environment;_tar:_none",
+                    ),
+                ),
+                (
+                    "reproducible",
+                    j::str(
+                        "same_paths_bytes_and_execute_bits_give_the_same_archive_bytes_with_the_same_gzip",
+                    ),
+                ),
+                (
+                    "digest",
+                    j::str(
+                        "sha256_of_the_published_bytes_computed_while_writing;_sha256_of_each_file_while_reading",
+                    ),
+                ),
+                (
+                    "format_dispatch",
+                    j::str(
+                        "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz;_any_other_suffix_is_unsupported_format",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "walk",
+            j::obj(&[
+                ("always_skipped", strings(&[".git", ".DS_Store", "._*"])),
+                (
+                    "symlinks",
+                    j::str("never_followed;_left_out_and_counted_in_skipped_symlinks"),
+                ),
+                (
+                    "special_files",
+                    j::str("fifos_sockets_and_devices_refuse_unsafe_input"),
+                ),
+                (
+                    "names",
+                    j::str("a_name_that_is_not_utf8_refuses_unsafe_input"),
+                ),
+                (
+                    "gitignore",
+                    j::str(
+                        "root_and_nested_.gitignore;_comments_blank_lines_!_negation_trailing_/_directory_only_leading_or_middle_/_anchored_*_?_[...]_**;_last_match_wins;_an_ignored_folder_is_not_entered;_--no-gitignore_reads_none",
+                    ),
+                ),
+                (
+                    "exclude",
+                    j::str(
+                        "--exclude_GLOB_repeatable;_whole_relative_path_or_a_name_at_any_depth_without_/;_an_excluded_folder_is_not_entered",
+                    ),
+                ),
+                ("output_inside_source", j::str("refused_unsafe_input")),
+                (
+                    "changed_while_packing",
+                    j::str(
+                        "device_inode_and_size_checked_at_read;_a_change_refuses_input_changed_and_publishes_nothing",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "secret_refusal",
+            j::obj(&[
+                (
+                    "when",
+                    j::str("after_the_walk_before_any_file_is_created;_dry_run_included"),
+                ),
+                (
+                    "names",
+                    strings(&[
+                        ".env",
+                        ".env.*_except_.env.example_.env.sample_.env.template_.env.dist",
+                        "*.pem",
+                        "*.key",
+                        "*.p12",
+                        "*.pfx",
+                        "*.jks",
+                        "*.ppk",
+                        "id_rsa",
+                        "id_dsa",
+                        "id_ecdsa",
+                        "id_ed25519",
+                        "not_*.pub",
+                        ".npmrc",
+                        ".pypirc",
+                        ".netrc",
+                        ".htpasswd",
+                        "credentials.json",
+                        "service-account*.json",
+                        ".aws/credentials",
+                        "secrets.yaml",
+                        "secrets.yml",
+                        "secrets.json",
+                    ]),
+                ),
+                ("matching", j::str("file_name_case_insensitive")),
+                (
+                    "contents",
+                    j::str("first_64_bytes_start_with_-----BEGIN_and_contain_PRIVATE_KEY-----"),
+                ),
+                (
+                    "scope",
+                    j::str("files_that_would_be_packed;_ignored_and_excluded_files_are_not_judged"),
+                ),
+                (
+                    "refusal",
+                    j::str(
+                        "secrets_found_exit_2;_details.secrets_lists_up_to_100_path_and_why;_nothing_written",
+                    ),
+                ),
+            ]),
+        ),
+        (
+            "publication",
+            j::obj(&[
+                (
+                    "temporary",
+                    j::str(
+                        "mode_0600_O_CREAT_O_EXCL_.NAME.pack-NONCE.partial_beside_the_destination;_fsync_before_publication;_removed_on_any_failure",
+                    ),
+                ),
+                (
+                    "publish",
+                    j::str(
+                        "renamex_np_RENAME_EXCL;_link_then_unlink_where_unsupported;_never_replaces",
+                    ),
+                ),
+                (
+                    "existing_destination",
+                    j::str("destination_exists_exit_2_before_the_walk_and_again_at_publication"),
+                ),
+                (
+                    "dry_run",
+                    j::str("walk_and_judge_everything;_create_nothing"),
+                ),
+            ]),
+        ),
+        (
+            "manifest",
+            j::obj(&[
+                (
+                    "fields",
+                    strings(&[
+                        "archive",
+                        "format",
+                        "sha256",
+                        "bytes",
+                        "entries",
+                        "files",
+                        "skipped_ignored",
+                        "skipped_excluded",
+                        "skipped_symlinks",
+                        "dry_run",
+                    ]),
+                ),
+                ("file_fields", strings(&["path", "size", "mode", "sha256"])),
+                (
+                    "output",
+                    j::str(
+                        "details_with_--json;_also_published_to_--manifest_FILE_after_the_archive_by_the_same_no_replace_rule",
+                    ),
+                ),
+                (
+                    "dry_run",
+                    j::str("sha256_and_bytes_null;_--manifest_refused"),
+                ),
+            ]),
+        ),
+    ])
+}
+
 /// The same declaration for every tool: only which operations, and what their
 /// counts count, differ. Fields and bounds come from the writer's own constants.
 fn structured_progress(tool: Tool) -> String {
@@ -688,6 +1036,7 @@ fn structured_progress(tool: Tool) -> String {
                 REVERSALS,
             ),
         ],
+        Tool::Pack => vec![],
         Tool::Unpack => vec![
             count(
                 "extract",
@@ -1040,6 +1389,34 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                 ],
             ),
         ],
+        Tool::Pack => vec![
+            scope(
+                "dry_run",
+                &[
+                    "selected_tree_metadata",
+                    "gitignore_bytes",
+                    "secret_prefix_bytes",
+                    "destination_parent_metadata",
+                ],
+                &[],
+            ),
+            scope(
+                "pack",
+                &[
+                    "selected_tree_metadata",
+                    "gitignore_bytes",
+                    "secret_prefix_bytes",
+                    "selected_tree_bytes",
+                    "destination_parent_metadata",
+                    "os_random_bytes",
+                ],
+                &[
+                    "private_temporary_archive",
+                    "new_archive_file",
+                    "new_manifest_file_if_manifest",
+                ],
+            ),
+        ],
         Tool::Unpack => vec![
             scope(
                 "list",
@@ -1090,7 +1467,7 @@ fn startup_scope(tool: Tool) -> String {
             &["legacy_state_metadata"],
             &["legacy_state_migration"],
         ),
-        Tool::Unpack => scope("startup_except_contract", &[], &[]),
+        Tool::Unpack | Tool::Pack => scope("startup_except_contract", &[], &[]),
     }
 }
 
@@ -1107,6 +1484,7 @@ pub fn invocation_scope(tool: Tool, operation: &str) -> String {
                 Tool::Sweep => "sweep",
                 Tool::Stash => "stash",
                 Tool::Unpack => "unpack",
+                Tool::Pack => "pack",
             }),
         ),
         ("operation", j::str(operation)),

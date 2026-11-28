@@ -1,10 +1,11 @@
-//! etudes: sweep, stash and unpack in one binary.
+//! etudes: sweep, stash, unpack and pack in one binary.
 //!
 //! Two ways in, both reaching the very code the standalone binaries run:
 //!
-//! - by name: a symlink called `sweep`, `stash` or `unpack` pointing at this
+//! - by name: a symlink called `sweep`, `stash`, `unpack` or `pack` pointing at this
 //!   binary runs that tool with every argument as given;
-//! - by subcommand: `etudes sweep ...`, `etudes stash ...`, `etudes unpack ...`.
+//! - by subcommand: `etudes sweep ...`, `etudes stash ...`, `etudes unpack ...`,
+//!   `etudes pack ...`.
 //!
 //! Each tool is handed only the arguments past its own name, so it cannot
 //! tell which way it was started.
@@ -30,6 +31,8 @@ USAGE
   etudes sweep  [ARGS...]   organise the obvious, leave the private alone
   etudes stash  [ARGS...]   move a folder's contents aside, bring them back
   etudes unpack [ARGS...]   extract an archive into its own directory
+  etudes pack   [ARGS...]   pack a folder into a reproducible archive,
+                            leaving secrets and .gitignore'd files out
   etudes history [--json] [--limit N] [--tool sweep|stash]
                             every sweep and stash undo record, newest first;
                             reads only, never names a file
@@ -41,7 +44,7 @@ USAGE
   etudes version            show the version
 
 Each tool takes the arguments it takes on its own; `etudes sweep --help`
-shows sweep's. A symlink named sweep, stash or unpack that points at this
+shows sweep's. A symlink named sweep, stash, unpack or pack that points at this
 binary runs that tool directly.";
 
 type Tool = fn(Vec<OsString>) -> ExitCode;
@@ -51,6 +54,7 @@ fn tool(name: &OsStr) -> Option<Tool> {
         "sweep" => Some(sweep_cli::run_cli),
         "stash" => Some(stash_cli::run_cli),
         "unpack" => Some(unpack_cli::run_cli),
+        "pack" => Some(pack_cli::run_cli),
         _ => None,
     }
 }
@@ -88,7 +92,7 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, history, undo, mcp, --tool-schema, help and version.",
+                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, pack, history, undo, mcp, --tool-schema, help and version.",
                 sub.to_string_lossy().escape_debug()
             );
             ExitCode::from(2)

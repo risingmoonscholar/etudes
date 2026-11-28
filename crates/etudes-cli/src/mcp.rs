@@ -272,6 +272,44 @@ const TOOLS: &[Tool] = &[
         required: &["archive"],
     },
     Tool {
+        name: "etudes_pack",
+        about: "Pack a folder into one reproducible archive (.tar.gz, .tgz or .tar), leaving out \
+                .git, symlinks and what .gitignore excludes. Refuses, writing nothing, when a file \
+                that would be packed looks like a secret (.env, private keys, credential files), \
+                and never replaces an existing file. Returns the archive's sha256 and a manifest \
+                of every file.",
+        params: &[
+            Param {
+                name: "source",
+                kind: Kind::Path,
+                about: "The folder to pack.",
+            },
+            Param {
+                name: "output",
+                kind: Kind::Path,
+                about: "The archive to create, ending in .tar.gz, .tgz or .tar; outside source. \
+                        Default ./SOURCE-NAME.tar.gz.",
+            },
+            Param {
+                name: "dry_run",
+                kind: Kind::Bool,
+                about: "Walk and judge everything, list what would be packed, write nothing.",
+            },
+            Param {
+                name: "no_gitignore",
+                kind: Kind::Bool,
+                about: "Do not read .gitignore files (.git is still left out).",
+            },
+            Param {
+                name: "exclude",
+                kind: Kind::Words,
+                about: "Leave out paths matching one of these globs (* ? ** [abc]); a glob \
+                        without / matches a name at any depth.",
+            },
+        ],
+        required: &["source"],
+    },
+    Tool {
         name: "etudes_history",
         about: "Every sweep and stash undo record, newest first: id, tool, state, counts, whether \
                 it is still reversible, and when. Read-only; never names a file.",
@@ -749,6 +787,22 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                 }
             }
         }
+        "etudes_pack" => {
+            argv.push(s("pack"));
+            argv.push(s(a.need("source", "pack")?));
+            if let Some(output) = a.str("output") {
+                argv.extend([s("--output"), s(output)]);
+            }
+            if a.flag("dry_run") {
+                argv.push(s("--dry-run"));
+            }
+            if a.flag("no_gitignore") {
+                argv.push(s("--no-gitignore"));
+            }
+            for glob in a.strings("exclude") {
+                argv.extend([s("--exclude"), s(glob)]);
+            }
+        }
         "etudes_history" => {
             argv.push(s("history"));
             if let Some(Value::Num(n)) = a.value("limit") {
@@ -796,7 +850,7 @@ fn this_binary() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
     let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
     match exe.file_name().and_then(|n| n.to_str()) {
-        Some("sweep" | "stash" | "unpack") => Err(format!(
+        Some("sweep" | "stash" | "unpack" | "pack") => Err(format!(
             "this binary is named {}; run the server as `etudes mcp`",
             exe.display()
         )),
@@ -1244,6 +1298,29 @@ mod tests {
             .is_err()
         );
         assert!(line("etudes_unpack", r#"{"archive":"/a.zip","glob":"-x"}"#).is_err());
+    }
+
+    #[test]
+    fn pack_arguments_become_flags_after_the_source() {
+        assert_eq!(
+            line("etudes_pack", r#"{"source":"/s"}"#).unwrap(),
+            ["pack", "/s", "--json"]
+        );
+        assert_eq!(
+            line(
+                "etudes_pack",
+                r#"{"source":"/s","output":"/o.tar","dry_run":true,"no_gitignore":true,"exclude":["*.log","build"]}"#
+            )
+            .unwrap(),
+            [
+                "pack", "/s", "--output", "/o.tar", "--dry-run", "--no-gitignore", "--exclude",
+                "*.log", "--exclude", "build", "--json"
+            ]
+        );
+        assert!(line("etudes_pack", r#"{"output":"/o.tar"}"#).is_err());
+        assert!(line("etudes_pack", r#"{"source":"--yes"}"#).is_err());
+        assert!(line("etudes_pack", r#"{"source":"/s","exclude":"-x"}"#).is_err());
+        assert!(line("etudes_pack", r#"{"source":"/s","into":"/d"}"#).is_err());
     }
 
     #[test]
