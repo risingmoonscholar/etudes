@@ -204,7 +204,27 @@ fn read_key_file(dir: &Path) -> Result<Option<[u8; 32]>, KeepError> {
         return Err(key_file_error(&path, "is not a regular file"));
     }
     check_private(&path, &before)?;
-    let mut file = std::fs::File::open(&path)
+    // A same-user swap to a symlink or FIFO between the check above and this
+    // open must neither be followed nor block: O_NOFOLLOW | O_NONBLOCK. The
+    // identity check below then refuses whatever was opened instead.
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        // Darwin SDK sys/fcntl.h.
+        const O_NOFOLLOW: i32 = 0x100;
+        const O_NONBLOCK: i32 = 0x4;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // Linux asm-generic/fcntl.h.
+        const O_NOFOLLOW: i32 = 0o400000;
+        const O_NONBLOCK: i32 = 0o4000;
+        options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+    }
+    let mut file = options
+        .open(&path)
         .map_err(|e| key_file_error(&path, &format!("could not be read: {}", plain(&e))))?;
     // The name could have been swapped between the check and the open; the
     // file actually opened must be the one that was checked.

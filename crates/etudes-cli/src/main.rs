@@ -8,6 +8,14 @@
 //!
 //! Each tool is handed only the arguments past its own name, so it cannot
 //! tell which way it was started.
+//!
+//! Beyond the tools, four commands of its own: `history` and `undo` over both
+//! tools' undo records (see history.rs), and `mcp` and `--tool-schema`, the
+//! tools as typed agent tools (see mcp.rs).
+
+mod history;
+mod jsonv;
+mod mcp;
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -22,6 +30,13 @@ USAGE
   etudes sweep  [ARGS...]   organise the obvious, leave the private alone
   etudes stash  [ARGS...]   move a folder's contents aside, bring them back
   etudes unpack [ARGS...]   extract an archive into its own directory
+  etudes history [--json] [--limit N] [--tool sweep|stash]
+                            every sweep and stash undo record, newest first;
+                            reads only, never names a file
+  etudes undo [ID] [--json] reverse that operation, or the newest one either
+                            tool can still reverse
+  etudes mcp                serve the tools over MCP (JSON-RPC on stdio)
+  etudes --tool-schema      print the MCP tool definitions as JSON
   etudes help               show this help
   etudes version            show the version
 
@@ -59,6 +74,10 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
         return run(args);
     }
     match sub.to_str() {
+        Some("history") => history::history(&args),
+        Some("undo") => history::undo(&args),
+        Some("mcp") => mcp::serve(&args),
+        Some("--tool-schema" | "tool-schema") => mcp::print_schema(&args),
         Some("help" | "--help" | "-h") => {
             println!("{USAGE}");
             ExitCode::SUCCESS
@@ -69,7 +88,7 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, help and version.",
+                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, history, undo, mcp, --tool-schema, help and version.",
                 sub.to_string_lossy().escape_debug()
             );
             ExitCode::from(2)

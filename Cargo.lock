@@ -103,6 +103,8 @@ version = "0.5.5"
 name = "etudes-cli"
 version = "0.5.5"
 dependencies = [
+ "etude-core",
+ "etude-keep",
  "stash-cli",
  "sweep-cli",
  "unpack-cli",

@@ -65,7 +65,15 @@ fn help_names_every_tool() {
         let out = run(ETUDES, &[flag]);
         assert_eq!(out.status.code(), Some(0));
         let stdout = text(&out.stdout);
-        for tool in ["etudes sweep", "etudes stash", "etudes unpack"] {
+        for tool in [
+            "etudes sweep",
+            "etudes stash",
+            "etudes unpack",
+            "etudes history",
+            "etudes undo",
+            "etudes mcp",
+            "etudes --tool-schema",
+        ] {
             assert!(stdout.contains(tool), "{flag}: {stdout}");
         }
     }

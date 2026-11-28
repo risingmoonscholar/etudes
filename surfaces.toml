@@ -25,6 +25,14 @@ watched_by = ["cargo test --all", "stress-ratchet.sh"]
 what = "how the etudes binary picks a tool: by argv[0] name, by subcommand, help, version, and exit 2 for an unknown command"
 watched_by = ["cargo test --all"]
 
+[surface.etudes-history-undo]
+what = "etudes history and etudes undo: one newest-first log of sweep and stash undo records (ids, tools, states, counts, reversibility, times; never a file name), read without creating a key; undo by id handed to the tool that wrote it, and undo of the newest reversible record refused past a newer record it cannot read or a timestamp tie"
+watched_by = ["cargo test --all"]
+
+[surface.etudes-agent-surface]
+what = "etudes --tool-schema and etudes mcp: the typed tool definitions, and the stdio JSON-RPC 2.0 server that checks a tools/call against them and runs this binary with an argument vector and --json, never a shell; only JSON-RPC on its stdout; the protocol error codes"
+watched_by = ["cargo test --all"]
+
 [surface.journal-key]
 what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
 watched_by = ["cargo test --all"]

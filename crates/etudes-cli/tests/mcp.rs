@@ -1,0 +1,288 @@
+//! `etudes --tool-schema` and `etudes mcp`: typed tool definitions, and a
+//! stdio JSON-RPC session that runs the real tools.
+
+mod common;
+
+use common::{Base, ETUDES, KEY_A, query, text};
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+fn schema() -> String {
+    let out = Command::new(ETUDES).arg("--tool-schema").output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn the_tool_schema_is_typed_and_names_every_tool() {
+    let json = schema();
+    assert_eq!(
+        query(&json, "[t['name'] for t in value]"),
+        "['etudes_sweep', 'etudes_stash', 'etudes_unpack', 'etudes_history', 'etudes_undo']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            "all(t['description'] and t['inputSchema']['type']=='object' and t['inputSchema']['additionalProperties'] is False for t in value)"
+        ),
+        "True"
+    );
+    let by_name = "{t['name']: t['inputSchema'] for t in value}";
+    assert_eq!(
+        query(
+            &json,
+            &format!("{by_name}['etudes_sweep']['properties']['action']['enum']")
+        ),
+        "['plan', 'apply', 'status', 'undo']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("{by_name}['etudes_sweep']['properties']['scheme']['enum']")
+        ),
+        "['folders', 'existing', 'tags']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("sorted({by_name}['etudes_sweep']['properties'])")
+        ),
+        "['action', 'depth', 'id', 'map', 'only', 'path', 'scheme', 'since', 'yes']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("{by_name}['etudes_stash']['properties']['action']['enum']")
+        ),
+        "['stash', 'select', 'list', 'inspect', 'pop']"
+    );
+    assert_eq!(
+        query(&json, &format!("{by_name}['etudes_stash']['required']")),
+        "['action']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("sorted({by_name}['etudes_stash']['properties'])")
+        ),
+        "['action', 'allow_home', 'for_duration', 'id', 'if_due', 'into', 'item', 'latest', 'path', 'paths']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("{by_name}['etudes_stash']['properties']['paths']['type']")
+        ),
+        "array"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!(
+                "({by_name}['etudes_unpack']['required'], {by_name}['etudes_unpack']['properties']['action']['enum'])"
+            )
+        ),
+        "(['archive'], ['list', 'extract'])"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!(
+                "({by_name}['etudes_history']['properties']['limit']['type'], {by_name}['etudes_history']['properties']['tool']['enum'])"
+            )
+        ),
+        "('integer', ['sweep', 'stash'])"
+    );
+    assert_eq!(
+        query(
+            &json,
+            &format!("list({by_name}['etudes_undo']['properties'])")
+        ),
+        "['id']"
+    );
+    // Both spellings print the same thing.
+    let spelled = Command::new(ETUDES).arg("tool-schema").output().unwrap();
+    assert_eq!(text(&spelled.stdout), json);
+}
+
+/// Send `lines` to one `etudes mcp`, close stdin, and return its stdout.
+fn session(base: &Base, lines: &[String]) -> (String, String, Option<i32>) {
+    let mut child = base
+        .command(Some(KEY_A))
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for line in lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    (text(&out.stdout), text(&out.stderr), out.status.code())
+}
+
+fn call(id: u32, tool: &str, arguments: &str) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"{tool}","arguments":{arguments}}}}}"#
+    )
+}
+
+fn path_json(p: &std::path::Path) -> String {
+    format!("\"{}\"", p.to_str().unwrap())
+}
+
+#[test]
+fn an_mcp_session_lists_and_runs_the_tools() {
+    let base = Base::new("mcp-session");
+    let folder = base.sweepable("desk");
+    let item = base.stashable("share");
+    let archive_dir = base.dir.join("pack");
+    std::fs::create_dir_all(archive_dir.join("inner")).unwrap();
+    std::fs::write(archive_dir.join("inner/readme.txt"), "hello").unwrap();
+    let archive = base.dir.join("pack.tar");
+    let tar = Command::new("tar")
+        .arg("-cf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&archive_dir)
+        .arg("inner")
+        .status()
+        .unwrap();
+    assert!(tar.success());
+
+    let lines = vec![
+        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#.to_string(),
+        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":"ping-1","method":"ping"}"#.to_string(),
+        r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#.to_string(),
+        call(3, "etudes_sweep", &format!(r#"{{"path":{},"since":"0"}}"#, path_json(&folder))),
+        call(4, "etudes_stash", &format!(r#"{{"action":"select","paths":[{}]}}"#, path_json(&item))),
+        call(5, "etudes_history", r#"{"limit":5}"#),
+        call(6, "etudes_undo", "{}"),
+        call(7, "etudes_unpack", &format!(r#"{{"archive":{}}}"#, path_json(&archive))),
+        // Errors.
+        r#"{"jsonrpc":"2.0","id":8,"method":"resources/list"}"#.to_string(),
+        call(9, "etudes_polish", "{}"),
+        call(10, "etudes_sweep", r#"{"path":"--yes"}"#),
+        call(11, "etudes_history", r#"{"limit":"five"}"#),
+        call(12, "etudes_sweep", &format!(r#"{{"path":{},"action":"apply"}}"#, path_json(&folder))),
+        "{not json".to_string(),
+        r#"{"jsonrpc":"1.0","id":13,"method":"ping"}"#.to_string(),
+        r#"[{"jsonrpc":"2.0","id":14,"method":"ping"}]"#.to_string(),
+        // A notification for an unknown method gets no answer at all.
+        r#"{"jsonrpc":"2.0","method":"notifications/whatever"}"#.to_string(),
+        call(15, "etudes_stash", r#"{"action":"inspect"}"#),
+        // Exit 1 (nothing_to_do) is a normal result, not an MCP tool error.
+        call(16, "etudes_undo", "{}"),
+        // Exit 3 (missing_input) is a real tool failure: isError is True.
+        call(
+            17,
+            "etudes_sweep",
+            &format!(r#"{{"path":{}}}"#, path_json(&base.dir.join("no-such-folder"))),
+        ),
+    ];
+    let (stdout, stderr, code) = session(&base, &lines);
+    assert_eq!(code, Some(0), "the server exits cleanly at EOF: {stderr}");
+    let responses: Vec<&str> = stdout.lines().collect();
+    // 21 lines in; two notifications get no answer.
+    assert_eq!(responses.len(), 19, "{stdout}");
+    let all = format!("[{}]", responses.join(","));
+    let by_id = |id: &str, expr: &str| {
+        query(
+            &all,
+            &format!("[r for r in value if r.get('id') == {id}][0]{expr}"),
+        )
+    };
+
+    assert_eq!(by_id("1", "['result']['protocolVersion']"), "2025-06-18");
+    assert_eq!(by_id("1", "['result']['capabilities']"), "{'tools': {}}");
+    assert_eq!(by_id("1", "['result']['serverInfo']['name']"), "etudes");
+    assert_eq!(by_id("'ping-1'", "['result']"), "{}");
+
+    // tools/list is exactly --tool-schema.
+    let listed = by_id("2", "['result']['tools']");
+    assert_eq!(listed, query(&schema(), "value"));
+
+    // sweep plan moved nothing, and reported its plan.
+    assert_eq!(by_id("3", "['result']['isError']"), "False");
+    let plan = by_id("3", "['result']['content'][0]['text']");
+    assert_eq!(query(&plan, "value['scope']['operation']"), "scan");
+    assert!(
+        folder.join("secretname_1.pdf").exists(),
+        "a plan moved a file"
+    );
+
+    // stash select moved the one item (history below sees it; undo after
+    // that brings it back, and the session has run to the end by now).
+    assert_eq!(by_id("4", "['result']['isError']"), "False");
+    let select = by_id("4", "['result']['content'][0]['text']");
+    assert_eq!(query(&select, "value['status']"), "done");
+
+    // history sees the stash.
+    let history = by_id("5", "['result']['content'][0]['text']");
+    assert_eq!(
+        query(
+            &history,
+            "[(o['tool'], o['reversible']) for o in value['operations']]"
+        ),
+        "[('stash', True)]"
+    );
+
+    // undo brought it back.
+    assert_eq!(by_id("6", "['result']['isError']"), "False");
+    assert!(item.exists(), "undo did not restore the stash");
+
+    // unpack listed and extracted nothing.
+    assert_eq!(by_id("7", "['result']['isError']"), "False");
+    let listing = by_id("7", "['result']['content'][0]['text']");
+    assert_eq!(query(&listing, "value['scope']['operation']"), "list");
+    assert!(!base.dir.join("pack").join("pack").exists());
+
+    assert_eq!(by_id("8", "['error']['code']"), "-32601");
+    assert_eq!(by_id("9", "['error']['code']"), "-32602");
+    assert!(by_id("9", "['error']['message']").contains("unknown tool"));
+    assert_eq!(by_id("10", "['error']['code']"), "-32602");
+    assert_eq!(by_id("11", "['error']['code']"), "-32602");
+    assert_eq!(by_id("12", "['error']['code']"), "-32602");
+    assert!(
+        folder.join("secretname_1.pdf").exists(),
+        "apply ran without yes"
+    );
+    assert_eq!(by_id("13", "['error']['code']"), "-32600");
+    assert_eq!(by_id("15", "['error']['code']"), "-32602");
+    // Exit 1 (nothing_to_do) is not an MCP tool error; exit 3 (missing_input) is.
+    assert_eq!(by_id("16", "['result']['isError']"), "False");
+    assert_eq!(by_id("17", "['result']['isError']"), "True");
+    assert_eq!(
+        query(
+            &all,
+            "sorted(r['error']['code'] for r in value if r.get('id') is None)"
+        ),
+        "[-32700, -32600]"
+    );
+    // Nothing but JSON-RPC on stdout.
+    assert_eq!(
+        query(&all, "all(r['jsonrpc'] == '2.0' for r in value)"),
+        "True"
+    );
+}
+
+#[test]
+fn an_unknown_protocol_version_gets_the_fallback_and_eof_ends_the_session() {
+    let base = Base::new("mcp-version");
+    let (stdout, _, code) = session(
+        &base,
+        &[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#.to_string()],
+    );
+    assert_eq!(code, Some(0));
+    assert_eq!(
+        query(&stdout, "value['result']['protocolVersion']"),
+        "2024-11-05"
+    );
+    let (stdout, _, code) = session(&base, &[]);
+    assert_eq!(code, Some(0));
+    assert!(stdout.is_empty());
+}
