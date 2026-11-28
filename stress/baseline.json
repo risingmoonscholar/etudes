@@ -86,5 +86,10 @@
   "127-existing-route-creates-folder": 81,
   "128-moves-from-checked-source-folders": 24,
   "129-unpack-private-copy-code": 20,
-  "130-undo-says-what-remains": 43
+  "130-undo-says-what-remains": 43,
+  "131-etudes-multicall-and-mcp": 73,
+  "132-stash-ttl-gc-and-restore": 39,
+  "133-unpack-selective-and-glob": 48,
+  "134-sweep-plan-id-proposer-memory": 57,
+  "135-pack-repro-secrets-and-atomic": 49
 }

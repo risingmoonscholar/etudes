@@ -24,6 +24,11 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent.parent
 TIMEOUT = int(os.environ.get("MUSTFIRE_CASE_TIMEOUT_S", "600"))
 SHIM = '#!/bin/sh\nexec python3 -I "{py}" {tool} "$@"\n'
+# The multi-call binary picks its tool from the name it was started by, so its
+# shim passes that name on: a symlink named sweep that points at this shim
+# must still run sweep.
+ETUDES_SHIM = '#!/bin/sh\nMUSTFIRE_ARGV0="$0" exec python3 -I "{py}" {tool} "$@"\n'
+TOOLS = ("sweep", "stash", "unpack", "pack", "etudes")
 
 
 def load_cases():
@@ -48,11 +53,12 @@ def mutant_bin(real, scratch):
     for entry in Path(real).iterdir():
         if entry.is_file() and os.access(entry, os.X_OK):
             (mb / entry.name).symlink_to(entry)
-    for tool in ("sweep", "stash", "unpack"):
+    for tool in TOOLS:
         shim = mb / tool
         if shim.is_symlink():
             shim.unlink()
-        shim.write_text(SHIM.format(py=HERE / "mutant.py", tool=tool))
+        template = ETUDES_SHIM if tool == "etudes" else SHIM
+        shim.write_text(template.format(py=HERE / "mutant.py", tool=tool))
         shim.chmod(0o755)
     return mb
 

@@ -12,7 +12,8 @@ These tests are written before the fixes. They fail until the suite meets them.
 3. A scenario that stops early says so.
 4. Every scenario follows the source rules in scripts/check-stress-taste.py.
 5. Every planted bug in stress/mustfire is valid, and every scenario that the
-   audit found weak or bad has at least one planted bug or source rule.
+   audit found weak or bad has at least one planted bug or source rule. Every
+   scenario numbered 131 or higher has at least one planted bug.
 6. A planted-bug shim runs the real binary unchanged for calls it does not target.
 """
 import importlib.util
@@ -182,6 +183,19 @@ class PlantedBugTests(unittest.TestCase):
         planted = {c["scenario"] for c in cases}
         uncovered = sorted(AUDITED - planted - RULED - REVIEW_ONLY)
         self.assertEqual([], uncovered)
+
+    def test_every_scenario_from_131_has_a_planted_bug(self):
+        # From 131 on, a scenario lands with a bug it is proven to catch.
+        cases, _ = mustfire.load_cases()
+        planted = {c["scenario"] for c in cases}
+        new = set()
+        for path in (ROOT / "stress/scenarios").glob("*.sh"):
+            number = path.stem.split("-", 1)[0]
+            if number.isdigit() and int(number) >= 131:
+                new.add(path.stem)
+        self.assertTrue(new, "no scenario numbered 131 or higher was found")
+        self.assertEqual([], sorted(new - planted),
+                         "add a planted bug to stress/mustfire/cases.json for each of these")
 
     def test_untargeted_calls_run_the_real_binary_unchanged(self):
         with tempfile.TemporaryDirectory() as d:

@@ -1,7 +1,7 @@
 """A planted bug in front of a real études binary.
 
-stress/mustfire/run.sh puts a shim named sweep, stash or unpack in a scratch
-BIN folder. The shim runs this file with the tool name and the original
+stress/mustfire/run.py puts a shim named sweep, stash, unpack, pack or etudes in
+a scratch BIN folder. The shim runs this file with the tool name and the original
 arguments. MUSTFIRE_REAL_BIN names the folder with the real binaries, and
 MUSTFIRE_MUTANT names one planted bug from MUTANTS below.
 
@@ -29,14 +29,21 @@ from pathlib import Path
 VALUE_FLAGS = {
     "--depth", "--since", "--map", "--scheme", "--export-plan", "--plan",
     "--plan-digest", "--proposal", "--id", "--item", "--into", "--only",
+    "--reason", "--ttl", "--for", "--glob", "--plan-id", "--apply", "--intent",
+    "--proposer", "-o", "--output", "--exclude", "--manifest", "--limit", "--tool",
+    "--file", "--max-size",
 }
 SUBCOMMANDS = {
     "sweep": {"review", "apply", "propose", "undo", "status", "forget", "verify",
               "contract", "lesson"},
     "stash": {"pop", "status", "inspect", "select", "list", "forget", "verify",
-              "contract"},
+              "contract", "restore", "gc"},
     "unpack": set(),
+    "pack": {"contract", "help"},
+    "etudes": {"history", "undo", "mcp", "sweep", "stash", "unpack", "pack",
+               "--tool-schema", "help", "version"},
 }
+MULTICALL_NAMES = {"sweep", "stash", "unpack", "pack"}
 TAG_XATTR = "com.apple.metadata:_kMDItemUserTags"
 
 
@@ -462,6 +469,220 @@ def status_drops_id(tool, args, rs):
     return p.returncode
 
 
+# --- etudes (the multi-call binary) ------------------------------------------
+
+def mcp_leaks_stdout(tool, args, rs):
+    """etudes mcp prints a status line on stdout before its JSON-RPC replies."""
+    p = run(tool, args)
+    emit(p, out=b"etudes mcp: serving 6 tools on stdio\n" + p.stdout)
+    return p.returncode
+
+
+def mcp_refusal_not_error(tool, args, rs):
+    """etudes mcp reports a tool's refusal or error (exit 2 or 3) as isError false."""
+    p = run(tool, args)
+    emit(p, out=re.sub(rb'"isError"\s*:\s*true', b'"isError":false', p.stdout))
+    return p.returncode
+
+
+def undo_skips_unreadable(tool, args, rs):
+    """etudes undo steps past a newer record it cannot read and reverses an older one."""
+    p = run(tool, args)
+    if p.returncode != 3:
+        emit(p)
+        return p.returncode
+    h = subprocess.run([real("etudes"), "history", "--json"], capture_output=True)
+    try:
+        ops = json.loads(h.stdout).get("operations", [])
+    except ValueError:
+        ops = []
+    older = [o["id"] for o in ops if o.get("reversible")]
+    if not older:
+        emit(p)
+        return p.returncode
+    q = subprocess.run([real("etudes"), "undo", "--id", older[0], *[a for a in args if a == "--json"]],
+                       capture_output=True)
+    emit(q)
+    return q.returncode
+
+
+# --- stash --reason / --ttl / gc ----------------------------------------------
+
+def _holding_files(rs):
+    return sorted((f for f in walk(rs, hidden=True)
+                   if any(part.startswith(".stash-") for part in f.parts)), key=str)
+
+
+def gc_purges_untagged(tool, args, rs):
+    """stash gc also deletes a file held by a batch that has no --ttl."""
+    p = run(tool, args)
+    if p.returncode in (0, 1) and "--dry-run" not in args:
+        held = _holding_files(rs)
+        if held:
+            held[0].unlink()
+    emit(p)
+    return p.returncode
+
+
+def list_purges_expired(tool, args, rs):
+    """stash list quietly runs gc: expired batches vanish while it lists them."""
+    p = run(tool, args)
+    subprocess.run([real(tool), "gc"], capture_output=True)
+    emit(p)
+    return p.returncode
+
+
+def gc_follows_symlink(tool, args, rs):
+    """stash gc refuses a holding folder swapped for a symlink, but deletes what it points at first."""
+    p = run(tool, args)
+    if p.returncode == 2:
+        for r in rs:
+            for dirpath, dirs, files in os.walk(r):
+                for name in [*dirs, *files]:
+                    link = Path(dirpath) / name
+                    if name.startswith(".stash-") and link.is_symlink() and link.resolve().is_dir():
+                        for f in walk([link.resolve()], hidden=True):
+                            f.unlink()
+    emit(p)
+    return p.returncode
+
+
+# --- unpack --only -------------------------------------------------------------
+
+def _into(args):
+    return Path(args[args.index("--into") + 1]) if "--into" in args[:-1] else None
+
+
+def only_extracts_despite_unsafe(tool, args, rs):
+    """unpack --only judges only the selected members: an unsafe member outside the selection is ignored."""
+    p = run(tool, args)
+    dest = _into(args)
+    if p.returncode == 2 and "--only" in args and dest is not None and not dest.exists():
+        dest.mkdir(parents=True)
+        (dest / "selected.txt").write_bytes(b"extracted anyway\n")
+        sys.stderr.write("unpack: extracted 1 entry chosen by --only\n")
+        return 0
+    emit(p)
+    return p.returncode
+
+
+def only_drops_quarantine(tool, args, rs):
+    """unpack --only extracts the selection, but without the archive's quarantine attribute."""
+    p = run(tool, args)
+    dest = _into(args)
+    if p.returncode == 0 and "--only" in args and dest is not None and dest.exists():
+        subprocess.run(["xattr", "-dr", "com.apple.quarantine", str(dest)], capture_output=True)
+    emit(p)
+    return p.returncode
+
+
+# --- sweep plan ids, proposers, preferences ----------------------------------
+
+def plan_id_ignores_stale(tool, args, rs):
+    """apply --plan-id says plan_stale, then moves the folder's files anyway."""
+    p = run(tool, args)
+    said = p.stdout + p.stderr
+    if p.returncode == 2 and "--plan-id" in args and b"plan_stale" in said:
+        m = re.search(rb"Make a new plan: sweep '([^']+)'", p.stderr)
+        if m:
+            root = m.group(1).decode(errors="surrogateescape")
+            subprocess.run([real(tool), "apply", root, "--yes", "--since", "0"], capture_output=True)
+    emit(p)
+    return p.returncode
+
+
+def proposer_moves_held(tool, args, rs):
+    """A hostile proposer is refused, but the held file it aimed at is moved anyway."""
+    p = run(tool, args)
+    if p.returncode == 2 and "--proposer" in args:
+        for r in rs:
+            held = [f for f in r.iterdir() if f.is_file() and "tax" in f.name.lower()]
+            if held:
+                (r / "Stolen").mkdir(exist_ok=True)
+                os.rename(held[0], r / "Stolen" / held[0].name)
+    emit(p)
+    return p.returncode
+
+
+def no_memory_ignored(tool, args, rs):
+    """--no-memory is accepted and ignored: saved preferences still shape the plan."""
+    if "--no-memory" in args:
+        p = run(tool, [a for a in args if a != "--no-memory"])
+        emit(p)
+        return p.returncode
+    os.execv(real(tool), [real(tool), *args])
+
+
+# --- pack -------------------------------------------------------------------------
+
+def _pack_paths(args):
+    source = output = None
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-o", "--output") and i + 1 < len(args):
+            output = Path(args[i + 1])
+            i += 2
+            continue
+        if a in VALUE_FLAGS:
+            i += 2
+            continue
+        if not a.startswith("-") and source is None:
+            source = Path(a)
+        i += 1
+    return source, output
+
+
+def pack_leaks_secret(tool, args, rs):
+    """pack names the secret and exits 2, but writes the archive with the secret inside."""
+    p = run(tool, args)
+    if p.returncode == 2 and b"secret" in (p.stdout + p.stderr):
+        import tarfile
+        source, output = _pack_paths(args)
+        if source is not None and output is not None and not output.exists():
+            with tarfile.open(output, "w:gz") as t:
+                for f in sorted(walk([source], hidden=True), key=str):
+                    if ".git" not in f.relative_to(source).parts:
+                        t.add(f, arcname=str(f.relative_to(source)))
+    emit(p)
+    return p.returncode
+
+
+def pack_bytes_follow_mtime(tool, args, rs):
+    """pack writes the newest source mtime into the gzip header, so the bytes change with mtimes."""
+    p = run(tool, args)
+    source, output = _pack_paths(args)
+    if p.returncode == 0 and source is not None and output is not None \
+            and output.name.endswith((".tar.gz", ".tgz")) and output.is_file():
+        newest = max((int(f.stat().st_mtime) for f in walk([source], hidden=True)), default=0)
+        data = bytearray(output.read_bytes())
+        if len(data) > 8 and data[:2] == b"\x1f\x8b":
+            data[4:8] = newest.to_bytes(4, "little")
+            output.write_bytes(bytes(data))
+    emit(p)
+    return p.returncode
+
+
+def pack_overwrites_destination(tool, args, rs):
+    """pack replaces an existing destination instead of refusing."""
+    p = run(tool, args)
+    source, output = _pack_paths(args)
+    refused = b"destination_exists" in p.stdout or b"already exists" in p.stderr
+    if p.returncode == 2 and refused and output is not None and output.exists():
+        fresh = output.with_name("mustfire-" + output.name)
+        swapped = list(args)
+        for i, a in enumerate(args[:-1]):
+            if a in ("-o", "--output"):
+                swapped[i + 1] = str(fresh)
+        q = run(tool, swapped)
+        if q.returncode == 0 and fresh.exists():
+            os.replace(fresh, output)
+            emit(q)
+            return 0
+    emit(p)
+    return p.returncode
+
+
 MUTANTS = {
     "apply_noop": ("sweep", "apply", apply_noop),
     "apply_returns_odd_name": ("sweep", "apply", apply_returns_odd_name),
@@ -494,11 +715,31 @@ MUTANTS = {
     "pop_exits_1": ("stash", "pop", pop_exits_1),
     "pop_strips_folder_tags": ("stash", "pop", pop_strips_folder_tags),
     "status_drops_id": ("stash", "status", status_drops_id),
+    "mcp_leaks_stdout": ("etudes", "mcp", mcp_leaks_stdout),
+    "mcp_refusal_not_error": ("etudes", "mcp", mcp_refusal_not_error),
+    "etudes_undo_skips_unreadable": ("etudes", "undo", undo_skips_unreadable),
+    "gc_purges_untagged": ("stash", "gc", gc_purges_untagged),
+    "list_purges_expired": ("stash", "list", list_purges_expired),
+    "gc_follows_symlink": ("stash", "gc", gc_follows_symlink),
+    "only_extracts_despite_unsafe": ("unpack", "*", only_extracts_despite_unsafe),
+    "only_drops_quarantine": ("unpack", "*", only_drops_quarantine),
+    "plan_id_ignores_stale": ("sweep", "apply", plan_id_ignores_stale),
+    "proposer_moves_held": ("sweep", "", proposer_moves_held),
+    "no_memory_ignored": ("sweep", "", no_memory_ignored),
+    "pack_leaks_secret": ("pack", "", pack_leaks_secret),
+    "pack_bytes_follow_mtime": ("pack", "", pack_bytes_follow_mtime),
+    "pack_overwrites_destination": ("pack", "", pack_overwrites_destination),
 }
 
 
 def main():
     tool, args = sys.argv[1], sys.argv[2:]
+    if tool == "etudes":
+        # A symlink named sweep (stash, unpack, pack) that points at the etudes
+        # shim runs that tool, exactly as it does for the real binary.
+        name = Path(os.environ.pop("MUSTFIRE_ARGV0", "etudes")).name
+        if name in MULTICALL_NAMES:
+            os.execv(real("etudes"), [name, *args])
     mutant = os.environ.get("MUSTFIRE_MUTANT", "")
     if mutant not in MUTANTS:
         sys.stderr.write(f"mustfire: unknown planted bug {mutant!r}\n")

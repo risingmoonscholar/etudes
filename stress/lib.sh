@@ -43,6 +43,9 @@ FAIL_LINES=(); UNPROVEN_LINES=()
 # stale copy elsewhere cannot be tested by accident.
 BIN="${BIN:?BIN must point at target/release}"
 SWEEP="$BIN/sweep"; STASH="$BIN/stash"; UNPACK="$BIN/unpack"; MKFX="$BIN/mkfx"
+# The multi-call binary (sweep, stash, unpack and pack by symlink name or by
+# subcommand, plus history, undo and mcp) and the archiver.
+ETUDES="$BIN/etudes"; PACK="$BIN/pack"
 
 # Most scenarios are about filesystem behaviour, not whether this machine's
 # login keychain is unlocked. Exercise real sealed journals with one ephemeral

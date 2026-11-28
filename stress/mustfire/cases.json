@@ -29,5 +29,19 @@
   {"scenario": "110-final-message-consistency", "mutant": "status_drops_id", "bug": "stash status --json loses details.id"},
   {"scenario": "112-locked-items", "mutant": "tags_locked_file", "bug": "a tag run tags a locked file"},
   {"scenario": "115-non-utf8-arguments", "mutant": "sweep_mangles_argument_name", "bug": "the message names the wrong argument"},
-  {"scenario": "128-moves-from-checked-source-folders", "mutant": "sweep_wrong_reason_code", "bug": "a changed source folder is refused with the wrong reason code"}
+  {"scenario": "128-moves-from-checked-source-folders", "mutant": "sweep_wrong_reason_code", "bug": "a changed source folder is refused with the wrong reason code"},
+  {"scenario": "131-etudes-multicall-and-mcp", "mutant": "mcp_leaks_stdout", "bug": "etudes mcp prints a line that is not JSON-RPC on stdout"},
+  {"scenario": "131-etudes-multicall-and-mcp", "mutant": "mcp_refusal_not_error", "bug": "etudes mcp reports a tool's exit 3 as isError false"},
+  {"scenario": "131-etudes-multicall-and-mcp", "mutant": "etudes_undo_skips_unreadable", "bug": "etudes undo steps past an unreadable newer record and reverses an older one"},
+  {"scenario": "132-stash-ttl-gc-and-restore", "mutant": "gc_purges_untagged", "bug": "stash gc deletes a file held by a batch with no --ttl"},
+  {"scenario": "132-stash-ttl-gc-and-restore", "mutant": "list_purges_expired", "bug": "stash list deletes an expired batch while listing it"},
+  {"scenario": "132-stash-ttl-gc-and-restore", "mutant": "gc_follows_symlink", "bug": "stash gc deletes the files a symlinked holding folder points at"},
+  {"scenario": "133-unpack-selective-and-glob", "mutant": "only_extracts_despite_unsafe", "bug": "unpack --only extracts despite an unsafe member outside the selection"},
+  {"scenario": "133-unpack-selective-and-glob", "mutant": "only_drops_quarantine", "bug": "unpack --only drops the archive's quarantine attribute"},
+  {"scenario": "134-sweep-plan-id-proposer-memory", "mutant": "plan_id_ignores_stale", "bug": "apply --plan-id reports plan_stale but moves the files anyway"},
+  {"scenario": "134-sweep-plan-id-proposer-memory", "mutant": "proposer_moves_held", "bug": "a refused hostile proposer still moves the held tax return"},
+  {"scenario": "134-sweep-plan-id-proposer-memory", "mutant": "no_memory_ignored", "bug": "--no-memory is ignored and saved preferences still shape the plan"},
+  {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_leaks_secret", "bug": "pack refuses a secret but writes an archive holding it"},
+  {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_bytes_follow_mtime", "bug": "pack's bytes change when only source mtimes change"},
+  {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_overwrites_destination", "bug": "pack replaces an existing destination"}
 ]

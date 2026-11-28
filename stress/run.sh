@@ -3,6 +3,7 @@
 #
 #   stress/run.sh            all scenarios
 #   stress/run.sh scale      only scenarios whose name contains "scale"
+#   stress/run.sh 131 135    scenarios whose name contains any of the words
 #   STRESS_TIER=fast stress/run.sh  catalogued fast-contract tier only
 #
 # Exit: 0 all passed · 1 something failed · 2 nothing could be proven here ·
@@ -44,7 +45,7 @@ trap cleanup_run_lock EXIT
 
 if [ -z "${BIN:-}" ]; then
   echo "building release binaries"
-  cargo build --release --quiet || { echo "build failed"; exit 1; }
+  cargo build --release --workspace --quiet || { echo "build failed"; exit 1; }
   BIN="$PWD/target/release"
 fi
 export BIN="$(cd "$BIN" && pwd)"
@@ -61,7 +62,7 @@ trap 'cleanup_run_lock; eval "$_stress_state_cleanup"' EXIT
 # per scenario.
 SCENARIO=run BIN="$BIN" bash -c 'source stress/lib.sh; sweep_orphaned_volumes'
 
-filter="${1:-}"
+filters=("$@")
 tier="${STRESS_TIER:-all}"
 case "$tier" in all|fast|load|platform) ;; *) echo "unknown STRESS_TIER: $tier"; exit 2;; esac
 TOTAL_P=0; TOTAL_F=0; TOTAL_U=0
@@ -84,7 +85,13 @@ printf 'id\tpassed\tfailed\tunproven\tduration_ms\tchild_exit\tevidence\n' > "$R
 
 for s in stress/scenarios/*.sh; do
   name=$(basename "$s" .sh)
-  [ -n "$filter" ] && [[ "$name" != *"$filter"* ]] && continue
+  if [ ${#filters[@]} -gt 0 ]; then
+    wanted=0
+    for filter in "${filters[@]}"; do
+      [[ "$name" == *"$filter"* ]] && wanted=1
+    done
+    [ "$wanted" = 1 ] || continue
+  fi
   if [ "$tier" != all ]; then
     scenario_tier=$(python3 - "$name" <<'PY'
 import json, sys
