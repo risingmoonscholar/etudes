@@ -55,11 +55,19 @@ USAGE
     stash status [PATH]             what is stashed, and when it is due back
     stash inspect --id ID           inspect item ids and what remains held
     stash status --all              every stash this machine's journals know,
-                                    paths redacted; --paths shows them
+                                    paths redacted; --paths shows them to a
+                                    person at a terminal
+    --show-origins                  status/list: show each stash's folder and the
+                                    folders its items came from, to any caller
+                                    that asks (an agent included). Never the
+                                    default; never file names
     stash list                      the same as status; both show bytes held,
                                     age and reason, and change nothing
     stash gc [--dry-run]            permanently delete what --ttl batches hold once
                                     expired; batches without --ttl are never purged
+    --no-gc                         stash/select: do not purge expired --ttl
+                                    batches after this stash (by default a
+                                    stash ends by doing what `stash gc` does)
     stash contract --json           print the versioned capability contract
     --no-journal                    folder mode only; removes undo. stash select needs undo
     --allow-home                    stash your whole home folder; refused without it
@@ -169,7 +177,7 @@ fn run_main(args: Vec<String>) -> ExitCode {
             println!("stash {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Some("select") => cmd_select(&args),
+        Some("select") => after_stash(&args, cmd_select(&args)),
         Some("pop" | "restore") => match check_flags("pop", &args) {
             Ok(()) => cmd_pop(&args),
             Err(m) => {
@@ -214,7 +222,10 @@ fn run_main(args: Vec<String>) -> ExitCode {
                 })
             }
         },
-        None => cmd_stash(&std::env::current_dir().unwrap_or_default(), &args),
+        None => after_stash(
+            &args,
+            cmd_stash(&std::env::current_dir().unwrap_or_default(), &args),
+        ),
         // A leading flag means "stash the current directory", which is the most
         // destructive thing this tool does. An unrecognised one must therefore
         // be refused, not treated as consent: `stash --dry-run` used to empty
@@ -224,7 +235,7 @@ fn run_main(args: Vec<String>) -> ExitCode {
                 let path = positional_path(&args)
                     .map(|s| PathBuf::from(expand_tilde(s)))
                     .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                stash_checked(&path, &args)
+                after_stash(&args, stash_checked(&path, &args))
             } else {
                 eprintln!("stash: unknown option {p}. Run `stash help`.");
                 refuse(etude_cli_support::reason::Code::UnknownOption)
@@ -236,7 +247,7 @@ fn run_main(args: Vec<String>) -> ExitCode {
             );
             refuse(etude_cli_support::reason::Code::InvalidArguments)
         }
-        Some(p) => stash_checked(&PathBuf::from(expand_tilde(p)), &args),
+        Some(p) => after_stash(&args, stash_checked(&PathBuf::from(expand_tilde(p)), &args)),
     }
 }
 
@@ -265,6 +276,7 @@ const STASH_FLAGS: &[&str] = &[
     "--ttl",
     "--json",
     "--no-journal",
+    "--no-gc",
     "--allow-home",
     "--export-plan",
     "--plan",
@@ -287,6 +299,7 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
             "--ttl",
             "--json",
             "--no-journal",
+            "--no-gc",
             "--allow-home",
             "--export-plan",
             "--plan",
@@ -308,7 +321,10 @@ const COMMAND_FLAGS: &[(&str, &[&str])] = &[
     ),
     ("inspect", &["--id", "--json"]),
     ("gc", &["--dry-run", "--json"]),
-    ("status", &["--json", "--all", "--paths", "--id"]),
+    (
+        "status",
+        &["--json", "--all", "--paths", "--show-origins", "--id"],
+    ),
 ];
 
 fn refusal_reason(code: etude_cli_support::reason::Code) {
@@ -635,6 +651,7 @@ fn journal_metadata(
     Ok(etude_core::journal::Metadata {
         reason: reason.map(str::to_owned),
         expires_at,
+        created: Vec::new(),
     })
 }
 
@@ -2741,6 +2758,148 @@ fn purge_item(path: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Delete what one planned batch holds, then its empty holding folder and its
+/// record. Returns the items deleted, their bytes, and whether all of it went.
+/// The one place a stash's payload is deleted: `stash gc` and the purge that
+/// ends a stash both come through here, after [`gc_plan`] accepted the batch.
+fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
+    let mut deleted = 0usize;
+    let mut bytes = 0u64;
+    let mut complete = true;
+    for item in &plan.items {
+        let size = batches::tree_usage(item)
+            .map(|usage| usage.bytes)
+            .unwrap_or(0);
+        match purge_item(item) {
+            Ok(()) => {
+                deleted += 1;
+                bytes = bytes.saturating_add(size);
+            }
+            Err(error) => {
+                complete = false;
+                eprintln!(
+                    "stash: could not delete an item of {}: {}.",
+                    plan.journal.id,
+                    etude_cli_support::plain_io_error(&error)
+                );
+            }
+        }
+    }
+    if complete {
+        if selection::is_selection_root(&plan.journal.root) {
+            selection::remove_empty_root(&plan.journal);
+        } else {
+            let _ = std::fs::remove_dir(&plan.holding);
+        }
+        if let Err(error) = plan.journal.forget() {
+            complete = false;
+            eprintln!(
+                "stash: deleted what {} held, but could not remove its undo record: {}.",
+                plan.journal.id,
+                etude_cli_support::plain_journal_error(&error)
+            );
+        }
+    }
+    (deleted, bytes, complete)
+}
+
+/// What the purge at the end of a stash did.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct LazyPurge {
+    batches: usize,
+    items: usize,
+    freed_bytes: u64,
+    /// Expired batches left alone: unsafe to purge, or not fully deleted.
+    skipped: usize,
+}
+
+/// Purge expired `--ttl` batches, as `stash gc` would, without being asked.
+///
+/// The same selection (`batches::expired`: a batch with no `--ttl` never
+/// qualifies), the same containment checks (`gc_plan`) and the same deletion
+/// (`purge_plan`) as `stash gc`. `keep` is the batch this run just made, which
+/// is never purged by the run that made it, whatever its `--ttl`. A key is
+/// never created for this: with no key there is nothing it could read.
+fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
+    let key = etude_keep::key_if_present().ok().flatten()?;
+    let sealer = KeychainSeal { key };
+    // Its own receipt category: this lists the journal store, never a folder
+    // of the person's, and `stash select` promises it scans none of those.
+    let (live, _unreadable) = batches::survey_as(&sealer, "journal_store_enumeration").ok()?;
+    let now = now_secs();
+    let mut expired: Vec<_> = live
+        .into_iter()
+        .filter(|journal| batches::expired(journal, now))
+        .filter(|journal| keep != Some(journal.id.as_str()))
+        .collect();
+    expired.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut done = LazyPurge::default();
+    for journal in expired {
+        let Ok(plan) = gc_plan(journal) else {
+            done.skipped += 1;
+            continue;
+        };
+        let (deleted, bytes, complete) = purge_plan(&plan);
+        done.items += deleted;
+        done.freed_bytes = done.freed_bytes.saturating_add(bytes);
+        if complete {
+            done.batches += 1;
+        } else {
+            done.skipped += 1;
+        }
+    }
+    Some(done)
+}
+
+/// The end of every stash and `stash select` that moved something: purge what
+/// expired `--ttl` batches hold, unless `--no-gc`, and say so in the result.
+/// Not after a refusal, an export, or `--no-journal` (which touches no record).
+fn after_stash(args: &[String], code: ExitCode) -> ExitCode {
+    use etude_core::json as j;
+    let words = || args.iter().take_while(|arg| *arg != "--");
+    let has = |name: &str| words().any(|arg| arg == name);
+    if code != ExitCode::SUCCESS || has("--export-plan") || has("--no-journal") {
+        return code;
+    }
+    // Help, version and the like end here too: they recorded no stash.
+    let Some(made) = etude_cli_support::envelope::recovery_id() else {
+        return code;
+    };
+    let ran = !has("--no-gc");
+    let purged = if ran {
+        purge_expired_lazily(Some(&made)).unwrap_or_default()
+    } else {
+        LazyPurge::default()
+    };
+    etude_cli_support::envelope::detail_field(
+        "purged_expired",
+        j::obj(&[
+            ("ran", j::bool(ran)),
+            ("batches", j::num(purged.batches)),
+            ("items", j::num(purged.items)),
+            ("freed_bytes", j::num(purged.freed_bytes)),
+            ("skipped", j::num(purged.skipped)),
+        ]),
+    );
+    if purged.items + purged.batches > 0 {
+        etude_cli_support::envelope::effect("batches_purged", purged.batches);
+        etude_cli_support::envelope::effect("items_deleted", purged.items);
+        eprintln!(
+            "stash: also deleted {} ({}) from {} whose --ttl had passed. This cannot be undone. --no-gc skips this.",
+            etude_cli_support::counted(purged.items, "item", "items"),
+            human_bytes(purged.freed_bytes),
+            etude_cli_support::counted(purged.batches, "expired stash", "expired stashes"),
+        );
+    }
+    if purged.skipped > 0 {
+        eprintln!(
+            "stash: {} left alone; `stash gc` says why.",
+            etude_cli_support::counted(purged.skipped, "expired stash was", "expired stashes were"),
+        );
+    }
+    code
+}
+
 /// `stash gc [--dry-run]`: delete what expired `--ttl` batches hold.
 ///
 /// Lazy and explicit: nothing runs in the background, and only batches the
@@ -2808,47 +2967,14 @@ fn cmd_gc(args: &[String]) -> ExitCode {
     let mut failed = 0usize;
     let mut rows = Vec::new();
     for plan in &planned {
-        let mut deleted = 0usize;
-        let mut bytes = 0u64;
+        let deleted;
+        let bytes;
         let mut complete = true;
         if dry_run {
             deleted = plan.items.len();
             bytes = plan.bytes;
         } else {
-            for item in &plan.items {
-                let size = batches::tree_usage(item)
-                    .map(|usage| usage.bytes)
-                    .unwrap_or(0);
-                match purge_item(item) {
-                    Ok(()) => {
-                        deleted += 1;
-                        bytes = bytes.saturating_add(size);
-                    }
-                    Err(error) => {
-                        complete = false;
-                        eprintln!(
-                            "stash: could not delete an item of {}: {}.",
-                            plan.journal.id,
-                            etude_cli_support::plain_io_error(&error)
-                        );
-                    }
-                }
-            }
-            if complete {
-                if selection::is_selection_root(&plan.journal.root) {
-                    selection::remove_empty_root(&plan.journal);
-                } else {
-                    let _ = std::fs::remove_dir(&plan.holding);
-                }
-                if let Err(error) = plan.journal.forget() {
-                    complete = false;
-                    eprintln!(
-                        "stash: deleted what {} held, but could not remove its undo record: {}.",
-                        plan.journal.id,
-                        etude_cli_support::plain_journal_error(&error)
-                    );
-                }
-            }
+            (deleted, bytes, complete) = purge_plan(plan);
         }
         if complete {
             purged_batches += 1;
@@ -3066,11 +3192,14 @@ fn paths_gate(show_paths: bool, is_tty: bool) -> Result<(), String> {
 }
 
 fn cmd_status_all(args: &[String]) -> ExitCode {
-    let show_paths = flag(args, "--paths");
+    // --show-origins is the explicit opt-in any caller may make, an agent
+    // included. --paths stays what it was: for a person at a terminal.
+    let show_origins = flag(args, "--show-origins");
+    let show_paths = flag(args, "--paths") || show_origins;
     // Disclosure gate BEFORE the keychain: a machine-wide-read refusal must
     // not be pre-empted by an unrelated key error, or the reason is wrong.
     if let Err(msg) = paths_gate(
-        show_paths,
+        show_paths && !show_origins,
         std::io::IsTerminal::is_terminal(&std::io::stdin()),
     ) {
         eprintln!("{msg}");
@@ -3093,7 +3222,7 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
         use etude_core::json as j;
         let rows = match stashes
             .iter()
-            .map(|batch| batches::row(batch, show_paths))
+            .map(|batch| batches::row(batch, show_paths, show_origins))
             .collect::<Result<Vec<_>, _>>()
         {
             Ok(rows) => rows,
@@ -3118,7 +3247,8 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
                             .collect::<Vec<_>>()
                     )
                 ),
-                ("paths_shown", j::bool(show_paths))
+                ("paths_shown", j::bool(show_paths)),
+                ("origins_shown", j::bool(show_origins)),
             ])
         );
     } else if stashes.is_empty() {
@@ -3165,12 +3295,19 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
                     return fail(journal_reason(&error));
                 }
             }
+            if show_origins {
+                for origin in batches::origins(batch) {
+                    println!("    from: {}", etude_cli_support::shown(&origin));
+                }
+            }
             if let Some(note) = damage_note(batch) {
                 println!("{note}");
             }
         }
         if !show_paths {
-            println!("  paths are redacted; `stash status --all --paths` shows them.");
+            println!(
+                "  paths are redacted; `stash status --all --paths` shows them, and --show-origins shows them to any caller."
+            );
         }
     }
     if let Some(first) = unreadable.first() {
@@ -3344,7 +3481,13 @@ fn cmd_status(args: &[String]) -> ExitCode {
         if !batches.is_empty() {
             let rows = match batches
                 .iter()
-                .map(|batch| batches::row(batch, false))
+                .map(|batch| {
+                    batches::row(
+                        batch,
+                        flag(args, "--show-origins"),
+                        flag(args, "--show-origins"),
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()
             {
                 Ok(value) => value,
@@ -3970,6 +4113,7 @@ mod tests {
                 "--ttl",
                 "--json",
                 "--no-journal",
+                "--no-gc",
                 "--allow-home",
                 "--export-plan",
                 "--plan",

@@ -2,8 +2,12 @@
 
 Unpack opens an archive without the surprises. Back to the [README](../README.md).
 
-`unpack` has no undo. It writes no journal, so no command reverses an
-extraction.
+`unpack` has no undo command of its own. It keeps an encrypted record of each
+extraction, and `etudes undo` uses that record to remove the extracted folder.
+It removes the folder only while every extracted file is unchanged and nothing
+has been added to it; if not, it removes nothing and exits 3. It never touches
+the archive. `--no-journal` keeps no record. See
+[undo and journals](undo-and-journals.md).
 
 ## An audited transaction
 

@@ -317,10 +317,12 @@ fn gc_purges_only_expired_ttl_batches_and_dry_run_touches_nothing() {
     f.write("other/kept.txt", b"keep");
     let expired = f.stash("tree", &["--ttl", "0m", "--reason", "scratch"]);
     // Overdue, but --for is only a reminder and this has no --ttl.
-    let kept = f.stash("other", &["--for", "0m"]);
+    // --no-gc: this test is about the explicit command, so the purge that
+    // ends a stash is switched off for the stashes made after the expired one.
+    let kept = f.stash("other", &["--for", "0m", "--no-gc"]);
     // Expires later: not yet.
     f.write("later/soon.txt", b"soon");
-    let later = f.stash("later", &["--ttl", "1w"]);
+    let later = f.stash("later", &["--ttl", "1w", "--no-gc"]);
     let held_tree = holding(&f.path("tree"));
     let held_other = holding(&f.path("other"));
     assert_eq!(f.journals().len(), 3);
@@ -476,4 +478,228 @@ fn gc_takes_no_folder_and_reason_ttl_are_refused_with_plans() {
     let out = f.run(&["gc"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(text(&out.stdout).contains("Nothing has expired"));
+}
+
+#[test]
+fn a_stash_ends_by_purging_expired_ttl_batches_and_only_those() {
+    let f = Fixture::new();
+    f.write("tree/doomed.txt", b"0123456789");
+    f.write("tree/dir/inner.txt", b"abc");
+    f.write("other/kept.txt", b"keep");
+    f.write("later/soon.txt", b"soon");
+    f.write("fresh/new.txt", b"new");
+    f.write("picked/one.txt", b"one");
+
+    // The run that makes an already-expired batch does not purge it.
+    let out = f.run(&[f.path("tree").to_str().unwrap(), "--ttl", "0m", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let expired = query(&out, "value['details']['stash_id']");
+    assert_eq!(
+        query(&out, "value['details']['purged_expired']"),
+        "{'ran': True, 'batches': 0, 'items': 0, 'freed_bytes': 0, 'skipped': 0}"
+    );
+    let held_tree = holding(&f.path("tree"));
+    assert_eq!(
+        fs::read(held_tree.join("doomed.txt")).unwrap(),
+        b"0123456789"
+    );
+
+    // --no-gc: the next stash leaves it for an explicit gc. Overdue --for and
+    // an unexpired --ttl are never candidates.
+    let kept = f.stash("other", &["--for", "0m", "--no-gc"]);
+    let later = f.stash("later", &["--ttl", "1w", "--no-gc"]);
+    assert!(held_tree.join("doomed.txt").exists());
+    assert_eq!(f.journals().len(), 3);
+
+    // status and list are read-only: they purge nothing.
+    let before = f.snapshot();
+    for args in [
+        &["status", "--all", "--json"][..],
+        &["list", "--all"],
+        &["status", "--all", "--show-origins", "--json"],
+    ] {
+        assert_eq!(f.run(args).status.code(), Some(0), "{args:?}");
+        assert_eq!(f.snapshot(), before, "{args:?} changed something");
+    }
+
+    // A stash with the default: the expired batch goes, and only it.
+    let out = f.run(&[f.path("fresh").to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        query(&out, "value['details']['purged_expired']"),
+        "{'ran': True, 'batches': 1, 'items': 2, 'freed_bytes': 13, 'skipped': 0}"
+    );
+    assert!(
+        text(&out.stderr).contains("also deleted 2 items (13 bytes) from 1 expired stash"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(
+        query(
+            &out,
+            "sorted((c['name'], c['count']) for c in value['effects']['counters'] if c['name'] in ('batches_purged', 'items_deleted'))"
+        ),
+        "[('batches_purged', 1), ('items_deleted', 2)]"
+    );
+    assert!(
+        !held_tree.exists(),
+        "the expired holding folder is still there"
+    );
+    assert_eq!(fs::read_dir(f.path("tree")).unwrap().count(), 0);
+    assert!(
+        !f.journals()
+            .iter()
+            .any(|path| path.to_string_lossy().contains(&expired))
+    );
+    assert_eq!(
+        fs::read(holding(&f.path("other")).join("kept.txt")).unwrap(),
+        b"keep"
+    );
+    assert_eq!(
+        fs::read(holding(&f.path("later")).join("soon.txt")).unwrap(),
+        b"soon"
+    );
+    assert_eq!(
+        fs::read(holding(&f.path("fresh")).join("new.txt")).unwrap(),
+        b"new"
+    );
+
+    // `stash select` ends the same way, and a refusal purges nothing.
+    f.write("again/gone.txt", b"gone!");
+    let second = f.stash("again", &["--ttl", "0m", "--no-gc"]);
+    let refused = f.run(&["select", f.path("no-such-item").to_str().unwrap(), "--json"]);
+    assert_ne!(refused.status.code(), Some(0));
+    assert!(holding(&f.path("again")).join("gone.txt").exists());
+    let out = f.run(&[
+        "select",
+        f.path("picked/one.txt").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        query(&out, "value['details']['purged_expired']"),
+        "{'ran': True, 'batches': 1, 'items': 1, 'freed_bytes': 5, 'skipped': 0}"
+    );
+    assert!(
+        !f.journals()
+            .iter()
+            .any(|path| path.to_string_lossy().contains(&second))
+    );
+    // What was never tagged, and what has not expired, still pops.
+    for id in [&kept, &later] {
+        let out = f.run(&["pop", "--id", id, "--json"]);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert_eq!(fs::read(f.path("other/kept.txt")).unwrap(), b"keep");
+    assert_eq!(fs::read(f.path("later/soon.txt")).unwrap(), b"soon");
+}
+
+#[test]
+fn the_purge_after_a_stash_never_follows_a_holding_folder_link() {
+    let f = Fixture::new();
+    f.write("tree/doomed.txt", b"0123456789");
+    f.write("victim/precious.txt", b"not stashed by this batch");
+    f.write("next/a.txt", b"a");
+    f.stash("tree", &["--ttl", "0m"]);
+    // Swap the holding folder for a link to a stash-shaped folder elsewhere.
+    let held = holding(&f.path("tree"));
+    let name = held.file_name().unwrap().to_owned();
+    let decoy = f.path("victim").join(&name);
+    fs::create_dir_all(&decoy).unwrap();
+    fs::write(decoy.join("doomed.txt"), b"precious bytes").unwrap();
+    fs::rename(&held, f.path("moved-away")).unwrap();
+    std::os::unix::fs::symlink(&decoy, &held).unwrap();
+
+    let out = f.run(&[f.path("next").to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        query(&out, "value['details']['purged_expired']"),
+        "{'ran': True, 'batches': 0, 'items': 0, 'freed_bytes': 0, 'skipped': 1}"
+    );
+    assert_eq!(
+        fs::read(decoy.join("doomed.txt")).unwrap(),
+        b"precious bytes"
+    );
+    assert_eq!(
+        fs::read(f.path("moved-away/doomed.txt")).unwrap(),
+        b"0123456789"
+    );
+    assert_eq!(f.journals().len(), 2, "a skipped batch lost its record");
+}
+
+#[test]
+fn origins_are_shown_only_to_a_caller_that_asks_and_never_name_an_item() {
+    let f = Fixture::new();
+    f.write("tree/five.txt", b"12345");
+    f.write("other/a/deep.txt", b"d");
+    f.write("other/b/deep.txt", b"e");
+    let folder = f.stash("tree", &["--no-gc"]);
+    let out = f.run(&[
+        "select",
+        f.path("other/a/deep.txt").to_str().unwrap(),
+        f.path("other/b/deep.txt").to_str().unwrap(),
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let selected = query(&out, "value['details']['stash_id']");
+    let root = f.0.to_str().unwrap().to_owned();
+
+    // Default, and --paths from something that is not a terminal: no path.
+    let plain = f.run(&["status", "--all", "--json"]);
+    assert_eq!(plain.status.code(), Some(0));
+    assert_eq!(
+        query(
+            &plain,
+            "(sorted(set(r['root'] for r in value['details']['stashes'])), any('origins' in r for r in value['details']['stashes']), value['details']['paths_shown'], value['details']['origins_shown'])"
+        ),
+        "(['<redacted>'], False, False, False)"
+    );
+    assert!(!text(&plain.stdout).contains(&root), "a path leaked");
+    assert_eq!(
+        f.run(&["status", "--all", "--paths", "--json"])
+            .status
+            .code(),
+        Some(2),
+        "--paths must still answer only to a terminal"
+    );
+
+    // Asked for in so many words: folders, never an item's name.
+    let shown = f.run(&["list", "--all", "--show-origins", "--json"]);
+    assert_eq!(shown.status.code(), Some(0), "{}", text(&shown.stderr));
+    assert_eq!(
+        query(
+            &shown,
+            &format!(
+                "(value['details']['origins_shown'], [r['origins'] for r in value['details']['stashes'] if r['id'] == '{folder}'], [r['origins'] for r in value['details']['stashes'] if r['id'] == '{selected}'])"
+            )
+        ),
+        format!("(True, [['{root}/tree']], [['{root}/other/a', '{root}/other/b']])")
+    );
+    assert_eq!(
+        query(
+            &shown,
+            &format!("[r['root'] for r in value['details']['stashes'] if r['id'] == '{folder}']")
+        ),
+        format!("['{root}/tree']")
+    );
+    for name in ["five.txt", "deep.txt"] {
+        assert!(
+            !text(&shown.stdout).contains(name),
+            "--show-origins named {name}"
+        );
+    }
+    let human = f.run(&["status", "--all", "--show-origins"]);
+    assert!(text(&human.stdout).contains(&format!("from: {root}/other/a")));
+    assert!(!text(&human.stdout).contains("deep.txt"));
+    // For one folder too.
+    let one = f.run(&[
+        "status",
+        f.path("tree").to_str().unwrap(),
+        "--show-origins",
+        "--json",
+    ]);
+    assert_eq!(one.status.code(), Some(0), "{}", text(&one.stderr));
+    assert!(text(&one.stdout).contains(&format!("{root}/tree")));
 }

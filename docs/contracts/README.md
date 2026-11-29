@@ -51,11 +51,13 @@ Scope domains resolve as follows:
 | `expired_journal_store` | The encrypted bytes of journals outside stash older than the core TTL, opened by an apply-type run with its own key to check the key fits before pruning |
 | `popped_stash_journals_past_ttl` | Stash journals older than the core TTL that open with the current key and hold nothing: no item still moved, no damaged progress tail, no unrecorded move on disk. Removed by `stash pop`. A stash journal that does not open with the current key is never removed by the tools, not by this prune, sweep's prune or `sweep forget`, because it may still restore files. `stash status --all` names it as unreadable; once its files are back, remove the file `stash-ID.journal` from the state directory by hand (`sweep forget` prints the `rm` step for each stash record, with or without `--yes`; without `--yes` it then stops before destroying the shared key, and with `--yes` it first says that those records will no longer open and their files stay in the hidden `.stash-` folders) |
 | `journal_key`, `keychain_if_no_supplied_key` | Supplied key or shared login keychain key; acquisition may create a key when none exists |
-| `sweep_journals`, `shared_keychain_key_if_authorized` | Forget removes sweep's journals; destroying the shared key has separate guards |
+| `sweep_journals`, `unpack_and_pack_journals`, `shared_keychain_key_if_authorized` | Forget removes sweep's journals, and unpack's and pack's undo records, which hold nothing and would never open again once the key is gone; it never removes a stash's. Destroying the shared key has separate guards |
 | `empty_group_directories`, `empty_holding_directories` | Empty directories removed after restoration, or after `stash gc` purged what they held |
 | `held_tree_metadata` | No-follow metadata of items a live stash still holds, and a no-follow walk of held folders, to report the bytes held; no contents read |
 | `held_entries_of_expired_opt_in_ttl_batches` | `stash gc` only: the held items of a batch stashed with `--ttl` whose time has passed, deleted without following links, each checked to resolve inside that batch's own `.stash-` holding folder |
 | `terminal_input` | Review, inspection or key destruction consent and choices |
+| `proposer_text_prefixes_if_builtin_proposer` | Sweep's built-in proposer only (`--plan` with `--intent` and no `--proposer`, or `--proposer builtin`): at most the first 4,096 bytes of each eligible regular file whose extension is plain text, Markdown, code, JSON, CSV or a log, opened without following a link; a file holding a NUL is not used. Held files are never eligible, so they are never read. Counted in the `proposer_text_prefixes` observation category |
+| `new_destination_tree_bytes`, `new_manifest_file_bytes_if_manifest` | The files unpack has just published, and the manifest file pack has just published, read in full once to record their SHA-256 in the undo record; skipped by `--no-journal` |
 | `archive_bytes`, `archive_metadata` | The requested archive's bytes and filesystem metadata |
 | `private_archive_copy`, `os_random_bytes` | A temporary private copy of the archive and /dev/urandom bytes for its name |
 | `destination_parent_metadata`, `volume_free_space` | Destination checks and the volume measurement used for the default soft extraction budget |
@@ -337,7 +339,7 @@ Recovery names its operation-specific mode and conditions. Moves use
 conditional journal restoration; `--no-journal` requires manual restoration.
 Queries and scans need no operation undo; their declared startup effects still
 apply. Restore failures require resolving refusals before retrying remaining
-journal entries. Recovery verification remains unproven by the envelope. Unpack retains its source archive and has no undo command.
+journal entries. Recovery verification remains unproven by the envelope. Unpack retains its source archive and has no undo command of its own; since declaration version 11, `etudes undo` removes an unchanged extraction, and `recovery.operation` carries the record's id.
 
 ## Unpack quarantine declaration (introduced in version 3)
 
@@ -600,15 +602,100 @@ exits 1 (`nothing_to_do`) before any destination or staging exists. No read or
 write domain changes. `v10/unpack.json` pins this declaration and
 `v1/unpack.json` mirrors it; `v9/unpack.json` remains retained.
 
+**Declaration version 19 (sweep)** adds the built-in proposer. `--plan
+--intent TEXT` with no `--proposer`, or `--proposer builtin`, runs it in the
+sweep process; `--proposer none` runs none. The names `builtin` and `none` are
+not executables. `observation_scope.content_exceptions` gains
+`builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin`,
+and `save_plan` gains the read domain `proposer_text_prefixes_if_builtin_proposer`;
+the read is counted in the `proposer_text_prefixes` observation category.
+`proposer` gains `builtin`, `builtin_inputs`, `builtin_decisions`,
+`builtin_folders` and `builtin_result`, and `intent.output` now says that an
+intent can change the saved plan. The built-in proposer is given only the
+plan's eligible items, and its answer is checked by the same rules as
+`sweep propose`. A folder name never comes from a file's contents. When it
+changes nothing, or its proposal does not pass the check, `details.proposer.used`
+is `false` and the saved plan is sweep's own. `forget` gains the write domain
+`unpack_and_pack_journals`: it now removes unpack's and pack's undo records
+with sweep's own, because they hold nothing and could not be read once the key
+is destroyed. It still removes no stash record. `v19/sweep.json` pins this
+declaration and `v1/sweep.json` mirrors it; `v18/sweep.json` remains retained.
+The result envelope stays at version 4.
+
+**Declaration version 16 (stash)** adds two things. First, a `stash` or
+`stash select` that exits 0 with a journal ends by purging expired `--ttl`
+batches, as `stash gc` does: the same expiry test, the same containment checks
+and the same deletion. It never purges the batch that run made, never a batch
+without `--ttl`, and never creates a key to do it. `--no-gc`, `--no-journal`,
+`--export-plan` and any refusal skip it. `details.purged_expired` reports
+`ran`, `batches`, `items`, `freed_bytes` and `skipped`. So
+`deletion.user_payloads` is now
+`expired_opt_in_ttl_batches_only;_by_stash_gc_or_at_the_end_of_a_stash_or_select_unless_--no-gc`,
+and the `stash` operation gains the read domains `journal_store`,
+`journal_recorded_paths_metadata` and `held_tree_metadata` and the write
+domains `held_entries_of_expired_opt_in_ttl_batches` and
+`empty_holding_directories`. Its listing of the journal store is counted in
+the `journal_store_enumeration` observation category, apart from
+`directory_enumeration`. `stash status` and `stash list` stay read-only.
+Second, `stash status --show-origins` (and `list`) is an explicit opt-in that
+any caller may make, an agent included: each row gives the stash's folder as
+`root` and, as `origins`, the parent folders of its held items' original
+paths, at most 50, never an item's name. Without it `root` is `<redacted>`.
+`--paths` still answers only to a terminal. `batches` gains `lazy_gc` and
+`origins`. `v16/stash.json` pins this declaration and `v1/stash.json` mirrors
+it; `v15/stash.json` remains retained.
+
+**Declaration version 11 (unpack)** adds an undo record. After the one rename
+that publishes, `unpack` writes an encrypted journal `unpack-ID.journal` that
+holds, for the extracted folder and every folder, file and link in it, the
+device, inode, size, modified second and edge hash, and the SHA-256 of each
+file's whole content (of a link's target, for a link). `extract` gains the
+read domains `journal_key` and `new_destination_tree_bytes` and the write
+domains `journal_store` and `keychain_if_no_supplied_key`;
+`observation_scope.environment` gains `ETUDE_STATE_DIR` and
+`ETUDE_JOURNAL_KEY`; `network.subprocesses` gains `/usr/bin/security`.
+`persistent_state` now names the journal store, the namespace `unpack`, the
+30-day limit and the key. `reversibility.mode` is
+`etudes_undo_removes_the_extracted_folder_while_unchanged`, and `--no-journal`
+disables it. The new section `undo` declares the record, what `etudes undo`
+removes, and that it refuses with exit 3 and `output_changed`, removing
+nothing, when a recorded item differs or something was added.
+`status_lookup.support` is `etudes_history`. `--list` records nothing. A record
+that cannot be saved does not fail the extraction: `details.undo.recorded` is
+`false`. `v11/unpack.json` pins this declaration and `v1/unpack.json` mirrors
+it; `v10/unpack.json` remains retained.
+
 ## pack
 
-`pack contract --json` declares schema version 1. Its operations are `pack`
+`pack contract --json` declares schema version 2. Its operations are `pack`
 and `dry_run` (`--dry-run`); a dry run reads the same tree and writes nothing.
-It holds no journal, key or state directory, and has no undo: removing the new
-archive restores the state before the run, and the source is never changed.
-`network.subprocesses` names `/usr/bin/gzip`, which runs only for `.tar.gz` and
-`.tgz` output, with an empty environment (`observation_scope.subprocess_environment:
-"cleared"`).
+The source is never changed. `network.subprocesses` names `/usr/bin/gzip`,
+which runs only for `.tar.gz` and `.tgz` output, with an empty environment,
+and `/usr/bin/security`, which reads the journal key unless `--no-journal` is
+given.
+
+Version 2 adds the undo record and three smaller changes. Version 1 is kept
+in `history/v1/pack.json`.
+
+- After publication, `pack` writes an encrypted journal `pack-ID.journal`
+  that holds the archive's path, SHA-256, device and inode, and the same for
+  the `--manifest` file. `etudes undo` removes both only while each still
+  matches; if not, it removes nothing and exits 3 with `output_changed`. The
+  `pack` operation gains the read domains `journal_key` and
+  `new_manifest_file_bytes_if_manifest` and the write domains `journal_store`
+  and `keychain_if_no_supplied_key`. `persistent_state`, `reversibility`,
+  `status_lookup` and the new section `undo` declare this. `--no-journal`
+  keeps no record, and a dry run records nothing. A record that cannot be
+  saved does not fail the run: `details.undo.recorded` is `false`.
+- With no `--output`, the default is `./SOURCE-NAME.tar.gz`, unless the
+  working folder is inside SOURCE (as in `pack .`); then it is
+  `SOURCE-NAME.tar.gz` beside SOURCE. An explicit `--output` inside SOURCE is
+  still refused with `unsafe_input`.
+- `walk.emptied_folders`: a folder none of whose contents are packed, with at
+  least one of them left out by `.gitignore` or `--exclude`, is left out. A
+  folder that is empty in SOURCE, or holds only symlinks, is still packed.
+- `secret_refusal.names` gains `kubeconfig`, `*.kubeconfig` and
+  `.kube/config`.
 
 `formats.archive_creation` lists the output suffixes `.tar.gz`, `.tgz` and
 `.tar`; any other suffix is refused with `unsupported_format` before anything is

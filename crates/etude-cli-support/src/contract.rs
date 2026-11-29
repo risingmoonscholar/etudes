@@ -24,7 +24,7 @@ pub const PACK_SUFFIXES: &[(&str, &str)] =
     &[(".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar", "tar")];
 
 /// The schema version of pack's declaration.
-pub const PACK_SCHEMA_VERSION: u32 = 1;
+pub const PACK_SCHEMA_VERSION: u32 = 2;
 
 /// This table is also the unpack dispatch table. Aliases are real formats on
 /// the command surface and must be enumerated, not hidden behind a family name.
@@ -110,6 +110,8 @@ pub fn declaration(
         Tool::Unpack | Tool::Pack => "unpack",
     };
     let custody = !matches!(tool, Tool::Unpack);
+    // Unpack moves nothing, but it does keep an undo record of what it made.
+    let journals = custody || tool == Tool::Unpack;
     let operations = operation_scopes(tool);
     let startup = startup_scope(tool);
     let content_formats = if matches!(tool, Tool::Sweep) {
@@ -152,9 +154,9 @@ pub fn declaration(
         (
             "schema_version",
             j::num(match tool {
-                Tool::Sweep => SCHEMA_VERSION + 14,
-                Tool::Stash => 15,
-                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 6,
+                Tool::Sweep => SCHEMA_VERSION + 15,
+                Tool::Stash => 16,
+                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 7,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -182,15 +184,17 @@ pub fn declaration(
                             "explicit_tty_consent_text_prefix",
                             "cross_device_copy",
                             "journal_fingerprint_prefixes",
+                            "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin",
                         ],
                         Tool::Stash => &[
                             "cross_device_copy",
                             "journal_fingerprint_prefixes",
                             "explicit_selection_path_list_bytes",
                         ],
-                        Tool::Unpack | Tool::Pack => {
-                            &["system_extractor_reads_private_archive_copy"]
-                        }
+                        Tool::Unpack | Tool::Pack => &[
+                            "system_extractor_reads_private_archive_copy",
+                            "published_files_read_in_full_for_the_undo_record_unless_--no-journal",
+                        ],
                     }),
                 ),
                 (
@@ -212,7 +216,9 @@ pub fn declaration(
                             "SWEEP_GRACE_SECS",
                         ],
                         Tool::Stash => &["HOME", "TMPDIR", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"],
-                        Tool::Unpack | Tool::Pack => &["HOME", "TMPDIR"],
+                        Tool::Unpack | Tool::Pack => {
+                            &["HOME", "TMPDIR", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"]
+                        }
                     }),
                 ),
                 ("subprocess_environment", j::str("inherited")),
@@ -234,7 +240,12 @@ pub fn declaration(
                     } else if custody {
                         &["/usr/bin/security"]
                     } else {
-                        &["/usr/bin/unzip", "/usr/bin/tar", "/usr/bin/gunzip"]
+                        &[
+                            "/usr/bin/unzip",
+                            "/usr/bin/tar",
+                            "/usr/bin/gunzip",
+                            "/usr/bin/security_for_the_journal_key_unless_--no-journal",
+                        ]
                     }),
                 ),
                 ("subprocess_network_verified", j::bool(false)),
@@ -249,7 +260,7 @@ pub fn declaration(
                     j::str(if custody {
                         "journal_updates_replace"
                     } else {
-                        "private_staging_only"
+                        "private_staging_and_a_new_undo_record"
                     }),
                 ),
             ]),
@@ -267,10 +278,14 @@ pub fn declaration(
                 ),
                 (
                     "user_payloads",
-                    j::str(if tool == Tool::Stash {
-                        "explicit_gc_of_expired_opt_in_ttl_batches_only"
-                    } else {
-                        "never"
+                    j::str(match tool {
+                        Tool::Stash => {
+                            "expired_opt_in_ttl_batches_only;_by_stash_gc_or_at_the_end_of_a_stash_or_select_unless_--no-gc"
+                        }
+                        Tool::Unpack => {
+                            "never_by_unpack;_etudes_undo_removes_the_extracted_folder_only_while_unchanged"
+                        }
+                        _ => "never",
                     }),
                 ),
                 (
@@ -307,7 +322,7 @@ pub fn declaration(
                     j::str(if custody {
                         "conditional_journal_restore"
                     } else {
-                        "no_undo"
+                        "etudes_undo_removes_the_extracted_folder_while_unchanged"
                     }),
                 ),
                 (
@@ -333,7 +348,14 @@ pub fn declaration(
                             "journal_progress_writable",
                         ]
                     } else {
-                        &["source_archive_retained"]
+                        &[
+                            "source_archive_retained",
+                            "readable_journal",
+                            "same_key",
+                            "every_extracted_file_folder_and_link_unchanged",
+                            "nothing_added_to_the_extracted_folder",
+                            "journal_not_expired",
+                        ]
                     }),
                 ),
                 (
@@ -341,7 +363,11 @@ pub fn declaration(
                     strings(if custody {
                         &["--no-journal", "journal_or_key_loss"]
                     } else {
-                        &[]
+                        &[
+                            "--no-journal",
+                            "journal_or_key_loss",
+                            "undo_record_not_saved",
+                        ]
                     }),
                 ),
             ]),
@@ -351,7 +377,7 @@ pub fn declaration(
             j::obj(&[
                 (
                     "journal_store",
-                    j::str(if custody {
+                    j::str(if journals {
                         "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes"
                     } else {
                         "none"
@@ -359,11 +385,11 @@ pub fn declaration(
                 ),
                 (
                     "journal_namespace",
-                    j::str(if custody { name } else { "none" }),
+                    j::str(if journals { name } else { "none" }),
                 ),
                 (
                     "journal_ttl_days",
-                    if custody {
+                    if journals {
                         j::num(etude_core::journal::TTL_DAYS)
                     } else {
                         "null".into()
@@ -371,7 +397,7 @@ pub fn declaration(
                 ),
                 (
                     "key",
-                    j::str(if custody {
+                    j::str(if journals {
                         "supplied_environment_or_shared_login_keychain"
                     } else {
                         "none"
@@ -524,10 +550,15 @@ pub fn declaration(
         ])));
         fields.push(("intent", j::obj(&[
             ("flag", j::str("--intent TEXT on a scan; 1 to 512 bytes, no control characters")),
-            ("output", j::str("details.intent in the plan result; recorded with a saved plan and passed to a proposer; it never changes sweep's own grouping")),
+            ("output", j::str("details.intent in the plan result; recorded with a saved plan and passed to a proposer; with --plan and no --proposer the built-in proposer answers it; with --proposer none it is only recorded and sweep's own grouping stands")),
         ])));
         fields.push(("proposer", j::obj(&[
-            ("flag", j::str("--proposer EXECUTABLE with --plan; never run unless passed")),
+            ("flag", j::str("--proposer EXECUTABLE with --plan; an executable is never run unless passed; the names builtin and none are not executables (a file of that name is ./builtin or ./none)")),
+            ("builtin", j::str("--proposer builtin, or --plan --intent TEXT with no --proposer; runs in this process, no subprocess, no network; also etudes proposer [--root DIR] and a symlink named etudes-proposer, which speak the request and response below")),
+            ("builtin_inputs", j::str("only the plan's eligible items; their names; at most the first 4096 bytes of an eligible regular file whose extension is plain text, Markdown, code, JSON, CSV or a log and whose bytes hold no NUL, opened without following a link; the intent's words; the names of the root's visible folders; the saved preferences")),
+            ("builtin_decisions", j::str("deterministic counting, no model, weights, training or saved state: 3 for each keyword in a file's name and 1 for each time a keyword is in its opening bytes, up to 5; a clause WORDS into FOLDER (also to, in, under, inside) sends matches to FOLDER; a bare keyword is the existing folder of that name or a new one; a saved name_contains rule is matched in the opening bytes too; an existing folder takes only a file the plan had no place for; an unmatched file keeps the plan's own folder")),
+            ("builtin_folders", j::str("every folder name comes from the intent, an existing folder or a saved preference, never from a file's contents; require_existing for a folder that is there, allow_create otherwise")),
+            ("builtin_result", j::str("checked by the same rules as sweep propose; details.proposer: name builtin, used, moves, skipped, created_folders, placed_differently, content_files_read, content_bytes_per_file 4096, note; when it changes nothing or its proposal does not pass the check, used is false and the saved plan is sweep's own; the plan summary then says contents of some text files were read when any were")),
             ("process", j::str("the executable is run directly, never through a shell, with the inherited environment and standard error; stdin and stdout are pipes")),
             ("request", j::str("one JSON object on stdin: schema_version 1, plan_digest, intent (string or null), existing_folders (visible direct folders of the root), items (the plan's eligible items: id, name, size, group), preferences (the saved rules in use); never file contents; at most 8 MiB")),
             ("response", j::str("a proposal on stdout, at most 1 MiB, checked by the same rules as sweep propose; the checked plan is what is saved")),
@@ -605,7 +636,7 @@ pub fn declaration(
             ("holding", j::str("one_private_operation_root_with_numbered_slots;_equal_basenames_do_not_collide")),
             ("holding_parent", j::str("into_parent_or_first_canonical_source_parent;_inside_selected_object_refused")),
             ("recovery", j::str("stash_pop_operation_root;_authenticated_owned_empty_directories_only")),
-            ("disclosure", j::str("opaque_operation_and_item_ids_by_default;_paths_redacted_in_agent_output;_source_paths_and_basenames_not_listed")),
+            ("disclosure", j::str("opaque_operation_and_item_ids_by_default;_paths_redacted_in_agent_output_unless_--show-origins;_source_basenames_never_listed")),
         ])));
     }
     if matches!(tool, Tool::Stash) {
@@ -619,12 +650,14 @@ pub fn declaration(
             ("usage", j::str("status_and_list_report_bytes_of_regular_files_still_held_by_nofollow_metadata_and_a_nofollow_walk_of_held_folders,_bytes_complete_false_when_part_was_unreadable,_and_age_seconds_from_the_creation_time_in_the_id;_read_only")),
             ("due_is_reminder", j::str("--for_never_deletes_anything")),
             ("ttl", j::str("--ttl_DURATION_on_stash_and_select_seals_expires_at_unix_seconds_in_the_journal;_batches_without_it_never_expire")),
+            ("lazy_gc", j::str("a_stash_or_select_that_exits_0_with_a_journal_ends_by_purging_expired_ttl_batches_exactly_as_stash_gc_does;_same_expiry_test_same_containment_checks_same_deletion;_never_the_batch_that_run_made;_never_a_batch_without_--ttl;_never_creates_a_key;_skipped_by_--no-gc_--no-journal_--export-plan_and_any_refusal;_details.purged_expired:_ran_batches_items_freed_bytes_skipped;_status_and_list_never_purge;_irreversible")),
+            ("origins", j::str("status_and_list_--show-origins:_explicit_opt_in_for_any_caller_including_an_agent;_root_is_the_stash's_folder_and_origins_lists_the_parent_folders_of_held_items'_original_paths,_sorted,_at_most_50;_never_an_item's_name;_without_it_root_is_<redacted>;_--paths_still_answers_only_to_a_terminal")),
             ("gc", j::str("stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible")),
             ("remaining_held", j::str("reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored")),
             ("latest", j::str("latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier")),
             ("latest_scope", j::str("no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root")),
             ("path_restore", j::str("one_live_batch_required;_multiple_matches_refused")),
-            ("status", j::str("one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_paths_disclosure")),
+            ("status", j::str("one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_--paths_or_--show-origins;_read_only")),
             ("due", j::str("deadline_from_selected_journal_holding_name;_information_only;_if_due_refuses_early_explicit_pop")),
             ("no_journal", j::str("explicit_legacy_mode_has_no_restorable_stash_id;_manual_restore_required")),
         ])));
@@ -642,13 +675,23 @@ pub fn declaration(
         fields.push((
             "status_lookup",
             j::obj(&[
-                ("support", j::str("unsupported")),
+                ("support", j::str("etudes_history")),
                 (
                     "why",
-                    j::str("unpack does not persist an operation journal"),
+                    j::str("unpack has no status command; etudes history --tool unpack lists its undo records without names"),
                 ),
             ]),
         ));
+        fields.push(("undo", j::obj(&[
+            ("record", j::str("written_after_the_one_rename_that_publishes;_encrypted_in_the_journal_store_as_unpack-ID.journal;_one_entry_for_the_extracted_folder_and_each_folder_file_and_link_in_it")),
+            ("identity", j::str("device_inode_size_modified_second_first_and_last_4096_bytes_hash_and_sha256_of_each_file's_whole_content;_sha256_of_a_link's_target;_device_and_inode_of_each_folder")),
+            ("not_saved", j::str("the_extraction_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal")),
+            ("result", j::str("details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id")),
+            ("command", j::str("etudes_undo_ID_or_etudes_undo;_unpack_has_no_undo_verb")),
+            ("removes", j::str("the_extracted_folder_and_everything_recorded_in_it,_contents_before_folders;_never_the_archive")),
+            ("refuses", j::str("exit_3_reason_output_changed_removing_nothing_when_any_recorded_item_still_there_differs_in_identity_or_sha256_or_anything_not_recorded_is_inside_a_recorded_folder;_an_item_already_gone_does_not_refuse")),
+            ("disabled_by", j::str("--no-journal;_--list_records_nothing")),
+        ])));
         fields.push(("selection", j::obj(&[
             ("list_filter", j::str("--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list")),
             ("extract_filter", j::str("--only_PATTERN_repeatable;_a_member_is_selected_when_it_or_a_folder_it_is_inside_matches_any;_refused_with_--list")),
@@ -702,8 +745,14 @@ fn pack_declaration(version: &str) -> String {
                     strings(&["first_64_bytes_of_each_candidate_file_for_private_key_refusal"]),
                 ),
                 ("symlinks", j::str("skipped_and_counted_never_followed")),
-                ("environment", strings(&["HOME"])),
-                ("subprocess_environment", j::str("cleared")),
+                (
+                    "environment",
+                    strings(&["HOME", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"]),
+                ),
+                (
+                    "subprocess_environment",
+                    j::str("cleared_for_gzip;_inherited_by_/usr/bin/security"),
+                ),
             ]),
         ),
         (
@@ -720,7 +769,10 @@ fn pack_declaration(version: &str) -> String {
                 ("runtime_enforcement", j::str("none")),
                 (
                     "subprocesses",
-                    strings(&["/usr/bin/gzip_for_tar.gz_and_tgz_only"]),
+                    strings(&[
+                        "/usr/bin/gzip_for_tar.gz_and_tgz_only",
+                        "/usr/bin/security_for_the_journal_key_unless_--no-journal",
+                    ]),
                 ),
                 ("subprocess_network_verified", j::bool(false)),
             ]),
@@ -729,32 +781,65 @@ fn pack_declaration(version: &str) -> String {
             "overwrite",
             j::obj(&[
                 ("user_destinations", j::str("refused")),
-                ("owned_state", j::str("private_temporary_archive_only")),
+                (
+                    "owned_state",
+                    j::str("private_temporary_archive_and_a_new_undo_record"),
+                ),
             ]),
         ),
         (
             "deletion",
             j::obj(&[
                 ("source_entries", j::str("never")),
-                ("user_payloads", j::str("never")),
+                (
+                    "user_payloads",
+                    j::str(
+                        "never_by_pack;_etudes_undo_removes_the_archive_it_made_only_while_unchanged",
+                    ),
+                ),
                 ("owned_artifacts", strings(&["private_temporary_archive"])),
             ]),
         ),
         (
             "reversibility",
             j::obj(&[
-                ("mode", j::str("no_undo")),
-                ("conditions", strings(&["source_tree_retained"])),
-                ("disabled_by", strings(&[])),
+                (
+                    "mode",
+                    j::str("etudes_undo_removes_the_archive_while_unchanged"),
+                ),
+                (
+                    "conditions",
+                    strings(&[
+                        "source_tree_retained",
+                        "readable_journal",
+                        "same_key",
+                        "archive_sha256_device_and_inode_unchanged",
+                        "journal_not_expired",
+                    ]),
+                ),
+                (
+                    "disabled_by",
+                    strings(&[
+                        "--no-journal",
+                        "journal_or_key_loss",
+                        "undo_record_not_saved",
+                    ]),
+                ),
             ]),
         ),
         (
             "persistent_state",
             j::obj(&[
-                ("journal_store", j::str("none")),
-                ("journal_namespace", j::str("none")),
-                ("journal_ttl_days", "null".into()),
-                ("key", j::str("none")),
+                (
+                    "journal_store",
+                    j::str("ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes"),
+                ),
+                ("journal_namespace", j::str("pack")),
+                ("journal_ttl_days", j::num(etude_core::journal::TTL_DAYS)),
+                (
+                    "key",
+                    j::str("supplied_environment_or_shared_login_keychain"),
+                ),
                 (
                     "result_artifacts",
                     strings(&["archive_file", "manifest_file_if_manifest"]),
@@ -798,8 +883,13 @@ fn pack_declaration(version: &str) -> String {
         (
             "status_lookup",
             j::obj(&[
-                ("support", j::str("unsupported")),
-                ("why", j::str("pack does not persist an operation journal")),
+                ("support", j::str("etudes_history")),
+                (
+                    "why",
+                    j::str(
+                        "pack has no status command; etudes history --tool pack lists its undo records without names",
+                    ),
+                ),
             ]),
         ),
         (
@@ -852,7 +942,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "format_dispatch",
                     j::str(
-                        "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz;_any_other_suffix_is_unsupported_format",
+                        "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz,_or_SOURCE/../SOURCE-NAME.tar.gz_when_the_working_folder_is_inside_SOURCE;_any_other_suffix_is_unsupported_format",
                     ),
                 ),
             ]),
@@ -885,7 +975,18 @@ fn pack_declaration(version: &str) -> String {
                         "--exclude_GLOB_repeatable;_whole_relative_path_or_a_name_at_any_depth_without_/;_an_excluded_folder_is_not_entered",
                     ),
                 ),
-                ("output_inside_source", j::str("refused_unsafe_input")),
+                (
+                    "output_inside_source",
+                    j::str(
+                        "an_explicit_--output_inside_SOURCE_is_refused_unsafe_input;_the_default_output_is_never_inside_SOURCE",
+                    ),
+                ),
+                (
+                    "emptied_folders",
+                    j::str(
+                        "a_folder_none_of_whose_contents_are_packed,_with_at_least_one_of_them_left_out_by_.gitignore_or_--exclude,_is_left_out;_a_folder_that_is_empty_in_SOURCE_or_holds_only_symlinks_is_packed",
+                    ),
+                ),
                 (
                     "changed_while_packing",
                     j::str(
@@ -927,6 +1028,9 @@ fn pack_declaration(version: &str) -> String {
                         "secrets.yaml",
                         "secrets.yml",
                         "secrets.json",
+                        "kubeconfig",
+                        "*.kubeconfig",
+                        ".kube/config",
                     ]),
                 ),
                 ("matching", j::str("file_name_case_insensitive")),
@@ -993,12 +1097,53 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "output",
                     j::str(
-                        "details_with_--json;_also_published_to_--manifest_FILE_after_the_archive_by_the_same_no_replace_rule",
+                        "details_with_--json,_which_also_carry_undo;_also_published_to_--manifest_FILE_after_the_archive_by_the_same_no_replace_rule",
                     ),
                 ),
                 (
                     "dry_run",
                     j::str("sha256_and_bytes_null;_--manifest_refused"),
+                ),
+            ]),
+        ),
+        (
+            "undo",
+            j::obj(&[
+                (
+                    "record",
+                    j::str(
+                        "written_after_publication;_encrypted_in_the_journal_store_as_pack-ID.journal;_the_archive's_path_sha256_device_and_inode,_and_the_manifest_file's_when_--manifest",
+                    ),
+                ),
+                (
+                    "not_saved",
+                    j::str(
+                        "the_archive_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal",
+                    ),
+                ),
+                (
+                    "result",
+                    j::str(
+                        "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
+                    ),
+                ),
+                (
+                    "command",
+                    j::str("etudes_undo_ID_or_etudes_undo;_pack_has_no_undo_verb"),
+                ),
+                (
+                    "removes",
+                    j::str("the_archive_and_its_manifest_file;_never_anything_in_SOURCE"),
+                ),
+                (
+                    "refuses",
+                    j::str(
+                        "exit_3_reason_output_changed_removing_nothing_when_a_recorded_file_still_there_differs_in_sha256_device_inode_size_or_modified_second;_a_file_already_gone_does_not_refuse",
+                    ),
+                ),
+                (
+                    "disabled_by",
+                    j::str("--no-journal;_--dry-run_records_nothing"),
                 ),
             ]),
         ),
@@ -1111,6 +1256,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "sweep_preferences_bytes",
                     "finder_tag_names",
                     "proposer_output_bytes_if_proposer",
+                    "proposer_text_prefixes_if_builtin_proposer",
                     "private_plan_cache_metadata",
                 ],
                 &["private_plan_cache"],
@@ -1271,7 +1417,11 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
             scope(
                 "forget",
                 &["journal_store_metadata", "terminal_input"],
-                &["sweep_journals", "shared_keychain_key_if_authorized"],
+                &[
+                    "sweep_journals",
+                    "unpack_and_pack_journals",
+                    "shared_keychain_key_if_authorized",
+                ],
             ),
             scope(
                 "verify",
@@ -1318,6 +1468,9 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "cross_device_source_bytes",
                     "journal_fingerprint_bytes",
+                    "journal_store",
+                    "journal_recorded_paths_metadata",
+                    "held_tree_metadata",
                 ],
                 &[
                     "selected_tree_entries",
@@ -1325,6 +1478,8 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "private_selection_holding_tree",
                     "journal_store",
                     "keychain_if_no_supplied_key",
+                    "held_entries_of_expired_opt_in_ttl_batches",
+                    "empty_holding_directories",
                 ],
             ),
             scope(
@@ -1409,11 +1564,15 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "selected_tree_bytes",
                     "destination_parent_metadata",
                     "os_random_bytes",
+                    "journal_key",
+                    "new_manifest_file_bytes_if_manifest",
                 ],
                 &[
                     "private_temporary_archive",
                     "new_archive_file",
                     "new_manifest_file_if_manifest",
+                    "journal_store",
+                    "keychain_if_no_supplied_key",
                 ],
             ),
         ],
@@ -1442,6 +1601,8 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "staging_tree_metadata",
                     "staging_quarantine_metadata",
                     "os_random_bytes",
+                    "journal_key",
+                    "new_destination_tree_bytes",
                 ],
                 &[
                     "private_archive_copy",
@@ -1449,6 +1610,8 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "verified_abandoned_staging_for_same_destination",
                     "staging_quarantine_attributes",
                     "new_destination_tree",
+                    "journal_store",
+                    "keychain_if_no_supplied_key",
                 ],
             ),
         ],

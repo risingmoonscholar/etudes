@@ -35,6 +35,35 @@ prompt separate from `--yes`. Its plain-text inspection can only move a file
 *into* "left alone" — it never influences a destination. There is no PDF,
 Office or archive parsing.
 
+**The built-in proposer reads the start of some text files, when asked.**
+`sweep PATH --plan --intent TEXT` with no `--proposer`, or `--proposer
+builtin`, runs a proposer that is part of sweep. It is the one path where file
+contents influence a destination, so its limits are stated here in full:
+
+- It is opt-in by flag. A scan, an apply, `--plan` without `--intent`, and
+  `--proposer none` never run it. There is no prompt, because the flag is the
+  request; `--proposer none` records an intent without it.
+- It is given the plan's eligible items and nothing else. A personal record, a
+  project file, a package, a download in progress, a recent file, a symlink
+  and a hidden item are held before it runs, so it never opens one.
+- It reads at most the first 4,096 bytes of an eligible regular file whose
+  extension is plain text, Markdown, code, JSON, CSV or a log, opened without
+  following a link. A file that holds a NUL byte is not used. Every other file
+  is judged by its name.
+- It runs in the sweep process. There is no subprocess, no network, no model,
+  no weights and no training, and it keeps no state between runs.
+- A folder name never comes from a file's contents. It comes from the intent,
+  from a folder that exists, or from a saved preference. No word read from a
+  file is printed, saved in a plan, or saved by `--remember`. What a caller
+  can learn is one fact for each file: that it matched a keyword the caller
+  supplied.
+- Its answer is an ordinary proposal, checked by `etude_core::proposal::propose`
+  like a stranger's. It can move nothing: only `sweep apply` moves files, with
+  the same plan binding and encrypted undo as any apply.
+- The plan summary stops saying `no contents read to decide` when it read any
+  file, `details.proposer.content_files_read` counts them, and the read
+  receipt counts them under `proposer_text_prefixes`.
+
 **Symlinks are not followed during traversal.** The scanner reads entry
 metadata with `symlink_metadata`, which does not resolve the target
 (`crates/etude-core/src/scan.rs`). A symlink is counted and skipped, never
@@ -53,6 +82,32 @@ processes, or shell tracing. They are not stored by the tools and cannot be
 destroyed by `sweep forget`. See [docs/undo-and-journals.md](docs/undo-and-journals.md) for generation and restoration.
 Neither key source permits an unencrypted journal. Explicit `--no-journal`
 writes no journal and removes undo.
+
+**`etudes undo` deletes only what it can show is unchanged.** Unpack and pack
+make something new, so undoing them means deleting it. After it publishes,
+each tool writes an encrypted record of every item it made: the device, inode,
+size and modified second, the first-and-last-4-KiB hash, and the SHA-256 of
+the whole file (of the target text, for a link). `etudes undo` reads every
+recorded item that is still there and compares all of those. If one differs,
+or if a created folder holds anything the record does not, it removes nothing
+and exits 3. A copy with the same bytes under a new inode is a different file
+and refuses. An item that is already gone holds nothing to lose and does not
+refuse. The source archive and the packed folder are never touched.
+
+What this does not give: the check and the delete are separate system calls.
+Each item's metadata is checked once more immediately before its delete, but a
+file rewritten in place in that interval, with its size and modified time put
+back, would be deleted. The window is one item wide. Folders are removed with
+`rmdir`, which fails on a folder that is not empty, so a file added during the
+undo is not deleted with its folder.
+
+The record is written after publication, because it holds the identity of what
+was published. So it can fail when the work has succeeded: the extraction or
+archive then stays, the tool says no undo record was saved, and
+`details.undo.recorded` is `false`. `--no-journal` keeps no record. Writing a
+record acquires the journal key, which can create one in the login keychain,
+as for sweep and stash; `--no-journal`, `unpack --list` and `pack --dry-run`
+never touch the key.
 
 Undo and pop also refuse when journal discovery or reads fail, when a journal
 entry is not a regular file, or when journals have identical modification times
@@ -249,6 +304,31 @@ A TTY gate is a default-flip, not a boundary: a process driving a pty walks
 through, deliberately and auditably. `stash status --all` without `--paths`
 stays agent-callable -- ids, ISO deadlines and redacted roots are enough to
 build a schedule against, which is the intended delegation surface.
+
+**One machine-wide read has an explicit opt-in instead of a terminal gate.**
+`stash status --all --show-origins` (also `stash list`, and
+`show_origins: true` on the MCP tool `etudes_stash` with `action: "list"`)
+answers any caller, an agent included. Each row then gives the stash's folder
+and the folders its held items came from: at most 50 folders for one stash,
+and never the name of an item. This is a deliberate exception to the rule
+above. An agent that restores a stash needs to know where its items go back
+to, and the caller must ask in so many words. It is never the default: with
+no flag, every root is `<redacted>` and no row has `origins`. `--paths` is
+unchanged and still refuses a caller that is not a terminal. A person who does
+not want an agent to learn these folders must not give it the stash tool:
+the flag is a statement of intent, not an access control.
+
+**A stash can delete, and only what `--ttl` was given for.** `stash gc` is
+explicit. A `stash` or `stash select` that succeeds also ends by doing what
+`stash gc` does, unless `--no-gc`. Both go through one function. A stash
+without `--ttl` is never a candidate. An expired stash is purged only if every
+held path resolves inside its own `.stash-` holding folder directly under the
+stash's folder, with no link on the way; items are deleted without following
+links. The purge at the end of a stash never deletes the stash that run made,
+never creates a key, and does not run after a refusal, an export or
+`--no-journal`. `stash status` and `stash list` never delete. The result says
+what was deleted in `details.purged_expired`. A deletion by either path cannot
+be undone.
 
 ## Checking any of this
 

@@ -1,6 +1,44 @@
 # Undo, status and journals
 
-How sweep and stash record what they did, report it, and reverse it. Back to the [README](../README.md).
+How the tools record what they did, report it, and reverse it. Back to the [README](../README.md).
+
+## One history and one undo
+
+`etudes history` lists the undo records of sweep, stash, unpack and pack in one
+list, newest first. Each row gives an id, the tool, a state, counts, whether
+the operation can still be reversed, and when it was made. It never prints a
+file name, it changes nothing, and it never creates a key.
+`etudes history --tool unpack` shows one tool, and `--json` gives the same
+rows to a program.
+
+`etudes undo ID` reverses the operation with that id. `etudes undo` with no id
+reverses the newest operation of any tool that can still be reversed. If a
+newer record cannot be read, it stops and asks you to name an id.
+
+Sweep and stash moved files that were already there, so their undo moves the
+files back. Unpack and pack made something new, so their undo deletes it: the
+folder that unpack extracted, or the archive (and the `--manifest` file) that
+pack wrote. The archive you unpacked and the folder you packed are never
+touched.
+
+Undo deletes only what it can show is unchanged. When unpack or pack
+publishes, it records each file it made: the device, the inode, the size, the
+modified time and the SHA-256 of the whole file. Undo then checks every
+recorded item that is still there:
+
+- If a file was edited or replaced, or if a file that the tool did not make is
+  in the extracted folder, undo removes nothing. It exits 3 with the reason
+  `output_changed`, and it names up to five such paths.
+- If every item matches, undo deletes the files and then the folders.
+- An item that is already gone holds nothing to lose, so it does not stop the
+  undo.
+
+The record is written after the folder or archive is in place, because it
+holds the identity of what was published. If the record cannot be saved (for
+example, the journal key cannot be used), the extraction or the archive stays,
+the tool says that no undo record was saved, and `details.undo.recorded` is
+`false`. `--no-journal` on `unpack` or `pack` keeps no record. A record of
+unpack or pack expires after 30 days, like a record of sweep.
 
 ## Ask about an operation
 
@@ -109,13 +147,14 @@ apply created, and only if the folder is still the same one and has nothing
 in it. A folder needed as an origin or guard by another live journal is kept;
 unreadable history also keeps the folder. Undo reports how many empty folders
 it retained for journals. A folder with anything inside it, or one that was
-replaced, is left alone. Undo never deletes or overwrites a file.
+replaced, is left alone. Sweep's undo never deletes or overwrites a file.
 
 ## Where journals live
 
 Journals are namespaced per tool and share `~/Library/Application
 Support/etudes`, so `sweep undo` and `stash pop` cannot reverse each other's
-work.
+work. The files are named `sweep-ID.journal`, `stash-ID.journal`,
+`unpack-ID.journal` and `pack-ID.journal`.
 
 ## Encrypted undo without a login keychain
 

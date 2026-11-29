@@ -251,6 +251,11 @@ pub fn recovery_operation(id: &str) {
     RESULT.with(|state| state.borrow_mut().recovery_operation = Some(id.to_owned()));
 }
 
+/// The durable id attached by [`recovery_operation`], if any.
+pub fn recovery_id() -> Option<String> {
+    RESULT.with(|state| state.borrow().recovery_operation.clone())
+}
+
 /// Nothing moved, so there is nothing to restore, whatever the command was.
 pub fn no_undo_needed() {
     RESULT.with(|state| state.borrow_mut().no_undo_needed = true);
@@ -286,6 +291,7 @@ pub fn finish(code: ExitCode) {
             "gc" => "none_purged_items_are_deleted",
             "undo" | "pop" => "retry_remaining_journal_entries_after_resolving_refusals",
             "export_plan" => "explicit_plan_artifact_owner_managed",
+            "extract" | "pack" if state.recovery_operation.is_some() => "etudes_undo_removes_the_output_while_unchanged",
             "extract" => "source_archive_retained_no_undo",
             "pack" => "source_retained_remove_the_new_archive_to_undo",
             _ => "no_operation_undo_needed",
@@ -311,7 +317,7 @@ pub fn finish(code: ExitCode) {
                 ("unproven", j::arr([j::str("effects outside reported operation accounting; zero counters do not prove no effects")])),
             ])),
             ("verification", j::arr([claim("command_completed", if code == ExitCode::SUCCESS || code == ExitCode::from(1) { "pass" } else { "fail" }), claim("complete_read_coverage", "unproven"), claim("subprocess_network_absence", "unproven")])),
-            ("recovery", j::obj(&[("mode", j::str(recovery)), ("conditions", j::arr(if state.journal_enabled && !state.no_undo_needed && matches!(state.operation.as_str(), "apply" | "stash" | "review" | "undo" | "pop" | "apply_exported_plan") { vec![j::str("readable_journal_and_same_key"), j::str("unchanged_items_and_vacant_original_paths"), j::str(if state.tool == "stash" { "progress_writable" } else { "journal_not_expired_and_progress_writable" })] } else { vec![] })), ("verification", j::str("unproven; consult operation details and filesystem before retrying")), ("operation", j::str(state.recovery_operation.as_deref().unwrap_or("")))])),
+            ("recovery", j::obj(&[("mode", j::str(recovery)), ("conditions", j::arr(if matches!(state.operation.as_str(), "extract" | "pack") && state.recovery_operation.is_some() { vec![j::str("readable_journal_and_same_key"), j::str("every_created_item_unchanged_and_nothing_added"), j::str("journal_not_expired")] } else if state.journal_enabled && !state.no_undo_needed && matches!(state.operation.as_str(), "apply" | "stash" | "review" | "undo" | "pop" | "apply_exported_plan") { vec![j::str("readable_journal_and_same_key"), j::str("unchanged_items_and_vacant_original_paths"), j::str(if state.tool == "stash" { "progress_writable" } else { "journal_not_expired_and_progress_writable" })] } else { vec![] })), ("verification", j::str("unproven; consult operation details and filesystem before retrying")), ("operation", j::str(state.recovery_operation.as_deref().unwrap_or("")))])),
             ("disclosure", j::obj(&[("receipt_contains", j::str("read categories and outcomes only; no contents, keys or environment values")), ("zero_counters", j::str("not evidence of no access")), ("details", j::str("may contain operation paths; treat as sensitive"))])),
             ("details", details),
             ("reason", reason),

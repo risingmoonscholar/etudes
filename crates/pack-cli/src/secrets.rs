@@ -28,6 +28,7 @@ const CREDENTIAL_FILES: &[&str] = &[
     "secrets.yaml",
     "secrets.yml",
     "secrets.json",
+    "kubeconfig",
 ];
 
 /// Why a path looks like a secret, by its name alone. `path` is relative and
@@ -64,6 +65,13 @@ pub fn by_name(path: &str) -> Option<&'static str> {
     }
     if name == "credentials"
         && (lower == ".aws/credentials" || lower.ends_with("/.aws/credentials"))
+    {
+        return Some("credentials");
+    }
+    // A cluster's address, user and token or client key, under kubectl's
+    // default name (~/.kube/config) or as a named *.kubeconfig file.
+    if name.ends_with(".kubeconfig")
+        || (name == "config" && (lower == ".kube/config" || lower.ends_with("/.kube/config")))
     {
         return Some("credentials");
     }
@@ -143,6 +151,12 @@ mod tests {
             "secrets.yaml",
             "secrets.yml",
             "config/secrets.json",
+            "kubeconfig",
+            "ops/KubeConfig",
+            "staging.kubeconfig",
+            ".kubeconfig",
+            ".kube/config",
+            "home/.kube/config",
         ] {
             assert_eq!(by_name(path), Some("credentials"), "{path}");
         }
@@ -152,6 +166,11 @@ mod tests {
             "service-account.yaml",
             "secrets.toml",
             "my-secrets.json",
+            "config",
+            "kube/config",
+            ".kube/config.bak",
+            ".git/config",
+            "kubeconfig.md",
         ] {
             assert_eq!(by_name(path), None, "{path}");
         }

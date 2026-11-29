@@ -1,17 +1,33 @@
 <h1 align="center">Études</h1>
 
-Études is a set of three command-line tools for files on macOS. You install
-and use each tool separately.
+Études is a set of four command-line tools for files on macOS. You install
+and use each tool separately, or all of them as one `etudes` binary.
 
 - **sweep** sorts the files in a folder into groups. It shows you a plan
   first and moves nothing until you apply the plan.
   Sweep decides from filesystem and Finder organization metadata only; it never
   reads file contents to decide. When it moves a file it reads the first and
-  last 4 KiB, so undo can tell if that file changed. See [sweep](docs/sweep.md).
+  last 4 KiB, so undo can tell if that file changed. There is one exception,
+  and only when you ask for it: with `--plan --intent TEXT`, a built-in proposer
+  reads at most the first 4 KiB of text files the plan may already move, on
+  this machine, to place them by what you asked for. `--proposer none` turns it
+  off. See [sweep](docs/sweep.md).
 - **stash** moves files into a hidden holding folder and does not delete them.
-  `stash pop` moves them back. See [stash](docs/stash.md).
+  `stash pop` moves them back. The one exception is a stash you made with
+  `--ttl`: once that time has passed, `stash gc` or your next stash deletes
+  what it holds. See [stash](docs/stash.md).
 - **unpack** extracts an archive into one new folder. If the extraction
   fails, it puts no files in place. See [unpack](docs/unpack.md).
+- **pack** packs a folder into one archive that is the same, byte for byte,
+  each time. It leaves out what `.gitignore` excludes and refuses to pack a
+  file that looks like a secret. `pack .` from inside a folder writes the
+  archive beside the folder.
+
+`etudes history` lists what the four tools did, newest first, without a file
+name. `etudes undo` reverses one operation: it moves a sweep or a stash back,
+and it removes a folder that unpack extracted or an archive that pack made,
+but only while every file in it is unchanged and nothing has been added. See
+[undo and journals](docs/undo-and-journals.md).
 
 ## Install
 

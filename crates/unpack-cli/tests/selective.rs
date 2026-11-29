@@ -20,7 +20,7 @@ impl TestDir {
         Self(dir.canonicalize().unwrap())
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_unpack"))
+        unpack_command()
             .current_dir(&self.0)
             .stdin(Stdio::null())
             .args(args)
@@ -352,4 +352,17 @@ fn quarantine_reaches_every_published_file_of_a_selection() {
         assert!(read.status.success(), "{file} has no quarantine attribute");
         assert_eq!(text(&read.stdout).trim(), value, "{file}");
     }
+}
+
+/// The binary, with its undo records kept in a throwaway state folder and
+/// sealed with a throwaway key, never the developer's own.
+fn unpack_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
+    command
+        .env(
+            "ETUDE_STATE_DIR",
+            std::env::temp_dir().join("etudes-unpack-test-state"),
+        )
+        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
+    command
 }

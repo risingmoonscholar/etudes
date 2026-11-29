@@ -13,6 +13,7 @@ macro_rules! print {
     ($($arg:tt)*) => { etude_cli_support::envelope::prompt(format!($($arg)*)) };
 }
 
+pub mod builtin;
 mod existing_profile;
 mod inspect;
 mod plan_cache;
@@ -82,9 +83,12 @@ FLAGS
     --plan          save the bound plan in sweep's private plan cache and
                       print its plan id (kept 24 hours, at most 64 plans)
     --intent TEXT   with --plan: what you want, recorded in the plan and
-                      passed to a proposer (1 to 512 bytes)
+                      passed to a proposer (1 to 512 bytes). With no
+                      --proposer, the built-in one answers it, on this
+                      machine, e.g. 'invoices into Finance'
     --proposer EXE  with --plan: run EXE (no shell), send it the eligible
-                      files as JSON, and check its proposal like `propose`
+                      files as JSON, and check its proposal like `propose`.
+                      `builtin` is the built-in proposer; `none` runs none
     --remember      apply a proposed plan: save the ways it differed from
                       sweep's grouping to sweep-preferences.toml after
                       every move succeeds. Undo keeps saved preferences
@@ -112,7 +116,13 @@ moved or tagged, in any mode.
 Sweep decides from filesystem and Finder organization metadata only; it never
 reads file contents to decide. When it moves a file it reads the first and last
 4 KiB, so undo can tell if that file changed. With --scheme tags it reads each
-file's tag list, never its contents, and adds to the list.";
+file's tag list, never its contents, and adds to the list.
+
+There is one exception, and only when you ask for it: the built-in proposer,
+run by --plan with --intent (or --proposer builtin). It reads at most the
+first 4 KiB of text files the plan may already move, on this machine, to match
+them to the folders your intent names. Sweep checks what it proposes like any
+other proposal. --proposer none turns it off.";
 
 /// Run `sweep` on `args`, the arguments past the program name.
 ///
@@ -2109,7 +2119,10 @@ fn check_plan_flags(args: &[String]) -> Result<(), String> {
             "--plan saves the plan in sweep's own cache and --export-plan writes it to a file; choose one".into(),
         );
     }
-    if has(args, "--proposer") && !has(args, "--plan") {
+    if has(args, "--proposer")
+        && !has(args, "--plan")
+        && value(args, "--proposer").as_deref() != Some(builtin::NONE)
+    {
         return Err(
             "--proposer needs --plan: its proposal is saved as a plan to apply by id".into(),
         );
@@ -2185,6 +2198,89 @@ fn run_proposer(
     Ok(proposed)
 }
 
+/// What the built-in proposer made of a plan.
+struct BuiltIn {
+    /// Its checked proposal, when it places a file somewhere new.
+    proposed: Option<etude_core::proposal::Proposed>,
+    changed: usize,
+    content_files_read: usize,
+    /// Why the plan is sweep's own, when it is.
+    note: Option<String>,
+}
+
+impl BuiltIn {
+    fn unused(note: &str) -> Self {
+        Self {
+            proposed: None,
+            changed: 0,
+            content_files_read: 0,
+            note: Some(note.to_owned()),
+        }
+    }
+}
+
+/// Run the built-in proposer over `bound` and check its answer like any
+/// other proposal. It never refuses the run: when it has nothing to change,
+/// or its proposal does not pass the check, the plan stays sweep's own.
+fn run_builtin_proposer(
+    bound: &plan::BoundPlan,
+    intent: Option<&str>,
+    scheme: &SchemeConfig,
+) -> BuiltIn {
+    if bound.plan.adds_tags {
+        return BuiltIn::unused("a tags plan places no files");
+    }
+    let eligible = etude_core::proposal::eligible_items(bound);
+    if eligible.is_empty() {
+        return BuiltIn::unused("no file here can be placed");
+    }
+    let items: Vec<builtin::Item> = eligible
+        .iter()
+        .map(|item| builtin::Item {
+            id: item.id.clone(),
+            name: item.name.clone(),
+            group: item.group.clone(),
+            path: Some(item.path().to_path_buf()),
+        })
+        .collect();
+    let rules = scheme
+        .memory
+        .as_ref()
+        .map(|memory| memory.rules.as_slice())
+        .unwrap_or_default();
+    let folders = proposer::existing_folders(&bound.root);
+    let answer = builtin::propose(&builtin::Request {
+        digest: bound.digest(),
+        intent,
+        existing_folders: &folders,
+        items: &items,
+        rules,
+        root: Some(&bound.root),
+    });
+    if answer.changed == 0 {
+        return BuiltIn {
+            proposed: None,
+            changed: 0,
+            content_files_read: answer.content_files_read,
+            note: answer.note.map(str::to_owned),
+        };
+    }
+    match etude_core::proposal::propose(bound, answer.proposal.as_bytes()) {
+        Ok(proposed) => BuiltIn {
+            proposed: Some(proposed),
+            changed: answer.changed,
+            content_files_read: answer.content_files_read,
+            note: None,
+        },
+        Err(why) => BuiltIn {
+            proposed: None,
+            changed: 0,
+            content_files_read: answer.content_files_read,
+            note: Some(format!("its proposal did not pass sweep's check: {why}")),
+        },
+    }
+}
+
 fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     let quiet = has(args, "--quiet");
     let explain = has(args, "--explain");
@@ -2248,13 +2344,80 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     // saved in the private cache under an opaque id.
     let mut saved_plan: Option<(String, String)> = None;
     let mut proposer_json = None;
+    // Files whose opening bytes the built-in proposer read. The summary line
+    // says "no contents read" only when this is 0.
+    let mut proposer_read = 0usize;
     if has(args, "--plan") {
         let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
         let bound = match bound_or_refuse(plan.clone(), context) {
             Ok(bound) => bound,
             Err(code) => return code,
         };
-        let (bound, rules) = match value(args, "--proposer") {
+        // --proposer none runs none. --proposer builtin, or an --intent with
+        // no --proposer, runs the built-in one. Anything else is a program.
+        let chosen = value(args, "--proposer");
+        let use_builtin = match chosen.as_deref() {
+            Some(name) => name == builtin::NAME,
+            None => intent.is_some(),
+        };
+        let (bound, rules) = match chosen.filter(|name| name != builtin::NONE && !use_builtin) {
+            _ if use_builtin => {
+                let built = run_builtin_proposer(&bound, intent.as_deref(), &scheme);
+                proposer_read = built.content_files_read;
+                let j = |n: usize| etude_core::json::num(n);
+                let mut fields = vec![
+                    ("name", etude_core::json::str(builtin::NAME)),
+                    ("used", etude_core::json::bool(built.proposed.is_some())),
+                    (
+                        "moves",
+                        j(built.proposed.as_ref().map_or(0, |proposed| proposed.moves)),
+                    ),
+                    (
+                        "skipped",
+                        j(built
+                            .proposed
+                            .as_ref()
+                            .map_or(0, |proposed| proposed.skipped)),
+                    ),
+                    (
+                        "created_folders",
+                        etude_core::json::arr(
+                            built
+                                .proposed
+                                .iter()
+                                .flat_map(|proposed| proposed.created_folders.iter())
+                                .map(|f| etude_core::json::str(f)),
+                        ),
+                    ),
+                    ("placed_differently", j(built.changed)),
+                    ("content_files_read", j(built.content_files_read)),
+                    ("content_bytes_per_file", j(builtin::CONTENT_BYTES)),
+                ];
+                if let Some(note) = &built.note {
+                    fields.push(("note", etude_core::json::str(note)));
+                }
+                proposer_json = Some(etude_core::json::obj(&fields));
+                if !quiet && !has(args, "--json") {
+                    match (&built.proposed, &built.note) {
+                        (Some(proposed), _) => println!(
+                            "The built-in proposer placed {} ({} differently from sweep's own grouping); sweep checked every decision.",
+                            etude_cli_support::counted(proposed.moves, "file", "files"),
+                            built.changed
+                        ),
+                        (None, Some(note)) => println!(
+                            "The built-in proposer changed nothing ({note}); this is sweep's own plan."
+                        ),
+                        (None, None) => {}
+                    }
+                }
+                match built.proposed {
+                    Some(proposed) => {
+                        let rules = proposed.preference_rules();
+                        (proposed.plan, rules)
+                    }
+                    None => (bound, Vec::new()),
+                }
+            }
             Some(executable) => {
                 let proposed = match run_proposer(&bound, &executable, intent.as_deref(), &scheme) {
                     Ok(proposed) => proposed,
@@ -2380,8 +2543,13 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     }
     if plan.groups.is_empty() {
         println!(
-            "\nScanned {}  ·  filesystem and Finder organization metadata  ·  no contents read to decide  ·  sweep {}",
+            "\nScanned {}  ·  filesystem and Finder organization metadata{}  ·  sweep {}",
             etude_cli_support::counted(plan.scanned, "item", "items"),
+            if proposer_read > 0 {
+                ", and the contents of some text files"
+            } else {
+                "  ·  no contents read to decide"
+            },
             env!("CARGO_PKG_VERSION")
         );
         print_refused_by_policy_note(&plan);
@@ -2447,7 +2615,13 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
             Some((id, _)) => vec![format!("Apply: sweep apply --plan-id {id} --yes")],
             None => next_commands(args, quiet, exported.as_ref()),
         };
-        render(&plan, quiet, explain, stats.is_some(), &next);
+        render(
+            &plan,
+            quiet,
+            explain,
+            stats.is_some() || proposer_read > 0,
+            &next,
+        );
     }
     if let Some(st) = stats {
         inspect::report(&st);
@@ -5751,6 +5925,11 @@ fn run_undo(
 enum JournalOwner {
     Sweep,
     Stash,
+    /// unpack or pack: a record of something made. Nothing is held by it, so
+    /// forgetting it strands nothing; it only stops `etudes undo` removing
+    /// what was made. Left behind with the key destroyed it could never be
+    /// read or expire, so forget removes it with sweep's own.
+    Output,
     Other,
 }
 
@@ -5762,6 +5941,8 @@ fn classify_journal_filename(name: &str) -> JournalOwner {
         JournalOwner::Sweep
     } else if stem.starts_with("stash-") {
         JournalOwner::Stash
+    } else if stem.starts_with("unpack-") || stem.starts_with("pack-") {
+        JournalOwner::Output
     } else {
         JournalOwner::Other
     }
@@ -5941,7 +6122,7 @@ fn cmd_forget(args: &[String]) -> ExitCode {
                 };
                 let name = e.file_name().to_string_lossy().into_owned();
                 match classify_journal_filename(&name) {
-                    JournalOwner::Sweep => sweep_journals.push(e.path()),
+                    JournalOwner::Sweep | JournalOwner::Output => sweep_journals.push(e.path()),
                     JournalOwner::Stash => stash_records.push(e.path()),
                     JournalOwner::Other => {}
                 }
@@ -5986,7 +6167,8 @@ fn cmd_forget(args: &[String]) -> ExitCode {
     if gate == ForgetKeyGate::Refuse {
         return refuse_shared_key_destroy(true);
     }
-    // Sweep's own journals only, regardless of the answer to the question below.
+    // Sweep's own journals, and unpack's and pack's records of what they
+    // made; never a stash's. Regardless of the answer to the question below.
     for path in sweep_journals {
         match std::fs::remove_file(path) {
             Ok(()) => n += 1,
@@ -6047,6 +6229,10 @@ sweep {v}
   What it reads
     to decide              filesystem and Finder organization metadata only;
                            never file contents
+    the built-in proposer  only with --plan and --intent (or --proposer
+                           builtin): at most the first 4 KiB of text files
+                           the plan may already move; --proposer none
+                           turns it off
     when it moves a file   the first and last 4 KiB, so undo can tell if that
                            file changed
     Finder tags            whether one is present, never its name; only
@@ -6381,6 +6567,18 @@ mod tests {
     #[test]
     fn a_stash_journal_filename_signals_stash_present() {
         assert_eq!(
+            classify_journal_filename("unpack-1-2-3-ab.journal"),
+            JournalOwner::Output
+        );
+        assert_eq!(
+            classify_journal_filename("pack-1-2-3-ab.journal"),
+            JournalOwner::Output
+        );
+        assert_eq!(
+            classify_journal_filename("packed-notes.journal"),
+            JournalOwner::Other
+        );
+        assert_eq!(
             classify_journal_filename("stash-deadbeef.journal"),
             JournalOwner::Stash
         );
@@ -6438,7 +6636,7 @@ mod tests {
         let mut stash_present = false;
         for e in std::fs::read_dir(&dir).unwrap().flatten() {
             match classify_journal_filename(&e.file_name().to_string_lossy()) {
-                JournalOwner::Sweep => sweep += 1,
+                JournalOwner::Sweep | JournalOwner::Output => sweep += 1,
                 JournalOwner::Stash => stash_present = true,
                 JournalOwner::Other => {}
             }

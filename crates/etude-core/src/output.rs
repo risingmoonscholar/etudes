@@ -1,0 +1,816 @@
+//! Undo records for things a tool made: the folder `unpack` published and the
+//! archive `pack` published.
+//!
+//! Sweep and stash move what already exists, and their undo moves it back.
+//! Unpack and pack create something new from a source they never touch, so
+//! undoing them means deleting what was made. That is only safe while it is
+//! still exactly what was made, so the record keeps, for every created item,
+//! its device, inode, size, modified time, edge hash and the SHA-256 of its
+//! whole content, and [`undo`] deletes nothing unless every item that is
+//! still there matches and nothing else has appeared beside them.
+//!
+//! The rule: **undo never deletes bytes it did not record.** A changed file,
+//! a replaced file, or a file the tool did not make stops the whole undo
+//! before anything is removed. An item that is already gone holds nothing to
+//! lose and does not stop it.
+//!
+//! One record holds one entry per created item, a folder before what is
+//! inside it, so walking the entries backwards removes a folder's contents
+//! before the folder. Folders are also listed in `created_directories` with
+//! their identity; that is how an entry is known to be a folder.
+
+use crate::journal::{
+    self, CreatedDigest, CreatedDirectory, Entry, EntryState, Journal, JournalError, Metadata,
+    Method, Sealer,
+};
+use crate::sha256::Sha256;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+
+/// The most paths named in one [`Changed`] report.
+pub const MAX_EXAMPLES: usize = 5;
+
+/// What was written to the journal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Recorded {
+    pub id: String,
+    pub files: usize,
+    pub directories: usize,
+}
+
+#[derive(Debug)]
+pub enum RecordError {
+    /// The created item could not be read back.
+    Io(io::Error),
+    /// The record could not be sealed or saved.
+    Journal(JournalError),
+    /// The tree holds something a record cannot describe.
+    Unsupported(&'static str),
+}
+
+impl std::fmt::Display for RecordError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(error) => write!(f, "{error}"),
+            Self::Journal(error) => write!(f, "{error}"),
+            Self::Unsupported(what) => f.write_str(what),
+        }
+    }
+}
+
+fn new_id(seed: &Path) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in seed.to_string_lossy().as_bytes() {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{nanos}-{}-{n}-{h:x}", std::process::id())
+}
+
+/// SHA-256 of a regular file's bytes, opened without following a link.
+fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
+    use std::os::unix::fs::OpenOptionsExt;
+    #[cfg(target_os = "macos")]
+    const O_NOFOLLOW: i32 = 0x100;
+    #[cfg(not(target_os = "macos"))]
+    const O_NOFOLLOW: i32 = 0x20000;
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(hasher.finish())
+}
+
+/// The content identity of a file or link: a file's bytes, a link's target.
+fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<[u8; 32]> {
+    if metadata.file_type().is_symlink() {
+        use std::os::unix::ffi::OsStrExt;
+        let target = fs::read_link(path)?;
+        let mut hasher = Sha256::new();
+        hasher.update(target.as_os_str().as_bytes());
+        Ok(hasher.finish())
+    } else {
+        file_digest(path)
+    }
+}
+
+/// Every path under `dir`, a folder before its contents, in name order.
+/// Nothing is followed.
+fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> io::Result<()> {
+    let mut names: Vec<_> = fs::read_dir(dir)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<_>>()?;
+    names.sort();
+    for name in names {
+        let path = dir.join(name);
+        let metadata = fs::symlink_metadata(&path)?;
+        let is_dir = metadata.is_dir();
+        out.push((path.clone(), metadata));
+        if is_dir {
+            walk(&path, out)?;
+        }
+    }
+    Ok(())
+}
+
+struct Builder {
+    journal: Journal,
+    files: usize,
+    directories: usize,
+}
+
+impl Builder {
+    fn new(tool: &str, root: &Path) -> Self {
+        Self {
+            journal: Journal {
+                id: new_id(root),
+                tool: tool.to_owned(),
+                root: root.to_path_buf(),
+                metadata: Metadata::default(),
+                ..Journal::default()
+            },
+            files: 0,
+            directories: 0,
+        }
+    }
+
+    fn push(
+        &mut self,
+        source: &Path,
+        path: &Path,
+        metadata: &fs::Metadata,
+        known: Option<[u8; 32]>,
+    ) -> Result<(), RecordError> {
+        let kind = metadata.file_type();
+        let index = self.journal.entries.len();
+        let (size, mtime_secs, inode, edge_hash) =
+            journal::fingerprint(path).map_err(RecordError::Io)?;
+        if inode != metadata.ino() {
+            return Err(RecordError::Unsupported(
+                "an item changed while it was being recorded",
+            ));
+        }
+        if kind.is_dir() {
+            self.journal.created_directories.push(CreatedDirectory {
+                path: path.to_path_buf(),
+                device: metadata.dev(),
+                inode,
+            });
+            self.directories += 1;
+        } else if kind.is_file() || kind.is_symlink() {
+            let sha256 = match known {
+                Some(sha256) => sha256,
+                None => digest(path, metadata).map_err(RecordError::Io)?,
+            };
+            self.journal.metadata.created.push(CreatedDigest {
+                index,
+                sha256,
+                device: metadata.dev(),
+            });
+            self.files += 1;
+        } else {
+            return Err(RecordError::Unsupported(
+                "the output holds something that is not a file, folder or link",
+            ));
+        }
+        self.journal.entries.push(Entry {
+            from: source.to_path_buf(),
+            to: path.to_path_buf(),
+            method: Method::Create,
+            size,
+            mtime_secs,
+            inode,
+            edge_hash,
+            state: EntryState::Moved,
+            tag: None,
+        });
+        Ok(())
+    }
+
+    fn save(self, sealer: &dyn Sealer) -> Result<Recorded, RecordError> {
+        self.journal
+            .save_sealed(sealer)
+            .map_err(RecordError::Journal)?;
+        Ok(Recorded {
+            id: self.journal.id,
+            files: self.files,
+            directories: self.directories,
+        })
+    }
+}
+
+/// Record a folder `tool` just published at `root`, made from `source`:
+/// the folder, and everything inside it.
+pub fn record_tree(
+    tool: &str,
+    source: &Path,
+    root: &Path,
+    sealer: &dyn Sealer,
+) -> Result<Recorded, RecordError> {
+    let metadata = fs::symlink_metadata(root).map_err(RecordError::Io)?;
+    if !metadata.is_dir() {
+        return Err(RecordError::Unsupported("the output is not a folder"));
+    }
+    let mut found = Vec::new();
+    walk(root, &mut found).map_err(RecordError::Io)?;
+    let mut builder = Builder::new(tool, root);
+    builder.push(source, root, &metadata, None)?;
+    for (path, metadata) in &found {
+        builder.push(source, path, metadata, None)?;
+    }
+    builder.save(sealer)
+}
+
+/// Record files `tool` just published, made from `source`. A digest the
+/// caller already computed while writing is taken as given; `None` reads the
+/// file back.
+pub fn record_files(
+    tool: &str,
+    source: &Path,
+    files: &[(&Path, Option<[u8; 32]>)],
+    sealer: &dyn Sealer,
+) -> Result<Recorded, RecordError> {
+    let Some((first, _)) = files.first() else {
+        return Err(RecordError::Unsupported("there is no output to record"));
+    };
+    let root = first.parent().unwrap_or(first);
+    let mut builder = Builder::new(tool, root);
+    for (path, known) in files {
+        let metadata = fs::symlink_metadata(path).map_err(RecordError::Io)?;
+        if !metadata.is_file() {
+            return Err(RecordError::Unsupported("the output is not a regular file"));
+        }
+        builder.push(source, path, &metadata, *known)?;
+    }
+    builder.save(sealer)
+}
+
+/// Whether `journal` describes created output, which [`undo`] can reverse.
+pub fn is_output_record(journal: &Journal) -> bool {
+    !journal.entries.is_empty()
+        && journal
+            .entries
+            .iter()
+            .all(|entry| entry.method == Method::Create)
+}
+
+/// Why nothing was removed: what is no longer as it was made. Paths are the
+/// first [`MAX_EXAMPLES`] of each kind; the counts are complete.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Changed {
+    /// Items whose content or identity differs from the record.
+    pub modified: usize,
+    /// Items inside a created folder that the tool did not make.
+    pub added: usize,
+    pub modified_examples: Vec<PathBuf>,
+    pub added_examples: Vec<PathBuf>,
+}
+
+impl Changed {
+    fn any(&self) -> bool {
+        self.modified + self.added > 0
+    }
+}
+
+/// What an undo did.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Removed {
+    pub files: usize,
+    pub directories: usize,
+    /// Recorded items that were already gone; nothing was deleted for them.
+    pub already_gone: usize,
+}
+
+#[derive(Debug)]
+pub enum Outcome {
+    /// Everything recorded is gone.
+    Removed(Removed),
+    /// Nothing recorded is left to remove.
+    NothingToDo,
+    /// Something differs from the record. Nothing was removed.
+    Changed(Changed),
+    /// Removal stopped part way: an item changed after it was checked, or
+    /// could not be deleted. What was removed is recorded as reversed.
+    Incomplete { removed: Removed, why: String },
+}
+
+fn is_directory_entry(journal: &Journal, entry: &Entry) -> Option<(u64, u64)> {
+    journal
+        .created_directories
+        .iter()
+        .find(|directory| directory.path == entry.to)
+        .map(|directory| (directory.device, directory.inode))
+}
+
+/// Whether the item at `entry.to` is still what the record describes, by
+/// metadata alone. `Ok(None)` means it is gone.
+fn same_item(
+    entry: &Entry,
+    directory: Option<(u64, u64)>,
+    device: Option<u64>,
+) -> io::Result<Option<bool>> {
+    let metadata = match fs::symlink_metadata(&entry.to) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if let Some((device, inode)) = directory {
+        return Ok(Some(
+            metadata.is_dir() && metadata.dev() == device && metadata.ino() == inode,
+        ));
+    }
+    let kind = metadata.file_type();
+    Ok(Some(
+        (kind.is_file() || kind.is_symlink())
+            && device == Some(metadata.dev())
+            && metadata.ino() == entry.inode
+            && metadata.len() == entry.size
+            && metadata.mtime() == entry.mtime_secs,
+    ))
+}
+
+/// Compare everything still recorded as made with what is on disk. Reads
+/// every remaining file in full. Changes nothing.
+pub fn check(journal: &Journal) -> io::Result<Changed> {
+    let mut changed = Changed::default();
+    let digests: HashMap<usize, &CreatedDigest> = journal
+        .metadata
+        .created
+        .iter()
+        .map(|digest| (digest.index, digest))
+        .collect();
+    let expected: HashSet<&Path> = journal
+        .entries
+        .iter()
+        .filter(|entry| entry.is_moved())
+        .map(|entry| entry.to.as_path())
+        .collect();
+    let modified = |path: &Path, changed: &mut Changed| {
+        changed.modified += 1;
+        if changed.modified_examples.len() < MAX_EXAMPLES {
+            changed.modified_examples.push(path.to_path_buf());
+        }
+    };
+    for (index, entry) in journal.entries.iter().enumerate() {
+        if !entry.is_moved() {
+            continue;
+        }
+        let directory = is_directory_entry(journal, entry);
+        let recorded = digests.get(&index);
+        match same_item(entry, directory, recorded.map(|digest| digest.device))? {
+            None => continue,
+            Some(false) => {
+                modified(&entry.to, &mut changed);
+                continue;
+            }
+            Some(true) => {}
+        }
+        if directory.is_some() {
+            // Anything in a created folder that the record does not hold was
+            // put there by someone else, and is theirs.
+            let mut names: Vec<_> = fs::read_dir(&entry.to)?
+                .map(|child| child.map(|child| child.path()))
+                .collect::<io::Result<_>>()?;
+            names.sort();
+            for child in names {
+                if !expected.contains(child.as_path()) {
+                    changed.added += 1;
+                    if changed.added_examples.len() < MAX_EXAMPLES {
+                        changed.added_examples.push(child);
+                    }
+                }
+            }
+            continue;
+        }
+        let Some(recorded) = recorded else {
+            // No content identity on record: it cannot be shown unchanged.
+            modified(&entry.to, &mut changed);
+            continue;
+        };
+        let metadata = fs::symlink_metadata(&entry.to)?;
+        let unchanged = (metadata.file_type().is_symlink()
+            || journal::edge_hash(&entry.to, entry.size)? == entry.edge_hash)
+            && digest(&entry.to, &metadata)? == recorded.sha256;
+        if !unchanged {
+            modified(&entry.to, &mut changed);
+        }
+    }
+    Ok(changed)
+}
+
+/// Remove what `journal` records as made, if all of it that is still there is
+/// unchanged and nothing has been added beside it. Otherwise remove nothing.
+pub fn undo(journal: &mut Journal, sealer: &dyn Sealer) -> Result<Outcome, JournalError> {
+    if !is_output_record(journal) {
+        return Err(JournalError::Malformed(
+            "this record does not describe created output",
+        ));
+    }
+    if !journal.entries.iter().any(Entry::is_moved) {
+        return Ok(Outcome::NothingToDo);
+    }
+    let changed = check(journal).map_err(JournalError::Io)?;
+    if changed.any() {
+        return Ok(Outcome::Changed(changed));
+    }
+    let devices: HashMap<usize, u64> = journal
+        .metadata
+        .created
+        .iter()
+        .map(|digest| (digest.index, digest.device))
+        .collect();
+    let mut removed = Removed::default();
+    let mut stopped = None;
+    for index in (0..journal.entries.len()).rev() {
+        if !journal.entries[index].is_moved() {
+            continue;
+        }
+        let entry = journal.entries[index].clone();
+        let directory = is_directory_entry(journal, &entry);
+        // Looked at once more, immediately before the delete: the check above
+        // read every file, and that takes time.
+        let step = match same_item(&entry, directory, devices.get(&index).copied()) {
+            Ok(None) => {
+                removed.already_gone += 1;
+                Ok(())
+            }
+            Ok(Some(false)) => Err("an item changed while undo was working".to_owned()),
+            Ok(Some(true)) => {
+                let result = if directory.is_some() {
+                    fs::remove_dir(&entry.to)
+                } else {
+                    fs::remove_file(&entry.to)
+                };
+                match result {
+                    Ok(()) if directory.is_some() => {
+                        removed.directories += 1;
+                        Ok(())
+                    }
+                    Ok(()) => {
+                        removed.files += 1;
+                        Ok(())
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        removed.already_gone += 1;
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            Err(error) => Err(error.to_string()),
+        };
+        if let Err(why) = step {
+            stopped = Some(why);
+            break;
+        }
+        journal.record_undone(index, sealer)?;
+        journal.entries[index].state = EntryState::Reversed;
+    }
+    // One whole rewrite, so the record reads the same however many runs it
+    // took to finish.
+    journal.save_sealed(sealer)?;
+    Ok(match stopped {
+        Some(why) => Outcome::Incomplete { removed, why },
+        None => Outcome::Removed(removed),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Plain;
+    impl Sealer for Plain {
+        fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+            Ok(plaintext.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+        fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+            Ok(sealed.iter().map(|byte| byte ^ 0x5a).collect())
+        }
+    }
+
+    struct Fixture {
+        dir: PathBuf,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Fixture {
+        fn new(tag: &str) -> Self {
+            let guard = journal::STATE_DIR_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let dir = std::env::temp_dir().join(format!(
+                "etude-output-{tag}-{}-{}",
+                std::process::id(),
+                new_id(Path::new(tag))
+            ));
+            fs::create_dir_all(dir.join("state")).unwrap();
+            let dir = dir.canonicalize().unwrap();
+            // SAFETY: every test that reads the state folder holds this lock.
+            unsafe { std::env::set_var("ETUDE_STATE_DIR", dir.join("state")) };
+            Self { dir, _guard: guard }
+        }
+
+        fn tree(&self) -> PathBuf {
+            let root = self.dir.join("out");
+            fs::create_dir_all(root.join("sub/deep")).unwrap();
+            fs::create_dir_all(root.join("empty")).unwrap();
+            fs::write(root.join("a.txt"), b"alpha").unwrap();
+            fs::write(root.join("sub/b.bin"), vec![7u8; 20_000]).unwrap();
+            fs::write(root.join("sub/deep/c"), b"").unwrap();
+            std::os::unix::fs::symlink("a.txt", root.join("link")).unwrap();
+            root
+        }
+
+        fn load(&self, id: &str) -> Journal {
+            Journal::load_sealed("unpack", id, &Plain).unwrap()
+        }
+    }
+
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn an_unchanged_tree_is_removed_whole_and_the_record_reads_reversed() {
+        let f = Fixture::new("whole");
+        let root = f.tree();
+        let source = f.dir.join("in.zip");
+        fs::write(&source, b"archive").unwrap();
+        let recorded = record_tree("unpack", &source, &root, &Plain).unwrap();
+        assert_eq!((recorded.files, recorded.directories), (4, 4));
+        let mut journal = f.load(&recorded.id);
+        assert!(is_output_record(&journal));
+        assert_eq!(journal.summary().state, journal::JournalState::Completed);
+        assert!(!journal::is_finished(&journal));
+        let Outcome::Removed(removed) = undo(&mut journal, &Plain).unwrap() else {
+            panic!("an unchanged tree must be removed");
+        };
+        assert_eq!(
+            (removed.files, removed.directories, removed.already_gone),
+            (4, 4, 0)
+        );
+        assert!(fs::symlink_metadata(&root).is_err());
+        assert_eq!(fs::read(&source).unwrap(), b"archive");
+        let again = f.load(&recorded.id);
+        assert_eq!(again.summary().state, journal::JournalState::Reversed);
+        assert!(journal::is_finished(&again));
+        let mut again = again;
+        assert!(matches!(
+            undo(&mut again, &Plain).unwrap(),
+            Outcome::NothingToDo
+        ));
+    }
+
+    fn refuses(f: &Fixture, root: &Path, id: &str) -> Changed {
+        let before = snapshot(root);
+        let mut journal = f.load(id);
+        let Outcome::Changed(changed) = undo(&mut journal, &Plain).unwrap() else {
+            panic!("a changed tree must be refused");
+        };
+        assert_eq!(snapshot(root), before, "a refused undo removed something");
+        assert_eq!(
+            f.load(id).summary().moved,
+            journal.entries.len(),
+            "a refused undo changed the record"
+        );
+        changed
+    }
+
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut found = Vec::new();
+        walk(root, &mut found).unwrap();
+        found
+            .into_iter()
+            .map(|(path, metadata)| {
+                let bytes = if metadata.is_file() {
+                    fs::read(&path).unwrap()
+                } else {
+                    Vec::new()
+                };
+                (path, bytes)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_edited_file_refuses_and_removes_nothing() {
+        let f = Fixture::new("edited");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        fs::write(root.join("a.txt"), b"my edit").unwrap();
+        let changed = refuses(&f, &root, &id);
+        assert_eq!((changed.modified, changed.added), (1, 0));
+        assert_eq!(changed.modified_examples, vec![root.join("a.txt")]);
+    }
+
+    #[test]
+    fn an_edit_that_keeps_size_time_and_both_edges_is_still_caught() {
+        let f = Fixture::new("middle");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        // Same inode, same size, same modified second, same first and last
+        // 4 KiB: only the whole-content digest can tell.
+        let path = root.join("sub/b.bin");
+        let before = fs::metadata(&path).unwrap();
+        {
+            use std::os::unix::fs::FileExt;
+            let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.write_at(b"edit", 10_000).unwrap();
+            file.set_modified(before.modified().unwrap()).unwrap();
+        }
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (after.ino(), after.len(), after.mtime()),
+            (before.ino(), before.len(), before.mtime())
+        );
+        let changed = refuses(&f, &root, &id);
+        assert_eq!((changed.modified, changed.added), (1, 0));
+    }
+
+    #[test]
+    fn a_file_the_tool_did_not_make_refuses() {
+        let f = Fixture::new("added");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        fs::write(root.join("sub/deep/notes.md"), b"mine").unwrap();
+        fs::create_dir(root.join("empty/more")).unwrap();
+        let changed = refuses(&f, &root, &id);
+        assert_eq!((changed.modified, changed.added), (0, 2));
+    }
+
+    #[test]
+    fn a_replaced_file_or_folder_refuses() {
+        let f = Fixture::new("replaced");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        // The same bytes under a new inode are not the file that was made.
+        fs::remove_file(root.join("a.txt")).unwrap();
+        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        fs::remove_dir(root.join("empty")).unwrap();
+        fs::create_dir(root.join("empty")).unwrap();
+        let changed = refuses(&f, &root, &id);
+        assert_eq!(changed.added, 0);
+        assert!(changed.modified >= 1, "{changed:?}");
+    }
+
+    #[test]
+    fn a_retargeted_link_refuses_and_its_target_is_never_touched() {
+        let f = Fixture::new("link");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        let outside = f.dir.join("outside.txt");
+        fs::write(&outside, b"not ours").unwrap();
+        fs::remove_file(root.join("link")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link")).unwrap();
+        refuses(&f, &root, &id);
+        assert_eq!(fs::read(&outside).unwrap(), b"not ours");
+    }
+
+    #[test]
+    fn items_already_gone_do_not_stop_the_rest() {
+        let f = Fixture::new("gone");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        fs::remove_file(root.join("a.txt")).unwrap();
+        let mut journal = f.load(&id);
+        let Outcome::Removed(removed) = undo(&mut journal, &Plain).unwrap() else {
+            panic!("a missing item holds nothing to lose");
+        };
+        assert_eq!(
+            (removed.files, removed.directories, removed.already_gone),
+            (3, 4, 1)
+        );
+        assert!(fs::symlink_metadata(&root).is_err());
+    }
+
+    #[test]
+    fn a_recorded_file_is_removed_only_while_its_digest_matches() {
+        let f = Fixture::new("file");
+        let archive = f.dir.join("x.tar.gz");
+        let manifest = f.dir.join("x.json");
+        fs::write(&archive, b"archive bytes").unwrap();
+        fs::write(&manifest, b"{}").unwrap();
+        let mut hasher = Sha256::new();
+        hasher.update(b"archive bytes");
+        let known = hasher.finish();
+        let other = f.dir.join("bystander");
+        fs::write(&other, b"beside it").unwrap();
+        let id = record_files(
+            "pack",
+            &f.dir.join("src"),
+            &[(&archive, Some(known)), (&manifest, None)],
+            &Plain,
+        )
+        .unwrap()
+        .id;
+        let load = || Journal::load_sealed("pack", &id, &Plain).unwrap();
+        // Appended to: refused, and both files stay.
+        fs::write(&archive, b"archive bytes, and more").unwrap();
+        let mut journal = load();
+        assert!(matches!(
+            undo(&mut journal, &Plain).unwrap(),
+            Outcome::Changed(_)
+        ));
+        assert!(archive.exists() && manifest.exists());
+        // Put back byte for byte in place: the same file again.
+        {
+            let file = fs::OpenOptions::new().write(true).open(&archive).unwrap();
+            file.set_len(13).unwrap();
+            file.set_modified(
+                std::time::UNIX_EPOCH
+                    + std::time::Duration::from_secs(journal.entries[0].mtime_secs as u64),
+            )
+            .unwrap();
+        }
+        let mut journal = load();
+        let Outcome::Removed(removed) = undo(&mut journal, &Plain).unwrap() else {
+            panic!("an unchanged archive must be removed");
+        };
+        assert_eq!((removed.files, removed.directories), (2, 0));
+        assert!(!archive.exists() && !manifest.exists());
+        assert_eq!(fs::read(&other).unwrap(), b"beside it");
+        assert_eq!(load().summary().state, journal::JournalState::Reversed);
+    }
+
+    #[test]
+    fn the_record_round_trips_its_digests_and_keeps_names_sealed() {
+        let f = Fixture::new("codec");
+        let root = f.tree();
+        let id = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain)
+            .unwrap()
+            .id;
+        let journal = f.load(&id);
+        assert_eq!(journal.metadata.created.len(), 4);
+        let again = Journal::decode(&journal.encode()).unwrap();
+        assert_eq!(again.metadata.created, journal.metadata.created);
+        assert_eq!(again.created_directories, journal.created_directories);
+        assert!(
+            again
+                .entries
+                .iter()
+                .all(|entry| entry.method == Method::Create)
+        );
+        assert!(journal.encode().starts_with("sweep-journal 2\n"));
+    }
+
+    #[test]
+    fn a_sweep_or_stash_record_is_not_an_output_record() {
+        let f = Fixture::new("kind");
+        let mut journal = Journal {
+            id: "1-2-3-ab".into(),
+            tool: "sweep".into(),
+            root: f.dir.clone(),
+            ..Journal::default()
+        };
+        assert!(!is_output_record(&journal));
+        journal.entries.push(Entry {
+            from: f.dir.join("a"),
+            to: f.dir.join("b"),
+            method: Method::Rename,
+            size: 0,
+            mtime_secs: 0,
+            inode: 0,
+            edge_hash: 0,
+            state: EntryState::Moved,
+            tag: None,
+        });
+        assert!(!is_output_record(&journal));
+        assert!(undo(&mut journal, &Plain).is_err());
+    }
+}

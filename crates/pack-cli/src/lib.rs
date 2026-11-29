@@ -35,7 +35,9 @@ pack: a folder into one reproducible archive, with its secrets left out
 
 USAGE
     pack SOURCE [-o FILE]          pack the folder SOURCE into FILE
-                                   (default ./SOURCE-NAME.tar.gz)
+                                   (default ./SOURCE-NAME.tar.gz, or
+                                   ../SOURCE-NAME.tar.gz when . is inside
+                                   SOURCE, as in `pack .`)
     -o, --output FILE              .tar.gz or .tgz (gzip -n) or .tar
     --dry-run                      walk and judge everything, list what would
                                    be packed, write nothing
@@ -45,6 +47,7 @@ USAGE
     --no-gitignore                 do not read .gitignore files
     --manifest FILE                also write the JSON manifest to FILE
     --json                         machine-readable output (for agents)
+    --no-journal                   keep no undo record of the archive
     --version                      print the version and exit
     pack contract --json           print the versioned capability contract
     pack help
@@ -61,7 +64,14 @@ Refused before anything is written: files that look like secrets (.env and
 as .npmrc and .aws/credentials, and any file starting with a PEM private
 key), FIFOs, sockets and devices, an output inside SOURCE, and an output that
 already exists. The archive is written privately beside FILE and appears
-under its name complete, or not at all.";
+under its name complete, or not at all.
+
+A folder left with nothing in it because .gitignore or --exclude took all of
+its contents is left out too; a folder that is empty in SOURCE is kept.
+
+The new archive is recorded, encrypted, so `etudes undo` can take it back: it
+removes the archive only while its SHA-256 and identity are unchanged.
+--no-journal keeps no record.";
 
 macro_rules! println {
     () => { etude_cli_support::envelope::print(String::new()) };
@@ -109,6 +119,7 @@ struct Request {
     excludes: Vec<String>,
     dry_run: bool,
     no_gitignore: bool,
+    no_journal: bool,
     json: bool,
 }
 
@@ -205,6 +216,7 @@ fn parse(args: &[String]) -> Result<Request, (Code, String)> {
             }
             "--dry-run" => request.dry_run = true,
             "--no-gitignore" => request.no_gitignore = true,
+            "--no-journal" => request.no_journal = true,
             "--json" => request.json = true,
             other => {
                 if let Some(output) = other.strip_prefix("--output=") {
@@ -316,7 +328,18 @@ fn run(request: &Request) -> ExitCode {
             Some(name) => {
                 let mut name = name.to_os_string();
                 name.push(".tar.gz");
-                PathBuf::from(".").join(name)
+                // `pack .` from inside the folder: ./NAME.tar.gz would be
+                // inside SOURCE and pack itself, so the default moves one
+                // folder up, beside SOURCE. An explicit -o is never moved.
+                let here = std::fs::canonicalize(".").unwrap_or_else(|_| PathBuf::from("."));
+                if here.starts_with(&root) {
+                    match root.parent() {
+                        Some(parent) => parent.join(name),
+                        None => PathBuf::from(".").join(name),
+                    }
+                } else {
+                    PathBuf::from(".").join(name)
+                }
             }
             None => {
                 eprintln!(
@@ -583,6 +606,12 @@ fn run(request: &Request) -> ExitCode {
                 );
                 etude_cli_support::envelope::status("incomplete");
                 etude_cli_support::envelope::detail(manifest_json);
+                // The archive is there, so it is still recorded.
+                let undo = record_undo(&root, &dest, &written.sha256, None, request.no_journal);
+                etude_cli_support::envelope::detail_field(
+                    "undo",
+                    undo_json(undo.as_deref(), request.no_journal),
+                );
                 return match problem {
                     ManifestProblem::Exists => refusal(Code::DestinationExists, destination(path)),
                     ManifestProblem::Io(error) => io_failure(&error, path),
@@ -590,6 +619,13 @@ fn run(request: &Request) -> ExitCode {
             }
         }
     }
+    let undo = record_undo(
+        &root,
+        &dest,
+        &written.sha256,
+        manifest.as_deref(),
+        request.no_journal,
+    );
     let folders = walked.items.len() - file_count;
     println!(
         "pack: packed {} ({}) into {}",
@@ -604,8 +640,86 @@ fn run(request: &Request) -> ExitCode {
     if let Some(text) = left_out(&walked) {
         println!("  left out: {text}");
     }
+    if let Some(id) = &undo {
+        println!("  take it back while it is unchanged: etudes undo {id}");
+    }
     etude_cli_support::envelope::detail(manifest_json);
+    etude_cli_support::envelope::detail_field(
+        "undo",
+        undo_json(undo.as_deref(), request.no_journal),
+    );
     ExitCode::SUCCESS
+}
+
+/// `details.undo`: whether `etudes undo` can take this archive back, and how.
+fn undo_json(id: Option<&str>, no_journal: bool) -> String {
+    match id {
+        Some(id) => j::obj(&[
+            ("recorded", j::bool(true)),
+            ("id", j::str(id)),
+            ("command", j::str(&format!("etudes undo {id}"))),
+        ]),
+        None => j::obj(&[
+            ("recorded", j::bool(false)),
+            (
+                "reason",
+                j::str(if no_journal {
+                    "no_journal"
+                } else {
+                    "record_not_saved"
+                }),
+            ),
+        ]),
+    }
+}
+
+/// Save the encrypted undo record of an archive (and manifest) that was just
+/// published: its path, SHA-256, device and inode. It is written afterwards
+/// because it holds the identity of the published file; when it cannot be,
+/// the archive stands and says so.
+fn record_undo(
+    source: &Path,
+    archive: &Path,
+    sha256_hex: &str,
+    manifest: Option<&Path>,
+    no_journal: bool,
+) -> Option<String> {
+    if no_journal {
+        return None;
+    }
+    let known: Option<[u8; 32]> = (0..32)
+        .map(|i| {
+            sha256_hex
+                .get(i * 2..i * 2 + 2)
+                .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+        })
+        .collect::<Option<Vec<u8>>>()
+        .and_then(|bytes| bytes.try_into().ok());
+    let mut files = vec![(archive, known)];
+    if let Some(manifest) = manifest {
+        files.push((manifest, None));
+    }
+    let saved = etude_keep::key()
+        .map_err(|error| error.to_string())
+        .and_then(|key| {
+            etude_core::output::record_files("pack", source, &files, &etude_keep::Keyed(key))
+                .map_err(|error| error.to_string())
+        });
+    match saved {
+        Ok(recorded) => {
+            etude_cli_support::envelope::recovery_operation(&recorded.id);
+            etude_cli_support::envelope::effect("undo_records_saved", 1);
+            Some(recorded.id)
+        }
+        Err(why) => {
+            eprintln!(
+                "pack: the archive is published, but no undo record was saved ({}). `etudes undo` cannot take it back; remove {} by hand if you need to.",
+                shown_text(&why),
+                shown(archive)
+            );
+            None
+        }
+    }
 }
 
 /// Refuse when `path` is taken, by anything, a dangling link included.

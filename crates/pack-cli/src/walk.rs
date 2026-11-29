@@ -3,7 +3,8 @@
 //! Nothing is followed. A symlink is counted and left out; a FIFO, socket or
 //! device is noted so the run can refuse. `.git`, `.DS_Store` and AppleDouble
 //! `._*` files are never packed. `--exclude` globs, then `.gitignore` rules,
-//! decide the rest; an excluded or ignored folder is not entered.
+//! decide the rest; an excluded or ignored folder is not entered, and a
+//! folder those rules leave with nothing in it is not packed either.
 
 use crate::ignore::{self, Rule};
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
@@ -35,6 +36,8 @@ pub struct Walk {
     pub skipped_excluded: usize,
     pub skipped_symlinks: usize,
     pub skipped_junk: usize,
+    /// Folders left out because .gitignore or --exclude took everything in them.
+    pub pruned_empty: usize,
     /// Relative paths of FIFOs, sockets and devices.
     pub special: Vec<String>,
     /// Paths whose name is not valid UTF-8, shown with `?` for bad bytes.
@@ -151,7 +154,15 @@ fn visit(
         };
         if kind.is_dir() {
             out.items.push(item(Kind::Directory));
+            let (inside, left_out) = (out.items.len(), out.skipped_ignored + out.skipped_excluded);
             visit(&absolute, &format!("{path}/"), options, rules, out)?;
+            // Nothing of this folder is packed, and a rule took something out
+            // of it: it is empty only because of what was left out, so it is
+            // left out as well. A folder that is empty in SOURCE stays.
+            if out.items.len() == inside && out.skipped_ignored + out.skipped_excluded > left_out {
+                out.items.pop();
+                out.pruned_empty += 1;
+            }
         } else if kind.is_file() {
             out.items.push(item(Kind::File));
         } else {

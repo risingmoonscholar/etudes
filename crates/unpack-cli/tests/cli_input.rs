@@ -31,10 +31,7 @@ impl TestDir {
     }
 
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_unpack"))
-            .args(args)
-            .output()
-            .unwrap()
+        unpack_command().args(args).output().unwrap()
     }
 }
 
@@ -105,4 +102,17 @@ fn malformed_or_overflowing_max_size_is_refused_and_named() {
         ]);
         assert_refused_without_writes(output, bad, &d.0);
     }
+}
+
+/// The binary, with its undo records kept in a throwaway state folder and
+/// sealed with a throwaway key, never the developer's own.
+fn unpack_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
+    command
+        .env(
+            "ETUDE_STATE_DIR",
+            std::env::temp_dir().join("etudes-unpack-test-state"),
+        )
+        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
+    command
 }

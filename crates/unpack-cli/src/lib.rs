@@ -87,6 +87,7 @@ USAGE
     unpack contract --json         print the versioned capability contract
     --max-size N[G|M]              set the size limit: a whole number above 0
     --json                         machine-readable output (for agents)
+    --no-journal                   keep no undo record of the extraction
     --progress-json                bounded versioned progress on stderr
     --version                      print the version and exit
     unpack help
@@ -111,7 +112,11 @@ The size limit defaults to half the free space on the target disk, kept between
 independently of archive headers. This is a soft limit, not a hard write cap:
 extraction can go over between checks and while stopping. Refusals report the
 final measured bytes and how far they went over. --max-size changes this limit;
-README.md records how far over it has been measured to go.";
+README.md records how far over it has been measured to go.
+
+An extraction is recorded, encrypted, so `etudes undo` can take it back: it
+removes the folder only while every extracted file is unchanged and nothing
+has been added to it. --no-journal keeps no record.";
 
 /// A private byte-for-byte copy of the archive we judged.
 ///
@@ -612,9 +617,9 @@ impl BadArgument {
         match self {
             Self::UnknownOption(option) => {
                 eprintln!(
-                    "unpack: unknown option {}. It handles --list, --json, --progress-json, \
-                     --into DIR, --max-size SIZE, --glob PATTERN and --only PATTERN. \
-                     Run `unpack help`.",
+                    "unpack: unknown option {}. It handles --list, --json, --no-journal, \
+                     --progress-json, --into DIR, --max-size SIZE, --glob PATTERN and \
+                     --only PATTERN. Run `unpack help`.",
                     shown_text(option)
                 );
                 refusal(ReasonCode::UnknownOption, None)
@@ -893,7 +898,7 @@ fn archive_first(mut args: Vec<String>) -> Vec<String> {
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
-            "--list" | "--json" | etude_cli_support::progress::FLAG => i += 1,
+            "--list" | "--json" | "--no-journal" | etude_cli_support::progress::FLAG => i += 1,
             "--into" | "--max-size" | "--glob" | "--only" => i += 2,
             "help" | "version" | "contract" => break,
             word if word.starts_with('-') => break,
@@ -967,7 +972,7 @@ fn validate_args(args: &[String]) -> Result<(), BadArgument> {
     let mut i = usize::from(!no_archive);
     while i < args.len() {
         match args[i].as_str() {
-            "--list" | "--json" | etude_cli_support::progress::FLAG => i += 1,
+            "--list" | "--json" | "--no-journal" | etude_cli_support::progress::FLAG => i += 1,
             "--into" => {
                 let Some(directory) = args.get(i + 1).filter(|value| !value.is_empty()) else {
                     return Err(BadArgument::Invalid(
@@ -1797,6 +1802,7 @@ fn unpack_checked(
         selected_kept
     };
     etude_cli_support::envelope::effect("entries_published", kept);
+    let undo = record_undo(archive, &dest, args);
     etude_cli_support::envelope::effect("paths_audited", audited);
     etude_cli_support::envelope::effect("metadata_files_removed", removed);
     if flag(args, "--json") {
@@ -1821,6 +1827,7 @@ fn unpack_checked(
                         "absent_on_captured_archive"
                     })
                 ),
+                ("undo", undo.json()),
             ])
         );
         return ExitCode::SUCCESS;
@@ -1857,7 +1864,76 @@ fn unpack_checked(
         "  Audited {} before moving anything into place",
         counted(audited, "extracted path", "extracted paths")
     );
+    if let UndoRecord::Saved(id) = &undo {
+        println!("  Take it back while it is unchanged: etudes undo {id}");
+    }
     ExitCode::SUCCESS
+}
+
+/// Whether the published folder can be taken back by `etudes undo`.
+enum UndoRecord {
+    Saved(String),
+    /// `--no-journal`.
+    Off,
+    /// The extraction is published and stays; only its record is missing.
+    Failed,
+}
+
+impl UndoRecord {
+    fn json(&self) -> String {
+        use etude_core::json as j;
+        match self {
+            Self::Saved(id) => j::obj(&[
+                ("recorded", j::bool(true)),
+                ("id", j::str(id)),
+                ("command", j::str(&format!("etudes undo {id}"))),
+            ]),
+            Self::Off => j::obj(&[
+                ("recorded", j::bool(false)),
+                ("reason", j::str("no_journal")),
+            ]),
+            Self::Failed => j::obj(&[
+                ("recorded", j::bool(false)),
+                ("reason", j::str("record_not_saved")),
+            ]),
+        }
+    }
+}
+
+/// Save the encrypted undo record of a folder that was just published. The
+/// record needs the identity of every published file, so it can only be
+/// written afterwards; when it cannot be, the extraction stands and says so.
+fn record_undo(archive: &Path, dest: &Path, args: &[String]) -> UndoRecord {
+    // Unit tests run in this process with the developer's own state folder.
+    if flag(args, "--no-journal") || cfg!(test) {
+        return UndoRecord::Off;
+    }
+    let saved = etude_keep::key()
+        .map_err(|error| error.to_string())
+        .and_then(|key| {
+            let source = archive
+                .canonicalize()
+                .unwrap_or_else(|_| archive.to_path_buf());
+            let root = dest.canonicalize().map_err(|e| plain_io_error(&e))?;
+            etude_core::output::record_tree("unpack", &source, &root, &etude_keep::Keyed(key))
+                .map_err(|error| error.to_string())
+        });
+    match saved {
+        Ok(recorded) => {
+            etude_cli_support::envelope::recovery_operation(&recorded.id);
+            etude_cli_support::envelope::effect("undo_records_saved", 1);
+            UndoRecord::Saved(recorded.id)
+        }
+        Err(why) => {
+            eprintln!(
+                "unpack: the files are extracted, but no undo record was saved ({}). \
+                 `etudes undo` cannot take this extraction back; remove {} by hand if you need to.",
+                plain_text(&why),
+                shown(dest)
+            );
+            UndoRecord::Failed
+        }
+    }
 }
 
 /// Enumerate member paths without extracting.

@@ -6,8 +6,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PACK: &str = env!("CARGO_BIN_EXE_pack");
-
 struct Base(PathBuf);
 
 impl Base {
@@ -35,7 +33,7 @@ impl Base {
     }
 
     fn pack(&self, args: &[&str]) -> Output {
-        Command::new(PACK)
+        pack_command()
             .args(args)
             .current_dir(&self.0)
             .stdin(Stdio::null())
@@ -251,6 +249,8 @@ fn a_packed_tree_unpacks_to_the_same_files() {
         base.path("round.tar.gz").into(),
         "--into".into(),
         base.path("out").into(),
+        // In this process, with this process's environment: keep no record.
+        "--no-journal".into(),
     ]);
     assert_eq!(code, std::process::ExitCode::SUCCESS);
     assert_eq!(base.listing("out"), base.listing("src"));
@@ -512,19 +512,158 @@ fn an_output_inside_the_source_is_refused() {
         );
         assert_eq!(base.listing(""), before, "{output}");
     }
-    // The default output from inside the folder would also be inside it.
-    let out = Command::new(PACK)
-        .arg(".")
+    // An explicit output is refused even when it is spelled from inside.
+    let out = pack_command()
+        .args([".", "-o", "self.tar.gz"])
         .current_dir(base.path("p"))
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(
-        text(&out.stderr).contains("-o ../p.tar.gz"),
+        text(&out.stderr).contains("-o ../self.tar.gz"),
         "{}",
         text(&out.stderr)
     );
     assert_eq!(base.listing(""), before);
+}
+
+#[test]
+fn pack_dot_from_inside_the_folder_writes_beside_it() {
+    let base = Base::new("dot");
+    base.write("p/a.txt", b"a");
+    base.write("p/sub/b.txt", b"b");
+    let source_before = base.listing("p");
+    // From the folder itself, and from a folder inside it: ./p.tar.gz would
+    // be inside SOURCE both times, so the default lands beside SOURCE.
+    for (here, source) in [("p", "."), ("p/sub", "..")] {
+        let out = pack_command()
+            .args([source, "--json"])
+            .current_dir(base.path(here))
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{here}: {}", text(&out.stderr));
+        assert_eq!(
+            query(&out.stdout, "value['details']['archive']"),
+            base.path("p.tar.gz").to_str().unwrap(),
+            "{here}"
+        );
+        assert_eq!(
+            sha256_hex(&std::fs::read(base.path("p.tar.gz")).unwrap()),
+            query(&out.stdout, "value['details']['sha256']")
+        );
+        assert_eq!(
+            base.listing("p"),
+            source_before,
+            "{here}: pack wrote in SOURCE"
+        );
+        std::fs::remove_file(base.path("p.tar.gz")).unwrap();
+    }
+    // From outside, the default is where it always was: the working folder.
+    let out = base.pack(&["p"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(base.path("p.tar.gz").exists());
+    // And it still never replaces what is there.
+    let out = pack_command()
+        .arg(".")
+        .current_dir(base.path("p"))
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(base.listing("p"), source_before);
+}
+
+#[test]
+fn a_folder_emptied_by_ignore_rules_is_left_out_and_an_empty_one_is_kept() {
+    let base = Base::new("pruned");
+    base.write("p/.gitignore", b"*.log\nbuild/\n");
+    base.write("p/keep/a.txt", b"a");
+    // Everything in these is ignored, at one depth and at two.
+    base.write("p/logs/run.log", b"x");
+    base.write("p/nest/deeper/run.log", b"x");
+    // A folder with one ignored and one packed file stays, with the file.
+    base.write("p/mixed/run.log", b"x");
+    base.write("p/mixed/kept.txt", b"k");
+    // Not entered at all: ignored as a folder.
+    base.write("p/build/out.bin", b"x");
+    // Empty in SOURCE: kept.
+    std::fs::create_dir_all(base.path("p/hollow/inner")).unwrap();
+    // Emptied by --exclude rather than .gitignore.
+    base.write("p/drafts/one.tmp", b"x");
+    // Holds only a symlink: nothing was left out by a rule, so it stays.
+    std::fs::create_dir_all(base.path("p/links")).unwrap();
+    std::os::unix::fs::symlink("../keep/a.txt", base.path("p/links/a")).unwrap();
+
+    let out = base.pack(&["p", "-o", "x.tar", "--exclude", "*.tmp", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let listed = Command::new("tar")
+        .args(["-tf"])
+        .arg(base.path("x.tar"))
+        .output()
+        .unwrap();
+    let mut names: Vec<String> = text(&listed.stdout)
+        .lines()
+        .map(|line| line.trim_end_matches('/').to_owned())
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ".gitignore",
+            "hollow",
+            "hollow/inner",
+            "keep",
+            "keep/a.txt",
+            "links",
+            "mixed",
+            "mixed/kept.txt",
+        ]
+    );
+    assert_eq!(query(&out.stdout, "value['details']['entries']"), "8");
+    // The same tree packs the same way without the ignore rules.
+    let out = base.pack(&[
+        "p",
+        "-o",
+        "all.tar",
+        "--no-gitignore",
+        "--dry-run",
+        "--json",
+    ]);
+    let files = query(
+        &out.stdout,
+        "[f['path'] for f in value['details']['files']]",
+    );
+    assert!(files.contains("logs/run.log") && files.contains("nest/deeper/run.log"));
+}
+
+#[test]
+fn a_kubeconfig_refuses_like_any_credential_file() {
+    for name in ["kubeconfig", ".kube/config", "clusters/prod.kubeconfig"] {
+        let base = Base::new("kube");
+        base.write("p/a.txt", b"a");
+        base.write(
+            &format!("p/{name}"),
+            b"apiVersion: v1\nkind: Config\nusers: []\n",
+        );
+        let before = base.listing("");
+        let out = base.pack(&["p", "-o", "x.tar", "--json"]);
+        assert_eq!(out.status.code(), Some(2), "{name}");
+        assert_eq!(
+            query(
+                &out.stdout,
+                "(value['reason']['code'], value['details']['secrets'][0]['path'], value['details']['secrets'][0]['why'])"
+            ),
+            format!("('secrets_found', '{name}', 'credentials')")
+        );
+        assert_eq!(
+            base.listing(""),
+            before,
+            "{name}: a refusal wrote something"
+        );
+    }
+    // A file merely called config, outside .kube, is not one.
+    let base = Base::new("kube-not");
+    base.write("p/app/config", b"colour = blue\n");
+    assert_eq!(base.pack(&["p", "-o", "x.tar"]).status.code(), Some(0));
 }
 
 #[test]
@@ -546,9 +685,19 @@ fn the_manifest_file_is_the_json_details() {
         keys,
         "['archive', 'bytes', 'dry_run', 'entries', 'files', 'format', 'sha256', 'skipped_excluded', 'skipped_ignored', 'skipped_symlinks']"
     );
+    // The details also say how to take the archive back. That is not in the
+    // manifest file: the undo record holds the manifest's own digest, so it
+    // is written after it.
     assert_eq!(
         query(&manifest, "value"),
-        query(&out.stdout, "value['details']")
+        query(
+            &out.stdout,
+            "{k: v for k, v in value['details'].items() if k != 'undo'}"
+        )
+    );
+    assert_eq!(
+        query(&out.stdout, "value['details']['undo']['recorded']"),
+        "True"
     );
     assert_eq!(query(&manifest, "value['format']"), "tar");
     let mode = std::fs::metadata(base.path("p.tar"))
@@ -652,4 +801,17 @@ fn version_help_and_contract() {
         ),
         "['.tar.gz', '.tgz', '.tar']"
     );
+}
+
+/// The binary, with its undo records kept in a throwaway state folder and
+/// sealed with a throwaway key, never the developer's own.
+fn pack_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_pack"));
+    command
+        .env(
+            "ETUDE_STATE_DIR",
+            std::env::temp_dir().join("etudes-pack-test-state"),
+        )
+        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
+    command
 }

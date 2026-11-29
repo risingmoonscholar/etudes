@@ -47,7 +47,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("sorted({by_name}['etudes_sweep']['properties'])")
         ),
-        "['action', 'depth', 'id', 'intent', 'map', 'no_memory', 'only', 'path', 'plan_id', 'remember', 'save_plan', 'scheme', 'since', 'yes']"
+        "['action', 'depth', 'id', 'intent', 'map', 'no_memory', 'only', 'path', 'plan_id', 'proposer', 'remember', 'save_plan', 'scheme', 'since', 'yes']"
     );
     assert_eq!(
         query(
@@ -65,7 +65,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("sorted({by_name}['etudes_stash']['properties'])")
         ),
-        "['action', 'allow_home', 'dry_run', 'file', 'for_duration', 'id', 'if_due', 'into', 'item', 'latest', 'path', 'paths', 'reason', 'ttl']"
+        "['action', 'allow_home', 'dry_run', 'file', 'for_duration', 'id', 'if_due', 'into', 'item', 'latest', 'no_gc', 'path', 'paths', 'reason', 'show_origins', 'ttl']"
     );
     assert_eq!(
         query(
@@ -88,7 +88,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
             &json,
             &format!("sorted({by_name}['etudes_unpack']['properties'])")
         ),
-        "['action', 'archive', 'glob', 'into', 'max_size', 'only']"
+        "['action', 'archive', 'glob', 'into', 'max_size', 'no_journal', 'only']"
     );
     assert_eq!(
         query(
@@ -106,7 +106,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
                 "({by_name}['etudes_history']['properties']['limit']['type'], {by_name}['etudes_history']['properties']['tool']['enum'])"
             )
         ),
-        "('integer', ['sweep', 'stash'])"
+        "('integer', ['sweep', 'stash', 'unpack', 'pack'])"
     );
     assert_eq!(
         query(
@@ -603,7 +603,7 @@ fn etudes_pack_packs_dry_runs_and_refuses_secrets_over_mcp() {
             &schema,
             "sorted([t for t in value if t['name']=='etudes_pack'][0]['inputSchema']['properties'])"
         ),
-        "['dry_run', 'exclude', 'no_gitignore', 'output', 'source']"
+        "['dry_run', 'exclude', 'no_gitignore', 'no_journal', 'output', 'source']"
     );
     assert_eq!(
         query(

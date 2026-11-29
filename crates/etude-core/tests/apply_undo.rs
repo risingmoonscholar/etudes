@@ -2806,6 +2806,7 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
     let metadata = etude_core::journal::Metadata {
         reason: Some("tidy before the demo".into()),
         expires_at: Some(4_000_000_000),
+        created: Vec::new(),
     };
     p.journal_metadata = metadata.clone();
     let p = BoundPlan::from_plan(p, context()).expect("bind fixture plan");

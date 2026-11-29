@@ -211,7 +211,9 @@ $ sweep ~/Downloads
 
 Sweep decides from filesystem and Finder organization metadata only; it never
 reads file contents to decide. When it moves a file it reads the first and last
-4 KiB, so undo can tell if that file changed. If a Finder tag lands on a file
+4 KiB, so undo can tell if that file changed. There is one exception, and only
+when you ask for it: the built-in proposer, described below, reads the start of
+some text files when you give `--plan` an `--intent`. If a Finder tag lands on a file
 while sweep is moving it and the file cannot be moved back because its original
 place has been taken, sweep leaves it where it is, counts it as an item it
 could not return, and records that in the journal. With `--scheme tags` it reads
@@ -291,3 +293,49 @@ name. A file keeps its name. Files the proposal does not name stay where they
 are, and `rest` must say `"leave"`. One bad decision refuses the whole proposal
 and writes no plan. A proposal is at most 1 MiB and 5,000 decisions. The plan it
 writes applies, and undoes, like any other. `sweep propose` reads no file contents.
+
+## The built-in proposer
+
+`sweep PATH --plan --intent TEXT` asks a proposer that is part of sweep where
+the files should go. It runs in the same process, on this machine. It uses no
+model and no network, and it learns nothing: the same folder and the same
+intent give the same plan.
+
+```sh
+sweep ~/Desktop --plan --intent "invoices into Finance, meeting notes"
+sweep apply --plan-id ID --yes
+```
+
+A clause such as `invoices into Finance` sends the files that match
+`invoices` to the folder `Finance`. The words `to`, `in`, `under` and `inside`
+work like `into`. A word alone, such as `notes`, means a folder of that name:
+the folder that is already there, or a new one. Words that only give an
+instruction, such as `tidy` or `everything`, match nothing.
+
+It is given only the files the plan may already move. A personal record, a
+project file, a package, a download in progress, a recent file, a symlink and
+a hidden item are never in front of it.
+
+For each of those files it looks at:
+
+- the words in the file's name;
+- at most the first 4 KiB of the file, if it is plain text, Markdown, code,
+  JSON, CSV or a log;
+- the words of your intent;
+- the names of the folders already in the folder you swept;
+- your saved preferences in `sweep-preferences.toml`.
+
+A folder name never comes from the contents of a file. It comes from your
+intent, from a folder that exists, or from a saved preference. The contents
+only decide which of those folders a file matches. A file that matches
+nothing keeps the folder that sweep's own grouping gave it.
+
+Sweep checks the proposal by the same rules as `sweep propose`, and the plan it
+saves applies and undoes like any other plan. The plan summary says
+`and the contents of some text files` when any were read, and
+`details.proposer` in the JSON result gives the counts.
+
+`--proposer none` runs no proposer: the intent is recorded and no file is
+read. `--proposer builtin` runs the built-in proposer when you give no intent.
+`etudes proposer` is the same proposer as a program for `--proposer`: it
+reads a request on standard input and writes a proposal on standard output.

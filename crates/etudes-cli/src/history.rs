@@ -1,13 +1,19 @@
-//! `etudes history` and `etudes undo`: one transaction log over sweep's and
-//! stash's undo records.
+//! `etudes history` and `etudes undo`: one transaction log over the undo
+//! records of sweep, stash, unpack and pack.
 //!
-//! Both are read-only until `undo` hands a record to the tool that wrote it.
+//! Both are read-only until `undo` reverses a record. A sweep or stash record
+//! is handed to the tool that wrote it, which moves its files back. An unpack
+//! or pack record describes something that was made, so reversing it deletes
+//! that: the extracted folder, or the archive. `etude_core::output::undo`
+//! does it, and only while every recorded item is unchanged and nothing has
+//! been added; otherwise nothing is removed.
+//!
 //! Neither creates a key: the key is read with `key_if_present`, so a machine
-//! with no key and no records stays that way. Neither prints a file or folder
-//! name: a row is an id, a tool, a state and counts.
+//! with no key and no records stays that way. History never prints a file or
+//! folder name: a row is an id, a tool, a state and counts.
 //!
 //! `undo` with no id picks the newest record that still has something to
-//! reverse, across both tools. It refuses rather than guess when a newer
+//! reverse, across every tool. It refuses rather than guess when a newer
 //! record cannot be opened (it might be the one that should be reversed
 //! first) or when two records were made at the same moment.
 
@@ -16,20 +22,28 @@ use etude_core::json as j;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-/// The tools that keep undo records. unpack keeps none.
-pub const TOOLS: [&str; 2] = ["sweep", "stash"];
+/// The tools that keep undo records.
+pub const TOOLS: [&str; 4] = ["sweep", "stash", "unpack", "pack"];
+
+/// The tools whose records describe something made, reversed by removing it.
+const OUTPUT_TOOLS: [&str; 2] = ["unpack", "pack"];
 
 pub const HISTORY_USAGE: &str = "\
-etudes history [--json] [--limit N] [--tool sweep|stash]
-    every sweep and stash undo record, newest first: id, tool, state, counts,
-    whether it can still be reversed, and when it was made. Reads only; never
-    creates a key; never prints a file name.";
+etudes history [--json] [--limit N] [--tool sweep|stash|unpack|pack]
+    every sweep, stash, unpack and pack undo record, newest first: id, tool,
+    state, counts, whether it can still be reversed, and when it was made.
+    For unpack and pack, moved counts the files and folders made. Reads only;
+    never creates a key; never prints a file name.";
 
 pub const UNDO_USAGE: &str = "\
 etudes undo [ID] [--json]
-    reverse one recorded operation. With ID, the sweep or stash record of that
-    id (sweep undo --id ID, or stash pop --id ID). Without, the newest record
-    of either tool that still has something to reverse.";
+    reverse one recorded operation. With ID, the record of that id. Without,
+    the newest record of any tool that still has something to reverse.
+    A sweep or stash record moves its files back (sweep undo --id ID, or
+    stash pop --id ID). An unpack record removes the extracted folder, and a
+    pack record removes the archive, only while every file made is unchanged
+    (same SHA-256 and identity) and nothing was added; otherwise nothing is
+    removed and the exit status is 3.";
 
 struct Seal([u8; 32]);
 
@@ -243,9 +257,19 @@ pub fn history(args: &[OsString]) -> ExitCode {
             Some("--tool") => match args.next().flatten() {
                 Some(name) if only.is_none() => match TOOLS.iter().find(|t| **t == name) {
                     Some(tool) => only = Some(tool),
-                    None => return usage_error("--tool is sweep or stash", HISTORY_USAGE),
+                    None => {
+                        return usage_error(
+                            "--tool is sweep, stash, unpack or pack",
+                            HISTORY_USAGE,
+                        );
+                    }
                 },
-                _ => return usage_error("--tool is sweep or stash, once", HISTORY_USAGE),
+                _ => {
+                    return usage_error(
+                        "--tool is sweep, stash, unpack or pack, once",
+                        HISTORY_USAGE,
+                    );
+                }
             },
             Some(other) => {
                 return usage_error(
@@ -346,11 +370,11 @@ pub fn history(args: &[OsString]) -> ExitCode {
         );
     } else {
         if rows.is_empty() && unreadable.is_empty() {
-            println!("No sweep or stash operation is on record.");
+            println!("No sweep, stash, unpack or pack operation is on record.");
         }
         for row in &rows {
             println!(
-                "{}  {:<5}  {:<15}  planned={} moved={} reversed={}  {}  {} ({})",
+                "{}  {:<6}  {:<15}  planned={} moved={} reversed={}  {}  {} ({})",
                 row.id,
                 row.tool,
                 state_word(row.state),
@@ -420,8 +444,137 @@ fn undo_refuse(json: bool, code: u8, reason: &str, message: &str) -> ExitCode {
     ExitCode::from(code)
 }
 
+/// Reverse an unpack or pack record: remove what it made, if unchanged.
+fn undo_output(tool: &str, id: &str, json: bool) -> ExitCode {
+    use etude_core::output::{self, Outcome};
+    let sealer = match present_key() {
+        Ok(sealer) => sealer,
+        Err(why) => {
+            return undo_refuse(
+                json,
+                2,
+                "journal_key_unavailable",
+                &format!("{why}. Nothing was changed."),
+            );
+        }
+    };
+    let mut journal = match etude_core::Journal::load_sealed_exact(tool, id, &sealer) {
+        Ok(journal) => journal,
+        Err(error) => {
+            return undo_refuse(
+                json,
+                3,
+                "journal_unreadable",
+                &format!("the {tool} record {id} cannot be read ({error}). Nothing was changed."),
+            );
+        }
+    };
+    let what = if tool == "pack" {
+        "archive"
+    } else {
+        "extracted folder"
+    };
+    let report =
+        |status: &str, reason: &str, removed: &output::Removed, extra: &[(&str, String)]| {
+            if json {
+                let mut fields = vec![
+                    ("schema", j::str("etudes.undo/1")),
+                    ("status", j::str(status)),
+                    ("reason", j::str(reason)),
+                    ("tool", j::str(tool)),
+                    ("id", j::str(id)),
+                    ("removed_files", j::num(removed.files)),
+                    ("removed_directories", j::num(removed.directories)),
+                    ("already_gone", j::num(removed.already_gone)),
+                ];
+                fields.extend(extra.iter().cloned());
+                println!("{}", j::obj(&fields));
+            }
+        };
+    let counted =
+        |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    match output::undo(&mut journal, &sealer) {
+        Ok(Outcome::Removed(removed)) => {
+            let line = format!(
+                "etudes: undid {tool} {id}: removed {} and {}{}. What it was made from is untouched.",
+                counted(removed.files, "file", "files"),
+                counted(removed.directories, "folder", "folders"),
+                if removed.already_gone > 0 {
+                    format!(" ({} already gone)", removed.already_gone)
+                } else {
+                    String::new()
+                }
+            );
+            // With --json, stdout carries only the JSON result.
+            if json {
+                eprintln!("{line}");
+            } else {
+                println!("{line}");
+            }
+            report("done", "done", &removed, &[]);
+            ExitCode::SUCCESS
+        }
+        Ok(Outcome::NothingToDo) => undo_refuse(
+            json,
+            1,
+            "nothing_to_do",
+            &format!("nothing to undo. The {tool} record {id} is already reversed."),
+        ),
+        Ok(Outcome::Changed(changed)) => {
+            eprintln!(
+                "etudes: refused. The {what} of {tool} {id} is not as {tool} made it: {} changed or replaced, {} added. Nothing was removed.",
+                counted(changed.modified, "item", "items"),
+                counted(changed.added, "item", "items"),
+            );
+            for (label, paths) in [
+                ("changed", &changed.modified_examples),
+                ("added", &changed.added_examples),
+            ] {
+                for path in paths {
+                    eprintln!(
+                        "  {label}: {}",
+                        etude_core::shown_text(&path.display().to_string())
+                    );
+                }
+            }
+            eprintln!(
+                "Undo only removes what it can show is unchanged. Keep what you changed; delete the rest by hand if you want it gone."
+            );
+            report(
+                "refused",
+                "output_changed",
+                &output::Removed::default(),
+                &[
+                    ("modified", j::num(changed.modified)),
+                    ("added", j::num(changed.added)),
+                ],
+            );
+            ExitCode::from(3)
+        }
+        Ok(Outcome::Incomplete { removed, why }) => {
+            eprintln!(
+                "etudes: undo of {tool} {id} stopped part way ({}): removed {} and {} so far. Run `etudes undo {id}` again once that is resolved.",
+                etude_core::shown_text(&why),
+                counted(removed.files, "file", "files"),
+                counted(removed.directories, "folder", "folders"),
+            );
+            report("incomplete", "operation_incomplete", &removed, &[]);
+            ExitCode::from(3)
+        }
+        Err(error) => undo_refuse(
+            json,
+            3,
+            "journal_unreadable",
+            &format!("the {tool} record {id} could not be used ({error})."),
+        ),
+    }
+}
+
 /// Hand `id` to the tool that wrote it.
 fn dispatch(tool: &str, id: &str, json: bool) -> ExitCode {
+    if OUTPUT_TOOLS.contains(&tool) {
+        return undo_output(tool, id, json);
+    }
     let verb = if tool == "sweep" { "undo" } else { "pop" };
     let mut args: Vec<OsString> = vec![verb.into(), "--id".into(), id.into()];
     if json {
@@ -486,13 +639,13 @@ fn undo_id(id: &str, json: bool) -> ExitCode {
             json,
             1,
             "unknown_operation",
-            "no sweep or stash record has that id. Nothing was changed. `etudes history` lists them.",
+            "no sweep, stash, unpack or pack record has that id. Nothing was changed. `etudes history` lists them.",
         ),
         _ => undo_refuse(
             json,
             2,
             "ambiguous_operation",
-            "both a sweep and a stash record have that id. Nothing was changed. Use `sweep undo --id` or `stash pop --id`.",
+            "more than one tool has a record with that id. Nothing was changed. Use `sweep undo --id` or `stash pop --id` for theirs.",
         ),
     }
 }
@@ -519,7 +672,7 @@ fn undo_newest(json: bool) -> ExitCode {
             json,
             1,
             "nothing_to_do",
-            "nothing to undo. No sweep or stash operation is on record.",
+            "nothing to undo. No sweep, stash, unpack or pack operation is on record.",
         );
     }
     let sealer = match present_key() {
@@ -570,7 +723,7 @@ fn undo_newest(json: bool) -> ExitCode {
         json,
         1,
         "nothing_to_do",
-        "nothing to undo. Every recorded sweep and stash operation is already reversed, or moved nothing.",
+        "nothing to undo. Every recorded operation is already reversed, or changed nothing.",
     )
 }
 

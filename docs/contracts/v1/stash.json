@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 15,
+    "schema_version": 16,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -361,14 +361,19 @@
             "os_random_bytes_for_selection_holding",
             "journal_key",
             "cross_device_source_bytes",
-            "journal_fingerprint_bytes"
+            "journal_fingerprint_bytes",
+            "journal_store",
+            "journal_recorded_paths_metadata",
+            "held_tree_metadata"
           ],
           "writes": [
             "selected_tree_entries",
             "explicit_selected_objects",
             "private_selection_holding_tree",
             "journal_store",
-            "keychain_if_no_supplied_key"
+            "keychain_if_no_supplied_key",
+            "held_entries_of_expired_opt_in_ttl_batches",
+            "empty_holding_directories"
           ]
         },
         {
@@ -463,7 +468,7 @@
     },
     "deletion": {
       "source_entries": "relocation_and_size_checked_copy_unlink",
-      "user_payloads": "explicit_gc_of_expired_opt_in_ttl_batches_only",
+      "user_payloads": "expired_opt_in_ttl_batches_only;_by_stash_gc_or_at_the_end_of_a_stash_or_select_unless_--no-gc",
       "owned_artifacts": [
         "empty_holding_directories",
         "case_probe_files",
@@ -599,7 +604,7 @@
       "holding": "one_private_operation_root_with_numbered_slots;_equal_basenames_do_not_collide",
       "holding_parent": "into_parent_or_first_canonical_source_parent;_inside_selected_object_refused",
       "recovery": "stash_pop_operation_root;_authenticated_owned_empty_directories_only",
-      "disclosure": "opaque_operation_and_item_ids_by_default;_paths_redacted_in_agent_output;_source_paths_and_basenames_not_listed"
+      "disclosure": "opaque_operation_and_item_ids_by_default;_paths_redacted_in_agent_output_unless_--show-origins;_source_basenames_never_listed"
     },
     "batches": {
       "persistent_id": "stash_id_is_the_encrypted_journal_id;_distinct_from_invocation_operation_id",
@@ -611,12 +616,14 @@
       "usage": "status_and_list_report_bytes_of_regular_files_still_held_by_nofollow_metadata_and_a_nofollow_walk_of_held_folders,_bytes_complete_false_when_part_was_unreadable,_and_age_seconds_from_the_creation_time_in_the_id;_read_only",
       "due_is_reminder": "--for_never_deletes_anything",
       "ttl": "--ttl_DURATION_on_stash_and_select_seals_expires_at_unix_seconds_in_the_journal;_batches_without_it_never_expire",
+      "lazy_gc": "a_stash_or_select_that_exits_0_with_a_journal_ends_by_purging_expired_ttl_batches_exactly_as_stash_gc_does;_same_expiry_test_same_containment_checks_same_deletion;_never_the_batch_that_run_made;_never_a_batch_without_--ttl;_never_creates_a_key;_skipped_by_--no-gc_--no-journal_--export-plan_and_any_refusal;_details.purged_expired:_ran_batches_items_freed_bytes_skipped;_status_and_list_never_purge;_irreversible",
+      "origins": "status_and_list_--show-origins:_explicit_opt_in_for_any_caller_including_an_agent;_root_is_the_stash's_folder_and_origins_lists_the_parent_folders_of_held_items'_original_paths,_sorted,_at_most_50;_never_an_item's_name;_without_it_root_is_<redacted>;_--paths_still_answers_only_to_a_terminal",
       "gc": "stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible",
       "remaining_held": "reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored",
       "latest": "latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier",
       "latest_scope": "no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root",
       "path_restore": "one_live_batch_required;_multiple_matches_refused",
-      "status": "one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_paths_disclosure",
+      "status": "one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_--paths_or_--show-origins;_read_only",
       "due": "deadline_from_selected_journal_holding_name;_information_only;_if_due_refuses_early_explicit_pop",
       "no_journal": "explicit_legacy_mode_has_no_restorable_stash_id;_manual_restore_required"
     },

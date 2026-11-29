@@ -34,6 +34,11 @@ pub enum Method {
     /// Finder tags added in place. Nothing moved: `from` and `to` are the same
     /// path, and the entry's [`TagChange`] says what to put back.
     Tag,
+    /// Something the tool made that was not there before: a file unpack
+    /// extracted, or an archive pack published. `from` is what it was made
+    /// from and is never touched; `to` is the new item. Undo removes `to`,
+    /// and only while it is still exactly what was made (see `output`).
+    Create,
 }
 
 impl Method {
@@ -42,6 +47,7 @@ impl Method {
             Method::Rename => "rename",
             Method::CopyUnlink => "copy",
             Method::Tag => "tag",
+            Method::Create => "create",
         }
     }
     fn parse(s: &str) -> Option<Self> {
@@ -49,6 +55,7 @@ impl Method {
             "rename" => Some(Method::Rename),
             "copy" => Some(Method::CopyUnlink),
             "tag" => Some(Method::Tag),
+            "create" => Some(Method::Create),
             _ => None,
         }
     }
@@ -200,6 +207,19 @@ pub struct Metadata {
     /// Unix seconds after which the caller agreed the held items may be
     /// purged by an explicit garbage collection. `None` means never.
     pub expires_at: Option<u64>,
+    /// For entries a tool created ([`Method::Create`]): the SHA-256 of each
+    /// one as it was made, and the device it is on. Empty for every other
+    /// kind of record.
+    pub created: Vec<CreatedDigest>,
+}
+
+/// The whole-content identity of one created entry, by its index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedDigest {
+    pub index: usize,
+    /// SHA-256 of a regular file's bytes, or of a symlink's target text.
+    pub sha256: [u8; 32],
+    pub device: u64,
 }
 
 /// The longest reason accepted, in bytes.
@@ -611,7 +631,7 @@ impl Journal {
         }) {
             s.push_str("sweep-journal 3\n");
             s.push_str(&format!("identity\t{}\t{}\n", self.tool, self.id));
-        } else if self.tool == "stash" {
+        } else if matches!(self.tool.as_str(), "stash" | "unpack" | "pack") {
             s.push_str("sweep-journal 2\n");
             s.push_str(&format!("identity\t{}\t{}\n", self.tool, self.id));
         } else {
@@ -623,6 +643,14 @@ impl Journal {
         }
         if let Some(expires_at) = self.metadata.expires_at {
             s.push_str(&format!("expires\t{expires_at}\n"));
+        }
+        for digest in &self.metadata.created {
+            s.push_str(&format!(
+                "digest\t{}\t{}\t{}\n",
+                digest.index,
+                hex(&digest.sha256),
+                digest.device
+            ));
         }
         for directory in &self.created_directories {
             s.push_str(&format!(
@@ -722,6 +750,20 @@ impl Journal {
                         f[1].parse()
                             .map_err(|_| JournalError::Malformed("expiry"))?,
                     );
+                }
+                Some("digest") if f.len() == 4 => {
+                    let sha256: [u8; 32] = unhex(f[2])
+                        .and_then(|bytes| bytes.try_into().ok())
+                        .ok_or(JournalError::Malformed("created digest"))?;
+                    j.metadata.created.push(CreatedDigest {
+                        index: f[1]
+                            .parse()
+                            .map_err(|_| JournalError::Malformed("created digest index"))?,
+                        sha256,
+                        device: f[3]
+                            .parse()
+                            .map_err(|_| JournalError::Malformed("created digest device"))?,
+                    });
                 }
                 Some("dir") if f.len() == 4 => {
                     j.created_directories.push(CreatedDirectory {
@@ -1562,18 +1604,37 @@ pub fn all_candidates_unordered() -> Result<Vec<(String, JournalCandidate)>, Jou
     Ok(result)
 }
 
+/// [`candidates_unordered`], with the listing of the state folder counted
+/// under `category` in the read receipt. For a caller whose receipt must tell
+/// a look at the journal store apart from a scan of a person's folder.
+pub fn candidates_unordered_as(
+    tool: &str,
+    category: &'static str,
+) -> Result<Vec<JournalCandidate>, JournalError> {
+    Ok(candidates_with_times_as(tool, category)?
+        .into_iter()
+        .map(|(_, candidate)| candidate)
+        .collect())
+}
+
 fn candidates_with_times(tool: &str) -> Result<Vec<(SystemTime, JournalCandidate)>, JournalError> {
+    candidates_with_times_as(tool, "directory_enumeration")
+}
+
+fn candidates_with_times_as(
+    tool: &str,
+    category: &'static str,
+) -> Result<Vec<(SystemTime, JournalCandidate)>, JournalError> {
     let prefix = format!("{tool}-");
     let dir = state_dir();
     let mut journals = Vec::new();
-    let entries =
-        crate::scan::observe_read("directory_enumeration", fs::read_dir(&dir)).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                JournalError::NotFound
-            } else {
-                JournalError::Io(e)
-            }
-        })?;
+    let entries = crate::scan::observe_read(category, fs::read_dir(&dir)).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            JournalError::NotFound
+        } else {
+            JournalError::Io(e)
+        }
+    })?;
     for e in entries {
         let e = e.map_err(JournalError::Io)?;
         let name = e.file_name().to_string_lossy().into_owned();
@@ -1605,6 +1666,10 @@ fn candidates_with_times(tool: &str) -> Result<Vec<(SystemTime, JournalCandidate
     }
     Ok(journals)
 }
+
+// ETUDE_STATE_DIR is process-global; serialize tests that touch it.
+#[cfg(test)]
+pub(crate) static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[cfg(test)]
 static SYNC_DIR_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -2067,11 +2132,6 @@ mod tests {
         let short: Vec<String> = short.collect();
         assert!(Journal::decode(&short.join("\n")).is_err());
     }
-
-    use std::sync::Mutex;
-
-    // ETUDE_STATE_DIR is process-global; serialize tests that touch it.
-    static STATE_DIR_LOCK: Mutex<()> = Mutex::new(());
 
     /// A real folder of three files and a throwaway state folder, for the
     /// tests that run a whole apply against the journal's durable writes.
@@ -3446,6 +3506,7 @@ mod metadata_tests {
         let metadata = Metadata {
             reason: Some("demo at 3pm \\ with a backslash".into()),
             expires_at: Some(1_900_000_000),
+            created: Vec::new(),
         };
         let text = stash_journal(metadata.clone()).encode();
         assert!(text.contains("\nreason\t"), "{text}");
@@ -3473,6 +3534,7 @@ mod metadata_tests {
         let good = stash_journal(Metadata {
             reason: None,
             expires_at: Some(5),
+            created: Vec::new(),
         })
         .encode();
         let bad = good.replace("expires\t5", "expires\tsoon");

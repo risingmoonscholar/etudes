@@ -25,6 +25,8 @@ path = "src/main.rs"
 [dependencies]
 etude-core = { path = "../etude-core", version = "0.5.5" }
 etude-cli-support = { path = "../etude-cli-support", version = "0.5.5" }
+# The key that seals the undo record of what was made; a workspace crate.
+etude-keep = { path = "../etude-keep", version = "0.5.5" }
 
 [dev-dependencies]
 unpack-cli = { path = "../unpack-cli", version = "0.5.5" }

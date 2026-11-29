@@ -10,13 +10,15 @@
 //! Each tool is handed only the arguments past its own name, so it cannot
 //! tell which way it was started.
 //!
-//! Beyond the tools, four commands of its own: `history` and `undo` over both
-//! tools' undo records (see history.rs), and `mcp` and `--tool-schema`, the
-//! tools as typed agent tools (see mcp.rs).
+//! Beyond the tools, five commands of its own: `history` and `undo` over the
+//! tools' undo records (see history.rs), `mcp` and `--tool-schema`, the tools
+//! as typed agent tools (see mcp.rs), and `proposer`, sweep's built-in
+//! proposer as a `--proposer` program (see proposer.rs).
 
 mod history;
 mod jsonv;
 mod mcp;
+mod proposer;
 
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
@@ -33,11 +35,15 @@ USAGE
   etudes unpack [ARGS...]   extract an archive into its own directory
   etudes pack   [ARGS...]   pack a folder into a reproducible archive,
                             leaving secrets and .gitignore'd files out
-  etudes history [--json] [--limit N] [--tool sweep|stash]
-                            every sweep and stash undo record, newest first;
-                            reads only, never names a file
-  etudes undo [ID] [--json] reverse that operation, or the newest one either
-                            tool can still reverse
+  etudes history [--json] [--limit N] [--tool sweep|stash|unpack|pack]
+                            every sweep, stash, unpack and pack undo record,
+                            newest first; reads only, never names a file
+  etudes undo [ID] [--json] reverse that operation, or the newest one any
+                            tool can still reverse. For unpack and pack this
+                            removes what was made, only while it is unchanged
+  etudes proposer [--root DIR]
+                            sweep's built-in proposer as a --proposer program:
+                            a request on stdin, a proposal on stdout
   etudes mcp                serve the tools over MCP (JSON-RPC on stdio)
   etudes --tool-schema      print the MCP tool definitions as JSON
   etudes help               show this help
@@ -69,6 +75,11 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
     if let Some(run) = Path::new(argv0).file_name().and_then(tool) {
         return run(args);
     }
+    // `--proposer` takes an executable and no arguments, so the proposer is
+    // also reachable by name, as the tools are.
+    if Path::new(argv0).file_name() == Some(OsStr::new("etudes-proposer")) {
+        return proposer::run(&args);
+    }
     if args.is_empty() {
         eprintln!("{USAGE}");
         return ExitCode::from(2);
@@ -80,6 +91,7 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
     match sub.to_str() {
         Some("history") => history::history(&args),
         Some("undo") => history::undo(&args),
+        Some("proposer") => proposer::run(&args),
         Some("mcp") => mcp::serve(&args),
         Some("--tool-schema" | "tool-schema") => mcp::print_schema(&args),
         Some("help" | "--help" | "-h") => {
@@ -92,7 +104,7 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
         }
         _ => {
             eprintln!(
-                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, pack, history, undo, mcp, --tool-schema, help and version.",
+                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, pack, history, undo, proposer, mcp, --tool-schema, help and version.",
                 sub.to_string_lossy().escape_debug()
             );
             ExitCode::from(2)

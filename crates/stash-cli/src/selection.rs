@@ -41,6 +41,7 @@ pub fn receipt_arguments(args: &[String]) -> Vec<String> {
                 receipt.push(flag.into());
                 i += 1;
             }
+            "--no-gc" => i += 1,
             _ => i += 1,
         }
     }
@@ -111,7 +112,7 @@ pub fn parse(args: &[String]) -> Result<Options, Problem> {
             i += 1;
             continue;
         }
-        if !positional && token == etude_cli_support::progress::FLAG {
+        if !positional && (token == etude_cli_support::progress::FLAG || token == "--no-gc") {
             i += 1;
             continue;
         }

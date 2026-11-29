@@ -46,6 +46,12 @@ pub struct EligibleItem {
 }
 
 impl EligibleItem {
+    /// Where the file is. Never part of [`Self::json`]: a proposer outside
+    /// this process is told a name, not a location.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn json(&self) -> String {
         j::obj(&[
             ("id", j::str(&self.id)),

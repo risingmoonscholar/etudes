@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 1,
+    "schema_version": 2,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -189,9 +189,11 @@
       ],
       "symlinks": "skipped_and_counted_never_followed",
       "environment": [
-        "HOME"
+        "HOME",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY"
       ],
-      "subprocess_environment": "cleared"
+      "subprocess_environment": "cleared_for_gzip;_inherited_by_/usr/bin/security"
     },
     "mutation_scope": {
       "operations": [
@@ -213,12 +215,16 @@
             "secret_prefix_bytes",
             "selected_tree_bytes",
             "destination_parent_metadata",
-            "os_random_bytes"
+            "os_random_bytes",
+            "journal_key",
+            "new_manifest_file_bytes_if_manifest"
           ],
           "writes": [
             "private_temporary_archive",
             "new_archive_file",
-            "new_manifest_file_if_manifest"
+            "new_manifest_file_if_manifest",
+            "journal_store",
+            "keychain_if_no_supplied_key"
           ]
         }
       ],
@@ -232,33 +238,42 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin/gzip_for_tar.gz_and_tgz_only"
+        "/usr/bin/gzip_for_tar.gz_and_tgz_only",
+        "/usr/bin/security_for_the_journal_key_unless_--no-journal"
       ],
       "subprocess_network_verified": false
     },
     "overwrite": {
       "user_destinations": "refused",
-      "owned_state": "private_temporary_archive_only"
+      "owned_state": "private_temporary_archive_and_a_new_undo_record"
     },
     "deletion": {
       "source_entries": "never",
-      "user_payloads": "never",
+      "user_payloads": "never_by_pack;_etudes_undo_removes_the_archive_it_made_only_while_unchanged",
       "owned_artifacts": [
         "private_temporary_archive"
       ]
     },
     "reversibility": {
-      "mode": "no_undo",
+      "mode": "etudes_undo_removes_the_archive_while_unchanged",
       "conditions": [
-        "source_tree_retained"
+        "source_tree_retained",
+        "readable_journal",
+        "same_key",
+        "archive_sha256_device_and_inode_unchanged",
+        "journal_not_expired"
       ],
-      "disabled_by": []
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss",
+        "undo_record_not_saved"
+      ]
     },
     "persistent_state": {
-      "journal_store": "none",
-      "journal_namespace": "none",
-      "journal_ttl_days": null,
-      "key": "none",
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_namespace": "pack",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment_or_shared_login_keychain",
       "result_artifacts": [
         "archive_file",
         "manifest_file_if_manifest"
@@ -311,8 +326,8 @@
       "witness": "scripts/check-tool-contracts.py"
     },
     "status_lookup": {
-      "support": "unsupported",
-      "why": "pack does not persist an operation journal"
+      "support": "etudes_history",
+      "why": "pack has no status command; etudes history --tool pack lists its undo records without names"
     },
     "structured_progress": {
       "support": "unsupported",
@@ -329,7 +344,7 @@
       "compression": "tar.gz_and_tgz:_/usr/bin/gzip_-n_-6_-c_with_an_empty_environment;_tar:_none",
       "reproducible": "same_paths_bytes_and_execute_bits_give_the_same_archive_bytes_with_the_same_gzip",
       "digest": "sha256_of_the_published_bytes_computed_while_writing;_sha256_of_each_file_while_reading",
-      "format_dispatch": "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz;_any_other_suffix_is_unsupported_format"
+      "format_dispatch": "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz,_or_SOURCE/../SOURCE-NAME.tar.gz_when_the_working_folder_is_inside_SOURCE;_any_other_suffix_is_unsupported_format"
     },
     "walk": {
       "always_skipped": [
@@ -342,7 +357,8 @@
       "names": "a_name_that_is_not_utf8_refuses_unsafe_input",
       "gitignore": "root_and_nested_.gitignore;_comments_blank_lines_!_negation_trailing_/_directory_only_leading_or_middle_/_anchored_*_?_[...]_**;_last_match_wins;_an_ignored_folder_is_not_entered;_--no-gitignore_reads_none",
       "exclude": "--exclude_GLOB_repeatable;_whole_relative_path_or_a_name_at_any_depth_without_/;_an_excluded_folder_is_not_entered",
-      "output_inside_source": "refused_unsafe_input",
+      "output_inside_source": "an_explicit_--output_inside_SOURCE_is_refused_unsafe_input;_the_default_output_is_never_inside_SOURCE",
+      "emptied_folders": "a_folder_none_of_whose_contents_are_packed,_with_at_least_one_of_them_left_out_by_.gitignore_or_--exclude,_is_left_out;_a_folder_that_is_empty_in_SOURCE_or_holds_only_symlinks_is_packed",
       "changed_while_packing": "device_inode_and_size_checked_at_read;_a_change_refuses_input_changed_and_publishes_nothing"
     },
     "secret_refusal": {
@@ -370,7 +386,10 @@
         ".aws/credentials",
         "secrets.yaml",
         "secrets.yml",
-        "secrets.json"
+        "secrets.json",
+        "kubeconfig",
+        "*.kubeconfig",
+        ".kube/config"
       ],
       "matching": "file_name_case_insensitive",
       "contents": "first_64_bytes_start_with_-----BEGIN_and_contain_PRIVATE_KEY-----",
@@ -402,8 +421,17 @@
         "mode",
         "sha256"
       ],
-      "output": "details_with_--json;_also_published_to_--manifest_FILE_after_the_archive_by_the_same_no_replace_rule",
+      "output": "details_with_--json,_which_also_carry_undo;_also_published_to_--manifest_FILE_after_the_archive_by_the_same_no_replace_rule",
       "dry_run": "sha256_and_bytes_null;_--manifest_refused"
+    },
+    "undo": {
+      "record": "written_after_publication;_encrypted_in_the_journal_store_as_pack-ID.journal;_the_archive's_path_sha256_device_and_inode,_and_the_manifest_file's_when_--manifest",
+      "not_saved": "the_archive_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal",
+      "result": "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
+      "command": "etudes_undo_ID_or_etudes_undo;_pack_has_no_undo_verb",
+      "removes": "the_archive_and_its_manifest_file;_never_anything_in_SOURCE",
+      "refuses": "exit_3_reason_output_changed_removing_nothing_when_a_recorded_file_still_there_differs_in_sha256_device_inode_size_or_modified_second;_a_file_already_gone_does_not_refuse",
+      "disabled_by": "--no-journal;_--dry-run_records_nothing"
     }
   },
   "reason": {

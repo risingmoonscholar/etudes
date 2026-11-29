@@ -48,7 +48,7 @@ fn a_large_tar_extracts_while_the_size_poll_races_its_renames() {
     assert!(made.success());
     for run in 0..5 {
         let into = fixture.0.join(format!("out-{run}"));
-        let output = Command::new(env!("CARGO_BIN_EXE_unpack"))
+        let output = unpack_command()
             .arg(&archive)
             .arg("--into")
             .arg(&into)
@@ -61,4 +61,17 @@ fn a_large_tar_extracts_while_the_size_poll_races_its_renames() {
         );
         assert_eq!(file_count(&into), FILES, "run {run}");
     }
+}
+
+/// The binary, with its undo records kept in a throwaway state folder and
+/// sealed with a throwaway key, never the developer's own.
+fn unpack_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
+    command
+        .env(
+            "ETUDE_STATE_DIR",
+            std::env::temp_dir().join("etudes-unpack-test-state"),
+        )
+        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
+    command
 }

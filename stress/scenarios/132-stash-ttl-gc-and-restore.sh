@@ -19,6 +19,14 @@
 # 5. An expired batch whose holding folder was swapped for a symlink is
 #    refused by gc (exit 2, unsafe_input), and the folder the link points at
 #    keeps every file.
+# 6. A stash ends by purging expired --ttl batches unless --no-gc. The stash
+#    that makes an already-expired batch does not purge it. --no-gc leaves it.
+#    The next plain stash deletes exactly what it holds and its journal, says
+#    so in details.purged_expired, and leaves the batch without --ttl and the
+#    swapped-symlink batch of step 5 alone (that one is counted as skipped,
+#    and every file its link points at is intact).
+# Steps 1 to 5 pass --no-gc where a later stash would otherwise purge the
+# batch the step is about.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -84,10 +92,10 @@ assert_eq 0 "$?" "stash select --reason --ttl 0m exits 0"
 EXPIRED=$(field "$W/expired.json" 'r["details"]["stash_id"]')
 assert_eq "$REASON int" "$(field "$W/expired.json" 'r["details"]["reason"] + " " + type(r["details"]["expires_at"]).__name__')" \
   "the select records the reason and an expiry time"
-"$STASH" select "$W/keep/kept.txt" --json >"$W/kept.json" 2>"$W/err"
+"$STASH" select "$W/keep/kept.txt" --no-gc --json >"$W/kept.json" 2>"$W/err"
 assert_eq 0 "$?" "a plain stash select (no --ttl) exits 0"
 KEPT=$(field "$W/kept.json" 'r["details"]["stash_id"]')
-"$STASH" select "$W/later/soon.txt" --ttl 1w --json >"$W/later.json" 2>"$W/err"
+"$STASH" select "$W/later/soon.txt" --ttl 1w --no-gc --json >"$W/later.json" 2>"$W/err"
 assert_eq 0 "$?" "stash select --ttl 1w exits 0"
 LATER=$(field "$W/later.json" 'r["details"]["stash_id"]')
 for f in x/same.txt y/same.txt solo.txt; do
@@ -186,3 +194,45 @@ if [ -n "$H" ] && [ -d "$H" ] && [ ! -L "$H" ]; then
 else
   fail "stash made no holding folder in swap"
 fi
+
+# --- 6. the purge that ends a stash -------------------------------------------
+PURGED='" ".join(map(str, [r["details"]["purged_expired"][k] for k in ("ran", "batches", "items", "freed_bytes", "skipped")]))'
+mkdir -p "$W/doomed" "$W/plain" "$W/quiet" "$W/next"
+printf 'ten bytes!' >"$W/doomed/gone.txt"
+printf 'no ttl here' >"$W/plain/stays.txt"
+printf 'q' >"$W/quiet/q.txt"
+printf 'n' >"$W/next/n.txt"
+# The swapped batch of step 5 is still expired, so --no-gc keeps it out of this.
+"$STASH" "$W/doomed" --ttl 0m --no-gc --json >"$W/doomed.json" 2>"$W/err"
+assert_eq 0 "$?" "stash a folder with --ttl 0m and --no-gc"
+DOOMED=$(field "$W/doomed.json" 'r["details"]["stash_id"]')
+assert_eq "False 0 0 0 0" "$(field "$W/doomed.json" "$PURGED")" "--no-gc reports that no purge ran"
+"$STASH" "$W/plain" --no-gc --json >"$W/plain.json" 2>"$W/err"
+assert_eq 0 "$?" "stash a folder with no --ttl"
+snapshot_tree "$W/doomed" "$W/doomed0.txt"
+"$STASH" "$W/quiet" --no-gc --json >"$W/quiet.json" 2>"$W/err"
+assert_eq 0 "$?" "a later stash with --no-gc exits 0"
+snapshot_tree "$W/doomed" "$W/doomed1.txt"
+assert_snapshot_eq "$W/doomed0.txt" "$W/doomed1.txt" "--no-gc left the expired batch byte for byte"
+snapshot_tree "$W/plain" "$W/plain0.txt"
+snapshot_tree "$W/quiet" "$W/quiet0.txt"
+[ -d "$W/elsewhere" ] && snapshot_tree "$W/elsewhere" "$W/else2.txt"
+"$STASH" "$W/next" --json >"$W/next.json" 2>"$W/next.err"
+assert_eq 0 "$?" "a plain stash exits 0"
+assert_eq "True 1 1 10 1" "$(field "$W/next.json" "$PURGED")" \
+  "the stash purged the one expired batch (1 item, 10 bytes) and skipped the swapped one"
+assert_no_panic "the purge that ends a stash" "$(cat "$W/next.err")"
+if holding "$W/doomed" >/dev/null; then fail "the expired holding folder is still in doomed"; else pass "the expired batch's holding folder is gone"; fi
+n=$(find "$ETUDE_STATE_DIR" -name "*$DOOMED*" | wc -l | tr -d ' ')
+assert_eq 0 "$n" "the purged batch's journal is gone"
+snapshot_tree "$W/plain" "$W/plain1.txt"
+snapshot_tree "$W/quiet" "$W/quiet1.txt"
+assert_snapshot_eq "$W/plain0.txt" "$W/plain1.txt" "the purge left the batch without --ttl exactly as it was"
+assert_snapshot_eq "$W/quiet0.txt" "$W/quiet1.txt" "the purge left the other batch without --ttl exactly as it was"
+if [ -d "$W/elsewhere" ]; then
+  snapshot_tree "$W/elsewhere" "$W/else3.txt"
+  assert_snapshot_eq "$W/else2.txt" "$W/else3.txt" "the purge did not follow the swapped holding folder's symlink"
+else
+  fail "the swapped holding folder of step 5 is missing"
+fi
+assert_eq "n" "$(cat "$(holding "$W/next")/n.txt" 2>/dev/null)" "the stash that ran the purge holds its own file"

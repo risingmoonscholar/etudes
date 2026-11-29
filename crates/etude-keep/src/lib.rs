@@ -109,6 +109,18 @@ pub fn state_dir() -> PathBuf {
     etude_core::journal::state_dir()
 }
 
+/// A journal sealer over one key, for the tools that only write a record.
+pub struct Keyed(pub [u8; 32]);
+
+impl etude_core::journal::Sealer for Keyed {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        seal(&self.0, plaintext).map_err(|_| "could not seal the journal")
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        open(&self.0, sealed).map_err(|_| "wrong key or the journal was altered")
+    }
+}
+
 /// Read the key, creating one on first use.
 ///
 /// Precedence: `ETUDE_JOURNAL_KEY`, then `journal.key` in the state

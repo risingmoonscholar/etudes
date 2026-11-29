@@ -171,6 +171,7 @@ version = "0.5.5"
 dependencies = [
  "etude-cli-support",
  "etude-core",
+ "etude-keep",
  "unpack-cli",
 ]
 
@@ -243,6 +244,7 @@ version = "0.5.5"
 dependencies = [
  "etude-cli-support",
  "etude-core",
+ "etude-keep",
 ]
 
 [[package]]

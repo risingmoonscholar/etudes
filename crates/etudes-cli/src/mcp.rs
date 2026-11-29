@@ -70,7 +70,8 @@ const TOOLS: &[Tool] = &[
         name: "etudes_sweep",
         about: "Organise a folder by file type without touching anything that looks personal. \
                 action \"plan\" (default) proposes groups and moves nothing (save_plan: true also \
-                saves it privately and returns details.plan_id); \"apply\" moves them (requires \
+                saves it privately and returns details.plan_id; with intent, the built-in local \
+                proposer also places eligible files by it); \"apply\" moves them (requires \
                 yes: true) and records undo, either live from path or exactly the saved plan_id; \
                 \"status\" reports a folder's or one id's undo records without names; \"undo\" \
                 reverses one apply.",
@@ -133,7 +134,12 @@ const TOOLS: &[Tool] = &[
             Param {
                 name: "intent",
                 kind: Kind::Word,
-                about: "plan: what you want, 1 to 512 bytes; recorded in the plan as details.intent.",
+                about: "plan: what you want, 1 to 512 bytes, e.g. \"invoices into Finance\"; recorded as details.intent. With save_plan, the built-in proposer answers it on this machine (it reads at most the first 4 KiB of eligible text files) and sweep checks every decision; see details.proposer.",
+            },
+            Param {
+                name: "proposer",
+                kind: Kind::Enum(&["builtin", "none"]),
+                about: "plan with save_plan: \"builtin\" runs the built-in proposer even without intent; \"none\" runs none, so intent is only recorded and no file contents are read.",
             },
             Param {
                 name: "remember",
@@ -165,6 +171,16 @@ const TOOLS: &[Tool] = &[
                 name: "path",
                 kind: Kind::Path,
                 about: "stash: the folder (required). list/pop: limit to this folder.",
+            },
+            Param {
+                name: "show_origins",
+                kind: Kind::Bool,
+                about: "list: must be asked for. Each row then gives the stash's folder as root and, in origins, the folders its held items came from (never file names). Without it roots are \"<redacted>\".",
+            },
+            Param {
+                name: "no_gc",
+                kind: Kind::Bool,
+                about: "stash/select: do not purge expired ttl batches when this stash finishes. By default a stash ends by deleting what expired ttl batches hold, reported as details.purged_expired; batches without ttl are never deleted.",
             },
             Param {
                 name: "paths",
@@ -234,7 +250,8 @@ const TOOLS: &[Tool] = &[
         name: "etudes_unpack",
         about: "Extract an archive safely into its own directory. action \"list\" (default) shows \
                 what is inside and extracts nothing; \"extract\" judges every member first, then \
-                extracts.",
+                extracts, and records the extraction so etudes_undo can remove it while it is \
+                unchanged (details.undo).",
         params: &[
             Param {
                 name: "archive",
@@ -268,6 +285,11 @@ const TOOLS: &[Tool] = &[
                 about: "extract: extract only members matching one of these patterns, or \
                         inside a matching folder. The whole archive is still judged first.",
             },
+            Param {
+                name: "no_journal",
+                kind: Kind::Bool,
+                about: "extract: keep no undo record; etudes_undo cannot then take it back.",
+            },
         ],
         required: &["archive"],
     },
@@ -277,7 +299,8 @@ const TOOLS: &[Tool] = &[
                 .git, symlinks and what .gitignore excludes. Refuses, writing nothing, when a file \
                 that would be packed looks like a secret (.env, private keys, credential files), \
                 and never replaces an existing file. Returns the archive's sha256 and a manifest \
-                of every file.",
+                of every file, and records the archive so etudes_undo can remove it while it is \
+                unchanged (details.undo).",
         params: &[
             Param {
                 name: "source",
@@ -288,7 +311,8 @@ const TOOLS: &[Tool] = &[
                 name: "output",
                 kind: Kind::Path,
                 about: "The archive to create, ending in .tar.gz, .tgz or .tar; outside source. \
-                        Default ./SOURCE-NAME.tar.gz.",
+                        Default ./SOURCE-NAME.tar.gz, or beside source when the working \
+                        folder is inside it.",
             },
             Param {
                 name: "dry_run",
@@ -306,13 +330,19 @@ const TOOLS: &[Tool] = &[
                 about: "Leave out paths matching one of these globs (* ? ** [abc]); a glob \
                         without / matches a name at any depth.",
             },
+            Param {
+                name: "no_journal",
+                kind: Kind::Bool,
+                about: "Keep no undo record; etudes_undo cannot then take the archive back.",
+            },
         ],
         required: &["source"],
     },
     Tool {
         name: "etudes_history",
-        about: "Every sweep and stash undo record, newest first: id, tool, state, counts, whether \
-                it is still reversible, and when. Read-only; never names a file.",
+        about: "Every sweep, stash, unpack and pack undo record, newest first: id, tool, state, \
+                counts, whether it is still reversible, and when. For unpack and pack, moved \
+                counts the files and folders made. Read-only; never names a file.",
         params: &[
             Param {
                 name: "limit",
@@ -321,7 +351,7 @@ const TOOLS: &[Tool] = &[
             },
             Param {
                 name: "tool",
-                kind: Kind::Enum(&["sweep", "stash"]),
+                kind: Kind::Enum(&["sweep", "stash", "unpack", "pack"]),
                 about: "Only this tool's records.",
             },
         ],
@@ -329,8 +359,12 @@ const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "etudes_undo",
-        about: "Reverse one recorded sweep or stash operation: the given id, or the newest one \
-                still reversible. Refuses when a newer record cannot be read.",
+        about: "Reverse one recorded operation: the given id, or the newest one still \
+                reversible. A sweep or stash record moves its files back. An unpack record \
+                removes the extracted folder and a pack record removes the archive, only while \
+                every file made is unchanged (same SHA-256 and identity) and nothing was added; \
+                otherwise nothing is removed (exit 3, reason output_changed). Refuses when a \
+                newer record cannot be read.",
         params: &[Param {
             name: "id",
             kind: Kind::Id,
@@ -595,9 +629,15 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                                 "map",
                                 "save_plan",
                                 "intent",
+                                "proposer",
                                 "no_memory",
                             ],
                         )?;
+                        if a.has("proposer") && !a.flag("save_plan") {
+                            return Err(
+                                "proposer applies to action \"plan\" with save_plan: true".into()
+                            );
+                        }
                     } else {
                         if a.has("remember") {
                             return Err(
@@ -647,6 +687,9 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     if let Some(intent) = a.str("intent") {
                         argv.extend([s("--intent"), s(intent)]);
                     }
+                    if let Some(proposer) = a.str("proposer") {
+                        argv.extend([s("--proposer"), s(proposer)]);
+                    }
                     if a.flag("no_memory") {
                         argv.push(s("--no-memory"));
                     }
@@ -675,7 +718,14 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                 "stash" => {
                     a.only(
                         action,
-                        &["path", "for_duration", "reason", "ttl", "allow_home"],
+                        &[
+                            "path",
+                            "for_duration",
+                            "reason",
+                            "ttl",
+                            "allow_home",
+                            "no_gc",
+                        ],
                     )?;
                     argv.push(s(a.need("path", action)?));
                     if let Some(d) = a.str("for_duration") {
@@ -690,10 +740,19 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     if a.flag("allow_home") {
                         argv.push(s("--allow-home"));
                     }
+                    if a.flag("no_gc") {
+                        argv.push(s("--no-gc"));
+                    }
                 }
                 "select" => {
-                    a.only(action, &["paths", "for_duration", "reason", "ttl", "into"])?;
+                    a.only(
+                        action,
+                        &["paths", "for_duration", "reason", "ttl", "into", "no_gc"],
+                    )?;
                     argv.push(s("select"));
+                    if a.flag("no_gc") {
+                        argv.push(s("--no-gc"));
+                    }
                     if let Some(d) = a.str("for_duration") {
                         argv.extend([s("--for"), s(d)]);
                     }
@@ -713,11 +772,14 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     argv.extend(paths.into_iter().map(s));
                 }
                 "list" => {
-                    a.only(action, &["path"])?;
+                    a.only(action, &["path", "show_origins"])?;
                     argv.push(s("status"));
                     match a.str("path") {
                         Some(path) => argv.push(s(path)),
                         None => argv.push(s("--all")),
+                    }
+                    if a.flag("show_origins") {
+                        argv.push(s("--show-origins"));
                     }
                 }
                 "inspect" => {
@@ -775,7 +837,13 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     argv.extend([s("--glob"), s(pattern)]);
                 }
             } else {
-                a.only(action, &["archive", "into", "max_size", "only"])?;
+                a.only(
+                    action,
+                    &["archive", "into", "max_size", "only", "no_journal"],
+                )?;
+                if a.flag("no_journal") {
+                    argv.push(s("--no-journal"));
+                }
                 if let Some(into) = a.str("into") {
                     argv.extend([s("--into"), s(into)]);
                 }
@@ -798,6 +866,9 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
             }
             if a.flag("no_gitignore") {
                 argv.push(s("--no-gitignore"));
+            }
+            if a.flag("no_journal") {
+                argv.push(s("--no-journal"));
             }
             for glob in a.strings("exclude") {
                 argv.extend([s("--exclude"), s(glob)]);
@@ -1186,6 +1257,70 @@ mod tests {
             ["history", "--limit", "3", "--tool", "stash", "--json"]
         );
         assert_eq!(line("etudes_undo", "{}").unwrap(), ["undo", "--json"]);
+        for tool in ["unpack", "pack"] {
+            assert_eq!(
+                line("etudes_history", &format!(r#"{{"tool":"{tool}"}}"#)).unwrap(),
+                ["history", "--tool", tool, "--json"]
+            );
+        }
+        assert!(line("etudes_history", r#"{"tool":"zip"}"#).is_err());
+        assert_eq!(
+            line("etudes_stash", r#"{"action":"list","show_origins":true}"#).unwrap(),
+            ["stash", "status", "--all", "--show-origins", "--json"]
+        );
+        assert_eq!(
+            line("etudes_stash", r#"{"action":"list","show_origins":false}"#).unwrap(),
+            ["stash", "status", "--all", "--json"]
+        );
+        assert!(line("etudes_stash", r#"{"action":"pop","show_origins":true}"#).is_err());
+        assert_eq!(
+            line(
+                "etudes_stash",
+                r#"{"action":"stash","path":"/d","no_gc":true}"#
+            )
+            .unwrap(),
+            ["stash", "/d", "--no-gc", "--json"]
+        );
+        assert!(line("etudes_stash", r#"{"action":"gc","no_gc":true}"#).is_err());
+        assert_eq!(
+            line(
+                "etudes_sweep",
+                r#"{"path":"/x","save_plan":true,"intent":"a into B","proposer":"none"}"#
+            )
+            .unwrap(),
+            [
+                "sweep",
+                "/x",
+                "--plan",
+                "--intent",
+                "a into B",
+                "--proposer",
+                "none",
+                "--json"
+            ]
+        );
+        // Never a program: only the two names, and only with a saved plan.
+        assert!(
+            line(
+                "etudes_sweep",
+                r#"{"path":"/x","save_plan":true,"proposer":"/bin/sh"}"#
+            )
+            .is_err()
+        );
+        assert!(line("etudes_sweep", r#"{"path":"/x","proposer":"builtin"}"#).is_err());
+        assert_eq!(
+            line(
+                "etudes_unpack",
+                r#"{"archive":"/a.zip","action":"extract","no_journal":true}"#
+            )
+            .unwrap(),
+            ["unpack", "/a.zip", "--no-journal", "--json"]
+        );
+        assert!(line("etudes_unpack", r#"{"archive":"/a.zip","no_journal":true}"#).is_err());
+        assert_eq!(
+            line("etudes_pack", r#"{"source":"/s","no_journal":true}"#).unwrap(),
+            ["pack", "/s", "--no-journal", "--json"]
+        );
     }
 
     #[test]

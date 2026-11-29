@@ -71,7 +71,7 @@
   "106-failure-steps-are-true": 235,
   "107-sweep-and-plan-messages": 511,
   "108-stash-messages": 560,
-  "109-unpack-messages": 668,
+  "109-unpack-messages": 669,
   "110-final-message-consistency": 438,
   "111-sweep-undo-id": 303,
   "112-locked-items": 48,
@@ -88,7 +88,7 @@
   "129-unpack-private-copy-code": 20,
   "130-undo-says-what-remains": 43,
   "131-etudes-multicall-and-mcp": 73,
-  "132-stash-ttl-gc-and-restore": 39,
+  "132-stash-ttl-gc-and-restore": 53,
   "133-unpack-selective-and-glob": 48,
   "134-sweep-plan-id-proposer-memory": 57,
   "135-pack-repro-secrets-and-atomic": 49

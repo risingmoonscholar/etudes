@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 10,
+    "schema_version": 11,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -211,12 +211,15 @@
     "observation_scope": {
       "default_user_content": "archive_bytes",
       "content_exceptions": [
-        "system_extractor_reads_private_archive_copy"
+        "system_extractor_reads_private_archive_copy",
+        "published_files_read_in_full_for_the_undo_record_unless_--no-journal"
       ],
       "symlinks": "refuse_or_skip",
       "environment": [
         "HOME",
-        "TMPDIR"
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY"
       ],
       "subprocess_environment": "inherited"
     },
@@ -247,14 +250,18 @@
             "volume_free_space",
             "staging_tree_metadata",
             "staging_quarantine_metadata",
-            "os_random_bytes"
+            "os_random_bytes",
+            "journal_key",
+            "new_destination_tree_bytes"
           ],
           "writes": [
             "private_archive_copy",
             "private_staging_tree",
             "verified_abandoned_staging_for_same_destination",
             "staging_quarantine_attributes",
-            "new_destination_tree"
+            "new_destination_tree",
+            "journal_store",
+            "keychain_if_no_supplied_key"
           ]
         }
       ],
@@ -270,17 +277,18 @@
       "subprocesses": [
         "/usr/bin/unzip",
         "/usr/bin/tar",
-        "/usr/bin/gunzip"
+        "/usr/bin/gunzip",
+        "/usr/bin/security_for_the_journal_key_unless_--no-journal"
       ],
       "subprocess_network_verified": false
     },
     "overwrite": {
       "user_destinations": "refused",
-      "owned_state": "private_staging_only"
+      "owned_state": "private_staging_and_a_new_undo_record"
     },
     "deletion": {
       "source_entries": "never",
-      "user_payloads": "never",
+      "user_payloads": "never_by_unpack;_etudes_undo_removes_the_extracted_folder_only_while_unchanged",
       "owned_artifacts": [
         "private_archive_copy",
         "failed_staging_tree",
@@ -289,17 +297,26 @@
       ]
     },
     "reversibility": {
-      "mode": "no_undo",
+      "mode": "etudes_undo_removes_the_extracted_folder_while_unchanged",
       "conditions": [
-        "source_archive_retained"
+        "source_archive_retained",
+        "readable_journal",
+        "same_key",
+        "every_extracted_file_folder_and_link_unchanged",
+        "nothing_added_to_the_extracted_folder",
+        "journal_not_expired"
       ],
-      "disabled_by": []
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss",
+        "undo_record_not_saved"
+      ]
     },
     "persistent_state": {
-      "journal_store": "none",
-      "journal_namespace": "none",
-      "journal_ttl_days": null,
-      "key": "none",
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_namespace": "unpack",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment_or_shared_login_keychain",
       "result_artifacts": [
         "destination_tree"
       ]
@@ -387,8 +404,18 @@
       "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
     },
     "status_lookup": {
-      "support": "unsupported",
-      "why": "unpack does not persist an operation journal"
+      "support": "etudes_history",
+      "why": "unpack has no status command; etudes history --tool unpack lists its undo records without names"
+    },
+    "undo": {
+      "record": "written_after_the_one_rename_that_publishes;_encrypted_in_the_journal_store_as_unpack-ID.journal;_one_entry_for_the_extracted_folder_and_each_folder_file_and_link_in_it",
+      "identity": "device_inode_size_modified_second_first_and_last_4096_bytes_hash_and_sha256_of_each_file's_whole_content;_sha256_of_a_link's_target;_device_and_inode_of_each_folder",
+      "not_saved": "the_extraction_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal",
+      "result": "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
+      "command": "etudes_undo_ID_or_etudes_undo;_unpack_has_no_undo_verb",
+      "removes": "the_extracted_folder_and_everything_recorded_in_it,_contents_before_folders;_never_the_archive",
+      "refuses": "exit_3_reason_output_changed_removing_nothing_when_any_recorded_item_still_there_differs_in_identity_or_sha256_or_anything_not_recorded_is_inside_a_recorded_folder;_an_item_already_gone_does_not_refuse",
+      "disabled_by": "--no-journal;_--list_records_nothing"
     },
     "selection": {
       "list_filter": "--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list",

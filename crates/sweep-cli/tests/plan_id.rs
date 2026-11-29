@@ -196,7 +196,10 @@ fn mode(path: &Path) -> u32 {
 fn a_saved_plan_applies_by_id_and_undoes() {
     let fixture = Fixture::new();
     let before = listing(&fixture.root);
-    let (stdout, id, digest) = fixture.save_plan(&["--intent", "tidy the reports"]);
+    // --proposer none: the intent is recorded and nothing answers it, so the
+    // plan is sweep's own.
+    let (stdout, id, digest) =
+        fixture.save_plan(&["--intent", "tidy the reports", "--proposer", "none"]);
     assert!(stdout.contains("\"operation\":\"save_plan\""), "{stdout}");
     assert!(
         stdout.contains("\"intent\":\"tidy the reports\""),
@@ -663,4 +666,159 @@ fn a_damaged_preferences_file_refuses_planning_until_fixed_or_bypassed() {
     assert!(text(&out.stdout).contains("\"code\":\"profile_invalid\""));
     let out = fixture.run(&[fixture.root(), "--no-memory", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+/// Files the built-in proposer can tell apart only by reading them, beside
+/// the fixture's own.
+fn with_notes(fixture: &Fixture) {
+    for (name, body) in [
+        ("alpha.md", "# Kestrel\nNotes on the kestrel zebrafinch.\n"),
+        ("beta.md", "Quokka list: eggs, flour.\n"),
+        ("gamma.txt", "kestrel wombat checklist, kestrel owners\n"),
+        ("kestrel-budget.csv", "item,cost\nnarwhal,10\n"),
+    ] {
+        std::fs::write(fixture.root.join(name), body).unwrap();
+    }
+    fixture.age();
+}
+
+#[test]
+fn an_intent_alone_is_answered_by_the_built_in_proposer_and_applies_with_undo() {
+    let fixture = Fixture::new();
+    with_notes(&fixture);
+    let before = listing(&fixture.root);
+    let (stdout, id, _) = fixture.save_plan(&["--intent", "kestrel into Reading"]);
+    assert_eq!(listing(&fixture.root), before, "planning moved something");
+    assert!(
+        stdout.contains("\"proposer\":{\"name\":\"builtin\",\"used\":true"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("\"content_bytes_per_file\":4096"),
+        "{stdout}"
+    );
+    // By name (the csv), and by their opening text (the two notes).
+    assert!(stdout.contains("\"placed_differently\":3"), "{stdout}");
+    assert!(
+        stdout.contains("\"category\":\"proposer_text_prefixes\",\"attempted\":4"),
+        "the receipt hides the content reads: {stdout}"
+    );
+    // No word read from a file is in the result: only names and folders.
+    for private in ["zebrafinch", "wombat", "Quokka", "narwhal"] {
+        assert!(!stdout.contains(private), "{private} leaked: {stdout}");
+    }
+    let human = fixture.run(&[fixture.root(), "--plan", "--intent", "kestrel into Reading"]);
+    let human = text(&human.stdout);
+    assert!(
+        human.contains("and the contents of some text files"),
+        "{human}"
+    );
+    assert!(!human.contains("no contents read to decide"), "{human}");
+    assert!(human.contains("The built-in proposer placed"), "{human}");
+
+    let out = fixture.run(&["apply", "--plan-id", &id, "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    for name in ["alpha.md", "gamma.txt", "kestrel-budget.csv"] {
+        assert!(
+            fixture.root.join("Reading").join(name).is_file(),
+            "{name} was not placed"
+        );
+    }
+    // Sweep's own group is kept for what the intent did not name.
+    for i in 1..=3 {
+        assert!(
+            fixture
+                .root
+                .join(format!("Documents/report-{i}.pdf"))
+                .is_file()
+        );
+    }
+    // A note that does not mention the keyword stays with sweep's own group.
+    assert!(fixture.root.join("Documents/beta.md").is_file());
+    // Never reached: a personal record and a hidden file.
+    for name in ["tax return 2024.pdf", ".hidden.pdf"] {
+        assert!(fixture.root.join(name).is_file(), "{name} moved");
+    }
+    let undo = fixture.run(&["undo", fixture.root()]);
+    assert_eq!(undo.status.code(), Some(0), "{}", text(&undo.stderr));
+    assert_eq!(listing(&fixture.root), before);
+}
+
+#[test]
+fn the_built_in_proposer_is_named_bypassed_and_never_reaches_a_held_file() {
+    let fixture = Fixture::new();
+    with_notes(&fixture);
+    // A held file that mentions the keyword, by name and in its text.
+    std::fs::write(
+        fixture.root.join("tax return kestrel.txt"),
+        "kestrel kestrel kestrel",
+    )
+    .unwrap();
+    std::fs::write(fixture.root.join(".kestrel.md"), "kestrel kestrel").unwrap();
+    fixture.age();
+    // Too recent to be judged: written after the others were aged.
+    std::fs::write(fixture.root.join("kestrel-today.md"), "kestrel kestrel").unwrap();
+
+    // --proposer none: recorded, not answered, and nothing is read.
+    let (stdout, own, _) = fixture.save_plan(&[
+        "--intent",
+        "kestrel into Reading",
+        "--proposer",
+        "none",
+        "--since",
+        "1d",
+    ]);
+    assert!(!stdout.contains("\"proposer\":"), "{stdout}");
+    assert!(
+        !stdout.contains("\"category\":\"proposer_text_prefixes\""),
+        "{stdout}"
+    );
+    // Two personal records, a recent file and two hidden items are held.
+    assert!(stdout.contains("\"looks_personal\":2"), "{stdout}");
+    assert!(stdout.contains("\"too_recent\":1"), "{stdout}");
+    assert!(stdout.contains("\"hidden\":2"), "{stdout}");
+    let (plain, same, _) = fixture.save_plan(&["--since", "1d"]);
+    assert_eq!(own, same, "--proposer none changed the plan");
+    assert!(!plain.contains("\"proposer\":"), "{plain}");
+
+    // --proposer builtin with no intent: existing folders and names only
+    // change nothing here, so the plan is sweep's own and says so.
+    let (stdout, unchanged, _) = fixture.save_plan(&["--proposer", "builtin", "--since", "1d"]);
+    assert!(
+        stdout.contains("\"proposer\":{\"name\":\"builtin\",\"used\":false"),
+        "{stdout}"
+    );
+    assert_eq!(unchanged, own);
+
+    let (stdout, id, _) = fixture.save_plan(&["--intent", "kestrel into Reading", "--since", "1d"]);
+    assert!(stdout.contains("\"used\":true"), "{stdout}");
+    let out = fixture.run(&["apply", "--plan-id", &id, "--yes", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(fixture.root.join("Reading/alpha.md").is_file());
+    for held in [
+        "tax return kestrel.txt",
+        ".kestrel.md",
+        "kestrel-today.md",
+        "tax return 2024.pdf",
+    ] {
+        assert!(
+            fixture.root.join(held).is_file(),
+            "{held} was moved by the built-in proposer"
+        );
+    }
+}
+
+#[test]
+fn a_built_in_proposal_teaches_preferences_only_with_remember() {
+    let fixture = Fixture::new();
+    with_notes(&fixture);
+    let (_, id, _) = fixture.save_plan(&["--intent", "kestrel into Reading"]);
+    let out = fixture.run(&["apply", "--plan-id", &id, "--yes", "--remember", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let saved = std::fs::read_to_string(fixture.preferences()).unwrap();
+    assert!(saved.contains("folder = \"Reading\""), "{saved}");
+    // Rules are made of names and extensions: nothing read from a file.
+    for private in ["zebrafinch", "wombat", "checklist"] {
+        assert!(!saved.contains(private), "{private} was saved: {saved}");
+    }
 }

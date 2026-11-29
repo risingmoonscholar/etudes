@@ -132,7 +132,7 @@ fn assert_kill_leaves_no_copy(name: &str) {
     std::fs::create_dir(&out).unwrap();
     let dest = out.join("dest");
 
-    let mut unpack = Command::new(env!("CARGO_BIN_EXE_unpack"))
+    let mut unpack = unpack_command()
         .arg(&archive)
         .args(["--into", dest.to_str().unwrap(), "--max-size", "4G"])
         .env("TMPDIR", &temp)
@@ -197,7 +197,7 @@ fn extractor_messages_name_the_archive_and_never_the_descriptor() {
     let dir = TestDir::new("message");
     let archive = dir.0.join("broken.txt.gz");
     std::fs::write(&archive, b"this is not gzip data").unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_unpack"))
+    let output = unpack_command()
         .arg(&archive)
         .arg("--json")
         .output()
@@ -254,7 +254,7 @@ fn every_format_extracts_after_two_listings_share_one_descriptor() {
             archive
         };
         let dest = work.join("out");
-        let output = Command::new(env!("CARGO_BIN_EXE_unpack"))
+        let output = unpack_command()
             .arg(&archive)
             .args(["--into", dest.to_str().unwrap()])
             .output()
@@ -271,4 +271,17 @@ fn every_format_extracts_after_two_listings_share_one_descriptor() {
         };
         assert_eq!(std::fs::read(&member).unwrap(), b"member\n", "{name}");
     }
+}
+
+/// The binary, with its undo records kept in a throwaway state folder and
+/// sealed with a throwaway key, never the developer's own.
+fn unpack_command() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
+    command
+        .env(
+            "ETUDE_STATE_DIR",
+            std::env::temp_dir().join("etudes-unpack-test-state"),
+        )
+        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
+    command
 }

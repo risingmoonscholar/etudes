@@ -117,7 +117,16 @@ pub struct Unreadable {
 /// Every live batch that opens, and every record that does not. One bad record
 /// must not hide the others: their ids are the way past it.
 pub fn survey(sealer: &dyn Sealer) -> Result<(Vec<Journal>, Vec<Unreadable>), JournalError> {
-    let candidates = match journal::candidates_unordered("stash") {
+    survey_as(sealer, "directory_enumeration")
+}
+
+/// [`survey`], with the listing of the state folder counted under `category`
+/// in the read receipt.
+pub fn survey_as(
+    sealer: &dyn Sealer,
+    category: &'static str,
+) -> Result<(Vec<Journal>, Vec<Unreadable>), JournalError> {
+    let candidates = match journal::candidates_unordered_as("stash", category) {
         Ok(value) => value,
         Err(JournalError::NotFound) => return Ok((vec![], vec![])),
         Err(error) => return Err(error),
@@ -242,11 +251,34 @@ pub fn held(journal: &Journal) -> Result<usize, JournalError> {
     }
     Ok(held)
 }
-pub fn row(journal: &Journal, show_paths: bool) -> Result<String, JournalError> {
+/// The most origin folders listed for one batch.
+pub const MAX_ORIGINS: usize = 50;
+
+/// The folders the items a batch still holds came from: the parent of each
+/// held item's original path, sorted, without repeats, at most
+/// [`MAX_ORIGINS`]. Folders only; never an item's own name.
+pub fn origins(journal: &Journal) -> Vec<std::path::PathBuf> {
+    let folders: std::collections::BTreeSet<_> = journal
+        .entries
+        .iter()
+        .filter(|entry| entry.is_moved())
+        .filter_map(|entry| entry.from.parent().map(std::path::Path::to_path_buf))
+        .collect();
+    folders.into_iter().take(MAX_ORIGINS).collect()
+}
+
+/// One batch as a JSON row. `show_paths` gives its folder instead of
+/// `<redacted>`; `show_origins` adds the folders its held items came from.
+/// Both are off unless the caller asked in so many words.
+pub fn row(
+    journal: &Journal,
+    show_paths: bool,
+    show_origins: bool,
+) -> Result<String, JournalError> {
     use etude_core::json as j;
     let due = due(journal)?;
     let usage = usage(journal)?;
-    Ok(j::obj(&[
+    let mut fields = vec![
         ("id", j::str(&journal.id)),
         (
             "root",
@@ -297,7 +329,14 @@ pub fn row(journal: &Journal, show_paths: bool) -> Result<String, JournalError> 
                 .unwrap_or_else(|| "null".into()),
         ),
         ("expired", j::bool(expired(journal, super::now_secs()))),
-    ]))
+    ];
+    if show_origins {
+        fields.push((
+            "origins",
+            j::arr(origins(journal).iter().map(|p| j::path(p))),
+        ));
+    }
+    Ok(j::obj(&fields))
 }
 
 /// What a batch still holds on disk.

@@ -1,5 +1,7 @@
-//! `etudes history` and `etudes undo`: one log across sweep and stash, read
-//! without creating anything, and undo handed to the tool that wrote the record.
+//! `etudes history` and `etudes undo`: one log across sweep, stash, unpack
+//! and pack, read without creating anything. Undo hands a sweep or stash
+//! record to the tool that wrote it, and removes what an unpack or pack
+//! record made only while that is unchanged.
 
 mod common;
 
@@ -112,7 +114,7 @@ fn history_lists_both_tools_newest_first_and_names_no_file() {
     assert!(one_human.contains("1 older not shown"), "{one_human}");
 
     for bad in [
-        &["history", "--tool", "unpack"][..],
+        &["history", "--tool", "zip"][..],
         &["history", "--limit", "x"],
         &["history", "--limit"],
         &["history", "extra"],
@@ -135,7 +137,7 @@ fn history_with_no_records_reads_no_key_and_makes_nothing() {
         );
     }
     let out = base.run(None, &["history"]);
-    assert!(text(&out.stdout).contains("No sweep or stash operation is on record."));
+    assert!(text(&out.stdout).contains("No sweep, stash, unpack or pack operation is on record."));
     let json = text(&base.run(None, &["history", "--json"]).stdout);
     assert_eq!(
         query(&json, "(value['operations'], value['total'])"),
@@ -243,7 +245,7 @@ fn undo_by_id_goes_to_the_tool_that_wrote_the_record() {
 
     let unknown = base.run(Some(KEY_A), &["undo", "1-2-3-abc"]);
     assert_eq!(unknown.status.code(), Some(1));
-    assert!(text(&unknown.stderr).contains("no sweep or stash record has that id"));
+    assert!(text(&unknown.stderr).contains("no sweep, stash, unpack or pack record has that id"));
     let unknown = base.run(Some(KEY_A), &["undo", "1-2-3-abc", "--json"]);
     assert_eq!(
         query(&text(&unknown.stdout), "(value['status'], value['reason'])"),
@@ -308,6 +310,409 @@ fn undo_with_nothing_on_record_says_so() {
     let base = Base::new("undo-empty");
     let out = base.run(None, &["undo"]);
     assert_eq!(out.status.code(), Some(1));
-    assert!(text(&out.stderr).contains("No sweep or stash operation is on record"));
+    assert!(text(&out.stderr).contains("No sweep, stash, unpack or pack operation is on record"));
     assert!(!base.state().exists());
+}
+
+/// A folder to pack, holding a file a `.gitignore` leaves out.
+fn project(base: &Base, name: &str) -> std::path::PathBuf {
+    let folder = base.dir.join(name);
+    std::fs::create_dir_all(folder.join("src")).unwrap();
+    std::fs::write(folder.join("src/secretname.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(folder.join("README.md"), "private readme\n").unwrap();
+    folder
+}
+
+/// Every path under `dir` with a file's bytes, sorted.
+fn tree(dir: &Path) -> Vec<(String, Vec<u8>)> {
+    fn walk(root: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            let name = path.strip_prefix(root).unwrap().display().to_string();
+            if meta.is_dir() {
+                out.push((name, Vec::new()));
+                walk(root, &path, out);
+            } else {
+                out.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(dir, dir, &mut out);
+    out.sort();
+    out
+}
+
+fn undo_id(json: &str) -> String {
+    assert_eq!(query(json, "value['details']['undo']['recorded']"), "True");
+    let id = query(json, "value['details']['undo']['id']");
+    assert_eq!(query(json, "value['recovery']['operation']"), id);
+    assert_eq!(
+        query(json, "value['details']['undo']['command']"),
+        format!("etudes undo {id}")
+    );
+    id
+}
+
+fn packed(base: &Base, source: &Path, archive: &Path, extra: &[&str]) -> String {
+    let mut args = vec![
+        "pack",
+        source.to_str().unwrap(),
+        "-o",
+        archive.to_str().unwrap(),
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = base.run(Some(KEY_A), &args);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+fn unpacked(base: &Base, archive: &Path, dest: &Path, extra: &[&str]) -> String {
+    let mut args = vec![
+        "unpack",
+        archive.to_str().unwrap(),
+        "--into",
+        dest.to_str().unwrap(),
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = base.run(Some(KEY_A), &args);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    text(&out.stdout)
+}
+
+#[test]
+fn history_lists_all_four_tools_in_order_and_filters_by_tool() {
+    let base = Base::new("history-four");
+    let folder = base.sweepable("desk");
+    let item = base.stashable("share");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar.gz");
+    base.sweep_apply(Some(KEY_A), &folder);
+    base.stash_select(Some(KEY_A), &item);
+    let pack_id = undo_id(&packed(&base, &source, &archive, &[]));
+    let unpack_id = undo_id(&unpacked(&base, &archive, &base.dir.join("out"), &[]));
+
+    let json = text(&base.run(Some(KEY_A), &["history", "--json"]).stdout);
+    assert_eq!(
+        query(&json, "[o['tool'] for o in value['operations']]"),
+        "['unpack', 'pack', 'stash', 'sweep']"
+    );
+    assert_eq!(
+        query(
+            &json,
+            "[(o['id'], o['state'], o['reversible']) for o in value['operations'][:2]]"
+        ),
+        format!("[('{unpack_id}', 'completed', True), ('{pack_id}', 'completed', True)]")
+    );
+    // unpack made one folder, `src`, and two files; pack made one archive.
+    assert_eq!(
+        query(&json, "[o['moved'] for o in value['operations'][:2]]"),
+        "[4, 1]"
+    );
+    let human = text(&base.run(Some(KEY_A), &["history"]).stdout);
+    for private in ["secretname", "README", "proj", "out", "tar.gz"] {
+        assert!(!human.contains(private), "history named {private}: {human}");
+        assert!(!json.contains(private), "history named {private}: {json}");
+    }
+    for (tool, id) in [("unpack", &unpack_id), ("pack", &pack_id)] {
+        let only = text(
+            &base
+                .run(Some(KEY_A), &["history", "--json", "--tool", tool])
+                .stdout,
+        );
+        assert_eq!(
+            query(&only, "[(o['tool'], o['id']) for o in value['operations']]"),
+            format!("[('{tool}', '{id}')]")
+        );
+    }
+    // The records are sealed: no path is readable in the state folder.
+    for (name, (bytes, _)) in snapshot(&base.state()) {
+        for private in ["secretname", "proj", "README"] {
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(private),
+                "{name} holds {private} in the clear"
+            );
+        }
+    }
+}
+
+#[test]
+fn undo_removes_an_unchanged_extraction_and_leaves_the_archive() {
+    let base = Base::new("undo-unpack");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar.gz");
+    packed(&base, &source, &archive, &["--no-journal"]);
+    let archive_bytes = std::fs::read(&archive).unwrap();
+    let dest = base.dir.join("out");
+    let id = undo_id(&unpacked(&base, &archive, &dest, &[]));
+    assert!(dest.join("src/secretname.rs").exists());
+
+    let out = base.run(Some(KEY_A), &["undo", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(
+        query(
+            &text(&out.stdout),
+            "(value['schema'], value['status'], value['tool'], value['removed_files'], value['removed_directories'])"
+        ),
+        "('etudes.undo/1', 'done', 'unpack', 2, 2)"
+    );
+    assert!(!dest.exists(), "the extracted folder is still there");
+    assert_eq!(std::fs::read(&archive).unwrap(), archive_bytes);
+    assert!(source.join("src/secretname.rs").exists());
+
+    let history = text(&base.run(Some(KEY_A), &["history", "--json"]).stdout);
+    assert_eq!(
+        query(
+            &history,
+            "[(o['state'], o['reversible'], o['reversed']) for o in value['operations']]"
+        ),
+        "[('reversed', False, 4)]"
+    );
+    let again = base.run(Some(KEY_A), &["undo", &id, "--json"]);
+    assert_eq!(again.status.code(), Some(1));
+    assert_eq!(
+        query(&text(&again.stdout), "value['reason']"),
+        "nothing_to_do"
+    );
+    let newest = base.run(Some(KEY_A), &["undo"]);
+    assert_eq!(newest.status.code(), Some(1), "{}", text(&newest.stderr));
+}
+
+#[test]
+fn undo_refuses_an_extraction_that_was_edited_or_added_to_and_removes_nothing() {
+    for change in ["edit", "add", "replace"] {
+        let base = Base::new("undo-unpack-changed");
+        let source = project(&base, "proj");
+        let archive = base.dir.join("proj.tar.gz");
+        packed(&base, &source, &archive, &["--no-journal"]);
+        let dest = base.dir.join("out");
+        let id = undo_id(&unpacked(&base, &archive, &dest, &[]));
+        match change {
+            "edit" => std::fs::write(dest.join("README.md"), "my own edits\n").unwrap(),
+            "add" => std::fs::write(dest.join("src/mine.txt"), "my new file\n").unwrap(),
+            _ => {
+                std::fs::remove_file(dest.join("README.md")).unwrap();
+                std::fs::write(dest.join("README.md"), "private readme\n").unwrap();
+            }
+        }
+        let before = tree(&dest);
+        let state = snapshot(&base.state());
+        for args in [&["undo", id.as_str(), "--json"][..], &["undo", "--json"]] {
+            let out = base.run(Some(KEY_A), args);
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "{change}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(
+                query(
+                    &text(&out.stdout),
+                    "(value['status'], value['reason'], value['removed_files'], value['removed_directories'])"
+                ),
+                "('refused', 'output_changed', 0, 0)",
+                "{change}"
+            );
+            assert_eq!(
+                query(&text(&out.stdout), "value['modified'] + value['added']"),
+                "1",
+                "{change}"
+            );
+            assert!(
+                text(&out.stderr).contains("Nothing was removed"),
+                "{change}: {}",
+                text(&out.stderr)
+            );
+            assert_eq!(
+                tree(&dest),
+                before,
+                "{change}: a refused undo removed something"
+            );
+            assert_eq!(
+                snapshot(&base.state()),
+                state,
+                "{change}: a refused undo changed its record"
+            );
+        }
+        // Still on record as reversible: put right, it can be undone.
+        let history = text(&base.run(Some(KEY_A), &["history", "--json"]).stdout);
+        assert_eq!(
+            query(&history, "value['operations'][0]['reversible']"),
+            "True"
+        );
+    }
+}
+
+#[test]
+fn undo_removes_an_unchanged_archive_and_refuses_a_changed_one() {
+    let base = Base::new("undo-pack");
+    let source = project(&base, "proj");
+    let source_before = tree(&source);
+    let archive = base.dir.join("proj.tar.gz");
+    let manifest = base.dir.join("proj.manifest.json");
+    let json = packed(
+        &base,
+        &source,
+        &archive,
+        &["--manifest", manifest.to_str().unwrap()],
+    );
+    let id = undo_id(&json);
+    let sha = query(&json, "value['details']['sha256']");
+
+    // Appended to: not the archive pack made.
+    let original = std::fs::read(&archive).unwrap();
+    let mut longer = original.clone();
+    longer.extend_from_slice(b"trailing bytes");
+    std::fs::write(&archive, &longer).unwrap();
+    let refused = base.run(Some(KEY_A), &["undo", &id, "--json"]);
+    assert_eq!(refused.status.code(), Some(3), "{}", text(&refused.stderr));
+    assert_eq!(
+        query(
+            &text(&refused.stdout),
+            "(value['reason'], value['modified'])"
+        ),
+        "('output_changed', 1)"
+    );
+    assert_eq!(std::fs::read(&archive).unwrap(), longer);
+    assert!(manifest.exists(), "a refused undo removed the manifest");
+
+    // A copy with the right bytes under the same name is a different file.
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::write(&archive, &original).unwrap();
+    let refused = base.run(Some(KEY_A), &["undo", &id, "--json"]);
+    assert_eq!(refused.status.code(), Some(3));
+    assert!(archive.exists() && manifest.exists());
+    let _ = sha;
+
+    // A fresh pack, left alone, is removed with its manifest.
+    std::fs::remove_file(&archive).unwrap();
+    std::fs::remove_file(&manifest).unwrap();
+    let json = packed(
+        &base,
+        &source,
+        &archive,
+        &["--manifest", manifest.to_str().unwrap()],
+    );
+    let fresh = undo_id(&json);
+    let out = base.run(Some(KEY_A), &["undo", &fresh]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("removed 2 files and 0 folders"));
+    assert!(!archive.exists() && !manifest.exists());
+    assert_eq!(tree(&source), source_before, "undo touched the source");
+}
+
+#[test]
+fn no_journal_and_dry_runs_leave_no_record_and_another_key_cannot_undo() {
+    let base = Base::new("undo-none");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar");
+    let json = packed(&base, &source, &archive, &["--no-journal"]);
+    assert_eq!(
+        query(
+            &json,
+            "(value['details']['undo'], value['recovery']['operation'])"
+        ),
+        "({'recorded': False, 'reason': 'no_journal'}, '')"
+    );
+    let json = unpacked(&base, &archive, &base.dir.join("out"), &["--no-journal"]);
+    assert_eq!(
+        query(&json, "value['details']['undo']"),
+        "{'recorded': False, 'reason': 'no_journal'}"
+    );
+    for args in [
+        &["pack", source.to_str().unwrap(), "--dry-run", "--json"][..],
+        &["unpack", archive.to_str().unwrap(), "--list", "--json"],
+    ] {
+        let out = base.run(Some(KEY_A), args);
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    }
+    assert!(
+        !base.state().exists(),
+        "a run that keeps no record made a state folder"
+    );
+    assert_eq!(base.run(Some(KEY_A), &["undo"]).status.code(), Some(1));
+
+    // Recorded under one key; another key cannot read it, and removes nothing.
+    let recorded = base.dir.join("kept.tar");
+    let id = undo_id(&packed(&base, &source, &recorded, &[]));
+    let other = base.run(Some(KEY_B), &["undo", &id, "--json"]);
+    assert_eq!(other.status.code(), Some(3), "{}", text(&other.stderr));
+    assert_eq!(
+        query(&text(&other.stdout), "value['reason']"),
+        "journal_unreadable"
+    );
+    assert!(recorded.exists());
+}
+
+#[test]
+fn an_unusable_key_does_not_stop_the_work_but_says_no_record_was_saved() {
+    let base = Base::new("undo-nokey");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar");
+    let out = base.run(
+        Some("not-a-key"),
+        &[
+            "pack",
+            source.to_str().unwrap(),
+            "-o",
+            archive.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(archive.exists());
+    assert_eq!(
+        query(&text(&out.stdout), "value['details']['undo']"),
+        "{'recorded': False, 'reason': 'record_not_saved'}"
+    );
+    assert!(text(&out.stderr).contains("no undo record was saved"));
+    assert!(!text(&out.stderr).contains("not-a-key"));
+    let out = base.run(
+        Some("not-a-key"),
+        &[
+            "unpack",
+            archive.to_str().unwrap(),
+            "--into",
+            base.dir.join("out").to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(base.dir.join("out/README.md").exists());
+    assert_eq!(
+        query(&text(&out.stdout), "value['details']['undo']['reason']"),
+        "record_not_saved"
+    );
+}
+
+#[test]
+fn sweep_forget_removes_unpack_and_pack_records_and_what_they_made_stays() {
+    let base = Base::new("forget-outputs");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar");
+    packed(&base, &source, &archive, &[]);
+    unpacked(&base, &archive, &base.dir.join("out"), &[]);
+    let item = base.stashable("share");
+    base.stash_select(Some(KEY_A), &item);
+    assert_eq!(snapshot(&base.state()).len(), 3);
+
+    let out = base.run(Some(KEY_A), &["sweep", "forget", "--yes"]);
+    assert!(
+        text(&out.stdout).contains("Removed 2 journals"),
+        "{}{}",
+        text(&out.stdout),
+        text(&out.stderr)
+    );
+    let left: Vec<String> = snapshot(&base.state()).into_keys().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].starts_with("stash-"), "{left:?}");
+    assert!(archive.exists() && base.dir.join("out/README.md").exists());
+    let history = text(&base.run(Some(KEY_A), &["history", "--json"]).stdout);
+    assert_eq!(
+        query(&history, "[o['tool'] for o in value['operations']]"),
+        "['stash']"
+    );
 }

@@ -205,8 +205,7 @@ class Probe:
                 "retain the old pin and add a new version")
         current_fixture = ROOT / "docs/contracts/v1" / f"{self.tool}.json"
         require(current_fixture.read_bytes() == pin.read_bytes(), "published contract fixture differs from versioned pin")
-        historical_hashes = {'sweep': '9260c537fe634784dbf1230f69326ae3fd052cb4d804d973dadbe170e0d4f72d', 'stash': 'f394ed9f0b45a357c580e6394a6c6a0b5768ded1f3909edbff8efa43b8d8e0d8', 'unpack': '714024469ed4adad5b4a255ef2e1bbe629cce92f20bd8a081d167ed10213d583'}
-        # pack's first declaration is its v1 pin; it has no older history.
+        historical_hashes = {'sweep': '9260c537fe634784dbf1230f69326ae3fd052cb4d804d973dadbe170e0d4f72d', 'stash': 'f394ed9f0b45a357c580e6394a6c6a0b5768ded1f3909edbff8efa43b8d8e0d8', 'unpack': '714024469ed4adad5b4a255ef2e1bbe629cce92f20bd8a081d167ed10213d583', 'pack': '21265d7ca4b51f71f6cbaa505aaecaac3129e3927f08843b64f6e22d66021af6'}
         if self.tool in historical_hashes:
             historical = ROOT / "docs/contracts/history/v1" / f"{self.tool}.json"
             require(hashlib.sha256(historical.read_bytes()).hexdigest() == historical_hashes[self.tool], "historical v1 contract pin changed")
@@ -444,7 +443,8 @@ class Probe:
         require(self.contract["overwrite"]["user_destinations"] == "refused",
                 "custody overwrite policy changed")
         require(self.contract["deletion"]["user_payloads"] ==
-                ("explicit_gc_of_expired_opt_in_ttl_batches_only" if self.tool == "stash" else "never"),
+                ("expired_opt_in_ttl_batches_only;_by_stash_gc_or_at_the_end_of_a_stash_or_select_unless_--no-gc"
+                 if self.tool == "stash" else "never"),
                 "custody payload deletion policy changed")
         require(self.contract["reversibility"]["mode"] == "conditional_journal_restore",
                 "custody recovery declaration changed")
@@ -494,6 +494,7 @@ class Probe:
                     "gc claimed to purge a batch stashed without --ttl")
             require(snapshot(tree) == held and snapshot(self.state) == state_before,
                     "gc touched a batch stashed without --ttl")
+            self.origins_and_lazy_purge(tree, held)
             self.run("pop", tree, "--if-due", codes=(2,))
             require(snapshot(tree) == held, "early pop moved files")
             collision = tree / names[0]
@@ -524,6 +525,51 @@ class Probe:
         require(snapshot(self.state) == state_before, "--no-journal still wrote persistent state")
         require("--no-journal" in self.contract["reversibility"]["disabled_by"],
                 "contract omits unjournaled recovery loss")
+
+    def origins_and_lazy_purge(self, tree, held):
+        """stash only. Origins are shown only when asked for, and a later stash
+        purges an expired --ttl batch and nothing else."""
+        require("held_entries_of_expired_opt_in_ttl_batches" in self.operation("stash")["writes"],
+                "a stash's purge of expired --ttl batches is not declared")
+        rows = json.loads(self.run("status", "--all", "--json").stdout)["details"]
+        require(all(row["root"] == "<redacted>" and "origins" not in row for row in rows["stashes"])
+                and rows["paths_shown"] is False,
+                "status --all disclosed a path without being asked")
+        state_before = snapshot(self.state)
+        shown = json.loads(self.run("status", "--all", "--show-origins", "--json").stdout)["details"]
+        require(shown["origins_shown"] is True and
+                [row["root"] for row in shown["stashes"]] == [str(tree.resolve())] and
+                shown["stashes"][0]["origins"] == [str(tree.resolve())],
+                "--show-origins did not give the stash's folder and origin folders")
+        require(not any(name in json.dumps(shown) for name in ("Screenshot", "Tax return")),
+                "--show-origins named a stashed item")
+        require(snapshot(tree) == held and snapshot(self.state) == state_before,
+                "status --show-origins changed the tree or journals")
+        doomed, later, plain = (self.directory / name for name in ("ttl-now", "ttl-later", "no-ttl-2"))
+        for folder in (doomed, later, plain):
+            folder.mkdir()
+            (folder / "payload.bin").write_bytes(b"opaque payload")
+        first = json.loads(self.run(doomed, "--ttl", "0m", "--json").stdout)["details"]
+        require(first["purged_expired"] == {"ran": True, "batches": 0, "items": 0,
+                                             "freed_bytes": 0, "skipped": 0},
+                "a stash purged something when nothing had expired, or purged itself")
+        require(len(list(doomed.glob(".stash-*/payload.bin"))) == 1,
+                "a --ttl 0m stash deleted what it had just stashed")
+        # --no-gc: an expired batch is left for an explicit gc.
+        kept = json.loads(self.run(later, "--ttl", "1w", "--no-gc", "--json").stdout)["details"]
+        require(kept["purged_expired"]["ran"] is False and
+                len(list(doomed.glob(".stash-*/payload.bin"))) == 1,
+                "--no-gc still purged an expired batch")
+        last = json.loads(self.run(plain, "--json").stdout)["details"]
+        require(last["purged_expired"] == {"ran": True, "batches": 1, "items": 1,
+                                            "freed_bytes": len(b"opaque payload"), "skipped": 0},
+                "a stash did not report the expired --ttl batch it purged")
+        require(not list(doomed.glob(".stash-*")), "the expired batch's holding folder is still there")
+        require(len(list(later.glob(".stash-*/payload.bin"))) == 1 and
+                len(list(plain.glob(".stash-*/payload.bin"))) == 1 and snapshot(tree) == held,
+                "the purge at the end of a stash touched a batch that had not expired")
+        for folder in (later, plain):
+            self.run("pop", folder)
 
     def tags(self):
         """`sweep --scheme tags`: the declared tag scopes, and that the tool only
@@ -587,8 +633,13 @@ class Probe:
     def unpack(self):
         require(self.contract["deletion"]["source_entries"] == "never",
                 "unpack source deletion declaration drift")
-        require(self.contract["persistent_state"]["journal_store"] == "none",
-                "unpack unexpectedly declares journals")
+        require(self.contract["persistent_state"]["journal_namespace"] == "unpack",
+                "unpack's undo record namespace is not declared")
+        require("journal_store" in self.operation("extract")["writes"] and
+                "journal_store" not in self.operation("list")["writes"],
+                "the undo record is not declared on extract alone")
+        require("--no-journal" in self.contract["reversibility"]["disabled_by"],
+                "contract omits unjournaled recovery loss")
         require("private_archive_copy" in self.operation("list")["writes"],
                 "list omits its private archive-copy mutation")
         payload = b"synthetic archive payload\n"
@@ -622,12 +673,27 @@ class Probe:
             self.read_category(result, "archive_bytes")
             self.read_category(result, "os_random_bytes")
             require(snapshot(self.directory) == before, "archive list left mutations behind")
-            self.run(archive, "--into", destination, "--json")
+            journals_before = set(self.state.glob("*"))
+            extracted = json.loads(self.run(archive, "--into", destination, "--json").stdout)
             after = snapshot(self.directory)
             changed = {key for key in before.keys() | after.keys()
                        if before.get(key) != after.get(key)}
+            # The state folder is inside this probe's folder; the one new
+            # record there is judged by itself just below.
             require(all(key == destination.name or key.startswith(destination.name + "/")
+                        or key == "state" or key.startswith("state/")
                         for key in changed), "extraction changed paths outside its destination")
+            made = set(self.state.glob("*")) - journals_before
+            undo = extracted["details"]["undo"]
+            require(undo["recorded"] is True and
+                    {path.name for path in made} == {f"unpack-{undo['id']}.journal"} and
+                    extracted["recovery"]["operation"] == undo["id"],
+                    "extraction did not save exactly one undo record under its declared namespace")
+            record = next(iter(made))
+            require(stat.S_IMODE(record.stat().st_mode) == 0o600 and
+                    b"payload" not in record.read_bytes() and
+                    destination.name.encode() not in record.read_bytes(),
+                    "the undo record is not private or holds a plaintext path")
             require((destination / "payload").read_bytes() == payload,
                     f"declared {suffix} support failed real extraction")
             require(hashlib.sha256(archive.read_bytes()).digest() == digest,
@@ -636,7 +702,18 @@ class Probe:
             self.run(archive, "--into", destination, codes=(2,))
             require(snapshot(destination) == published, "unpack overwrote an existing destination")
             require(not list(self.directory.glob(".unpack-*")), "staging cleanup left artifacts")
-        require(snapshot(self.state) == {}, "unpack wrote undeclared persistent state")
+        require(all(name.startswith("unpack-") and name.endswith(".journal")
+                    for name in snapshot(self.state)) and
+                len(snapshot(self.state)) == len(encodings),
+                "unpack wrote undeclared persistent state")
+        archive = self.directory / "payload.zip"
+        state_before = snapshot(self.state)
+        quiet = json.loads(self.run(archive, "--into", self.directory / "out-unrecorded",
+                                    "--no-journal", "--json").stdout)
+        require(snapshot(self.state) == state_before and
+                quiet["details"]["undo"] == {"recorded": False, "reason": "no_journal"} and
+                quiet["recovery"]["operation"] == "",
+                "--no-journal still wrote persistent state or claimed an undo record")
         require(".dmg" in formats["unsupported"] and formats["unlisted"] == "unsupported",
                 "unsupported formats were omitted")
         for suffix in [*formats["unsupported"], ".unknown"]:
@@ -653,8 +730,12 @@ class Probe:
         """Pack real trees and judge the archive with Python's own tarfile."""
         require(self.contract["deletion"]["source_entries"] == "never",
                 "pack source deletion declaration drift")
-        require(self.contract["persistent_state"]["journal_store"] == "none",
-                "pack unexpectedly declares journals")
+        require(self.contract["persistent_state"]["journal_namespace"] == "pack",
+                "pack's undo record namespace is not declared")
+        require("journal_store" in self.operation("pack")["writes"],
+                "the undo record is not declared on pack")
+        require("--no-journal" in self.contract["reversibility"]["disabled_by"],
+                "contract omits unjournaled recovery loss")
         require(self.contract["overwrite"]["user_destinations"] == "refused",
                 "pack overwrite declaration drift")
         require(self.operation("dry_run")["writes"] == [], "a dry run declares writes")
@@ -679,21 +760,40 @@ class Probe:
         (source / "tool.sh").chmod(0o700)
         (source / "sub/b.bin").chmod(0o600)
         (source / "ignored.log").write_bytes(b"left out by .gitignore")
+        # A folder .gitignore empties is left out; a folder empty in SOURCE stays.
+        (source / "logs/deep").mkdir(parents=True)
+        (source / "logs/deep/run.log").write_bytes(b"left out by .gitignore")
+        (source / "hollow").mkdir()
         (source / ".git").mkdir()
         (source / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
         (source / "link").symlink_to("a.txt")
-        expected_names = set(payload) | {"sub", "d" * 70}
+        expected_names = set(payload) | {"sub", "d" * 70, "hollow"}
         for number, (suffix, mode) in enumerate(readers.items()):
             archive = self.directory / f"packed-{number}{suffix}"
             source_before = snapshot(source)
             before = snapshot(self.directory)
+            journals_before = set(self.state.glob("*"))
             result = self.run(source, "-o", archive, "--json")
             self.read_category(result, "selected_tree_bytes")
             self.read_category(result, "secret_prefix_bytes")
             after = snapshot(self.directory)
+            # The state folder is inside this probe's folder; the one new
+            # record there is judged by itself just below.
             changed = {key for key in before.keys() | after.keys()
-                       if before.get(key) != after.get(key)}
+                       if before.get(key) != after.get(key)
+                       and key != "state" and not key.startswith("state/")}
             require(changed == {archive.name}, "pack changed paths outside its archive")
+            made = set(self.state.glob("*")) - journals_before
+            packed = json.loads(result.stdout)
+            undo = packed["details"]["undo"]
+            require(undo["recorded"] is True and
+                    {path.name for path in made} == {f"pack-{undo['id']}.journal"} and
+                    packed["recovery"]["operation"] == undo["id"],
+                    "pack did not save exactly one undo record under its declared namespace")
+            record = next(iter(made))
+            require(stat.S_IMODE(record.stat().st_mode) == 0o600 and
+                    archive.name.encode() not in record.read_bytes(),
+                    "the undo record is not private or holds a plaintext path")
             require(snapshot(source) == source_before, "pack changed its source")
             data = archive.read_bytes()
             details = json.loads(result.stdout)["details"]
@@ -717,7 +817,9 @@ class Probe:
                 if not path.is_symlink():
                     os.utime(path, (1, 1))
             repeat = self.directory / f"repeat-{number}{suffix}"
-            self.run(source, "-o", repeat)
+            state_before = snapshot(self.state)
+            self.run(source, "-o", repeat, "--no-journal")
+            require(snapshot(self.state) == state_before, "--no-journal still wrote persistent state")
             require(repeat.read_bytes() == data, "pack is not reproducible across mtimes")
             repeat.unlink()
             self.run(source, "-o", archive, codes=(2,))
@@ -725,13 +827,25 @@ class Probe:
             dry = self.directory / f"dry-{number}{suffix}"
             before = snapshot(self.directory)
             self.run(source, "-o", dry, "--dry-run", "--json")
-            require(snapshot(self.directory) == before, "pack changed paths outside its archive in a dry run")
+            require(snapshot(self.directory) == before,
+                    "pack changed paths outside its archive in a dry run, or recorded one")
             require(not list(self.directory.glob(".*.pack-*.partial")), "a temporary archive was left behind")
         (source / ".env").write_bytes(b"SYNTHETIC_TOKEN=1\n")
         before = snapshot(self.directory)
         self.run(source, "-o", self.directory / "secret.tar.gz", codes=(2,))
         require(snapshot(self.directory) == before, "a refused secret had filesystem effects")
         (source / ".env").unlink()
+        for secret in ("kubeconfig", ".kube/config", "prod.kubeconfig"):
+            require(any(secret in name or name.endswith(secret.split(".")[-1])
+                        for name in self.contract["secret_refusal"]["names"]),
+                    f"{secret} is refused but not declared")
+            (source / secret).parent.mkdir(exist_ok=True)
+            (source / secret).write_bytes(b"apiVersion: v1\nkind: Config\n")
+            before = snapshot(self.directory)
+            self.run(source, "-o", self.directory / "secret.tar.gz", codes=(2,))
+            require(snapshot(self.directory) == before, f"a refused {secret} had filesystem effects")
+            (source / secret).unlink()
+        (source / ".kube").rmdir()
         require(formats["unlisted"] == "unsupported", "unlisted formats are not refused")
         for suffix in [*formats["unsupported"], ".unknown"]:
             before = snapshot(self.directory)
@@ -739,7 +853,10 @@ class Probe:
             require("is not a name pack can write" in output.stderr.decode(),
                     f"{suffix} was not named unsupported")
             require(snapshot(self.directory) == before, "unsupported format had filesystem effects")
-        require(snapshot(self.state) == {}, "pack wrote undeclared persistent state")
+        require(all(name.startswith("pack-") and name.endswith(".journal")
+                    for name in snapshot(self.state)) and
+                len(snapshot(self.state)) == len(readers),
+                "pack wrote undeclared persistent state")
 
 
 # A lookup that found nothing exits 1 with status nothing_to_do, and names
