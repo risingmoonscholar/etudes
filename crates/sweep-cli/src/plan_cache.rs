@@ -155,8 +155,11 @@ unsafe extern "C" {
 /// The cache folder, made private if it is new and refused if it is not a
 /// real folder of this user.
 fn ensure_dir() -> std::io::Result<PathBuf> {
+    ensure_dir_at(dir())
+}
+
+fn ensure_dir_at(dir: PathBuf) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-    let dir = dir();
     if let Some(parent) = dir.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -291,10 +294,14 @@ pub fn find(id: &str) -> Result<(PathBuf, Meta), Missing> {
 
 /// The record saved for the plan with this full digest, if any.
 pub fn meta_for_digest(digest: &str) -> Option<Meta> {
+    meta_for_digest_in(&dir(), digest)
+}
+
+fn meta_for_digest_in(dir: &Path, digest: &str) -> Option<Meta> {
     if digest.len() != 64 {
         return None;
     }
-    let meta = read_meta(&dir(), &id_for(digest))?;
+    let meta = read_meta(dir, &id_for(digest))?;
     (meta.digest == digest).then_some(meta)
 }
 
@@ -409,5 +416,191 @@ mod tests {
         assert!(decode_meta(&text.replace("digest ab", "digest zz")).is_none());
         assert!(decode_meta("etudes-sweep-plan 2\n").is_none());
         assert!(decode_meta(&format!("{text}rule - -\n")).is_none());
+    }
+
+    /// A fresh private folder for one test, removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "sweep-plan-cache-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn id(n: usize) -> String {
+        format!("p-{n:016x}")
+    }
+
+    /// Write `ID.plan` and `ID.meta`, both last modified `age` ago.
+    fn plant(dir: &Path, id: &str, age: Duration) {
+        let when = SystemTime::now() - age;
+        for kind in ["plan", "meta"] {
+            let path = dir.join(format!("{id}.{kind}"));
+            std::fs::write(&path, b"synthetic").unwrap();
+            let file = std::fs::File::options().write(true).open(&path).unwrap();
+            file.set_modified(when).unwrap();
+        }
+    }
+
+    fn present(dir: &Path, id: &str) -> (bool, bool) {
+        (
+            dir.join(format!("{id}.plan")).exists(),
+            dir.join(format!("{id}.meta")).exists(),
+        )
+    }
+
+    #[test]
+    fn prune_removes_expired_plans_and_keeps_newer_ones() {
+        let scratch = Scratch::new("age");
+        let dir = &scratch.0;
+        let old = id(1);
+        let fresh = id(2);
+        let kept = id(3);
+        plant(dir, &old, MAX_AGE + Duration::from_secs(600));
+        plant(dir, &fresh, MAX_AGE - Duration::from_secs(600));
+        plant(dir, &kept, MAX_AGE + Duration::from_secs(600));
+        std::fs::write(dir.join("unrelated.plan"), b"not ours").unwrap();
+        prune(dir, Some(&kept));
+        assert_eq!(
+            present(dir, &old),
+            (false, false),
+            "expired plan and record go"
+        );
+        assert_eq!(
+            present(dir, &fresh),
+            (true, true),
+            "a plan under a day old stays"
+        );
+        assert_eq!(
+            present(dir, &kept),
+            (true, true),
+            "the plan being saved is never pruned"
+        );
+        assert!(
+            dir.join("unrelated.plan").exists(),
+            "only names this cache writes go"
+        );
+    }
+
+    #[test]
+    fn prune_removes_stale_temporary_files_only() {
+        let scratch = Scratch::new("temp");
+        let dir = &scratch.0;
+        let stale = dir.join(".p-0000000000000001.1-1.plan.tmp");
+        let live = dir.join(".p-0000000000000002.1-2.plan.tmp");
+        std::fs::write(&stale, b"x").unwrap();
+        std::fs::write(&live, b"x").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(7200))
+            .unwrap();
+        prune(dir, None);
+        assert!(!stale.exists());
+        assert!(live.exists());
+    }
+
+    #[test]
+    fn prune_caps_the_cache_so_the_new_plan_fits() {
+        let scratch = Scratch::new("cap");
+        let dir = &scratch.0;
+        // MAX_PLANS saved plans, oldest first, all under a day old.
+        for n in 0..MAX_PLANS {
+            plant(
+                dir,
+                &id(n),
+                Duration::from_secs(60 * (MAX_PLANS - n) as u64),
+            );
+        }
+        prune(dir, Some(&id(9999)));
+        assert_eq!(present(dir, &id(0)), (false, false), "the oldest plan goes");
+        for n in 1..MAX_PLANS {
+            assert_eq!(present(dir, &id(n)), (true, true), "plan {n} stays");
+        }
+        // MAX_PLANS - 1 left: the next save needs no room.
+        prune(dir, Some(&id(9999)));
+        for n in 1..MAX_PLANS {
+            assert_eq!(present(dir, &id(n)), (true, true), "plan {n} stays");
+        }
+    }
+
+    #[test]
+    fn remove_in_takes_the_plan_and_its_record() {
+        let scratch = Scratch::new("remove");
+        let dir = &scratch.0;
+        plant(dir, &id(7), Duration::ZERO);
+        plant(dir, &id(8), Duration::ZERO);
+        remove_in(dir, &id(7));
+        assert_eq!(present(dir, &id(7)), (false, false));
+        assert_eq!(present(dir, &id(8)), (true, true));
+    }
+
+    #[test]
+    fn ensure_dir_makes_a_loose_folder_private_again() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = Scratch::new("mode");
+        let cache = scratch.0.join("plans");
+        assert_eq!(ensure_dir_at(cache.clone()).unwrap(), cache);
+        let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&cache), 0o700, "a new cache is made 0700");
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o755)).unwrap();
+        ensure_dir_at(cache.clone()).unwrap();
+        assert_eq!(
+            mode(&cache),
+            0o700,
+            "a loosened cache is tightened back to 0700"
+        );
+    }
+
+    #[test]
+    fn ensure_dir_refuses_a_file_or_a_link_in_its_place() {
+        let scratch = Scratch::new("kind");
+        let file = scratch.0.join("plans");
+        std::fs::write(&file, b"not a folder").unwrap();
+        assert!(ensure_dir_at(file).is_err());
+        let real = scratch.0.join("real");
+        std::fs::create_dir(&real).unwrap();
+        let link = scratch.0.join("linked");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(ensure_dir_at(link).is_err());
+    }
+
+    #[test]
+    fn meta_for_digest_matches_only_the_full_digest() {
+        let scratch = Scratch::new("digest");
+        let dir = &scratch.0;
+        let digest = format!("{}{}", "0123456789abcdef", "a".repeat(48));
+        let meta = Meta {
+            digest: digest.clone(),
+            created: 7,
+            intent: Some("tidy".into()),
+            rules: Vec::new(),
+        };
+        let id = id_for(&digest);
+        std::fs::write(dir.join(format!("{id}.meta")), encode_meta(&meta)).unwrap();
+        assert_eq!(meta_for_digest_in(dir, &digest), Some(meta));
+        let same_prefix = format!("{}{}", "0123456789abcdef", "b".repeat(48));
+        assert_eq!(
+            meta_for_digest_in(dir, &same_prefix),
+            None,
+            "an id collision is not a match"
+        );
+        assert_eq!(meta_for_digest_in(dir, &digest[..63]), None);
+        assert_eq!(meta_for_digest_in(dir, &format!("{digest}0")), None);
     }
 }

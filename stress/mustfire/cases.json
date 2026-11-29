@@ -43,5 +43,10 @@
   {"scenario": "134-sweep-plan-id-proposer-memory", "mutant": "no_memory_ignored", "bug": "--no-memory is ignored and saved preferences still shape the plan"},
   {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_leaks_secret", "bug": "pack refuses a secret but writes an archive holding it"},
   {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_bytes_follow_mtime", "bug": "pack's bytes change when only source mtimes change"},
-  {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_overwrites_destination", "bug": "pack replaces an existing destination"}
+  {"scenario": "135-pack-repro-secrets-and-atomic", "mutant": "pack_overwrites_destination", "bug": "pack replaces an existing destination"},
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "sweep_crashes_on_trailing_dot", "bug": "the scan panics on a file name that ends in a dot"},
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "undo_removes_changed_extraction", "bug": "etudes undo of an unpack deletes extracted files the user edited or added"},
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "undo_removes_changed_archive", "bug": "etudes undo of a pack deletes an archive that was changed"},
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "pack_dot_writes_inside", "bug": "pack . writes its archive inside the folder instead of beside it"},
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "unpack_extracts_dmg", "bug": "unpack writes a folder for a .dmg it cannot read and exits 0"}
 ]

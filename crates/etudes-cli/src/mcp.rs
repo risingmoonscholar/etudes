@@ -919,7 +919,10 @@ fn error(id: &Value, code: i32, message: &str) -> String {
 /// otherwise run sweep with `sweep` as its first argument.
 fn this_binary() -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
-    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    not_a_tool_name(std::fs::canonicalize(&exe).unwrap_or(exe))
+}
+
+fn not_a_tool_name(exe: PathBuf) -> Result<PathBuf, String> {
     match exe.file_name().and_then(|n| n.to_str()) {
         Some("sweep" | "stash" | "unpack" | "pack") => Err(format!(
             "this binary is named {}; run the server as `etudes mcp`",
@@ -1456,6 +1459,62 @@ mod tests {
         assert!(line("etudes_pack", r#"{"source":"--yes"}"#).is_err());
         assert!(line("etudes_pack", r#"{"source":"/s","exclude":"-x"}"#).is_err());
         assert!(line("etudes_pack", r#"{"source":"/s","into":"/d"}"#).is_err());
+    }
+
+    #[test]
+    fn an_enum_outside_its_values_is_invalid_params_and_runs_nothing() {
+        // A path that cannot run: a call that got past the check would come
+        // back as a result ("could not run the tool"), not as an error.
+        let exe = std::path::Path::new("/nonexistent/etudes-test-binary");
+        let ask = |arguments: &str| {
+            handle(
+                &format!(
+                    r#"{{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{{"name":"etudes_sweep","arguments":{arguments}}}}}"#
+                ),
+                exe,
+            )
+            .unwrap()
+        };
+        for bad in [
+            r#"{"path":"/x","action":"destroy"}"#,
+            r#"{"path":"/x","scheme":"Folders"}"#,
+            r#"{"path":"/x","proposer":""}"#,
+            r#"{"path":"/x","action":3}"#,
+        ] {
+            let reply = jsonv::parse(&ask(bad)).unwrap();
+            let code = reply
+                .get("error")
+                .and_then(|e| e.get("code"))
+                .cloned()
+                .unwrap_or(Value::Null);
+            assert!(
+                matches!(&code, Value::Num(n) if n == "-32602"),
+                "{bad} gave {reply:?}"
+            );
+            assert!(reply.get("result").is_none(), "{bad} ran the tool");
+        }
+        for good in [
+            r#"{"path":"/x","action":"plan"}"#,
+            r#"{"path":"/x","scheme":"tags","map":["a=B"]}"#,
+            r#"{"path":"/x","save_plan":true,"proposer":"none"}"#,
+        ] {
+            let reply = jsonv::parse(&ask(good)).unwrap();
+            assert!(reply.get("error").is_none(), "{good} gave {reply:?}");
+            assert!(reply.get("result").is_some(), "{good} gave {reply:?}");
+        }
+    }
+
+    #[test]
+    fn the_server_refuses_to_run_as_a_tool_name() {
+        for tool in ["sweep", "stash", "unpack", "pack"] {
+            let exe = PathBuf::from(format!("/opt/etudes/bin/{tool}"));
+            let why = not_a_tool_name(exe).unwrap_err();
+            assert!(why.contains("etudes mcp"), "{tool}: {why}");
+        }
+        for name in ["etudes", "etudes-mcp", "sweeper", "pack.bak"] {
+            let exe = PathBuf::from(format!("/opt/etudes/bin/{name}"));
+            assert_eq!(not_a_tool_name(exe.clone()), Ok(exe));
+        }
     }
 
     #[test]

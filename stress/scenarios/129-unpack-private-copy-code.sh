@@ -42,8 +42,8 @@ PY
 # --- the contract ------------------------------------------------------------
 "$UNPACK" contract --json >"$W/unpack-contract.json" 2>"$W/err"
 assert_eq 0 "$?" "unpack contract exits 0"
-assert_eq 9 "$(field "$W/unpack-contract.json" 'r["details"]["schema_version"]')" \
-  "unpack declares version 9"
+assert_eq 11 "$(field "$W/unpack-contract.json" 'r["details"]["schema_version"]')" \
+  "unpack declares version 11"
 ROW='[c for c in r["details"]["refusal_codes"] if c["code"] == "private_copy_unopened"]'
 assert_eq 1 "$(field "$W/unpack-contract.json" "len($ROW)")" \
   "unpack lists private_copy_unopened once"

@@ -330,6 +330,68 @@ mod tests {
     }
 
     #[test]
+    fn every_string_escape_decodes_to_its_character() {
+        let cases: &[(&str, &str)] = &[
+            (r#""\"""#, "\""),
+            (r#""\\""#, "\\"),
+            (r#""\/""#, "/"),
+            (r#""\b""#, "\u{08}"),
+            (r#""\f""#, "\u{0c}"),
+            (r#""\n""#, "\n"),
+            (r#""\r""#, "\r"),
+            (r#""\t""#, "\t"),
+            (r#""A""#, "A"),
+            (r#""é""#, "é"),
+            (r#""é""#, "é"),
+            (r#""\u0000""#, "\u{0}"),
+            (r#""￿""#, "\u{ffff}"),
+            (r#""😀""#, "😀"),
+            (r#""a\\b\/c\nd""#, "a\\b/c\nd"),
+        ];
+        for (json, want) in cases {
+            assert_eq!(parse(json), Ok(Value::Str((*want).into())), "{json}");
+        }
+        for bad in [
+            r#""\u00g0""#,
+            r#""\u12""#,
+            r#""\ude00""#,
+            r#""\ud83dA""#,
+            r#""\ud83dx""#,
+            r#""\a""#,
+            r#""\"#,
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_message_of_exactly_the_limit_is_read_and_one_byte_more_is_not() {
+        // A string value padded so the whole message is MAX_MESSAGE_BYTES.
+        let at_limit = format!("\"{}\"", "a".repeat(MAX_MESSAGE_BYTES - 2));
+        assert_eq!(at_limit.len(), MAX_MESSAGE_BYTES);
+        assert!(parse(&at_limit).is_ok());
+        let over = format!("\"{}\"", "a".repeat(MAX_MESSAGE_BYTES - 1));
+        assert_eq!(over.len(), MAX_MESSAGE_BYTES + 1);
+        assert_eq!(parse(&over), Err("message too large"));
+    }
+
+    #[test]
+    fn nesting_stops_at_exactly_the_maximum_depth() {
+        // The top value is depth 0, so MAX_DEPTH arrays put the scalar at
+        // depth MAX_DEPTH: the deepest value allowed.
+        let nest = |n: usize| format!("{}1{}", "[".repeat(n), "]".repeat(n));
+        assert!(parse(&nest(MAX_DEPTH)).is_ok());
+        assert_eq!(parse(&nest(MAX_DEPTH + 1)), Err("nested too deeply"));
+        let objects = |n: usize| format!("{}1{}", "{\"k\":".repeat(n), "}".repeat(n));
+        assert!(parse(&objects(MAX_DEPTH)).is_ok());
+        assert_eq!(parse(&objects(MAX_DEPTH + 1)), Err("nested too deeply"));
+        // An empty container at the limit is one more level, still allowed.
+        let empty = |n: usize| format!("{}{}", "[".repeat(n + 1), "]".repeat(n + 1));
+        assert!(parse(&empty(MAX_DEPTH)).is_ok());
+        assert_eq!(parse(&empty(MAX_DEPTH + 1)), Err("nested too deeply"));
+    }
+
+    #[test]
     fn an_id_is_echoed_as_written() {
         for id in ["1", "-0", "1.50", "\"x\\ty\"", "null"] {
             assert_eq!(parse(id).unwrap().encode(), parse(id).unwrap().encode());

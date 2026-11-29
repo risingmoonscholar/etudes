@@ -1299,8 +1299,26 @@ fn is_package(name: &str) -> bool {
 /// floor; this widens coverage on machines that have the apps. Swapping the
 /// list for this would fail open exactly where the user is least likely to
 /// notice: a video project on a machine without the editor.
+///
+/// Asked of LaunchServices through `kCFURLIsPackageKey`, not of Spotlight.
+/// The first version ran `mdls`, which reads the Spotlight store: a folder
+/// Spotlight has not imported yet -- every folder an AirDrop, an unzip or a
+/// test fixture made a moment ago, and every folder on a Mac with indexing
+/// off -- answered "could not find", and sweep walked INTO an `Example.pages`
+/// and listed its `index.xml` as a loose file. Measured on a Mac without
+/// Pages installed: LaunchServices still knows `.pages` is a package (the
+/// system declares the iWork types), so the answer never needed the index.
+/// `mdls` stays only as the fallback for a CoreFoundation call that fails.
 #[cfg(target_os = "macos")]
 fn os_says_package(path: &Path) -> bool {
+    match macos_package::is_package(path) {
+        Some(answer) => answer,
+        None => mdls_says_package(path),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mdls_says_package(path: &Path) -> bool {
     use std::process::Command;
     Command::new("mdls")
         .args(["-name", "kMDItemContentTypeTree", "-raw"])
@@ -1309,6 +1327,84 @@ fn os_says_package(path: &Path) -> bool {
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.package"))
         .unwrap_or(false)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_package {
+    use std::ffi::c_void;
+    use std::os::raw::c_uchar;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type CFIndex = isize;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFErrorRef = *mut c_void;
+    type Boolean = c_uchar;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFURLIsPackageKey: CFStringRef;
+        fn CFURLCreateFromFileSystemRepresentation(
+            alloc: CFAllocatorRef,
+            buffer: *const c_uchar,
+            buf_len: CFIndex,
+            is_directory: Boolean,
+        ) -> CFURLRef;
+        fn CFURLCopyResourcePropertyForKey(
+            url: CFURLRef,
+            key: CFStringRef,
+            property_value_type_ref_ptr: *mut CFTypeRef,
+            error: *mut CFErrorRef,
+        ) -> Boolean;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> Boolean;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    /// `Some(answer)` from LaunchServices, or `None` when the question could
+    /// not be asked (the caller falls back rather than guessing).
+    pub fn is_package(path: &Path) -> Option<bool> {
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: every pointer handed to CF is valid for the call; every
+        // non-null CF object created or copied here is released exactly once
+        // on every path, and the value is type-checked before it is read.
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as CFIndex,
+                1,
+            );
+            if url.is_null() {
+                return None;
+            }
+            let mut value: CFTypeRef = std::ptr::null();
+            let mut error: CFErrorRef = std::ptr::null_mut();
+            let ok =
+                CFURLCopyResourcePropertyForKey(url, kCFURLIsPackageKey, &mut value, &mut error);
+            CFRelease(url);
+            if !error.is_null() {
+                CFRelease(error as CFTypeRef);
+            }
+            if ok == 0 || value.is_null() {
+                if !value.is_null() {
+                    CFRelease(value);
+                }
+                return None;
+            }
+            let answer = if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                Some(CFBooleanGetValue(value) != 0)
+            } else {
+                None
+            };
+            CFRelease(value);
+            answer
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2087,6 +2183,29 @@ mod tests {
     }
 
     use super::*;
+
+    /// A folder made a moment ago has no Spotlight record yet. The package
+    /// answer must not wait for one: a fresh `Example.pages` was walked into.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fresh_package_folder_is_known_without_the_spotlight_index() {
+        let root = std::env::temp_dir().join(format!("etude-fresh-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let pages = root.join("Example.pages");
+        fs::create_dir(&pages).unwrap();
+        fs::write(pages.join("index.xml"), b"synthetic").unwrap();
+        let plain = root.join("Example folder");
+        fs::create_dir(&plain).unwrap();
+        let file = root.join("note.pages");
+        fs::write(&file, b"synthetic").unwrap();
+        assert_eq!(macos_package::is_package(&pages), Some(true));
+        assert!(os_says_package(&pages));
+        assert_eq!(macos_package::is_package(&plain), Some(false));
+        assert!(!os_says_package(&plain));
+        assert_ne!(macos_package::is_package(&file), Some(true));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_tree_changed_during_readonly_scan_cannot_supply_a_bound_plan() {

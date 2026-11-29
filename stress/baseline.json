@@ -91,5 +91,6 @@
   "132-stash-ttl-gc-and-restore": 53,
   "133-unpack-selective-and-glob": 48,
   "134-sweep-plan-id-proposer-memory": 57,
-  "135-pack-repro-secrets-and-atomic": 49
+  "135-pack-repro-secrets-and-atomic": 49,
+  "136-real-agent-downloads-and-desktop": 86
 }

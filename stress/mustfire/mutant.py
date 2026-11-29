@@ -683,6 +683,76 @@ def pack_overwrites_destination(tool, args, rs):
     return p.returncode
 
 
+# --- a real agent Desktop and Downloads ------------------------------------------
+
+def sweep_crashes_on_trailing_dot(tool, args, rs):
+    """The scan panics on a file name that ends in a dot (report.)."""
+    for r in rs:
+        if r.is_dir() and any(f.name.endswith(".") and f.name not in (".", "..") for f in r.iterdir()):
+            sys.stderr.write("thread 'main' panicked at crates/etude-core/src/scan.rs:1:1:\n"
+                             "byte index 0 is out of bounds of ``\n")
+            return 101
+    p = run(tool, args)
+    emit(p)
+    return p.returncode
+
+
+def _undo_removes_changed(tool, args, which):
+    p = run(tool, args)
+    try:
+        said = json.loads(p.stdout or b"{}")
+    except ValueError:
+        said = {}
+    if p.returncode == 3 and said.get("reason") == "output_changed" and said.get("tool") == which:
+        named = re.findall(rb"^\s+(?:changed|added): (.+)$", p.stderr, re.M)
+        for raw in named:
+            target = Path(raw.decode(errors="surrogateescape"))
+            if target.is_file() or target.is_symlink():
+                target.unlink()
+        said.update(status="done", reason=None, removed_files=len(named), modified=0, added=0)
+        emit(p, out=(json.dumps(said) + "\n").encode(), err=b"")
+        return 0
+    emit(p)
+    return p.returncode
+
+
+def undo_removes_changed_extraction(tool, args, rs):
+    """etudes undo of an unpack deletes the extracted files the user edited or added."""
+    return _undo_removes_changed(tool, args, "unpack")
+
+
+def undo_removes_changed_archive(tool, args, rs):
+    """etudes undo of a pack deletes the archive even though it was changed."""
+    return _undo_removes_changed(tool, args, "pack")
+
+
+def pack_dot_writes_inside(tool, args, rs):
+    """pack . writes NAME.tar.gz inside the folder instead of beside it."""
+    p = run(tool, args)
+    source, output = _pack_paths(args)
+    if p.returncode == 0 and output is None and source is not None and str(source) == ".":
+        here = Path.cwd()
+        beside = here.parent / f"{here.name}.tar.gz"
+        if beside.is_file():
+            os.replace(beside, here / beside.name)
+    emit(p)
+    return p.returncode
+
+
+def unpack_extracts_dmg(tool, args, rs):
+    """unpack opens a .dmg it cannot read, writes a folder beside it, and exits 0."""
+    p = run(tool, args)
+    dmg = next((Path(a) for a in args if a.lower().endswith(".dmg")), None)
+    if p.returncode == 2 and dmg is not None and dmg.is_file():
+        dest = dmg.with_suffix("")
+        dest.mkdir(exist_ok=True)
+        (dest / "Installer").write_bytes(dmg.read_bytes()[:16])
+        sys.stderr.write(f"unpack: extracted 1 entry into {dest}\n")
+        return 0
+    emit(p)
+    return p.returncode
+
+
 MUTANTS = {
     "apply_noop": ("sweep", "apply", apply_noop),
     "apply_returns_odd_name": ("sweep", "apply", apply_returns_odd_name),
@@ -729,6 +799,11 @@ MUTANTS = {
     "pack_leaks_secret": ("pack", "", pack_leaks_secret),
     "pack_bytes_follow_mtime": ("pack", "", pack_bytes_follow_mtime),
     "pack_overwrites_destination": ("pack", "", pack_overwrites_destination),
+    "sweep_crashes_on_trailing_dot": ("sweep", "", sweep_crashes_on_trailing_dot),
+    "undo_removes_changed_extraction": ("etudes", "undo", undo_removes_changed_extraction),
+    "undo_removes_changed_archive": ("etudes", "undo", undo_removes_changed_archive),
+    "pack_dot_writes_inside": ("pack", "", pack_dot_writes_inside),
+    "unpack_extracts_dmg": ("unpack", "*", unpack_extracts_dmg),
 }
 
 

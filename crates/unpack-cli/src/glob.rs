@@ -267,6 +267,61 @@ mod tests {
     }
 
     #[test]
+    fn a_backslash_inside_a_class_escapes_one_member() {
+        // `\]` is a member, not the end of the class.
+        for c in ["a", "]", "b"] {
+            assert!(matches(r"[a\]b]", c), "{c}");
+        }
+        for c in ["c", r"\", "["] {
+            assert!(!matches(r"[a\]b]", c), "{c}");
+        }
+        assert!(matches(r"x[a\]b]y", "x]y"));
+        // `\a` is `a`, and still opens a range.
+        assert!(matches(r"[\a-z]", "a"));
+        assert!(matches(r"[\a-z]", "m"));
+        assert!(matches(r"[\a-z]", "z"));
+        assert!(!matches(r"[\a-z]", r"\"));
+        assert!(!matches(r"[\a-z]", "A"));
+        assert!(!matches(r"[\a-z]", "-"));
+        // An escaped range end.
+        assert!(matches(r"[a-\z]", "q"));
+        assert!(!matches(r"[a-\z]", r"\"));
+        assert!(matches(r"[!\]]", "a"));
+        assert!(!matches(r"[!\]]", "]"));
+    }
+
+    #[test]
+    fn validate_reads_backslash_escapes() {
+        // An escaped `[` opens nothing, so nothing needs closing.
+        assert!(validate(r"\[").is_ok());
+        assert!(validate(r"notes\[draft").is_ok());
+        assert!(matches(r"notes\[draft", "notes[draft"));
+        assert!(validate(r"a\[b/\[c").is_ok());
+        // An escaped `]` does not close a class.
+        assert!(validate(r"[a\]").is_err());
+        assert!(validate(r"[a\]]").is_ok());
+        assert!(validate(r"[\]]").is_ok());
+        // And an unescaped `[` still has to close.
+        assert!(validate(r"\[[").is_err());
+    }
+
+    #[test]
+    fn a_pattern_of_exactly_the_limit_is_accepted() {
+        let at_limit = "a".repeat(MAX_PATTERN_BYTES);
+        assert_eq!(validate(&at_limit), Ok(()));
+        let over = "a".repeat(MAX_PATTERN_BYTES + 1);
+        assert_eq!(
+            validate(&over),
+            Err(format!(
+                "a pattern is longer than {MAX_PATTERN_BYTES} bytes"
+            ))
+        );
+        // Bytes, not characters: 512 two-byte characters are exactly the limit.
+        assert_eq!(validate(&"é".repeat(MAX_PATTERN_BYTES / 2)), Ok(()));
+        assert!(validate(&format!("{}a", "é".repeat(MAX_PATTERN_BYTES / 2))).is_err());
+    }
+
+    #[test]
     fn dot_slash_and_trailing_slash_do_not_matter() {
         assert!(matches("docs", "./docs/"));
         assert!(matches("./docs/*.md", "docs/a.md"));
