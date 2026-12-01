@@ -4,6 +4,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
+use test_tool::keyed_tool;
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -48,7 +52,7 @@ fn a_large_tar_extracts_while_the_size_poll_races_its_renames() {
     assert!(made.success());
     for run in 0..5 {
         let into = fixture.0.join(format!("out-{run}"));
-        let output = unpack_command()
+        let output = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
             .arg(&archive)
             .arg("--into")
             .arg(&into)
@@ -61,17 +65,4 @@ fn a_large_tar_extracts_while_the_size_poll_races_its_renames() {
         );
         assert_eq!(file_count(&into), FILES, "run {run}");
     }
-}
-
-/// The binary, with its undo records kept in a throwaway state folder and
-/// sealed with a throwaway key, never the developer's own.
-fn unpack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-unpack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
 }

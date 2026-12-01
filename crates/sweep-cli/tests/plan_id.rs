@@ -7,8 +7,10 @@
 //!   sweep propose --plan-id ID --proposal P
 //!   sweep apply --plan-id ID --remember --yes
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::time::{Duration, SystemTime};
 
 struct Fixture {
@@ -70,7 +72,7 @@ impl Fixture {
     }
 
     fn run_with(&self, arguments: &[&str], env: &[(&str, &str)]) -> Output {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_sweep"));
+        let mut command = test_tool::keyed_tool(env!("CARGO_BIN_EXE_sweep"));
         command
             .args(arguments)
             .env("ETUDE_STATE_DIR", self.state())

@@ -298,6 +298,15 @@
           "pop"
         ],
         "why": "The request names an item that is not in the plan or the stash it addresses; the same request cannot work."
+      },
+      {
+        "code": "journal_times_tied",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "pop"
+        ],
+        "why": "Two or more saved journals carry the same time, so the tool cannot tell which one is newer and guesses nothing. Each one still opens by its id; details.same_time_records lists each id with its step."
       }
     ],
     "contract_query": {
@@ -620,9 +629,9 @@
       "origins": "status_and_list_--show-origins:_explicit_opt_in_for_any_caller_including_an_agent;_root_is_the_stash's_folder_and_origins_lists_the_parent_folders_of_held_items'_original_paths,_sorted,_at_most_50;_never_an_item's_name;_without_it_root_is_<redacted>;_--paths_still_answers_only_to_a_terminal",
       "gc": "stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible",
       "remaining_held": "reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored",
-      "latest": "latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier",
+      "latest": "latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier_among_live_stashes_in_scope_only;_a_tie_is_journal_times_tied_with_details.same_time_records_listing_every_tied_id_with_its_pop_--id_step",
       "latest_scope": "no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root",
-      "path_restore": "one_live_batch_required;_multiple_matches_refused",
+      "path_restore": "one_live_batch_required;_multiple_matches_refused;_no_order_consulted_so_modification_time_ties_do_not_block_it",
       "status": "one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_--paths_or_--show-origins;_read_only",
       "due": "deadline_from_selected_journal_holding_name;_information_only;_if_due_refuses_early_explicit_pop",
       "no_journal": "explicit_legacy_mode_has_no_restorable_stash_id;_manual_restore_required"

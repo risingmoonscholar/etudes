@@ -2,6 +2,7 @@
 use etude_core::journal::{self, Journal, JournalError, Sealer};
 use std::path::{Path, PathBuf};
 
+#[derive(Clone)]
 pub enum Selector {
     Id(String),
     Root(PathBuf),
@@ -109,6 +110,47 @@ pub fn inventory(sealer: &dyn Sealer) -> Result<Vec<Journal>, JournalError> {
         None => Ok(live),
     }
 }
+/// Whether a read of a record failed because the record changed while it was
+/// read. etude-core says so only by this message (`JournalCandidate::load`),
+/// so a test reads the real error and checks it is still recognized here.
+pub fn changed_while_read(error: &JournalError) -> bool {
+    matches!(
+        error,
+        JournalError::Malformed("journal changed after discovery")
+    )
+}
+/// The file of the stash record `id`.
+pub fn record_path(id: &str) -> PathBuf {
+    journal::state_dir().join(format!("stash-{id}.journal"))
+}
+/// Whether a record could not be read because it is being written now: the
+/// read found it changing, and it is a regular file. etude-core gives the same
+/// error for something else named like a record, which no wait will fix.
+pub fn being_written(id: &str, error: &JournalError) -> bool {
+    changed_while_read(error)
+        && std::fs::symlink_metadata(record_path(id)).is_ok_and(|metadata| metadata.is_file())
+}
+/// [`survey`], read again for up to `patience` while a record is being
+/// written. A stash or a pop writes its record as it goes, so a read made
+/// then finds it changing; that is not a record that will not open.
+pub fn survey_settled(
+    sealer: &dyn Sealer,
+    patience: std::time::Duration,
+) -> Result<(Vec<Journal>, Vec<Unreadable>), JournalError> {
+    let started = std::time::Instant::now();
+    loop {
+        let read = survey(sealer)?;
+        if started.elapsed() >= patience
+            || !read
+                .1
+                .iter()
+                .any(|record| being_written(&record.id, &record.error))
+        {
+            return Ok(read);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
 /// A saved record that could not be opened or does not make sense.
 pub struct Unreadable {
     pub id: String,
@@ -199,12 +241,9 @@ pub fn select(selector: Selector, sealer: &dyn Sealer) -> Result<Option<Journal>
         },
         None => None,
     };
-    if !latest {
-        match journal::candidates_by_recency("stash") {
-            Ok(_) | Err(JournalError::NotFound) => {}
-            Err(error) => return Err(error),
-        }
-    }
+    // A pop by folder needs exactly one live batch, so no order is consulted
+    // and records with the same time do not stand in its way. The inventory
+    // still refuses an entry that is not a regular file.
     let mut values = inventory(sealer)?;
     values.retain(|journal| root.as_ref().is_none_or(|root| matches_root(journal, root)));
     if values.is_empty() {
@@ -219,17 +258,47 @@ pub fn select(selector: Selector, sealer: &dyn Sealer) -> Result<Option<Journal>
     if values.iter().all(|journal| creation(&journal.id).is_some()) {
         values.sort_by_key(|journal| std::cmp::Reverse(creation(&journal.id).unwrap()));
         if values.len() > 1 && creation(&values[0].id) == creation(&values[1].id) {
-            return Err(JournalError::Malformed("batch creation order is ambiguous"));
+            let newest = creation(&values[0].id);
+            let mut tied: Vec<String> = values
+                .iter()
+                .filter(|journal| creation(&journal.id) == newest)
+                .map(|journal| journal.id.clone())
+                .collect();
+            tied.sort();
+            return Err(JournalError::SameTime(tied));
         }
         return Ok(Some(values.remove(0)));
     }
-    // Legacy ids do not encode creation time; preserve their existing modification-time ordering.
-    for candidate in journal::candidates_by_recency("stash")? {
-        if let Some(index) = values.iter().position(|journal| journal.id == candidate.id) {
-            return Ok(Some(values.remove(index)));
+    // Legacy ids do not encode creation time; preserve their existing
+    // modification-time ordering. Only the live stashes in scope (this folder,
+    // when one is named) are compared: a popped stash or another folder's
+    // stash with the same time is never a candidate, so it never ties.
+    let mut previous: Vec<String> = Vec::new();
+    let mut newest: Vec<String> = Vec::new();
+    for (candidate, same_time_as) in journal::candidates_with_ties("stash")? {
+        let in_group = previous.contains(&candidate.id);
+        previous = same_time_as;
+        if !newest.is_empty() && !in_group {
+            break;
+        }
+        if values.iter().any(|journal| journal.id == candidate.id) {
+            newest.push(candidate.id);
         }
     }
-    Err(JournalError::NotFound)
+    match newest.len() {
+        0 => Err(JournalError::NotFound),
+        1 => {
+            let index = values
+                .iter()
+                .position(|journal| journal.id == newest[0])
+                .expect("chosen from the live stashes");
+            Ok(Some(values.remove(index)))
+        }
+        _ => {
+            newest.sort();
+            Err(JournalError::SameTime(newest))
+        }
+    }
 }
 pub fn held(journal: &Journal) -> Result<usize, JournalError> {
     let mut held = 0;
@@ -299,9 +368,10 @@ pub fn row(
             "overdue",
             j::bool(due.is_some_and(|value| value <= super::now_secs())),
         ),
+        // A record still being written is cut short by the write, not damaged.
         (
             "journal_progress_damaged",
-            j::bool(journal.progress_tail_damaged),
+            j::bool(journal.progress_tail_damaged && !super::record_in_use(&journal.id)),
         ),
         ("bytes", j::num(usage.bytes)),
         ("bytes_complete", j::bool(usage.complete)),

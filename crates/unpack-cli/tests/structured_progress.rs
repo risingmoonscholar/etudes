@@ -6,6 +6,12 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
+use test_tool::keyed_tool;
+
+const UNPACK: &str = env!("CARGO_BIN_EXE_unpack");
+
 fn tool(program: &str, args: &[&str], cwd: &Path) {
     let status = Command::new(program)
         .args(args)
@@ -25,7 +31,7 @@ fn tree(dir: &ProbeDir, files: usize) {
 }
 
 fn unpack(args: &[&str]) -> Output {
-    unpack_command().args(args).output().unwrap()
+    keyed_tool(UNPACK).args(args).output().unwrap()
 }
 
 fn records(stderr: &[u8]) -> Vec<String> {
@@ -304,7 +310,7 @@ fn a_bare_gzip_is_one_member_and_not_complete_while_it_is_still_being_written() 
         archive.display()
     );
     tool("/bin/sh", &["-c", &script], &dir.0);
-    let mut child = unpack_command()
+    let mut child = keyed_tool(UNPACK)
         .args([
             archive.to_str().unwrap(),
             "--into",
@@ -558,7 +564,7 @@ fn slow_zip(dir: &ProbeDir, members: usize) -> std::path::PathBuf {
 /// Run until a record shows extraction under way, then signal, and return every
 /// line unpack wrote plus how many complete members staging held at that moment.
 fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usize, Option<i32>) {
-    let mut child = unpack_command()
+    let mut child = keyed_tool(UNPACK)
         .args([
             archive.to_str().unwrap(),
             "--into",
@@ -742,17 +748,4 @@ fn a_huge_listing_stays_inside_the_bound() {
     assert!(text.lines().count() <= 11, "{text}");
     assert!(text.contains("unpack: 5000/5000 items"), "{text}");
     assert!(!String::from_utf8_lossy(&run.stdout).contains("items\n  "));
-}
-
-/// The binary, with its undo records kept in a throwaway state folder and
-/// sealed with a throwaway key, never the developer's own.
-fn unpack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-unpack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
 }

@@ -8,7 +8,7 @@ The workspace tests cover sweep, stash, unpack, pack and the multi-call
 `etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 1060 tests
+cargo test --all                # 1141 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -17,7 +17,10 @@ program that opens a TCP connection must succeed unsandboxed and be denied
 under the profile. On macOS, all tests except the SIGTERM process-control
 witness run under denial; Seatbelt hides child enumeration from that test, so
 the script runs it separately outside denial. That witness makes no network
-calls. The denied suite checks the code paths these fixtures exercise. A pass
+calls. Two more tests are skipped there: one runs stash with no key, and the
+other checks the no-key helper on a harmless program. Both set up their own
+keychain block, which cannot be set up inside another one; the keychain run
+covers them. The denied suite checks the code paths these fixtures exercise. A pass
 does not establish what an untested invocation of a system tool can do.
 
 It uses `sandbox-exec`, so it is macOS like everything else here. Run it
@@ -27,6 +30,25 @@ anything is worse than no witness.
 
 The `etude-core` library declares **zero dependencies** for its classification
 and planning code. The tests use the workspace fixture generator.
+
+## Tests never use your keychain
+
+Without a journal key, the tools read the key from the login keychain, and can
+add one to it. No test does either. Every test that runs a tool goes through
+one shared helper, which gives the run a random key, a throwaway state folder
+and a throwaway home folder. A test that must run a tool with no key runs it
+where the keychain program is not allowed to start, and fails rather than run
+if that cannot be arranged. CI runs the suite inside that same block, after
+proving the block stops a harmless program. One test runs outside it: the test
+that stops unpack mid-extraction cannot see the extractor from inside the
+block, so it runs outside, still with a key from the helper. A separate check
+fails the build when a test runs a tool without the helper.
+
+Behind all of that, the tools themselves refuse. A debug build started by
+`cargo test` or `cargo run` in this repository stops with exit 101 and says
+"the login keychain is off-limits in tests" instead of asking the keychain for
+a key, so a test that forgets its key fails loudly. Release builds do not
+contain this check.
 
 ## Try it without risking a real folder
 
@@ -38,6 +60,8 @@ filename, symlinks that point outside the directory. The generator supplies its 
 cargo run -p fixtures --bin mkfx -- /tmp/demo
 cargo run -p sweep-cli --bin sweep -- /tmp/demo
 cargo run -p etudes-cli --bin etudes -- pack /tmp/demo --dry-run
+# stash keeps an undo journal, so it needs a journal key (see above)
+export ETUDE_JOURNAL_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 cargo run -p stash-cli --bin stash -- /tmp/demo --for 3d
 ```
 
@@ -46,12 +70,12 @@ named `.ssh/id_rsa` and a PEM private-key header in `notes-d.txt`.
 
 ## Filesystem stress tests
 
-The stress harness runs 95 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
+The stress harness runs 102 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
 apply, exact item-cap boundaries, and real disk images for full, read-only and
 case-sensitive volumes.
 
 ```sh
-bash stress/run.sh        # 95 scenarios
+bash stress/run.sh        # 102 scenarios
 ```
 
 Every failed assertion is actionable. Timing is recorded as a measurement, but

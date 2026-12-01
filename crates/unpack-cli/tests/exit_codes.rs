@@ -1,6 +1,10 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
+use test_tool::keyed_tool;
+
 struct TestDir(PathBuf);
 
 impl Drop for TestDir {
@@ -10,7 +14,7 @@ impl Drop for TestDir {
 }
 
 fn unpack_bin() -> Command {
-    unpack_command()
+    keyed_tool(env!("CARGO_BIN_EXE_unpack"))
 }
 
 #[test]
@@ -228,17 +232,4 @@ fn an_archive_path_through_a_file_is_missing_input_not_an_internal_error() {
         "{stdout}"
     );
     assert!(!stdout.contains("internal_error"), "{stdout}");
-}
-
-/// The binary, with its undo records kept in a throwaway state folder and
-/// sealed with a throwaway key, never the developer's own.
-fn unpack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-unpack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
 }

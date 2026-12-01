@@ -12,6 +12,9 @@ Fails when:
     not on the page it names (links that leave the site are not fetched);
   - a stylesheet's url() names a file that is not in the build (a font, say);
   - a page has two elements with the same id, or an empty id;
+  - a command reference page in site/docs.json was not built, is not what
+    the build renders, or a help entry or contract operation has no command
+    in site/reference.json (the build refuses that);
   - a docs page shows raw Markdown: **, ```, |--- or ]( outside code;
   - the published demo page or transcripts.json differs from site/, so the
     panels check-transcripts-reproduce.sh proves are the panels published;
@@ -38,7 +41,10 @@ Fails when:
     before commit;
   - a changelog page is not what the build renders, or the changelog's data,
     fixtures or logs are published;
-  - fonts are published without their license.
+  - fonts are published without their license;
+  - a colour token in the published site.css differs from site/brand.json,
+    is missing from one theme, is not in site/brand.json, or a colour is
+    written outside the token blocks.
 
 Standard library only. Exit 0 checked and clean, 1 a failure, 2 could not run.
 """
@@ -358,6 +364,23 @@ def check_entries(folder=None):
     return problems, notes
 
 
+def check_references(out, references):
+    """Each command reference page is what the build renders from its sources today."""
+    problems = []
+    build = load_build()
+    try:
+        pages = build.public_pages()
+        want = {name: build.build_reference(name, pages) for name in references}
+    except Exception as error:  # the build's own error says what is wrong
+        return [f"the command reference could not be rendered for comparison: {error}"], []
+    for name, page_html in want.items():
+        page = out / "docs/reference" / name / "index.html"
+        if page.is_file() and page.read_text(encoding="utf-8") != page_html:
+            problems.append(f"the published docs/reference/{name}/index.html is not what "
+                            "scripts/build-site.py renders from the captured help and the contract")
+    return problems, [f"{len(want)} command reference pages are what the build renders"]
+
+
 def check_changelog(out):
     """The entries, and every changelog page as the build renders it."""
     problems, notes = check_entries()
@@ -388,6 +411,86 @@ def check_changelog(out):
     return problems, notes
 
 
+CSS_COMMENT = re.compile(r"/\*.*?\*/", re.S)
+CSS_HEX = re.compile(r"(?<![&\w])#[0-9a-fA-F]{3,8}\b")
+CSS_TOKEN = re.compile(r"--([a-z0-9-]+)\s*:\s*(#[0-9a-fA-F]{3,8})\b")
+
+
+def css_blocks(text):
+    """(selector path, declarations) for every rule in a stylesheet."""
+    text = CSS_COMMENT.sub("", text)
+    stack, blocks, start = [], [], 0
+    for i, ch in enumerate(text):
+        if ch == "{":
+            stack.append((" ".join(text[start:i].split()), i + 1))
+            start = i + 1
+        elif ch == "}" and stack:
+            selector, body = stack.pop()
+            inner = text[body:i]
+            blocks.append((tuple(s for s, _ in stack) + (selector,), re.sub(r"\{[^{}]*\}", "", inner)))
+            start = i + 1
+        elif ch == ";" and not stack:
+            start = i + 1
+    return blocks
+
+
+def check_brand(out):
+    """The published site.css uses the colours in site/brand.json and no others."""
+    brand = json.loads((ROOT / "site/brand.json").read_text())
+    light = {**brand["themes"]["light"], **brand["home"]["light"]}
+    dark = {**brand["themes"]["dark"], **brand["home"]["dark"]}
+    contexts = {
+        ":root": ("light", light),
+        '@media (prefers-color-scheme: dark) :root:not([data-theme="light"])': ("dark", dark),
+        ':root[data-theme="dark"]': ("dark", dark),
+    }
+    css = out / "assets/site.css"
+    if not css.is_file():
+        return [f"{css.relative_to(out)} was not built"], []
+    found = {key: {} for key in contexts}
+    problems = []
+    for path, body in css_blocks(css.read_text()):
+        key = " ".join(path)
+        tokens = dict(CSS_TOKEN.findall(body))
+        loose = len(CSS_HEX.findall(body)) - len(tokens)
+        if key in contexts:
+            found[key].update({k.lower(): v.lower() for k, v in tokens.items()})
+        elif tokens or loose:
+            loose += len(tokens)
+        if loose > 0:
+            problems.append(f"assets/site.css writes a colour in {key or 'the top level'}; "
+                            "use a var() of a token in site/brand.json")
+    for key, (theme, want) in contexts.items():
+        have = found[key]
+        for name, value in sorted(want.items()):
+            if name not in have:
+                problems.append(f"assets/site.css has no --{name} in {key}; site/brand.json gives it {value} for {theme}")
+            elif have[name] != value.lower():
+                problems.append(f"assets/site.css sets --{name} to {have[name]} in {key}; "
+                                f"site/brand.json gives {value} for {theme}")
+        for name in sorted(set(have) - set(want)):
+            problems.append(f"assets/site.css sets --{name} in {key}, which site/brand.json does not name")
+    held = {v.lower() for group in (brand["themes"], brand["home"]) for theme in group.values() for v in theme.values()}
+    held |= {v.lower() for v in brand["meaning"].values()}
+    styled = 0
+    for page in sorted(out.rglob("*")):
+        if page.suffix == ".css" and page != css:
+            text = page.read_text()
+        elif page.suffix == ".html":
+            text = "".join(re.findall(r"<style[^>]*>(.*?)</style>", page.read_text(), re.S))
+        else:
+            continue
+        if not text:
+            continue
+        styled += 1
+        for hexcode in sorted({h.lower() for h in CSS_HEX.findall(CSS_COMMENT.sub("", text))} - held):
+            problems.append(f"{page.relative_to(out)} uses {hexcode}, which site/brand.json does not hold")
+    if problems:
+        return problems, []
+    return [], [f"site.css colours are the {len(light)} light and {len(dark)} dark tokens of site/brand.json",
+                f"{styled} other styled files use only colours from site/brand.json"]
+
+
 def check(out):
     problems = []
     notes = []
@@ -395,17 +498,32 @@ def check(out):
     # The public list, from the same data the build reads.
     tools = json.loads((ROOT / "site/tools.json").read_text())["tools"]
     sections = json.loads((ROOT / "site/docs.json").read_text())["sections"]
-    sources = [t["docs"] for t in tools] + [p["source"] for s in sections for p in s["pages"]]
+    sources = [t["docs"] for t in tools] + [p["source"] for s in sections for p in s["pages"] if "source" in p]
     slugs = {Path(s).stem.lower() for s in sources}
+    references = [p["reference"] for s in sections for p in s["pages"] if "reference" in p]
+
     for slug in sorted(slugs):
         if not (out / "docs" / slug / "index.html").is_file():
             problems.append(f"docs/{slug}/ was not built, though it is on the public list")
     if not (out / "docs/index.html").is_file():
         problems.append("docs/index.html was not built")
     for child in sorted((out / "docs").iterdir()) if (out / "docs").is_dir() else []:
-        if child.is_dir() and child.name not in slugs:
+        if child.is_dir() and child.name not in slugs and not (child.name == "reference" and references):
             problems.append(f"docs/{child.name}/ is published but is not on the public list")
-    notes.append(f"{len(slugs)} public docs pages, each built")
+    for name in references:
+        if not (out / "docs/reference" / name / "index.html").is_file():
+            problems.append(f"docs/reference/{name}/ was not built, though site/docs.json lists it")
+    if (out / "docs/reference").is_dir():
+        for child in sorted((out / "docs/reference").iterdir()):
+            if child.name not in references:
+                problems.append(f"docs/reference/{child.name} is published but site/docs.json does not list it")
+    notes.append(f"{len(slugs) + len(references)} public docs pages, each built")
+    ref_problems, ref_notes = check_references(out, references)
+    problems += ref_problems
+    notes += ref_notes
+    brand_problems, brand_notes = check_brand(out)
+    problems += brand_problems
+    notes += brand_notes
 
     # Links and anchors, on every page in the build.
     cache = {}

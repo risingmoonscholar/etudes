@@ -2,15 +2,21 @@
 //! and a tool reached either way answers exactly as its standalone binary.
 
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Output;
 
-const ETUDES: &str = env!("CARGO_BIN_EXE_etudes");
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
+
+/// Where the etudes binary is. Every run of it, or of a link to it, goes
+/// through `run`, which gives it the test key.
+fn etudes() -> PathBuf {
+    PathBuf::from(test_tool::keyed_tool(env!("CARGO_BIN_EXE_etudes")).get_program())
+}
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn run(bin: impl AsRef<Path>, args: &[&str]) -> Output {
-    Command::new(bin.as_ref())
+    test_tool::keyed_tool(bin.as_ref())
         .args(args)
-        .env_remove("ETUDE_JOURNAL_KEY")
         .output()
         .expect("run etudes")
 }
@@ -27,7 +33,7 @@ impl Links {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         for tool in ["sweep", "stash", "unpack", "pack"] {
-            std::os::unix::fs::symlink(ETUDES, dir.join(tool)).unwrap();
+            std::os::unix::fs::symlink(etudes(), dir.join(tool)).unwrap();
         }
         Links(dir)
     }
@@ -44,7 +50,7 @@ impl Drop for Links {
 #[test]
 fn each_subcommand_reports_its_own_version() {
     for tool in ["sweep", "stash", "unpack", "pack"] {
-        let out = run(ETUDES, &[tool, "--version"]);
+        let out = run(etudes(), &[tool, "--version"]);
         assert_eq!(out.status.code(), Some(0), "{tool}: {}", text(&out.stderr));
         assert_eq!(text(&out.stdout).trim(), format!("{tool} {VERSION}"));
     }
@@ -53,7 +59,7 @@ fn each_subcommand_reports_its_own_version() {
 #[test]
 fn etudes_reports_its_own_version() {
     for flag in ["version", "--version", "-V"] {
-        let out = run(ETUDES, &[flag]);
+        let out = run(etudes(), &[flag]);
         assert_eq!(out.status.code(), Some(0));
         assert_eq!(text(&out.stdout).trim(), format!("etudes {VERSION}"));
     }
@@ -62,7 +68,7 @@ fn etudes_reports_its_own_version() {
 #[test]
 fn help_names_every_tool() {
     for flag in ["help", "--help", "-h"] {
-        let out = run(ETUDES, &[flag]);
+        let out = run(etudes(), &[flag]);
         assert_eq!(out.status.code(), Some(0));
         let stdout = text(&out.stdout);
         for tool in [
@@ -82,7 +88,7 @@ fn help_names_every_tool() {
 
 #[test]
 fn a_tool_help_is_the_tool_help() {
-    let out = run(ETUDES, &["sweep", "--help"]);
+    let out = run(etudes(), &["sweep", "--help"]);
     assert_eq!(out.status.code(), Some(0));
     assert!(
         text(&out.stdout).starts_with("sweep:"),
@@ -93,7 +99,7 @@ fn a_tool_help_is_the_tool_help() {
 
 #[test]
 fn an_unknown_subcommand_exits_2_and_says_so() {
-    let out = run(ETUDES, &["polish", "x"]);
+    let out = run(etudes(), &["polish", "x"]);
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty());
     let stderr = text(&out.stderr);
@@ -102,7 +108,7 @@ fn an_unknown_subcommand_exits_2_and_says_so() {
 
 #[test]
 fn no_subcommand_shows_usage_and_exits_2() {
-    let out = run(ETUDES, &[]);
+    let out = run(etudes(), &[]);
     assert_eq!(out.status.code(), Some(2));
     assert!(text(&out.stderr).contains("USAGE"));
 }
@@ -123,7 +129,7 @@ fn a_symlinked_tool_takes_its_first_argument_as_its_own() {
     // asked to run sweep: the name already chose the tool.
     let links = Links::new("first-arg");
     let out = run(links.get("unpack"), &["unpack", "--version"]);
-    let standalone = run(ETUDES, &["unpack", "unpack", "--version"]);
+    let standalone = run(etudes(), &["unpack", "unpack", "--version"]);
     assert_eq!(out.status.code(), standalone.status.code());
     assert_eq!(out.stdout, standalone.stdout);
 }
@@ -132,7 +138,7 @@ fn a_symlinked_tool_takes_its_first_argument_as_its_own() {
 fn a_tool_refuses_a_bad_argument_the_same_way_either_way() {
     let links = Links::new("refusal");
     for tool in ["sweep", "stash", "unpack", "pack"] {
-        let via_sub = run(ETUDES, &[tool, "--no-such-flag"]);
+        let via_sub = run(etudes(), &[tool, "--no-such-flag"]);
         let via_link = run(links.get(tool), &["--no-such-flag"]);
         assert_eq!(via_sub.status.code(), via_link.status.code(), "{tool}");
         assert_eq!(via_sub.stderr, via_link.stderr, "{tool}");

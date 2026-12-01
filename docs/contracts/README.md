@@ -131,9 +131,8 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v18/sweep.json`, `v15/stash.json` and `v10/unpack.json` are the
-current pins. Pack's first declaration is version 1, pinned at `v1/pack.json`; it
-has no `history/` entry.
+later declaration: `v19/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
+current pins. Pack's current pin is `v3/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
 links; trust `schema_version`, not a fixture directory name. Only the per-run
@@ -343,8 +342,8 @@ journal entries. Recovery verification remains unproven by the envelope. Unpack 
 
 ## Unpack quarantine declaration (introduced in version 3)
 
-Unpack's capability declaration under `details.schema_version` is version 8;
-its surrounding result envelope is version 4. `v8/unpack.json` pins the
+Unpack's capability declaration under `details.schema_version` is version 12;
+its surrounding result envelope is version 4. `v12/unpack.json` pins the
 current declaration and `v1/unpack.json` mirrors that current fixture. Earlier
 unpack pins stay unchanged. Sweep and stash use their own declaration
 versions, while the shared result envelope uses version 4.
@@ -379,7 +378,7 @@ integrity or complete access coverage. See [plan binding](../plan-binding.md).
 ## Stash explicit selection introduced in declaration version 3
 
 Explicit selection was introduced in stash declaration version 3; the current
-declaration is version 14 and its surrounding result envelope is version 4.
+declaration is version 16 and its surrounding result envelope is version 4.
 `v3/stash.json` pins declaration version 3; `v1/stash.json`
 tracks the current declaration. The preceding `v2/stash.json` stays unchanged. The `stash` operation scope declares
 conditional legacy folder scanning and explicit selection access separately.
@@ -410,7 +409,7 @@ retained.
 ## Stash batch declaration version 5
 
 Stash's batch capability was introduced in declaration version 5. The current
-declaration is version 15 in `v15/stash.json`; `v1/stash.json` mirrors it, while
+declaration is version 16 in `v16/stash.json`; `v1/stash.json` mirrors it, while
 earlier versions remain pinned.
 Every journalled stash has a persistent `stash_id`, separate
 from the per-invocation result `operation_id`. Exact-ID restore refuses missing,
@@ -520,7 +519,41 @@ stays 1, and the result envelope stays at version 4.
 `v17/sweep.json` pins this declaration and `v1/sweep.json` mirrors it;
 `v16/sweep.json` remains retained.
 
-**Declaration version 18 (sweep)** adds the opaque plan id workflow, `--intent`,
+**Declaration versions 18 (sweep) and 15 (stash)** add the refusal code
+`journal_times_tied`, retry `after_change`, subject kind `journal`, for sweep
+`undo` and stash `pop`, with exit 3. It means two or more journals the command
+could choose between have the same time, so the tool cannot tell which one is
+newer and chooses none. Only journals with work left count, and for `undo PATH`
+or `pop PATH --latest` only that folder's; a finished journal or another
+folder's never blocks a choice. Before these
+versions the same refusal was `journal_unreadable`. `details.same_time_records`
+lists every tied id with its `command`, `sweep undo --id ID` or `stash pop --id
+ID`, which opens only that journal. `undo_lookup.same_time` says so for sweep.
+`status_lookup.same_time` says `sweep status` still lists tied records and adds
+`same_time_as` to each tied row; the field is absent otherwise. Stash
+`batches.path_restore` says a pop by folder consults no order, so a tie does not
+block it, and `batches.latest` names the new code. No read or write domain
+changes, and the result envelope stays at version 4. `check-tool-contracts.py`
+proves the code for sweep by tying two records' times; for stash it is
+unproven there, because stash reaches it only through legacy or rewritten ids,
+which stash-cli's tests write. `v18/sweep.json` and `v15/stash.json` pin these
+declarations and `v1/` mirrors them; earlier pins remain unchanged.
+
+Sweep declaration 18 also adds a sixth status state, `in_progress`, in
+`status_lookup.states`, described by `status_lookup.in_progress`. A `sweep
+apply` holds an advisory lock on its own record from its first recorded move
+until it returns. `sweep status` tests that lock without waiting; a held record
+is `in_progress`, with the counts recorded so far, `damaged` false and
+`command` null, never `interrupted` or damaged. Without advisory locks the
+state is read from the record as before.
+
+**Sweep 19 and stash 16 hold everything added since 0.5.5.** While this work was
+prepared, parts of it were declared under the numbers 18 (sweep) and 15 (stash),
+which were never published and are now the declarations described just above.
+The paragraphs below describe the parts in the order they were made; all of them
+ship in `v19/sweep.json` and `v16/stash.json`.
+
+**Declaration version 19 (sweep), first part,** adds the opaque plan id workflow, `--intent`,
 the `--proposer` hook and saved preferences. `sweep PATH --plan` is the new
 operation `save_plan`: it saves the bound plan in the private plan cache and
 returns `details.plan_id` (`p-` and the first 16 hex digits of the plan digest)
@@ -550,9 +583,7 @@ explicit proposal decision that differed from the plan's own grouping, only
 after every planned move succeeded, and reports `details.preferences_saved`;
 undo keeps saved preferences. Scan, review, apply and both plan exports read
 `sweep_preferences_bytes`; the new domains are listed above. The plan artifact
-schema and the result envelope (version 4) are unchanged. `v18/sweep.json`
-pins this declaration and `v1/sweep.json` mirrors it; `v17/sweep.json` remains
-retained.
+schema and the result envelope (version 4) are unchanged.
 
 **Declaration version 9 (unpack)** adds the refusal code `private_copy_unopened`,
 retry `later`, subject kind `input`, for `extract` and `list`, with exit 3.
@@ -568,7 +599,7 @@ the race and names the code as unproven; unpack's unit tests close the
 descriptor to reach it. `v9/unpack.json` pins this declaration and
 `v1/unpack.json` mirrors it; `v8/unpack.json` remains retained.
 
-**Declaration version 15 (stash)** adds `--reason TEXT` and `--ttl DURATION` to
+**Declaration version 16 (stash), first part,** adds `--reason TEXT` and `--ttl DURATION` to
 `stash` and `stash select`, sealed in the journal's base frame as `reason` and
 `expires` lines that earlier readers skip; journals written before this load
 with neither. `--for` stays a reminder and never deletes. `stash status` and
@@ -585,8 +616,7 @@ reversibility conditions add `not_purged_by_gc_after_opt_in_ttl`. A batch made
 without `--ttl` never expires. `gc` lists `journal_unreadable`,
 `journal_key_unavailable`, `unsafe_input` and `operation_incomplete`, reports
 `purged_batches`, `purged_items` and `freed_bytes`, and exits 1
-(`nothing_to_do`) when nothing has expired. `v15/stash.json` pins this
-declaration and `v1/stash.json` mirrors it; `v14/stash.json` remains retained.
+(`nothing_to_do`) when nothing has expired.
 The result envelope stays at version 4.
 
 **Declaration version 10 (unpack)** adds `selection`: `--list --glob PATTERN`
@@ -602,7 +632,7 @@ exits 1 (`nothing_to_do`) before any destination or staging exists. No read or
 write domain changes. `v10/unpack.json` pins this declaration and
 `v1/unpack.json` mirrors it; `v9/unpack.json` remains retained.
 
-**Declaration version 19 (sweep)** adds the built-in proposer. `--plan
+**Declaration version 19 (sweep), second part,** adds the built-in proposer. `--plan
 --intent TEXT` with no `--proposer`, or `--proposer builtin`, runs it in the
 sweep process; `--proposer none` runs none. The names `builtin` and `none` are
 not executables. `observation_scope.content_exceptions` gains
@@ -622,7 +652,7 @@ is destroyed. It still removes no stash record. `v19/sweep.json` pins this
 declaration and `v1/sweep.json` mirrors it; `v18/sweep.json` remains retained.
 The result envelope stays at version 4.
 
-**Declaration version 16 (stash)** adds two things. First, a `stash` or
+**Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`
 batches, as `stash gc` does: the same expiry test, the same containment checks
 and the same deletion. It never purges the batch that run made, never a batch

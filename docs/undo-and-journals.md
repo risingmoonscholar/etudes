@@ -70,7 +70,9 @@ files. The answer gives a state (`refused`, `completed`, `interrupted`,
 items. `refused` is an apply that was turned away before it moved anything. It never
 lists file names. An id that no journal holds gives exit 1 with the code
 `unknown_operation`. `reversed` means nothing is still moved; `partly_reversed`
-means some files are back and some are not.
+means some files are back and some are not. In `sweep status`, `in_progress` means a `sweep apply` is
+running on that record now; its counts are what it has recorded so far, and it
+gives no undo step until the apply returns.
 
 In `sweep status`, `planned`, `moved` and `reversed` are states of each file: each
 is a count of the files now in that state.
@@ -93,11 +95,17 @@ Two applies on one folder at once are not held apart. One wins. The other ends
 in one of two ways, and timing decides which:
 
 - **Refused before it moved anything** (exit 2, `plan_stale`): the folder
-  changed under its plan. Nothing of its own needs undoing, and `sweep status`
-  reports its record as `refused`. Scan and apply again.
-- **Stopped part-way** (exit 3, `operation_incomplete`): it had started and
-  then collided. `recovery.operation` is an id that `sweep status --id` reports
+  changed under its plan, including when the other apply moved its files
+  first. Nothing of its own needs undoing, and `sweep status` reports its
+  record as `refused`. Scan and apply again.
+- **Stopped part-way** (exit 3, `operation_incomplete`): it had moved at least
+  one file and then collided. `recovery.operation` is an id that `sweep status --id` reports
   as `interrupted`. Run `sweep undo` on the folder before planning again.
+
+The refused one says "FOLDER changed just now, perhaps by another run. Nothing
+was moved. Scan and apply again." A `stash FOLDER` that loses the same race
+before it moves anything also exits 2 with `plan_stale`, and says "Run it
+again."
 
 After the part-way ending, run `sweep undo` on the folder until it says there
 is nothing left to undo. It reverses the apply that recorded the remaining
@@ -122,7 +130,13 @@ Each apply is undone separately. One `sweep undo FOLDER` reverses one apply of
 that folder: of the applies that still have something to undo, the one whose
 undo record was written last. Every undo writes its record again, so after an
 undo that stops part way, by folder or by `--id`, `sweep undo FOLDER` goes back
-to that same apply. After an undo, sweep looks at what the next `sweep undo FOLDER` will
+to that same apply. Two undos of one apply at the same time do not both move
+the files: where the state folder's volume supports advisory locks, the second
+says another `sweep apply` or `sweep undo` is working on these files and waits. If the first
+restored every file, the second says "Nothing to undo. Another `sweep undo`
+restored these files." and exits 1 with `nothing_to_do`; if the first stopped
+part way, the second restores the rest. `stash pop` does the same for two pops
+of one stash. After an undo, sweep looks at what the next `sweep undo FOLDER` will
 reach, and says so after the "Restored" line:
 
 ```console
@@ -162,6 +176,30 @@ in it. A folder needed as an origin or guard by another live journal is kept;
 unreadable history also keeps the folder. Undo reports how many empty folders
 it retained for journals. A folder with anything inside it, or one that was
 replaced, is left alone. Sweep's undo never deletes or overwrites a file.
+
+If you moved files back by hand before running `sweep undo`, undo finds them
+in place and says "N files were already back in place; the undo record now says
+so." `stash pop` says the same for items. The record cannot tell a hand move
+from an interrupted restore, so neither tool claims which one happened.
+
+A `sweep status` that runs while an apply or undo is writing the record it
+reads tries again for about a second. If the record is still changing, it says
+an apply or undo is writing that record at this moment, that it is not damaged
+and nothing was changed, and to run the same command again when that finishes.
+It still exits 3 with `journal_unreadable`, retry `after_change`. A record that
+a running `sweep apply` holds is listed as `in_progress`, with the line "sweep
+is working on this record now. These counts are what it has recorded so far."
+and no undo step. `stash status` of a stash that a running `stash` or `stash
+pop` holds says "a `stash` or `stash pop` is running on it now; so far N of M
+are in its holding folder" and gives `stash status --id ID` to see it again
+when that finishes; `stash status --id ID --json` waits for that run instead.
+A record that changes while `stash status` reads it is read again for up to 10
+seconds. Neither tool calls such a record damaged.
+
+A `sweep undo` or `stash pop` that waited for another run never acts on an
+apply or stash made after it started, such as one that finished while it
+waited. pop then says "the stash this pop would restore now was made
+after this pop started, so nothing was restored."
 
 ## Where journals live
 
@@ -224,3 +262,51 @@ need to be restored manually.
 Undo and pop also refuse when journal discovery or reads fail, when a journal
 entry is not a regular file, or when journals have identical modification times
 and their order cannot be established. They do not guess which operation is newer.
+
+### Records with the same time
+
+Plain `sweep undo` and `sweep undo FOLDER` choose a record by its modification
+time. A tie matters only between records that undo could choose: records that
+still have something to undo, and for `sweep undo FOLDER` only records of that
+folder. A finished record, or a record of another folder, never stops a choice.
+A tie also matters only where undo would choose: between the newest records with
+work left. When a newer record is already chosen, for example one that lost its
+move entries, undo reports that record, and a tie between older records stops
+it only if the search lands on one of them.
+When two or more such records have exactly the same time, sweep cannot tell
+which one is newer, so it moves nothing and exits 3. The message names each of
+those records and gives a step that undoes only that record:
+
+```text
+sweep: 2 undo records that can still be undone have the same time, so sweep cannot tell which one is newer. Nothing was moved.
+To undo one of them, run: sweep undo --id ID1
+Or run: sweep undo --id ID2
+To see the folder of a record, run: sweep status --id ID1
+```
+
+`sweep undo --id ID` searches no other record, so it works while the times are
+the same. With `--json` the reason is `journal_times_tied`, retry
+`after_change`, subject `journal`, and `details.same_time_records` lists every
+tied id with its `command`. The message prints a step for every tied
+record. For `sweep undo FOLDER` the first line says "undo records of this
+folder".
+
+`sweep status FOLDER` and `sweep status --id ID` choose nothing, so they still
+list the records. A tied row says "This record has the same time as ID", and its
+JSON row adds `same_time_as`, the other ids. Tied rows are in id order, and that
+order says nothing about which one is newer. Use status to find the id you
+want, then undo it by that id.
+
+`stash pop --latest` refuses the same way when the newest live stashes were
+made at the same time, or when legacy stash ids, which hold no time, have the
+same modification time. Only live stashes count, and with `stash pop PATH
+--latest` only that folder's. It prints `stash pop --id ID` for each one. `stash pop
+FOLDER` needs exactly one live stash for that folder and uses no order, so a tie
+does not block it.
+
+Ties can happen on a volume with coarse timestamps (HFS+, exFAT, some network
+shares), or after a tool sets file times.
+
+An entry named like a record that is not a regular file, such as a folder or a
+link, gets its own message. It names the entry and gives a step that renames
+it, so the tools no longer read it: `mv -i PATH PATH.set-aside`.

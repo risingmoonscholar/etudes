@@ -240,6 +240,33 @@ DENIED
       then pass "$tool $fault permission denial established"
       else fail "$tool $fault fixture did not deny reads"; fi
     fi
+    if [ "$fault" = equal-times ]; then
+      # A tie matters only where undo would choose. Plain sweep undo must
+      # choose between the two tied records, so it refuses. Undo of a named
+      # folder chooses among that folder's records only, so a tie with another
+      # folder's record does not block it, and leaves that record untouched.
+      second_tree=$(find "$second" -type f -exec shasum {} \; | sort)
+      second_journal=$(shasum "$newest")
+      if [ "$tool" = sweep ]; then
+        assert_exit 3 "$fault sweep global refuses" -- "$SWEEP" undo
+        assert_eq "$journals" "$(shasum "$ETUDE_STATE_DIR"/*.journal)" "$tool $fault global refusal leaves journal bytes intact"
+        assert_exit 0 "$fault sweep named undoes its own folder" -- "$SWEEP" undo "$first"
+      else
+        assert_exit 0 "$fault stash named pops its own folder" -- "$STASH" pop "$first"
+      fi
+      restored "$first" "$tool $fault named folder restored"
+      assert_eq "$second_tree" "$(find "$second" -type f -exec shasum {} \; | sort)" "$tool $fault other tied folder left as applied"
+      assert_eq "$second_journal" "$(shasum "$newest")" "$tool $fault other tied record bytes unchanged"
+      if [ "$tool" = sweep ]; then
+        assert_exit 1 "$fault sweep named undo twice finds nothing" -- "$SWEEP" undo "$first"
+        assert_exit 0 "$fault sweep undoes the other tied folder" -- "$SWEEP" undo "$second"
+      else
+        assert_exit 1 "$fault stash named pop twice finds nothing" -- "$STASH" pop "$first"
+        assert_exit 0 "$fault stash current-directory pops the other tied folder" -- bash -c 'cd "$1" && "$2" pop' _ "$second" "$STASH"
+      fi
+      restored "$second" "$tool $fault other tied folder restored"
+      continue
+    fi
     if [ "$tool" = sweep ]; then
       assert_exit 3 "$fault sweep global refuses" -- "$SWEEP" undo
       assert_exit 3 "$fault sweep named refuses" -- "$SWEEP" undo "$first"
@@ -301,5 +328,33 @@ assert_eq "$journals" "$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpa
 assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name 'unpack-*.journal' | wc -l | tr -d ' ')" 'unpack wrote one undo record of its own'
 assert_exit 0 'sweep undo after unpack restores' -- "$SWEEP" undo "$W/unpack-history"
 restored "$W/unpack-history" 'sweep restores after unpack'
+
+# Test builds stop before the keychain when ETUDE_TEST_NO_KEYCHAIN is set; the
+# shipped (release) binaries must not contain that check at all. With the flag
+# set, a keyless run inside the fence still gives the ordinary keychain
+# refusal, never the test-build stop, and keyed runs behave as before.
+rm -f "$ETUDE_STATE_DIR"/*.journal
+make_tree "$W/release-guard"
+if keychain_fence_works; then
+  out=$(keychain_fenced env ETUDE_TEST_NO_KEYCHAIN=1 "$SWEEP" apply "$W/release-guard" --yes 2>&1); code=$?
+  assert_eq 2 "$code" 'release sweep with the test flag refuses as before, not with the test-build stop'
+  [[ "$out" == *keychain* && "$out" != *'off-limits in tests'* ]] && pass 'release sweep gives the ordinary keychain refusal' || fail "release sweep honoured the test-build flag: $out"
+  out=$(keychain_fenced env ETUDE_TEST_NO_KEYCHAIN=1 "$STASH" "$W/release-guard" 2>&1); code=$?
+  assert_eq 2 "$code" 'release stash with the test flag refuses as before, not with the test-build stop'
+  [[ "$out" != *'off-limits in tests'* ]] && pass 'release stash gives the ordinary keychain refusal' || fail "release stash honoured the test-build flag: $out"
+  restored "$W/release-guard" 'release keychain refusals with the test flag move nothing'
+else
+  unproven 'release builds ignore the test-build flag' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
+fi
+assert_exit 0 'keyed release sweep apply with the test flag set' -- env ETUDE_TEST_NO_KEYCHAIN=1 "$SWEEP" apply "$W/release-guard" --yes
+assert_exit 0 'keyed release sweep undo with the test flag set' -- env ETUDE_TEST_NO_KEYCHAIN=1 "$SWEEP" undo "$W/release-guard"
+restored "$W/release-guard" 'keyed release sweep with the test flag restores'
+assert_exit 0 'keyed release stash with the test flag set' -- env ETUDE_TEST_NO_KEYCHAIN=1 "$STASH" "$W/release-guard"
+assert_exit 0 'keyed release stash pop with the test flag set' -- env ETUDE_TEST_NO_KEYCHAIN=1 "$STASH" pop "$W/release-guard"
+restored "$W/release-guard" 'keyed release stash with the test flag restores'
+mkdir -p "$W/unpack-flag"
+tar -cf "$W/unpack-flag/flag.tar" -C "$W/unpack-source" payload.txt
+assert_exit 0 'release unpack with the test flag set' -- env ETUDE_TEST_NO_KEYCHAIN=1 "$UNPACK" "$W/unpack-flag/flag.tar"
+assert_eq 'archive payload' "$(cat "$W/unpack-flag/flag/payload.txt" 2>/dev/null)" 'release unpack with the test flag extracts original bytes'
 
 [ "$FAILED" -eq 0 ]

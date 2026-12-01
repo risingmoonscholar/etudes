@@ -195,9 +195,15 @@ pub fn write(items: &[Item], format: Format, file: &mut File) -> Result<Written,
 }
 
 fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
-    let mut child = Command::new(GZIP)
+    let mut command = Command::new(GZIP);
+    // gzip gets an empty environment: it reads options from one otherwise.
+    // Each variable is removed by name; the test-key check reserves the
+    // one-call form for runs of this project's own tools.
+    for (name, _) in std::env::vars_os() {
+        command.env_remove(name);
+    }
+    let mut child = command
         .args(["-n", "-6", "-c"])
-        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

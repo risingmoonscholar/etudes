@@ -34,7 +34,10 @@ sweep: organise the obvious, leave the private alone
 USAGE
     sweep [PATH] [FLAGS]         analyse and build a plan; changes nothing
     sweep review PATH            walk each group, rename or skip, then apply
-    sweep apply PATH --yes       move every proposed group
+    sweep apply PATH --yes       scan again; move every group found then
+    sweep PATH --export-plan F   save the plan to F, a new file outside PATH
+    sweep apply --plan F --plan-digest SHA --yes
+                                 move exactly the saved plan
     sweep PATH --scheme tags --map EXT=TAG --export-plan F
                                  plan Finder tags to add; nothing is moved
     sweep apply PATH --only NAME move one group
@@ -309,7 +312,9 @@ fn cmd_status(args: &[String]) -> ExitCode {
     {
         return etude_cli_support::problems::folder_open_problem("sweep", folder, &error).report();
     }
-    let candidates = match etude_core::journal::candidates_by_recency("sweep") {
+    // Status shows the order and chooses nothing, so records with the same
+    // time are listed, each marked, instead of refusing the whole list.
+    let candidates = match etude_core::journal::candidates_with_ties("sweep") {
         Ok(candidates) => candidates,
         Err(etude_core::journal::JournalError::NotFound) => {
             if let Some(id) = id_arg {
@@ -360,12 +365,19 @@ fn cmd_status(args: &[String]) -> ExitCode {
     let sealer = KeychainSeal { key };
     let selected_root = path.as_deref().and_then(|p| std::fs::canonicalize(p).ok());
     let mut summaries = Vec::new();
-    for candidate in candidates {
+    for (candidate, same_time_as) in candidates {
         if id_arg.as_deref().is_some_and(|id| id != candidate.id) {
             continue;
         }
-        let journal = match candidate.load("sweep", &sealer) {
+        let journal = match settled_read(
+            || candidate.load("sweep", &sealer),
+            || etude_core::Journal::load_sealed_exact("sweep", &candidate.id, &sealer),
+            || std::thread::sleep(std::time::Duration::from_millis(20)),
+        ) {
             Ok(journal) => journal,
+            Err(error) if changed_while_read(&error) => {
+                return status_record_being_written(&candidate.id);
+            }
             Err(error) => {
                 let code = status_journal_error(Some(&candidate.id), error);
                 if id_arg.is_none() {
@@ -378,13 +390,18 @@ fn cmd_status(args: &[String]) -> ExitCode {
             continue;
         }
         let not_as_left = etude_core::apply::items_not_as_left(&journal);
-        let damaged =
-            journal.progress_tail_damaged || etude_core::apply::unrecorded_moves(&journal) > 0;
+        // A record another sweep holds is being written now. Its last move may
+        // not be recorded yet, which is not damage, and it is not interrupted.
+        let running = record_held_by_another(&candidate.id);
+        let damaged = !running
+            && (journal.progress_tail_damaged || etude_core::apply::unrecorded_moves(&journal) > 0);
         summaries.push((
             journal.summary(),
+            running,
             not_as_left,
             damaged,
             journal.root.clone(),
+            same_time_as,
         ));
         if id_arg.is_some() {
             break;
@@ -404,20 +421,22 @@ fn cmd_status(args: &[String]) -> ExitCode {
     }
     etude_cli_support::envelope::reason(Reason::completed());
     etude_cli_support::envelope::status("done");
-    for (summary, not_as_left, damaged, folder) in summaries {
+    for (summary, running, not_as_left, damaged, folder, same_time_as) in summaries {
         let state = match summary.state {
+            _ if running => "in_progress",
             etude_core::journal::JournalState::Refused => "refused",
             etude_core::journal::JournalState::Completed => "completed",
             etude_core::journal::JournalState::Interrupted => "interrupted",
             etude_core::journal::JournalState::Reversed => "reversed",
             etude_core::journal::JournalState::PartlyReversed => "partly_reversed",
         };
-        let command = if summary.moved > summary.reversed {
+        // No step while another sweep is still writing the record.
+        let command = if !running && summary.moved > summary.reversed {
             undo_id_step(&summary.id)
         } else {
             String::new()
         };
-        let item = etude_core::json::obj(&[
+        let mut fields = vec![
             ("operation_id", etude_core::json::str(&summary.id)),
             ("tool", etude_core::json::str(&summary.tool)),
             ("state", etude_core::json::str(state)),
@@ -443,8 +462,14 @@ fn cmd_status(args: &[String]) -> ExitCode {
                     etude_core::json::str(&command)
                 },
             ),
-        ]);
-        etude_cli_support::envelope::detail(item);
+        ];
+        if !same_time_as.is_empty() {
+            fields.push((
+                "same_time_as",
+                etude_core::json::arr(same_time_as.iter().map(|id| etude_core::json::str(id))),
+            ));
+        }
+        etude_cli_support::envelope::detail(etude_core::json::obj(&fields));
         if !json {
             println!(
                 "{} {} planned={} moved={} reversed={}{}",
@@ -460,6 +485,11 @@ fn cmd_status(args: &[String]) -> ExitCode {
                 }
             );
             println!("  folder: {}", etude_cli_support::shown(&folder));
+            if running {
+                println!(
+                    "  sweep is working on this record now. These counts are what it has recorded so far."
+                );
+            }
             if not_as_left > 0 {
                 println!(
                     "  {} not as apply left {}: gone from where it put {}, changed, or the original place is taken.",
@@ -471,6 +501,21 @@ fn cmd_status(args: &[String]) -> ExitCode {
             if damaged {
                 println!(
                     "  This undo record is damaged, so these counts may be low. Files may still be moved."
+                );
+            }
+            if !same_time_as.is_empty() {
+                println!(
+                    "  This record has the same time as {}. sweep cannot tell which one is newer.{}",
+                    same_time_as
+                        .iter()
+                        .map(|id| etude_cli_support::shown_text(id))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    if command.is_empty() {
+                        ""
+                    } else {
+                        " Its --id step still works."
+                    }
                 );
             }
         }
@@ -490,6 +535,131 @@ fn path_is_a_file(path: &Path) -> ExitCode {
     )
 }
 
+/// Whether another sweep holds this record now: an apply holds its own record
+/// from its first recorded move until it returns. The test takes a shared
+/// advisory lock without waiting and lets it go at once, so it never stops
+/// the holder. No answer (no such file, or a volume without advisory locks)
+/// is no.
+fn record_held_by_another(id: &str) -> bool {
+    if !etude_core::journal::valid_journal_id(id) {
+        return false;
+    }
+    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    let Some(file) = open_record_for_lock(&path) else {
+        return false;
+    };
+    // flock(2): LOCK_SH | LOCK_NB.
+    matches!(flock_record(&file, 1 | 4), Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+}
+
+/// Open a record file only to lock it. It does not follow a replacement
+/// symlink or block on a replacement FIFO, and it must be a regular file.
+fn open_record_for_lock(path: &Path) -> Option<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin SDK sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
+        options.custom_flags(0x100 | 0x4);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x20000 | 0x800);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x8000 | 0x800);
+    }
+    let file = options.open(path).ok()?;
+    file.metadata().ok()?.is_file().then_some(file)
+}
+
+/// flock(2) on an open record, retried when a signal interrupts it.
+fn flock_record(file: &std::fs::File, operation: i32) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    loop {
+        // SAFETY: a valid open descriptor and a flock operation.
+        if unsafe { flock(file.as_raw_fd(), operation) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    }
+}
+
+/// An apply's hold on its own record, taken at its first recorded move and
+/// let go when the apply returns, so that `sweep status` reads the record as
+/// in progress rather than interrupted. The record's id holds this process's
+/// id and the time it was made, which is how the apply finds its own.
+struct ApplyHold {
+    started: u128,
+    tried: bool,
+    _file: Option<std::fs::File>,
+}
+
+impl ApplyHold {
+    fn new() -> Self {
+        Self {
+            started: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0),
+            tried: false,
+            _file: None,
+        }
+    }
+
+    fn update(&mut self, event: &etude_core::apply::StructuredProgress) {
+        if self.tried || event.phase != etude_core::apply::ProgressPhase::Advancing {
+            return;
+        }
+        self.tried = true;
+        let pid = std::process::id().to_string();
+        let Ok(entries) = std::fs::read_dir(etude_core::journal::state_dir()) else {
+            return;
+        };
+        let own = entries
+            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter_map(|name| {
+                let id = name.strip_prefix("sweep-")?.strip_suffix(".journal")?;
+                let created = etude_core::journal::creation_time(id)?;
+                (id.split('-').nth(1) == Some(pid.as_str()) && created >= self.started)
+                    .then(|| (created, id.to_owned()))
+            })
+            .max();
+        let Some((_, id)) = own else {
+            return;
+        };
+        let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+        let Some(file) = open_record_for_lock(&path) else {
+            return;
+        };
+        // flock(2): LOCK_EX | LOCK_NB. A status test holds its shared lock
+        // only for an instant, so try a few times; the apply never waits on
+        // anything longer.
+        for _ in 0..50 {
+            match flock_record(&file, 2 | 4) {
+                Ok(()) => {
+                    self._file = Some(file);
+                    return;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+}
+
 fn status_unknown(id: &str) -> ExitCode {
     use etude_cli_support::reason::{Code, Reason};
     let _ = id;
@@ -497,6 +667,46 @@ fn status_unknown(id: &str) -> ExitCode {
     etude_cli_support::envelope::status("nothing_to_do");
     eprintln!("sweep: unknown operation id");
     ExitCode::from(1)
+}
+
+/// Read a record, and read it again while it changes under the read. An apply
+/// or undo appends to its record as it goes, so a read made then sees it
+/// change; that record is not damaged. `first` is the first read, `again` each
+/// later one, and `pause` comes between them. About a second in all.
+fn settled_read<T>(
+    first: impl FnOnce() -> Result<T, etude_core::journal::JournalError>,
+    mut again: impl FnMut() -> Result<T, etude_core::journal::JournalError>,
+    mut pause: impl FnMut(),
+) -> Result<T, etude_core::journal::JournalError> {
+    let mut read = first();
+    for _ in 0..50 {
+        match &read {
+            Err(error) if changed_while_read(error) => {
+                pause();
+                read = again();
+            }
+            _ => break,
+        }
+    }
+    read
+}
+
+/// `sweep status` of a record that kept changing while it was read.
+fn status_record_being_written(id: &str) -> ExitCode {
+    use etude_cli_support::reason::{Code, Reason, Subject};
+    etude_cli_support::envelope::reason(Reason::refusal(
+        Code::JournalUnreadable,
+        Some(Subject::wait("journal", None)),
+    ));
+    etude_cli_support::envelope::status("error");
+    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    eprintln!(
+        "sweep: cannot report it now: an apply or undo is writing the undo record {} at this\n\
+         moment, so it changed each time sweep read it. It is not damaged. Nothing was changed.\n\
+         Run the same command again when that apply or undo finishes.",
+        etude_cli_support::shown(&path)
+    );
+    ExitCode::from(3)
 }
 
 fn status_journal_error(id: Option<&str>, error: etude_core::journal::JournalError) -> ExitCode {
@@ -1725,8 +1935,11 @@ fn load_cached(id: &str) -> Result<(PathBuf, plan_cache::Meta), ExitCode> {
 fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApply) -> ExitCode {
     let context = current_binding_context(&bound.context().profile);
     if let Err(error) = bound.validate(&context) {
-        return etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error)
-            .report();
+        return own_step(
+            etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error),
+            &bound,
+        )
+        .report();
     }
     if bound.plan.adds_tags && !cfg!(target_os = "macos") {
         eprintln!("sweep: this plan adds Finder tags, which needs macOS");
@@ -1751,8 +1964,11 @@ fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApp
         group.accepted = only.as_ref().is_none_or(|name| name == &group.name);
     }
     if let Err(error) = bound.finalize_choices() {
-        return etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error)
-            .report();
+        return own_step(
+            etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error),
+            &bound,
+        )
+        .report();
     }
     if bound.moves() == 0 {
         etude_cli_support::envelope::no_undo_needed();
@@ -1787,6 +2003,72 @@ fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApp
     run_apply_with_routes(&bound, &context, sl, "apply", None, Some(after))
 }
 
+/// The step that makes a new plan like this one. The shared refusal names only
+/// the folder, so for a tag plan the pasted step made a folder plan. The plan
+/// records its scheme, the --map routes that matched files (as its groups) and
+/// --include-tagged. --depth, --since, --allow-sync and --inspect-content are
+/// bound only as a digest, and a route that matched no file is not in the
+/// plan at all, so the step asks for those in words. Dropping
+/// --inspect-content silently would remake the plan without the content
+/// check, and it could then move a file that check held back.
+fn new_plan_step(bound: &plan::BoundPlan) -> String {
+    use etude_cli_support::{quoted_path, shell_word};
+    let mut step = format!("sweep {}", quoted_path(&bound.root));
+    let scheme = if bound.adds_tags {
+        Some("tags")
+    } else {
+        binding_field(&bound.context().profile, "scheme").filter(|name| *name != "folders")
+    };
+    if let Some(scheme) = scheme {
+        step.push_str(&format!(
+            " --scheme {}",
+            shell_word(scheme).unwrap_or_default()
+        ));
+    }
+    let mut maps: Vec<String> = Vec::new();
+    for group in &bound.groups {
+        let ext = match &group.signal {
+            plan::Signal::Mapped {
+                ext, saved: false, ..
+            }
+            | plan::Signal::Tagged { ext, .. } => ext,
+            _ => continue,
+        };
+        let route = format!("{ext}={}", group.name);
+        if !maps.contains(&route) {
+            maps.push(route);
+        }
+    }
+    for route in maps {
+        let route = shell_word(&route).unwrap_or_else(|| "EXT=NAME".to_owned());
+        step.push_str(&format!(" --map {route}"));
+    }
+    if bound.include_tagged {
+        step.push_str(" --include-tagged");
+    }
+    format!(
+        "{step} --export-plan NEW_PLAN_FILE\nIf you used --depth, --since, --allow-sync or --inspect-content for that plan, add them too, and any --map routes that matched no file."
+    )
+}
+
+/// The shared refusal text, with this plan's own step in place of the
+/// folder-only one.
+fn with_own_step(text: String, bound: &plan::BoundPlan) -> String {
+    let generic = format!(
+        "sweep {} --export-plan NEW_PLAN_FILE",
+        etude_cli_support::quoted_path(&bound.root)
+    );
+    text.replace(&generic, &new_plan_step(bound))
+}
+
+fn own_step(
+    mut problem: etude_cli_support::problems::Problem,
+    bound: &plan::BoundPlan,
+) -> etude_cli_support::problems::Problem {
+    problem.text = with_own_step(problem.text, bound);
+    problem
+}
+
 /// Load a plan file for `apply --plan` or `propose`, and refuse one that is not
 /// sweep's or whose profile no longer holds.
 fn load_saved_plan(file: &Path, digest: &str) -> Result<plan::BoundPlan, ExitCode> {
@@ -1798,7 +2080,10 @@ fn load_saved_plan(file: &Path, digest: &str) -> Result<plan::BoundPlan, ExitCod
         return Err(problems::plan_of_another_tool("sweep", &maker).report());
     }
     if !bound.context().profile.starts_with("sweep-metadata-v1;") {
-        eprintln!("{}", problems::plan_stale_text("sweep", &bound.root));
+        eprintln!(
+            "{}",
+            with_own_step(problems::plan_stale_text("sweep", &bound.root), &bound)
+        );
         return Err(refusal(
             etude_cli_support::reason::Code::PlanStale,
             Some(etude_cli_support::reason::Subject::wait("plan", None)),
@@ -2605,15 +2890,31 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     if !quiet && let Some((_, text)) = &memory {
         println!("{text}");
     }
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let next = next_commands(
+        args,
+        &Footer {
+            quiet,
+            exported: exported.as_ref(),
+            tags: plan.adds_tags,
+            read_contents: stats.is_some() || proposer_read > 0,
+            root: &plan.root,
+            home: home.as_deref(),
+            tmp: Path::new("/tmp"),
+        },
+    );
     if plan.adds_tags {
-        tag_output::render(&plan, quiet, explain, stats.is_some());
+        // Without an export, a tag plan has no step that scans again: tags are
+        // added only from an exported plan, so its own footer says how.
+        let steps = if exported.is_some() { &next[..] } else { &[] };
+        tag_output::render(&plan, quiet, explain, stats.is_some(), steps);
         if let Some((id, _)) = &saved_plan {
             println!("Plan saved as {id}.\nApply: sweep apply --plan-id {id} --yes");
         }
     } else {
         let next = match &saved_plan {
             Some((id, _)) => vec![format!("Apply: sweep apply --plan-id {id} --yes")],
-            None => next_commands(args, quiet, exported.as_ref()),
+            None => next,
         };
         render(
             &plan,
@@ -3024,27 +3325,57 @@ fn shown_folder_name(name: &str) -> String {
     }
 }
 
-/// The commands to run after this scan, exactly as they must be typed. Apply
-/// plans again from its own flags, so a footer that dropped `--depth 2` offered
-/// a different set of files from the one on screen. Under --quiet the path stays
-/// a placeholder, because --quiet promises not to print names.
-fn next_commands(args: &[String], quiet: bool, exported: Option<&(String, String)>) -> Vec<String> {
+/// The commands to run after this scan, exactly as they must be typed, each
+/// followed by one line that says what it does. Apply plans again from its own
+/// flags, so a footer that dropped `--depth 2` offered a different set of files
+/// from the one on screen. Under --quiet the path stays a placeholder, because
+/// --quiet promises not to print names.
+///
+/// `sweep apply PATH --yes` scans again and moves what it finds then, not the
+/// plan on screen. The footer used to print it as "Apply:" under the plan, which
+/// read as "apply this plan". So each step now says that it scans again, and the
+/// footer gives the export step that binds a plan. After --export-plan the one
+/// step is the bound apply with the real digest, which moves only that plan.
+/// What the steps under a plan depend on, besides the flags typed.
+struct Footer<'a> {
+    quiet: bool,
+    /// The file and digest after --export-plan.
+    exported: Option<&'a (String, String)>,
+    /// A tag plan: its exported apply adds tags and moves nothing.
+    tags: bool,
+    /// The content check ran on this scan (consent given, contents read).
+    read_contents: bool,
+    root: &'a Path,
+    home: Option<&'a Path>,
+    /// Where the Save step falls back to when ~ is inside the scan: `/tmp`.
+    tmp: &'a Path,
+}
+
+fn next_commands(args: &[String], footer: &Footer) -> Vec<String> {
+    let quiet = footer.quiet;
     use etude_cli_support::shell_word;
+    // A word that pastes as typed: plain or in single quotes, or, for a name
+    // with a tab, newline, escape or other control character, the $'…' form
+    // the undo step uses. A placeholder would be read by the shell as a
+    // redirect, and could make a file named after the next word.
+    let pasteable = |path: &Path| {
+        path.to_str()
+            .and_then(shell_word)
+            .unwrap_or_else(|| etude_cli_support::quoted_path(path))
+    };
     let word = |text: &str, placeholder: &str| {
         if quiet {
             placeholder.to_owned()
         } else {
-            shell_word(text).unwrap_or_else(|| placeholder.to_owned())
+            pasteable(Path::new(text))
         }
     };
-    if let Some((file, digest)) = exported {
-        return vec![format!(
-            "Apply this plan: sweep apply --plan {} --plan-digest {digest} --yes",
-            word(file, "<file>")
-        )];
+    if let Some((file, digest)) = footer.exported {
+        return exported_steps(&word(file, "<file>"), digest, footer.tags);
     }
     let path = match path_arg("", args) {
-        Ok(Some(path)) => word(&path.to_string_lossy(), "<path>"),
+        Ok(Some(_)) if quiet => "<path>".to_owned(),
+        Ok(Some(path)) => pasteable(&path),
         _ => ".".to_owned(),
     };
     let mut carried = String::new();
@@ -3053,7 +3384,7 @@ fn next_commands(args: &[String], quiet: bool, exported: Option<&(String, String
         match args[i].as_str() {
             "--depth" | "--since" | "--scheme" | "--map" => {
                 let value = args.get(i + 1).map_or("", String::as_str);
-                let value = shell_word(value).unwrap_or_else(|| "<value>".to_owned());
+                let value = pasteable(Path::new(value));
                 carried.push_str(&format!(" {} {value}", args[i]));
                 i += 1;
             }
@@ -3062,14 +3393,108 @@ fn next_commands(args: &[String], quiet: bool, exported: Option<&(String, String
         }
         i += 1;
     }
+    // Only a scan reads contents. Apply and review take no --inspect-content,
+    // so they cannot repeat what it held back; the export binds that choice.
+    // The warning is for a scan that really read them: one whose consent was
+    // declined read nothing, and its plan held nothing back that way.
+    let inspected = footer.read_contents;
     let mut next = Vec::new();
     // Review takes no --map, so it cannot offer the plan a mapped scan showed.
     if !has(args, "--map") {
         next.push(format!("Review: sweep review {path}{carried}"));
+        next.push(
+            "        This scans again, shows each group, and moves only the groups you accept."
+                .to_owned(),
+        );
     }
     next.push(format!("Apply:  sweep apply {path}{carried} --yes"));
+    next.push(
+        "        This scans again and moves what it finds then. That can differ from this plan."
+            .to_owned(),
+    );
+    if inspected {
+        next.push(
+            "        Apply and review do not read file contents. They can move a file that the content check held back."
+                .to_owned(),
+        );
+    }
+    let content = if has(args, "--inspect-content") {
+        " --inspect-content"
+    } else {
+        ""
+    };
+    match plan_file_outside(footer.root, footer.home, footer.tmp) {
+        Some(file) => {
+            next.push(format!(
+                "Save:   sweep {path}{carried}{content} --export-plan {file}"
+            ));
+            next.push(format!(
+                "        This scans again and saves that plan to {file}, outside this folder. It prints the command that moves only that plan."
+            ));
+        }
+        None => {
+            next.push(format!(
+                "Save:   sweep {path}{carried}{content} --export-plan FILE"
+            ));
+            next.push(
+                "        Replace FILE with a new file name outside this folder. This scans again, saves that plan, and prints the command that moves only that plan."
+                    .to_owned(),
+            );
+        }
+    }
     next
 }
+
+/// The step after an export: the bound apply with the real digest. Apply
+/// checks what the scan observed, so a change it never looked at, such as a
+/// file deeper than --depth, is not a refusal; it is not in the plan either.
+/// A tag plan adds tags and moves nothing, so it says that instead.
+fn exported_steps(file: &str, digest: &str, tags: bool) -> Vec<String> {
+    let what = if tags {
+        "This adds only the tags in this plan and moves nothing."
+    } else {
+        "This moves only this plan."
+    };
+    vec![
+        format!("Apply this plan: sweep apply --plan {file} --plan-digest {digest} --yes"),
+        format!("        {what} It refuses if anything it scanned has changed."),
+    ]
+}
+
+/// The name the Save step offers, as typed: a new file outside the scanned
+/// folder whatever folder the person pastes it from. In `~`, unless the scan
+/// is of the home folder or a folder that holds it; then in `tmp`. The name
+/// is `sweep.plan`, or `sweep-2.plan` and on when that is taken, because an
+/// export never writes over a file. None when no place or name is free, as
+/// for a scan of `/`.
+fn plan_file_outside(root: &Path, home: Option<&Path>, tmp: &Path) -> Option<String> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let tmp_shown = tmp.display().to_string();
+    [("~", home), (tmp_shown.as_str(), Some(tmp))]
+        .into_iter()
+        .find_map(|(shown, folder)| {
+            let folder = folder
+                .filter(|folder| folder.is_absolute())?
+                .canonicalize()
+                .ok()?;
+            if folder.join("sweep.plan").starts_with(&root) {
+                return None;
+            }
+            (1..=999)
+                .map(|n| match n {
+                    1 => "sweep.plan".to_owned(),
+                    n => format!("sweep-{n}.plan"),
+                })
+                .find(|name| folder.join(name).symlink_metadata().is_err())
+                .map(|name| format!("{shown}/{name}"))
+        })
+}
+
+/// The grace window keeps files changed in the last day out of the plan. A file
+/// older than that can still be open in a program, such as a log being written,
+/// and sweep has no way to see that. One line, with the plan, before the steps.
+pub(crate) const IN_USE_NOTE: &str =
+    "sweep cannot tell if a file is still in use by a program. Check the plan before you apply it.";
 
 /// Apply refuses a moving plan in a locked folder. A tag plan moves nothing.
 fn root_is_locked(p: &plan::Plan) -> bool {
@@ -3198,6 +3623,7 @@ fn render(p: &plan::Plan, quiet: bool, explain: bool, read_contents: bool, next:
         );
         return;
     }
+    println!("{IN_USE_NOTE}");
     for command in next {
         println!("{command}");
     }
@@ -3790,12 +4216,16 @@ fn run_apply_with_routes(
     let sealer = sl.as_ref().map(|s| s as &dyn etude_core::journal::Sealer);
     let mut progress =
         etude_cli_support::progress::Reporter::for_operation("sweep apply", operation);
+    let mut hold = ApplyHold::new();
     let result = etude_core::apply::apply_bound_with_structured_progress_outcome(
         p,
         context,
         sealer,
         None,
-        |event| progress.update(event),
+        |event| {
+            hold.update(&event);
+            progress.update(event)
+        },
     );
     progress.settle();
     let complete = result.as_ref().is_ok_and(|r| routes_complete(r, p.moves()));
@@ -4289,7 +4719,7 @@ fn stale_apply_text(
     if p.is_live() || operation == "review" {
         problems::folder_changed_just_now("sweep", &p.root)
     } else {
-        problems::plan_stale_text("sweep", &p.root)
+        with_own_step(problems::plan_stale_text("sweep", &p.root), p)
     }
 }
 
@@ -4695,8 +5125,11 @@ fn cmd_propose(args: &[String]) -> ExitCode {
     };
     let context = current_binding_context(&bound.context().profile);
     if let Err(error) = bound.validate(&context) {
-        return etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error)
-            .report();
+        return own_step(
+            etude_cli_support::problems::plan_check_problem("sweep", &bound.root, &error),
+            &bound,
+        )
+        .report();
     }
     let bytes = match read_proposal(Path::new(&proposal)) {
         Ok(bytes) => bytes,
@@ -4865,18 +5298,23 @@ fn read_proposal(path: &Path) -> std::io::Result<Vec<u8>> {
 fn newest_undoable(
     sl: &dyn etude_core::journal::Sealer,
 ) -> Result<Option<etude_core::Journal>, RecordError> {
-    sweep_journal_matching(sl, |_| true)
+    // An apply made after this undo started is not one it was asked to undo.
+    sweep_journal_matching(sl, |j| before_this_undo(j, sl))
 }
 
 /// The newest other folder with an apply left to reverse. A record that will not
 /// open is passed over here: naming the folder then gives its own honest answer.
-fn other_folder_to_undo(sl: &dyn etude_core::journal::Sealer, root: &Path) -> Option<PathBuf> {
-    etude_core::journal::candidates_by_recency("sweep")
+/// Its folder and the id of that apply's record.
+fn other_folder_to_undo(
+    sl: &dyn etude_core::journal::Sealer,
+    root: &Path,
+) -> Option<(PathBuf, String)> {
+    etude_core::journal::candidates_with_ties("sweep")
         .ok()?
         .into_iter()
-        .filter_map(|id| id.load("sweep", sl).ok())
+        .filter_map(|(id, _)| id.load("sweep", sl).ok())
         .find(|j| j.root != root && j.root.is_dir() && !journal_is_fully_undone(j, sl))
-        .map(|j| j.root)
+        .map(|j| (j.root, j.id))
 }
 
 /// An undo record that could not be opened. No id means the folder of records
@@ -4913,14 +5351,24 @@ fn refuse_unreadable_record(
                 print_other_records(id, sl);
             }
         }
-        None => eprintln!(
-            "{}",
-            problems::record_folder_problem("sweep", &record.error)
-        ),
+        None => {
+            if let etude_core::journal::JournalError::SameTime(ids) = &record.error {
+                eprintln!(
+                    "{}",
+                    problems::same_time_problem("sweep", ids, asked == UndoAsked::Folder)
+                );
+                etude_cli_support::envelope::detail(problems::same_time_details("sweep", ids));
+            } else {
+                eprintln!(
+                    "{}",
+                    problems::record_folder_problem("sweep", &record.error)
+                );
+            }
+        }
     }
     etude_cli_support::envelope::status("refused");
     failure(
-        etude_cli_support::reason::Code::JournalUnreadable,
+        problems::record_listing_code(&record.error),
         Some(etude_cli_support::reason::Subject::wait("journal", None)),
     )
 }
@@ -5031,20 +5479,61 @@ fn sweep_journal_matching(
     sl: &dyn etude_core::journal::Sealer,
     matches: impl Fn(&etude_core::Journal) -> bool,
 ) -> Result<Option<etude_core::Journal>, RecordError> {
-    let ids = match etude_core::journal::candidates_by_recency("sweep") {
-        Ok(ids) => ids,
+    let listed = match etude_core::journal::candidates_with_ties("sweep") {
+        Ok(listed) => listed,
         Err(etude_core::journal::JournalError::NotFound) => return Ok(None),
         Err(error) => return Err(RecordError { id: None, error }),
     };
+    // Records with the same time form one group whose inner order is unknown.
+    // A group is opened whole before anything in it is chosen.
+    let mut groups: Vec<Vec<etude_core::journal::JournalCandidate>> = Vec::new();
+    let mut previous: Vec<String> = Vec::new();
+    for (candidate, same_time_as) in listed {
+        match groups.last_mut() {
+            Some(group) if previous.contains(&candidate.id) => group.push(candidate),
+            _ => groups.push(vec![candidate]),
+        }
+        previous = same_time_as;
+    }
     let mut journals = Vec::new();
-    for id in ids {
-        // An unreadable journal may account for these same destinations.
-        // Never use a different history to bypass a journal we cannot read.
-        let j = id.load("sweep", sl).map_err(|error| RecordError {
-            id: Some(id.id.clone()),
-            error,
-        })?;
-        if matches(&j) {
+    // Ties among older records, found after a newer record was chosen.
+    let mut tied: Vec<Vec<String>> = Vec::new();
+    for group in groups {
+        let mut matching = Vec::new();
+        for candidate in group {
+            // An unreadable journal may account for these same destinations.
+            // Never use a different history to bypass a journal we cannot read.
+            let j = candidate.load("sweep", sl).map_err(|error| RecordError {
+                id: Some(candidate.id.clone()),
+                error,
+            })?;
+            if matches(&j) {
+                matching.push(j);
+            }
+        }
+        // The order inside a group matters only between records this undo
+        // could choose: those of the folder asked about with work left. A
+        // finished record, or one of another folder, never blocks a choice.
+        let mut live: Vec<String> = matching
+            .iter()
+            .filter(|j| !journal_is_fully_undone(j, sl))
+            .map(|j| j.id.clone())
+            .collect();
+        live.sort();
+        if live.len() > 1 {
+            if journals.is_empty() {
+                // Nothing is chosen yet, and these are the newest records
+                // with work left: undo would choose between them.
+                return Err(RecordError {
+                    id: None,
+                    error: etude_core::journal::JournalError::SameTime(live),
+                });
+            }
+            // A newer record is already chosen. This tie matters only if the
+            // search below lands on one of these records.
+            tied.push(live);
+        }
+        for j in matching {
             if journals.is_empty() && !journal_is_fully_undone(&j, sl) {
                 // Ordinary undo needs no older context. Contention is visible
                 // as planned destinations occupied while their origins are gone.
@@ -5058,6 +5547,15 @@ fn sweep_journal_matching(
         }
     }
     if let Some(index) = etude_core::apply::next_undo_journal(&journals, sl) {
+        if let Some(group) = tied
+            .into_iter()
+            .find(|group| group.contains(&journals[index].id))
+        {
+            return Err(RecordError {
+                id: None,
+                error: etude_core::journal::JournalError::SameTime(group),
+            });
+        }
         return Ok(Some(journals.remove(index)));
     }
     Ok(None)
@@ -5085,9 +5583,24 @@ fn sweep_journal_for_root(
 /// one that will not open cannot stand in the way.
 fn undo_by_id(id: &str, sl: &dyn etude_core::journal::Sealer) -> ExitCode {
     use etude_core::journal::{Journal, JournalError};
-    let mut journal = match Journal::load_sealed_exact("sweep", id, sl) {
-        Ok(journal) => journal,
-        Err(JournalError::NotFound) => {
+    let read = choose_waiting(
+        sl,
+        |j| j.id == id,
+        |j: &Journal| Some(j.id.as_str()),
+        || {
+            Journal::load_sealed_exact("sweep", id, sl).map_err(|error| RecordError {
+                id: Some(id.to_owned()),
+                error,
+            })
+        },
+    );
+    let mut journal = match read {
+        Ok(Chose::Restored(journal)) => return restored_by_another(&journal, sl),
+        Ok(Chose::Chosen(journal)) => journal,
+        Err(RecordError {
+            error: JournalError::NotFound,
+            ..
+        }) => {
             let code = status_unknown(id);
             eprintln!("Nothing was moved. `sweep status FOLDER` lists the ids for a folder.");
             etude_cli_support::progress::finish_without_work(
@@ -5097,16 +5610,7 @@ fn undo_by_id(id: &str, sl: &dyn etude_core::journal::Sealer) -> ExitCode {
             );
             return code;
         }
-        Err(error) => {
-            return refuse_unreadable_record(
-                &RecordError {
-                    id: Some(id.to_owned()),
-                    error,
-                },
-                sl,
-                UndoAsked::Id,
-            );
-        }
+        Err(record) => return refuse_unreadable_record(&record, sl, UndoAsked::Id),
     };
     etude_cli_support::envelope::recovery_operation(&journal.id);
     if journal_is_fully_undone(&journal, sl) {
@@ -5116,14 +5620,88 @@ fn undo_by_id(id: &str, sl: &dyn etude_core::journal::Sealer) -> ExitCode {
         etude_cli_support::progress::finish_without_work("sweep undo", "undo", ExitCode::from(1));
         return ExitCode::from(1);
     }
-    finish_undo(&mut journal, sl, UndoAsked::Id)
+    // An id names one record: there is nothing else to choose.
+    finish_undo(&mut journal, sl, UndoAsked::Id, &|| Ok(None))
+}
+
+/// When this undo started, in the nanoseconds since 1970 that a record id
+/// starts with. Set before any wait.
+static UNDO_STARTED: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+
+/// Whether the apply recorded as `id` started before an undo that started at
+/// `started`. An apply made after the undo was typed is not one it was asked
+/// to undo, even when it lands while the undo waits. A time that cannot be
+/// read does not rule a record out.
+fn applied_before(id: &str, started: Option<u128>) -> bool {
+    match (etude_core::journal::creation_time(id), started) {
+        (Some(applied), Some(started)) => applied <= started,
+        _ => true,
+    }
+}
+
+/// The start time to hold choices to: only once this undo has waited. With no
+/// wait the request is now, and a clock that stepped back must not make undo
+/// pass over a record without a word.
+fn cutoff() -> Option<u128> {
+    cutoff_after(UNDO_STARTED.get().copied(), waited_at_all())
+}
+
+fn cutoff_after(started: Option<u128>, waited: bool) -> Option<u128> {
+    if waited { started } else { None }
+}
+
+/// Applies with work left that this undo passed over because they were made
+/// after it started. Each is named when undo ends, with its step.
+static LEFT_ALONE: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether a choice by folder or with no folder may take `j`. A record it may
+/// not take, with work left, is noted so undo can say it was left alone.
+fn before_this_undo(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> bool {
+    if applied_before(&j.id, cutoff()) {
+        return true;
+    }
+    if !journal_is_fully_undone(j, sl)
+        && let Ok(mut ids) = LEFT_ALONE.lock()
+        && !ids.contains(&j.id)
+    {
+        ids.push(j.id.clone());
+    }
+    false
+}
+
+/// The lines naming each apply this undo left alone.
+fn left_alone_lines(ids: &[String]) -> Vec<String> {
+    ids.iter()
+        .map(|id| {
+            format!(
+                "An apply made after this undo started was left alone. To undo it, run: {}",
+                undo_id_step(id)
+            )
+        })
+        .collect()
+}
+
+/// After another undo restored `waited`, whether this undo goes on to `next`:
+/// only to an apply newer than `waited` that started before this undo did.
+fn goes_on_to(next: &str, waited: &str, started: Option<u128>) -> bool {
+    newer_apply(next, waited) && applied_before(next, started)
 }
 
 fn cmd_undo(args: &[String]) -> ExitCode {
+    let _ = UNDO_STARTED.set(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |since| since.as_nanos()),
+    );
     let Some(sl) = sealer(false) else {
         return ExitCode::from(2);
     };
     let code = undo_with(args, &sl);
+    if let Ok(ids) = LEFT_ALONE.lock() {
+        for line in left_alone_lines(&ids) {
+            println!("{line}");
+        }
+    }
     // After the undo, not before: when the person brings back the key that
     // opens an old record, the run that uses it must still find that record.
     prune_old_records(&sl);
@@ -5159,10 +5737,26 @@ fn undo_with(args: &[String], sl: &KeychainSeal) -> ExitCode {
                     .report();
             }
         };
-        return match sweep_journal_for_root(sl, &target) {
+        let choose = || {
+            choose_waiting(
+                sl,
+                |j| j.root.canonicalize().is_ok_and(|root| root == target),
+                |j: &Option<etude_core::Journal>| j.as_ref().map(|j| j.id.as_str()),
+                || {
+                    sweep_journal_matching(sl, |j| {
+                        j.root.canonicalize().is_ok_and(|root| root == target)
+                            && before_this_undo(j, sl)
+                    })
+                },
+            )
+        };
+        return match choose() {
             Err(record) => refuse_unreadable_record(&record, sl, UndoAsked::Folder),
-            Ok(Some(mut j)) => finish_undo(&mut j, sl, UndoAsked::Folder),
-            Ok(None) => {
+            Ok(Chose::Restored(j)) => restored_by_another(&j, sl),
+            Ok(Chose::Chosen(Some(mut j))) => {
+                finish_undo(&mut j, sl, UndoAsked::Folder, &|| chosen_or_none(choose()))
+            }
+            Ok(Chose::Chosen(None)) => {
                 eprintln!(
                     "sweep: nothing to undo for {}. No apply of that folder is still\nreversible.",
                     etude_cli_support::shown(&target)
@@ -5183,14 +5777,29 @@ fn undo_with(args: &[String], sl: &KeychainSeal) -> ExitCode {
     // apply before it stays unreachable forever, which is issue #8 wearing a
     // different hat: the first fix let you name a folder, this one lets you
     // just run it twice.
-    match newest_undoable(sl) {
-        Ok(Some(mut j)) => return finish_undo(&mut j, sl, UndoAsked::Newest),
-        Ok(None) => {}
+    // A record read while another undo wrote it, and waited on, is the answer
+    // when it is now restored and no newer apply has work left.
+    let choose = || {
+        choose_waiting(
+            sl,
+            |_| true,
+            |j: &Option<etude_core::Journal>| j.as_ref().map(|j| j.id.as_str()),
+            || newest_undoable(sl),
+        )
+    };
+    match choose() {
+        Ok(Chose::Restored(j)) => return restored_by_another(&j, sl),
+        Ok(Chose::Chosen(Some(mut j))) => {
+            return finish_undo(&mut j, sl, UndoAsked::Newest, &|| chosen_or_none(choose()));
+        }
+        Ok(Chose::Chosen(None)) => {}
         Err(record) => return refuse_unreadable_record(&record, sl, UndoAsked::Newest),
     }
     // Everything readable has been reversed, or nothing is on record. Which of
     // the two decides the answer below.
-    let candidates = match etude_core::journal::candidates_by_recency("sweep") {
+    // Nothing readable has work left, so a tie among the newest records
+    // chooses nothing: each of them is already restored.
+    let candidates = match etude_core::journal::candidates_with_ties("sweep") {
         Ok(candidates) => candidates,
         Err(etude_core::journal::JournalError::NotFound) => Vec::new(),
         Err(error) => {
@@ -5201,24 +5810,37 @@ fn undo_with(args: &[String], sl: &KeychainSeal) -> ExitCode {
             );
         }
     };
-    let Some(newest) = candidates.into_iter().next() else {
-        eprintln!("sweep: nothing to undo. No apply is on record.");
+    let any = !candidates.is_empty();
+    let Some((newest, _)) = candidates
+        .into_iter()
+        .find(|(candidate, _)| applied_before(&candidate.id, cutoff()))
+    else {
+        if any {
+            eprintln!("sweep: nothing to undo. No apply was on record when this undo started.");
+        } else {
+            eprintln!("sweep: nothing to undo. No apply is on record.");
+        }
         etude_cli_support::envelope::reason(etude_cli_support::reason::Reason::nothing_to_do());
         etude_cli_support::progress::finish_without_work("sweep undo", "undo", ExitCode::from(1));
         return ExitCode::from(1);
     };
-    let mut j = match newest.load("sweep", sl) {
-        Ok(j) => j,
-        Err(error) => {
-            return refuse_unreadable_record(
-                &RecordError {
+    let read = choose_waiting(
+        sl,
+        |j| j.id == newest.id,
+        |j: &etude_core::Journal| Some(j.id.as_str()),
+        || {
+            etude_core::Journal::load_sealed_exact("sweep", &newest.id, sl).map_err(|error| {
+                RecordError {
                     id: Some(newest.id.clone()),
                     error,
-                },
-                sl,
-                UndoAsked::Newest,
-            );
-        }
+                }
+            })
+        },
+    );
+    let mut j = match read {
+        Ok(Chose::Restored(j)) => return restored_by_another(&j, sl),
+        Ok(Chose::Chosen(j)) => j,
+        Err(record) => return refuse_unreadable_record(&record, sl, UndoAsked::Newest),
     };
     if journal_is_fully_undone(&j, sl) {
         // Say which operation this is about. The newest journal being already
@@ -5233,7 +5855,7 @@ fn undo_with(args: &[String], sl: &KeychainSeal) -> ExitCode {
         etude_cli_support::progress::finish_without_work("sweep undo", "undo", ExitCode::from(1));
         return ExitCode::from(1);
     }
-    finish_undo(&mut j, sl, UndoAsked::Newest)
+    finish_undo(&mut j, sl, UndoAsked::Newest, &|| chosen_or_none(choose()))
 }
 
 /// How the person chose the record. It decides which step can be printed: a
@@ -5245,12 +5867,291 @@ enum UndoAsked {
     Id,
 }
 
+/// Whether this run has said it is waiting for another undo. Said once.
+static SAID_WAITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The records this run waited on while another undo held them.
+static WAITED_ON: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether this run has waited for another run that held a record.
+fn waited_at_all() -> bool {
+    WAITED_ON.lock().is_ok_and(|ids| !ids.is_empty())
+}
+
+fn waited_on(id: &str) -> bool {
+    WAITED_ON
+        .lock()
+        .is_ok_and(|ids| ids.iter().any(|waited| waited == id))
+}
+
+/// One undo at a time for each undo record. Two undos that both read the record
+/// and then move the same files back race each other: the slower one finds the
+/// files already home, or its own record rewritten under it, and reports a
+/// failed or interrupted restore for files that are back. The hold is an
+/// advisory lock on the record file, released when the returned file closes.
+/// An undo that finds it held says so, with what the other undo is `doing`,
+/// and waits for it to finish.
+/// Saving the record replaces the file, so a hold on a file that is no longer
+/// the record is let go and taken again on the current one.
+///
+/// No hold (a volume without advisory locks, or a record that cannot be
+/// opened) leaves undo as it was; the record is read again either way.
+fn hold_for_undo(id: &str, doing: &str) -> Option<std::fs::File> {
+    if !etude_core::journal::valid_journal_id(id) {
+        return None;
+    }
+    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    hold_record(&path, id, doing)
+}
+
+/// What undo says while another run holds the record it needs. An apply holds
+/// its record while it moves files and an undo while it restores them, and
+/// this run cannot tell which, so the words fit either.
+fn waiting_words(doing: &str) -> String {
+    format!(
+        "sweep: another `sweep apply` or `sweep undo` {doing} now. Waiting for it to finish.\n\
+         \x20      Press Ctrl-C to stop waiting; that changes nothing."
+    )
+}
+
+/// What the holder is doing, in [`waiting_words`].
+const WORKING_ON_THESE_FILES: &str = "is working on these files";
+const WRITING_A_RECORD: &str = "is writing an undo record that this undo reads";
+
+/// The hold of [`hold_for_undo`] on the record file at `path`.
+fn hold_record(path: &Path, id: &str, doing: &str) -> Option<std::fs::File> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::MetadataExt;
+    unsafe extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    // flock(2): LOCK_EX, with LOCK_NB unless waiting.
+    let lock = |file: &std::fs::File, wait: bool| loop {
+        if unsafe { flock(file.as_raw_fd(), if wait { 2 } else { 2 | 4 }) } == 0 {
+            return Ok(());
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() != std::io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Do not follow a replacement symlink or block on a replacement FIFO.
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Darwin SDK sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
+        options.custom_flags(0x100 | 0x4);
+    }
+    // Linux asm-generic/fcntl.h: O_NONBLOCK, and O_NOFOLLOW, whose value
+    // differs by architecture. Elsewhere the regular-file check below still
+    // refuses a link.
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x20000 | 0x800);
+    }
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(0x8000 | 0x800);
+    }
+    // Each turn follows one save by the other undo, so a few are plenty.
+    for _ in 0..100 {
+        let file = scan::observe_read("file_open", options.open(path)).ok()?;
+        match lock(&file, false) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if !SAID_WAITING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    eprintln!("{}", waiting_words(doing));
+                }
+                if let Ok(mut ids) = WAITED_ON.lock() {
+                    ids.push(id.to_owned());
+                }
+                lock(&file, true).ok()?;
+            }
+            Err(_) => return None,
+        }
+        let held = file.metadata().ok()?;
+        let current = std::fs::symlink_metadata(path).ok()?;
+        // Something other than a record file: no hold, and no retry.
+        if !held.is_file() || !current.is_file() {
+            return None;
+        }
+        if (held.dev(), held.ino()) == (current.dev(), current.ino()) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+/// Whether a read of a record failed because the record changed while it was
+/// read. etude-core says so only by this message (`JournalCandidate::load`),
+/// so a test reads the real error and checks it is still recognized here.
+fn changed_while_read(error: &etude_core::journal::JournalError) -> bool {
+    matches!(
+        error,
+        etude_core::journal::JournalError::Malformed("journal changed after discovery")
+    )
+}
+
+/// What choosing a record came to after any wait.
+enum Chose<T, R> {
+    /// What `choose` returned.
+    Chosen(T),
+    /// A record this run waited on, now with nothing left to undo, that fits
+    /// what was asked. The undo that held it restored its files.
+    Restored(R),
+}
+
+/// Choose a record, and choose again after waiting when a record changed while
+/// it was being read. Another undo writes its record as it goes, so a read
+/// made then finds it changed; that is not a record that will not open. The
+/// wait ends when that undo does, and the choice is made again. If the record
+/// waited on is now restored and is the one asked for, and the new choice is
+/// not a newer apply, the waited record is the answer: the new choice would
+/// pass over it to an older apply, which this undo was never asked to reach.
+/// A newer apply with work left is still this undo's to do.
+fn choose_waiting<T>(
+    sl: &dyn etude_core::journal::Sealer,
+    fits: impl Fn(&etude_core::Journal) -> bool,
+    chosen_id: impl Fn(&T) -> Option<&str>,
+    choose: impl FnMut() -> Result<T, RecordError>,
+) -> Result<Chose<T, etude_core::Journal>, RecordError> {
+    choose_waiting_with(
+        choose,
+        |id| {
+            drop(hold_for_undo(id, WRITING_A_RECORD));
+            waited_on(id)
+        },
+        |id| {
+            etude_core::Journal::load_sealed_exact("sweep", id, sl)
+                .ok()
+                .filter(|j| fits(j) && journal_is_fully_undone(j, sl))
+        },
+        |chosen, waited| chosen_id(chosen).is_some_and(|id| newer_apply(id, waited)),
+    )
+}
+
+/// Whether the apply recorded as `id` started after the one recorded as
+/// `than`. A time that cannot be read counts as newer, so undo goes on to it
+/// rather than claim it is done.
+fn newer_apply(id: &str, than: &str) -> bool {
+    use etude_core::journal::creation_time;
+    id != than
+        && match (creation_time(id), creation_time(than)) {
+            (Some(id), Some(than)) => id > than,
+            _ => true,
+        }
+}
+
+/// [`choose_waiting`] with its effects passed in. `wait` waits for the undo
+/// holding a record and says whether there was one; `restored` gives the
+/// record when it fits what was asked and has nothing left to undo; `newer`
+/// says whether a choice is an apply newer than the record waited on.
+fn choose_waiting_with<T, R>(
+    mut choose: impl FnMut() -> Result<T, RecordError>,
+    mut wait: impl FnMut(&str) -> bool,
+    restored: impl Fn(&str) -> Option<R>,
+    newer: impl Fn(&T, &str) -> bool,
+) -> Result<Chose<T, R>, RecordError> {
+    // The record waited on, restored by the undo that held it, with its id.
+    let mut waited: Option<(String, R)> = None;
+    let answer = |chosen: T, waited: Option<(String, R)>| match waited {
+        Some((id, record)) if !newer(&chosen, &id) => Chose::Restored(record),
+        _ => Chose::Chosen(chosen),
+    };
+    for _ in 0..8 {
+        match choose() {
+            Err(RecordError {
+                id: Some(id),
+                error,
+            }) if changed_while_read(&error) => {
+                if wait(&id)
+                    && let Some(record) = restored(&id)
+                {
+                    waited = Some((id, record));
+                }
+            }
+            Ok(chosen) => return Ok(answer(chosen, waited)),
+            Err(other) => return Err(other),
+        }
+    }
+    choose().map(|chosen| answer(chosen, waited))
+}
+
+/// The choice from [`choose_waiting`], where a record restored by another undo
+/// leaves nothing more to choose.
+fn chosen_or_none(
+    read: Result<Chose<Option<etude_core::Journal>, etude_core::Journal>, RecordError>,
+) -> Result<Option<etude_core::Journal>, RecordError> {
+    match read? {
+        Chose::Chosen(chosen) => Ok(chosen),
+        Chose::Restored(_) => Ok(None),
+    }
+}
+
+/// Nothing to undo, because another undo restored this record's files while
+/// this one waited for it.
+fn restored_by_another(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> ExitCode {
+    etude_cli_support::envelope::recovery_operation(&j.id);
+    println!("\nNothing to undo. Another `sweep undo` restored these files.");
+    // What the next undo of this folder reaches, as after any undo.
+    let after = after_undo(j, sl);
+    for line in &after.lines {
+        println!("{line}");
+    }
+    let maybe = |n: Option<usize>| n.map_or_else(|| "null".to_owned(), etude_core::json::num);
+    etude_cli_support::envelope::detail_field("remaining_reversible", maybe(after.remaining));
+    etude_cli_support::envelope::detail_field("records_not_opened", maybe(after.not_opened));
+    etude_cli_support::envelope::reason(etude_cli_support::reason::Reason::nothing_to_do());
+    etude_cli_support::envelope::status("nothing_to_do");
+    etude_cli_support::progress::finish_without_work("sweep undo", "undo", ExitCode::from(1));
+    ExitCode::from(1)
+}
+
 /// The part of undo that is the same whether a path was named or not.
+/// `choose_again` makes the same choice that chose `j`, for when another undo
+/// restored `j` while this one waited for it.
 fn finish_undo(
     j: &mut etude_core::Journal,
     sl: &dyn etude_core::journal::Sealer,
     asked: UndoAsked,
+    choose_again: &dyn Fn() -> Result<Option<etude_core::Journal>, RecordError>,
 ) -> ExitCode {
+    // Held until undo returns. Read the record again under the hold: another
+    // undo may have restored files since it was first read. Every caller
+    // passes a record with work left.
+    let hold = hold_for_undo(&j.id, WORKING_ON_THESE_FILES);
+    // Not through choose_waiting: this run holds the record, and a second
+    // hold on it from this run would wait for itself.
+    *j = match etude_core::Journal::load_sealed_exact("sweep", &j.id, sl) {
+        Ok(journal) => journal,
+        Err(error) => {
+            let record = RecordError {
+                id: Some(j.id.clone()),
+                error,
+            };
+            return refuse_unreadable_record(&record, sl, asked);
+        }
+    };
+    if journal_is_fully_undone(j, sl) {
+        // Another undo restored this apply. An undo record is written as it
+        // goes, so an older apply being undone can look newest when this
+        // undo chose. A newer apply with work left is still what this undo
+        // was asked for; an older one is not, and nor is one made after this
+        // undo started.
+        drop(hold);
+        return match choose_again() {
+            Ok(Some(mut next)) if goes_on_to(&next.id, &j.id, cutoff()) => {
+                finish_undo(&mut next, sl, asked, choose_again)
+            }
+            Err(record) => refuse_unreadable_record(&record, sl, asked),
+            Ok(_) => restored_by_another(j, sl),
+        };
+    }
+    let _hold = hold;
     let mut progress = etude_cli_support::progress::Reporter::for_operation("sweep undo", "undo");
     let code = run_undo(j, sl, asked, &mut progress);
     progress.finish(code);
@@ -5384,7 +6285,7 @@ fn after_undo(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> 
         return silent(None, None);
     };
     let folder_step = undo_step(&target);
-    let candidates = match etude_core::journal::candidates_by_recency("sweep") {
+    let candidates = match etude_core::journal::candidates_with_ties("sweep") {
         Ok(candidates) => candidates,
         Err(etude_core::journal::JournalError::NotFound) => return silent(Some(0), Some(0)),
         Err(_) => {
@@ -5399,7 +6300,7 @@ fn after_undo(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> 
     // order their records were last written, and how many records do not open.
     let mut others = Vec::new();
     let mut not_opened = 0;
-    for candidate in candidates {
+    for (candidate, _) in candidates {
         if candidate.id == j.id {
             continue;
         }
@@ -5424,6 +6325,28 @@ fn after_undo(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> 
     let remaining = (not_opened == 0).then_some(n);
     let mut lines = Vec::new();
     match sweep_journal_for_root(sl, &target) {
+        Err(RecordError {
+            id: None,
+            error: etude_core::journal::JournalError::SameTime(ids),
+        }) => {
+            // Applies of this folder with work left have the same time, so
+            // `sweep undo FOLDER` stops. Each one still undoes by its id.
+            lines.push(format!(
+                "{} applies of this folder that can still be undone have the same time, so {folder_step} stops and moves nothing.",
+                ids.len()
+            ));
+            lines.extend(etude_cli_support::problems::same_time_step_lines(
+                "sweep", &ids,
+            ));
+            if not_opened > 0 {
+                lines.push(may_be_more());
+            }
+            return AfterUndo {
+                lines,
+                remaining,
+                not_opened: Some(not_opened),
+            };
+        }
         Err(record) if record.id.is_none() => {
             lines.push("sweep could not list its undo records, so it cannot tell whether another apply of this folder remains.".to_owned());
             return AfterUndo {
@@ -5794,13 +6717,54 @@ fn run_undo(
         // Only `sweep undo` with no folder keeps stopping at this record. Anyone
         // who named a folder is not held up by it.
         if asked == UndoAsked::Newest
-            && let Some(older) = other_folder_to_undo(sl, &root)
+            && let Some((older, older_id)) = other_folder_to_undo(sl, &root)
         {
-            println!(
-                "  sweep undo with no folder keeps stopping at this record. To undo the apply of {}, run: {}",
-                etude_cli_support::shown(&older),
-                undo_step(&older)
-            );
+            match older
+                .canonicalize()
+                .map_err(|_| ())
+                .map(|target| sweep_journal_for_root(sl, &target))
+            {
+                // That folder's own undo would stop at a tie: give the steps
+                // that do work, one record each.
+                Ok(Err(RecordError {
+                    id: None,
+                    error: etude_core::journal::JournalError::SameTime(ids),
+                })) => {
+                    println!(
+                        "  sweep undo with no folder keeps stopping at this record. {} has {} applies that can still be undone with the same time, so {} stops too.",
+                        etude_cli_support::shown(&older),
+                        ids.len(),
+                        undo_step(&older)
+                    );
+                    for line in etude_cli_support::problems::same_time_step_lines("sweep", &ids) {
+                        println!("  {line}");
+                    }
+                }
+                // That folder's own undo would stop at a record that does not
+                // open. The apply found above opens, and its id reaches it.
+                Ok(Err(RecordError { id: Some(bad), .. })) => {
+                    println!(
+                        "  sweep undo with no folder keeps stopping at this record. {} stops too, at the undo record {}, which cannot be opened.",
+                        undo_step(&older),
+                        etude_cli_support::shown_text(&bad)
+                    );
+                    println!(
+                        "  To undo the apply of {} that opens, run: {}",
+                        etude_cli_support::shown(&older),
+                        undo_id_step(&older_id)
+                    );
+                }
+                Ok(Err(_)) | Err(()) => println!(
+                    "  sweep undo with no folder keeps stopping at this record. To undo the apply of {}, run: {}",
+                    etude_cli_support::shown(&older),
+                    undo_id_step(&older_id)
+                ),
+                Ok(Ok(_)) => println!(
+                    "  sweep undo with no folder keeps stopping at this record. To undo the apply of {}, run: {}",
+                    etude_cli_support::shown(&older),
+                    undo_step(&older)
+                ),
+            }
         }
     }
     if r.already_reversed > 0 {
@@ -5810,11 +6774,13 @@ fn run_undo(
         );
     }
     if !r.reconciled.is_empty() {
-        // Different from healed: nothing was reachable by two names here. An
-        // earlier undo moved these home and was killed before it could write
-        // that down, so this run only had to agree with the disk.
+        // Different from healed: nothing was reachable by two names here.
+        // These files were back in place but the record did not say so: an
+        // earlier undo that stopped before it wrote that down, or a person who
+        // moved them back by hand. The disk does not say which, so the line
+        // does not either; this run only had to agree with the disk.
         println!(
-            "  {} already home from an interrupted restore; the undo record now says so.",
+            "  {} already back in place; the undo record now says so.",
             etude_cli_support::counted(r.reconciled.len(), "file was", "files were")
         );
     }
@@ -6305,6 +7271,257 @@ unsafe extern "C" {
 mod tests {
     use super::*;
 
+    fn words(args: &[&str]) -> Vec<String> {
+        args.iter().map(|a| (*a).to_owned()).collect()
+    }
+
+    /// Removes the scene's folder when its test ends, pass or fail.
+    struct SceneGuard(PathBuf);
+    impl Drop for SceneGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A scratch folder that stands for the scanned folder, one for HOME and
+    /// one for /tmp beside it, so no test writes the real /tmp.
+    fn scene(label: &str) -> (PathBuf, PathBuf, PathBuf, SceneGuard) {
+        let base = std::env::temp_dir().join(format!("sweep-next-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (root, home, tmp) = (base.join("inbox"), base.join("home"), base.join("tmp"));
+        for folder in [&root, &home, &tmp] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        (root, home, tmp, SceneGuard(base))
+    }
+
+    fn footer<'a>(root: &'a Path, home: &'a Path, tmp: &'a Path) -> Footer<'a> {
+        Footer {
+            quiet: false,
+            exported: None,
+            tags: false,
+            read_contents: false,
+            root,
+            home: Some(home),
+            tmp,
+        }
+    }
+
+    /// The footer under a plan must not read as "apply this plan": apply and
+    /// review scan again, and the export step is the one that binds a plan.
+    #[test]
+    fn next_steps_say_that_apply_and_review_scan_again() {
+        let (root, home, tmp, _guard) = scene("plain");
+        let next = next_commands(
+            &words(&["inbox", "--depth", "2"]),
+            &footer(&root, &home, &tmp),
+        );
+        assert_eq!(
+            next,
+            [
+                "Review: sweep review inbox --depth 2",
+                "        This scans again, shows each group, and moves only the groups you accept.",
+                "Apply:  sweep apply inbox --depth 2 --yes",
+                "        This scans again and moves what it finds then. That can differ from this plan.",
+                "Save:   sweep inbox --depth 2 --export-plan ~/sweep.plan",
+                "        This scans again and saves that plan to ~/sweep.plan, outside this folder. It prints the command that moves only that plan.",
+            ]
+        );
+    }
+
+    /// A scan of the home folder, or of a folder that holds it, cannot save
+    /// to ~/; a scan that holds the other place as well gets no example name.
+    #[test]
+    fn the_save_file_is_always_outside_the_scanned_folder() {
+        let (root, home, tmp, _guard) = scene("outside");
+        let shown_tmp = |name: &str| Some(format!("{}/{name}", tmp.display()));
+        assert_eq!(
+            plan_file_outside(&root, Some(&home), &tmp).as_deref(),
+            Some("~/sweep.plan")
+        );
+        assert_eq!(
+            plan_file_outside(&home, Some(&home), &tmp),
+            shown_tmp("sweep.plan")
+        );
+        let base = root.parent().unwrap();
+        assert_eq!(plan_file_outside(base, Some(&home), &tmp), None);
+        assert_eq!(
+            plan_file_outside(&root, None, &tmp),
+            shown_tmp("sweep.plan")
+        );
+        assert_eq!(plan_file_outside(Path::new("/"), Some(&home), &tmp), None);
+        let next = next_commands(&words(&["/"]), &footer(Path::new("/"), &home, &tmp));
+        assert_eq!(next[4], "Save:   sweep / --export-plan FILE");
+        assert!(
+            next[5].starts_with("        Replace FILE with a new file name outside this folder.")
+        );
+    }
+
+    /// An export never writes over a file, so a name already taken, by an
+    /// earlier Save or by anything else, is skipped in both places.
+    #[test]
+    fn the_save_file_is_a_name_not_taken_yet() {
+        let (root, home, tmp, _guard) = scene("taken");
+        std::fs::write(home.join("sweep.plan"), "").unwrap();
+        assert_eq!(
+            plan_file_outside(&root, Some(&home), &tmp).as_deref(),
+            Some("~/sweep-2.plan")
+        );
+        std::fs::create_dir(home.join("sweep-2.plan")).unwrap();
+        assert_eq!(
+            plan_file_outside(&root, Some(&home), &tmp).as_deref(),
+            Some("~/sweep-3.plan")
+        );
+        std::fs::write(tmp.join("sweep.plan"), "").unwrap();
+        assert_eq!(
+            plan_file_outside(&home, Some(&home), &tmp),
+            Some(format!("{}/sweep-2.plan", tmp.display()))
+        );
+    }
+
+    /// A mapped scan offers no review, and still says what apply does.
+    #[test]
+    fn mapped_next_steps_keep_the_map_and_the_warning() {
+        let (root, home, tmp, _guard) = scene("mapped");
+        let args = words(&["in box", "--map", "fig=Design"]);
+        let next = next_commands(&args, &footer(&root, &home, &tmp));
+        assert_eq!(
+            next[0],
+            "Apply:  sweep apply 'in box' --map fig=Design --yes"
+        );
+        assert!(next[1].contains("scans again"));
+        assert_eq!(
+            next[2],
+            "Save:   sweep 'in box' --map fig=Design --export-plan ~/sweep.plan"
+        );
+        assert!(!next.iter().any(|line| line.contains("review")));
+    }
+
+    const CONTENT_LINE: &str = "        Apply and review do not read file contents. They can move a file that the content check held back.";
+
+    /// Apply and review take no --inspect-content, so after a scan that read
+    /// contents the footer says what that drops, and Save keeps the check.
+    #[test]
+    fn inspected_next_steps_name_the_checks_apply_skips() {
+        let (root, home, tmp, _guard) = scene("inspect");
+        let args = words(&["inbox", "--inspect-content"]);
+        let read = Footer {
+            read_contents: true,
+            ..footer(&root, &home, &tmp)
+        };
+        let next = next_commands(&args, &read);
+        assert_eq!(next[2], "Apply:  sweep apply inbox --yes");
+        assert_eq!(next[4], CONTENT_LINE);
+        assert_eq!(
+            next[5],
+            "Save:   sweep inbox --inspect-content --export-plan ~/sweep.plan"
+        );
+    }
+
+    /// Consent declined, or no terminal: nothing was read, so nothing was held
+    /// back by contents and the line would be false.
+    #[test]
+    fn a_scan_that_read_no_contents_has_no_content_line() {
+        let (root, home, tmp, _guard) = scene("unread");
+        let args = words(&["inbox", "--inspect-content"]);
+        let next = next_commands(&args, &footer(&root, &home, &tmp));
+        assert!(!next.iter().any(|line| line == CONTENT_LINE), "{next:?}");
+        assert_eq!(
+            next[4],
+            "Save:   sweep inbox --inspect-content --export-plan ~/sweep.plan"
+        );
+    }
+
+    /// A name with a tab, an escape or a bell is printed in the $'…' form the
+    /// undo step uses, never as a placeholder the shell reads as redirects.
+    #[test]
+    fn next_steps_quote_a_name_with_control_characters() {
+        let (root, home, tmp, _guard) = scene("control");
+        let next = next_commands(
+            &words(&["in\tbox\x1b\x07", "--map", "x\ty=Docs"]),
+            &footer(&root, &home, &tmp),
+        );
+        assert!(next.iter().all(|line| !line.contains('<')), "{next:?}");
+        assert!(
+            next.contains(
+                &"Apply:  sweep apply $'in\\x09box\\x1b\\x07' --map $'x\\x09y=Docs' --yes"
+                    .to_owned()
+            ),
+            "{next:?}"
+        );
+        assert!(next.contains(&"Save:   sweep $'in\\x09box\\x1b\\x07' --map $'x\\x09y=Docs' --export-plan ~/sweep.plan".to_owned()), "{next:?}");
+        let next = next_commands(&words(&["in\nbox"]), &footer(&root, &home, &tmp));
+        assert!(
+            next.contains(&"Review: sweep review $'in\\x0abox'".to_owned()),
+            "{next:?}"
+        );
+    }
+
+    #[test]
+    fn quiet_next_steps_name_no_path() {
+        let (root, home, tmp, _guard) = scene("quiet");
+        let quiet = Footer {
+            quiet: true,
+            ..footer(&root, &home, &tmp)
+        };
+        let next = next_commands(&words(&["inbox"]), &quiet);
+        assert!(next.iter().all(|line| !line.contains("inbox")));
+        assert!(next.contains(&"Apply:  sweep apply <path> --yes".to_owned()));
+        assert!(next.contains(&"Save:   sweep <path> --export-plan ~/sweep.plan".to_owned()));
+    }
+
+    /// After --export-plan the step is the bound apply with the real digest,
+    /// and no step that scans again. A tag plan says it adds tags.
+    #[test]
+    fn exported_next_step_is_the_bound_apply_with_the_real_digest() {
+        let (root, home, tmp, _guard) = scene("exported");
+        let exported = ("/tmp/my plan".to_owned(), "ab12".to_owned());
+        let bound = Footer {
+            exported: Some(&exported),
+            ..footer(&root, &home, &tmp)
+        };
+        let apply = "Apply this plan: sweep apply --plan '/tmp/my plan' --plan-digest ab12 --yes";
+        assert_eq!(
+            next_commands(&words(&["inbox"]), &bound),
+            [
+                apply,
+                "        This moves only this plan. It refuses if anything it scanned has changed.",
+            ]
+        );
+        let tags = Footer {
+            tags: true,
+            ..bound
+        };
+        assert_eq!(
+            next_commands(&words(&["inbox"]), &tags),
+            [
+                apply,
+                "        This adds only the tags in this plan and moves nothing. It refuses if anything it scanned has changed.",
+            ]
+        );
+    }
+
+    /// The help says what apply does now, and how to apply a saved plan.
+    #[test]
+    fn help_says_apply_scans_again_and_names_the_exact_plan_form() {
+        for line in [
+            "    sweep apply PATH --yes       scan again; move every group found then\n",
+            "    sweep PATH --export-plan F   save the plan to F, a new file outside PATH\n",
+            "    sweep apply --plan F --plan-digest SHA --yes\n                                 move exactly the saved plan\n",
+        ] {
+            assert!(USAGE.contains(line), "help lost: {line}");
+        }
+        assert!(!USAGE.contains("move every proposed group"));
+    }
+
+    #[test]
+    fn in_use_note_is_the_exact_sentence() {
+        assert_eq!(
+            IN_USE_NOTE,
+            "sweep cannot tell if a file is still in use by a program. Check the plan before you apply it."
+        );
+    }
+
     #[test]
     fn agent_named_note_escapes_control_characters_in_every_name() {
         let group = |name: &str| plan::Group {
@@ -6612,6 +7829,297 @@ mod tests {
         );
     }
 
+    /// Tests that set ETUDE_STATE_DIR take this first.
+    static STATE_DIR_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn the_error_for_a_record_changed_while_read_is_recognized() {
+        // etude-core reports a record that changed while it was read, or that
+        // is not a regular file, with one error. Read the real one.
+        let state = std::env::temp_dir().join(format!(
+            "sweep-changed-while-read-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let id = "1794483027356464000-64803-0-33f103d5913ee078";
+        std::fs::create_dir_all(state.join(format!("sweep-{id}.journal"))).unwrap();
+        let read = {
+            let _env = STATE_DIR_ENV.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+            // The read stops before anything is unsealed.
+            struct NoSeal;
+            impl etude_core::journal::Sealer for NoSeal {
+                fn seal(&self, _: &[u8]) -> Result<Vec<u8>, &'static str> {
+                    Err("not used")
+                }
+                fn open(&self, _: &[u8]) -> Result<Vec<u8>, &'static str> {
+                    Err("not used")
+                }
+            }
+            let read = etude_core::Journal::load_sealed_exact("sweep", id, &NoSeal);
+            unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+            read
+        };
+        let _ = std::fs::remove_dir_all(&state);
+        let Err(error) = read else {
+            panic!("a folder named like a record loaded");
+        };
+        assert!(
+            changed_while_read(&error),
+            "choose_waiting no longer recognizes {error}"
+        );
+        assert!(!changed_while_read(
+            &etude_core::journal::JournalError::NotFound
+        ));
+    }
+
+    fn changed(id: &str) -> RecordError {
+        RecordError {
+            id: Some(id.to_owned()),
+            error: etude_core::journal::JournalError::Malformed("journal changed after discovery"),
+        }
+    }
+
+    /// A choice made again in the tests: the record's id, and whether that
+    /// apply is newer than the one waited on ("a").
+    fn newer_than_a(chosen: &&str, waited: &str) -> bool {
+        assert_eq!(waited, "a");
+        chosen.starts_with("newer")
+    }
+
+    #[test]
+    fn a_waited_record_restored_by_another_undo_is_the_answer() {
+        // Choosing again finds the next, older record with work, or nothing.
+        for again in ["older", "none"] {
+            let mut calls = 0;
+            let read = choose_waiting_with(
+                || {
+                    calls += 1;
+                    if calls == 1 {
+                        Err(changed("a"))
+                    } else {
+                        Ok(again)
+                    }
+                },
+                |id| id == "a",
+                |id| (id == "a").then_some("a restored"),
+                newer_than_a,
+            );
+            assert!(matches!(read, Ok(Chose::Restored("a restored"))));
+            assert_eq!(calls, 2);
+        }
+    }
+
+    #[test]
+    fn a_newer_apply_with_work_is_still_undone_after_a_wait() {
+        // A newer apply, killed with one move not on record, is read first and
+        // kept; the older record waited on is restored by an undo by its id.
+        // The newest apply still has files moved, so it is the choice.
+        let mut calls = 0;
+        let read = choose_waiting_with(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(changed("a"))
+                } else {
+                    Ok("newer, killed")
+                }
+            },
+            |_| true,
+            |_| Some("a restored"),
+            newer_than_a,
+        );
+        assert!(matches!(read, Ok(Chose::Chosen("newer, killed"))));
+    }
+
+    #[test]
+    fn status_reads_a_record_again_while_it_changes() {
+        use etude_core::journal::JournalError;
+        let changing = || JournalError::Malformed("journal changed after discovery");
+        // It settles: the answer is the settled read.
+        let mut reads = 0;
+        let read = settled_read(
+            || Err::<u32, _>(changing()),
+            || {
+                reads += 1;
+                if reads < 3 { Err(changing()) } else { Ok(7) }
+            },
+            || {},
+        );
+        assert!(matches!(read, Ok(7)));
+        assert_eq!(reads, 3);
+        // It never settles: the error is still the one for a record being
+        // written, which status reports as such, never as damaged.
+        let mut pauses = 0;
+        let read = settled_read(
+            || Err::<u32, _>(changing()),
+            || Err(changing()),
+            || pauses += 1,
+        );
+        assert!(read.is_err_and(|error| changed_while_read(&error)));
+        assert_eq!(pauses, 50);
+        // Any other error is not read again.
+        let read = settled_read(
+            || Err::<u32, _>(JournalError::NotFound),
+            || panic!("not read again"),
+            || panic!("no pause"),
+        );
+        assert!(matches!(read, Err(JournalError::NotFound)));
+    }
+
+    #[test]
+    fn the_wait_lines_fit_an_apply_or_an_undo_and_say_how_to_stop() {
+        assert_eq!(
+            waiting_words(WORKING_ON_THESE_FILES),
+            "sweep: another `sweep apply` or `sweep undo` is working on these files now. Waiting for it to finish.\n       Press Ctrl-C to stop waiting; that changes nothing."
+        );
+        assert_eq!(
+            waiting_words(WRITING_A_RECORD),
+            "sweep: another `sweep apply` or `sweep undo` is writing an undo record that this undo reads now. Waiting for it to finish.\n       Press Ctrl-C to stop waiting; that changes nothing."
+        );
+    }
+
+    #[test]
+    fn the_start_time_holds_choices_only_after_a_wait() {
+        let started = 1_794_483_027_356_466_000;
+        let later = "1794483027356467000-64805-0-33f103d5913ee078";
+        // No wait: a record that looks newer than the undo, as after the
+        // clock stepped back, is still a choice.
+        assert!(applied_before(later, cutoff_after(Some(started), false)));
+        // After a wait it is left alone.
+        assert!(!applied_before(later, cutoff_after(Some(started), true)));
+        assert_eq!(
+            left_alone_lines(&[later.to_owned()]),
+            vec![format!(
+                "An apply made after this undo started was left alone. To undo it, run: sweep undo --id {later}"
+            )]
+        );
+    }
+
+    #[test]
+    fn after_a_wait_undo_goes_on_only_to_a_newer_apply_made_before_it_started() {
+        let older = "1794483027356464000-64803-0-33f103d5913ee078";
+        let killed = "1794483027356465000-64804-0-33f103d5913ee078";
+        let started = 1_794_483_027_356_466_000;
+        let later = "1794483027356467000-64805-0-33f103d5913ee078";
+        // A newer apply, killed before this undo started, with work left.
+        assert!(goes_on_to(killed, older, Some(started)));
+        // An apply made while this undo waited.
+        assert!(!goes_on_to(later, older, Some(started)));
+        assert!(!applied_before(later, Some(started)));
+        // An older apply is never gone on to.
+        assert!(!goes_on_to(older, killed, Some(started)));
+        // Made at the moment the undo started counts as before it.
+        assert!(applied_before(
+            "1794483027356466000-64806-0-33f103d5913ee078",
+            Some(started)
+        ));
+    }
+
+    #[test]
+    fn newer_apply_reads_the_time_an_apply_started() {
+        let older = "1794483027356464000-64803-0-33f103d5913ee078";
+        let newer = "1794483027356464001-64803-0-33f103d5913ee078";
+        assert!(newer_apply(newer, older));
+        assert!(!newer_apply(older, newer));
+        assert!(!newer_apply(older, older));
+        assert!(
+            newer_apply("not-an-id", older),
+            "an unreadable time counts as newer"
+        );
+    }
+
+    #[test]
+    fn choosing_goes_on_when_the_waited_record_is_not_restored_or_not_asked_for() {
+        // Waited on, but work is left or it is another folder's record.
+        let mut calls = 0;
+        let read = choose_waiting_with(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(changed("a"))
+                } else {
+                    Ok("a again")
+                }
+            },
+            |_| true,
+            |_| None::<&str>,
+            newer_than_a,
+        );
+        assert!(matches!(read, Ok(Chose::Chosen("a again"))));
+        assert_eq!(calls, 2);
+        // No undo held it: nothing is claimed about another undo.
+        let mut calls = 0;
+        let read = choose_waiting_with(
+            || {
+                calls += 1;
+                if calls == 1 {
+                    Err(changed("a"))
+                } else {
+                    Ok("older")
+                }
+            },
+            |_| false,
+            |_| Some("never"),
+            newer_than_a,
+        );
+        assert!(matches!(read, Ok(Chose::Chosen("older"))));
+        // Any other error is the answer as it is, with no wait.
+        let read = choose_waiting_with(
+            || -> Result<&str, RecordError> {
+                Err(RecordError {
+                    id: Some("a".to_owned()),
+                    error: etude_core::journal::JournalError::NotFound,
+                })
+            },
+            |_| panic!("no wait for another error"),
+            |_| Some(()),
+            |_, _| false,
+        );
+        assert!(matches!(
+            read,
+            Err(RecordError {
+                error: etude_core::journal::JournalError::NotFound,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn an_undo_hold_is_taken_only_on_a_record_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "sweep-undo-hold-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let record = dir.join("sweep-a.journal");
+        std::fs::write(&record, b"r").unwrap();
+        let held = hold_record(&record, "hold-test-a", "test");
+        assert!(held.is_some(), "a record file is held");
+        drop(held);
+        assert!(
+            hold_record(&record, "hold-test-a", "test").is_some(),
+            "the hold is let go on drop"
+        );
+        // A folder, a link and a missing name are not held, and return at once.
+        let folder = dir.join("sweep-b.journal");
+        std::fs::create_dir(&folder).unwrap();
+        assert!(hold_record(&folder, "b", "test").is_none());
+        let link = dir.join("sweep-c.journal");
+        std::os::unix::fs::symlink(&record, &link).unwrap();
+        assert!(hold_record(&link, "c", "test").is_none());
+        assert!(hold_record(&dir.join("sweep-d.journal"), "d", "test").is_none());
+        assert!(!waited_on("hold-test-a"), "a free record is not waited on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // classification over a real state dir must find stash without deleting it.
     #[test]
     fn forget_classifies_journals_in_the_state_dir() {
@@ -6629,6 +8137,7 @@ mod tests {
         std::fs::write(state.join("stash-bbb.journal"), b"t").unwrap();
         std::fs::write(state.join("noise.txt"), b"x").unwrap();
 
+        let _env = STATE_DIR_ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
 
         let dir = etude_core::journal::state_dir();

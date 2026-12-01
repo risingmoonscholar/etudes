@@ -864,12 +864,14 @@ fn a_record_that_cannot_be_written_leaves_the_output_and_exits_incomplete() {
     // pack under a umask that publishes an archive nobody can read back.
     let source = project(&base, "proj");
     let packed_to = base.dir.join("proj.tar");
-    let out = std::process::Command::new("/bin/sh")
+    let etudes = common::etudes_path();
+    let mut shell = std::process::Command::new("/bin/sh");
+    let out = common::test_tool::with_test_key(&mut shell)
         .args([
             "-c",
             "umask 777; exec \"$@\"",
             "sh",
-            common::ETUDES,
+            etudes.to_str().unwrap(),
             "pack",
             source.to_str().unwrap(),
             "-o",

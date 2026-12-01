@@ -371,10 +371,10 @@ scripts/no-network-test.sh
 
 The stress harness builds its archive fixtures from scripts. It reports
 cases it could not exercise as unproven. To check pack's refusals, compare
-archive bytes and run an unpack round trip, select scenario 135.
+archive bytes and run an unpack round trip, select scenario 142.
 
 ```sh
-bash stress/run.sh 135
+bash stress/run.sh 142
 ```
 
 ## Reporting

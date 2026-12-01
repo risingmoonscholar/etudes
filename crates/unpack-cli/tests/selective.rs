@@ -1,5 +1,7 @@
 //! `unpack --list --glob` and `unpack --only`: an agent can look at, and take,
 //! part of an archive without the safety pipeline getting any shorter.
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -357,12 +359,5 @@ fn quarantine_reaches_every_published_file_of_a_selection() {
 /// The binary, with its undo records kept in a throwaway state folder and
 /// sealed with a throwaway key, never the developer's own.
 fn unpack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-unpack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
+    test_tool::keyed_tool(env!("CARGO_BIN_EXE_unpack"))
 }

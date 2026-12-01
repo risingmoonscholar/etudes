@@ -117,8 +117,8 @@ class CheckSiteTest(unittest.TestCase):
 
     def test_unlisted_page_fails(self):
         out = self.copy("unlisted")
-        shutil.copytree(out / "docs/sweep", out / "docs/progress")
-        self.assertFails(self.check(out), "docs/progress/ is published but is not on the public list")
+        shutil.copytree(out / "docs/sweep", out / "docs/stress-release-account")
+        self.assertFails(self.check(out), "docs/stress-release-account/ is published but is not on the public list")
 
     def test_drifted_transcripts_fail(self):
         out = self.copy("drift")
@@ -236,6 +236,46 @@ class CheckSiteTest(unittest.TestCase):
         out = self.copy("data")
         shutil.copy(ROOT / "site/tools.json", out / "tools.json")
         self.assertFails(self.check(out), "tools.json is published")
+
+    def test_hand_edited_reference_page_fails(self):
+        out = self.copy("ref-edit")
+        self.edit(out / "docs/reference/sweep/index.html", "move one group", "move every group")
+        self.assertFails(self.check(out), "docs/reference/sweep/index.html is not what")
+
+    def test_off_brand_token_fails(self):
+        out = self.copy("brand-token")
+        self.edit(out / "assets/site.css", "--code-fg: #b8445a;", "--code-fg: #3b82f6;")
+        self.assertFails(self.check(out), "sets --code-fg to #3b82f6 in :root")
+
+    def test_off_brand_dark_token_fails(self):
+        # Both dark blocks are held, so the toggle and the system setting agree.
+        out = self.copy("brand-dark")
+        css = out / "assets/site.css"
+        text = css.read_text()
+        head, sep, tail = text.partition(':root[data-theme="dark"] {')
+        css.write_text(head + sep + tail.replace("--code-fg: #f4a2a6;", "--code-fg: #93c5fd;", 1))
+        self.assertFails(self.check(out), 'sets --code-fg to #93c5fd in :root[data-theme="dark"]')
+
+    def test_colour_outside_the_tokens_fails(self):
+        out = self.copy("brand-loose")
+        self.edit(out / "assets/site.css", "* { box-sizing: border-box; }",
+                  "* { box-sizing: border-box; }\n.x { color: #123456; }")
+        self.assertFails(self.check(out), "assets/site.css writes a colour in .x")
+
+    def test_off_brand_colour_on_another_page_fails(self):
+        out = self.copy("brand-release")
+        self.edit(out / "releases/release.css", "--accent: #b8445a;", "--accent: #d3a355;")
+        self.assertFails(self.check(out), "releases/release.css uses #d3a355, which site/brand.json does not hold")
+
+    def test_off_brand_inline_style_fails(self):
+        out = self.copy("brand-demo")
+        self.edit(out / "demo/index.html", "--bg:#ffffff;", "--bg:#f7f3ea;")
+        self.assertFails(self.check(out), "demo/index.html uses #f7f3ea, which site/brand.json does not hold")
+
+    def test_unnamed_token_fails(self):
+        out = self.copy("brand-extra")
+        self.edit(out / "assets/site.css", "--code-fg: #b8445a;", "--code-fg: #b8445a;\n  --promo: #00ff00;")
+        self.assertFails(self.check(out), "sets --promo in :root, which site/brand.json does not name")
 
 
 def load_check():
@@ -863,6 +903,95 @@ class ConverterTest(unittest.TestCase):
     def test_link_to_missing_repo_file_stops_the_build(self):
         with self.assertRaises(self.mod.BuildError):
             self.convert("See [gone](no-such-file.md).\n")
+
+
+class ReferenceTest(unittest.TestCase):
+    """The command reference holds every help entry and contract operation, or stops the build."""
+
+    HELP = ("tool: a test\n\nUSAGE\n"
+            "    tool run PATH        do the thing\n"
+            "    tool run PATH --only NAME move one\n"
+            "    --deep N             go deeper\n"
+            "                         and say so\n\n"
+            "FLAGS\n    --json   results as JSON\n\nKEY\n    NOT_AN_ENTRY  ignored\n")
+
+    @classmethod
+    def setUpClass(cls):
+        cls.mod = load_build()
+
+    def test_every_entry_goes_to_its_longest_claim(self):
+        entries = self.mod.help_entries(self.HELP)
+        self.assertEqual([e[0] for e in entries], ["USAGE", "USAGE", "USAGE", "FLAGS"])
+        won = self.mod.assign_entries("tool", entries,
+                                      ["tool run PATH", "tool run PATH --only NAME", "--deep N", "--json"])
+        self.assertEqual(won["tool run PATH"], ["tool run PATH        do the thing"])
+        self.assertEqual(won["tool run PATH --only NAME"], ["tool run PATH --only NAME move one"])
+        self.assertEqual(self.mod.split_entry("tool run PATH --only NAME", won["tool run PATH --only NAME"][0]),
+                         ("tool run PATH --only NAME", ["move one"]))
+        self.assertEqual(self.mod.split_entry("--deep N", won["--deep N"][0]),
+                         ("--deep N", ["go deeper", "and say so"]))
+
+    def test_a_longer_usage_cannot_hide_under_a_shorter_claim(self):
+        entries = self.mod.help_entries(self.HELP.replace("--only NAME move one", "--only NAME  move one"))
+        with self.assertRaises(self.mod.BuildError) as caught:
+            self.mod.assign_entries("tool", entries, ["tool run PATH", "--deep N", "--json"])
+        self.assertIn("longer than the claim 'tool run PATH'", str(caught.exception))
+        self.assertIn("--only NAME", str(caught.exception))
+
+    def test_a_new_flag_stops_the_build(self):
+        entries = self.mod.help_entries(self.HELP + "")
+        entries.append(("FLAGS", "--new       a flag added later", "--new       a flag added later"))
+        with self.assertRaises(self.mod.BuildError) as caught:
+            self.mod.assign_entries("tool", entries,
+                                    ["tool run PATH", "tool run PATH --only NAME", "--deep N", "--json"])
+        self.assertIn("belongs to no command", str(caught.exception))
+
+    def test_a_claim_with_no_entry_stops_the_build(self):
+        entries = self.mod.help_entries(self.HELP)
+        with self.assertRaises(self.mod.BuildError) as caught:
+            self.mod.assign_entries("tool", entries, ["tool run PATH", "tool run PATH --only NAME",
+                                                      "--deep N", "--json", "--gone"])
+        self.assertIn("--gone", str(caught.exception))
+
+    def test_every_tool_reference_builds_from_the_committed_help_and_contract(self):
+        pages = self.mod.public_pages()
+        for page in pages:
+            if page["source"] is None:
+                html = self.mod.build_reference(page["reference"], pages)
+                self.assertIn("reference", html)
+
+    def test_a_number_placeholder_keeps_its_type(self):
+        self.assertEqual(self.mod.json_type("<due-seconds>", ["<due-seconds>"]), "number")
+        self.assertEqual(self.mod.json_type("<due>", ["<due-seconds>"]), "string")
+
+    def test_an_example_must_be_a_json_capture_of_that_tool(self):
+        captured = {"sweep-plan": {"command": "sweep ~/Desktop", "exit": 0, "output": "plan"},
+                    "stash-x-json": {"command": "stash x --json", "exit": 0, "output": "{}"}}
+        for label in ("missing-json", "sweep-plan", "stash-x-json"):
+            with self.assertRaises(self.mod.BuildError):
+                self.mod.json_example("sweep", label, captured)
+
+    def test_every_example_is_shown_with_its_details_keys(self):
+        pages = self.mod.public_pages()
+        page = self.mod.build_reference("stash", pages)
+        self.assertIn("Captured from <code>stash ~/Desktop --for 3d --json</code>", page)
+        self.assertIn("<code>held_cross_volume</code>", page)
+
+    def test_a_contract_operation_with_no_command_stops_the_build(self):
+        real = self.mod.reference_data
+
+        def without_undo(name):
+            data = json.loads(json.dumps(real(name)))
+            for command in data["commands"]:
+                command["operations"] = [op for op in command["operations"] if op != "undo"]
+            return data
+        self.mod.reference_data = without_undo
+        try:
+            with self.assertRaises(self.mod.BuildError) as caught:
+                self.mod.build_reference("sweep", self.mod.public_pages())
+            self.assertIn("'undo'", str(caught.exception))
+        finally:
+            self.mod.reference_data = real
 
 
 if __name__ == "__main__":

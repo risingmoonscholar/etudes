@@ -57,12 +57,12 @@ STRESS_TIER=fast bash scripts/check-temp-leak.sh -- bash scripts/stress-ratchet.
 
 Run the planted bugs for the scenario you changed against release binaries.
 The final argument selects scenarios by name. This example checks scenario
-131. Omit the argument to run every planted bug. See the [testing guide](docs/testing.md)
+138. Omit the argument to run every planted bug. See the [testing guide](docs/testing.md)
 and the [planted-bug guide](stress/mustfire/README.md) for details.
 
 ```sh
 cargo build --release --workspace
-BIN="$PWD/target/release" python3 stress/mustfire/run.py 131-
+BIN="$PWD/target/release" python3 stress/mustfire/run.py 138-
 ```
 
 CI also plants faults in its checkout to test ZIP extraction, progress
@@ -73,7 +73,7 @@ reporting, journal keys, pack and stash garbage collection.
 - **Cite platform behaviour.** Give each specification section a sources list for its platform claims so a reviewer can check each one against the manual or standard. If only a secondary source is available, identify it and mark the claim unverified.
 - **Build test corpora from documented behaviour or observed files.** A fixture based on the implementation's assumptions can repeat its mistake. For example, a DCF filename starts with four permitted characters followed by a number from 0001 through 9999. A fixture named `ABCD10000.JPG` cannot establish what a DCF camera produces. [DCF 2.0, §4.3.1](https://www.jeita.or.jp/cgi-bin/standard_e/pdf.cgi?jk_n=51&jk_pdf_file=CP-3461A_e.pdf#page=21)
 - **Open a pull request for every change**, including a one-line documentation edit. Reviewers can then check exactly what will land. After resolving a rebase, rerun the checks on the resolved tree.
-- **Exercise each changed tool in a new or updated stress scenario.** Run the actual binary against a disposable fixture and assert what the user would see or what happened to the files. Each scenario numbered 131 or higher needs a planted bug in [the case list](stress/mustfire/cases.json) that makes that scenario report a failed assertion.
+- **Exercise each changed tool in a new or updated stress scenario.** Run the actual binary against a disposable fixture and assert what the user would see or what happened to the files. Each scenario numbered 138 or higher needs a planted bug in [the case list](stress/mustfire/cases.json) that makes that scenario report a failed assertion.
 - **Keep stress results comparable.** Give each scenario a contract, capability, tier and disposition in the [catalog](stress/catalog.json). Record its measured passing assertion floor in the [baseline](stress/baseline.json) and any expected unproven count in [the pins](stress/unproven.json). Preserve existing floors. If the fixture cannot reproduce the condition, report it as unproven.
 - **Version a changed capability contract.** Bump the tool's declaration version, add its pin under `docs/contracts/vN/`, and update the current copy under `v1/`. Retain the previous declaration so callers can identify what changed. [Capability contracts](docs/contracts/README.md)
 - **Add a changelog entry.** Describe the change from the user's point of view so readers can tell what the release changes for them. [Changelog](CHANGELOG.md)

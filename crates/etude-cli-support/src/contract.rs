@@ -156,7 +156,9 @@ pub fn declaration(
             j::num(match tool {
                 Tool::Sweep => SCHEMA_VERSION + 15,
                 Tool::Stash => 16,
-                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 8,
+                Tool::Unpack => SCHEMA_VERSION + 8,
+                // Pack's own declaration states PACK_SCHEMA_VERSION.
+                Tool::Pack => SCHEMA_VERSION + 8,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -592,7 +594,7 @@ pub fn declaration(
         fields.push(("status_lookup", j::obj(&[
             ("support", j::str("read_only")),
             ("queries", strings(&["status --id OPERATION", "status PATH"])),
-            ("states", strings(&["refused", "completed", "interrupted", "reversed", "partly_reversed"])),
+            ("states", strings(&["refused", "completed", "interrupted", "reversed", "partly_reversed", "in_progress"])),
             ("counts", strings(&["planned", "moved", "reversed", "not_as_left"])),
             ("damaged", j::str("true_when_the_record_lost_entries_so_its_counts_may_be_low")),
             ("folder", j::str("the_folder_the_apply_was_made_in;_the_folder_undo_--id_touches;_control_characters_shown_as_?_in_text_and_json")),
@@ -600,12 +602,15 @@ pub fn declaration(
             ("side_effects", j::str("none;_no_key_creation_migration_pruning_or_file_content_reads")),
             ("disclosure", j::str("path_query_returns_newest_first_without_file_names")),
             ("command", j::str("undo_by_that_row's_id;_null_when_nothing_is_left_to_reverse")),
+            ("same_time", j::str("records_with_the_same_modification_time_are_still_listed;_each_such_row_adds_same_time_as_with_the_other_ids;_absent_otherwise;_their_order_is_by_id_and_says_nothing_about_which_is_newer")),
+            ("in_progress", j::str("a_record_another_sweep_holds_an_advisory_lock_on_now;_an_apply_holds_its_own_record_from_its_first_recorded_move_until_it_returns;_counts_are_what_it_has_recorded_so_far;_damaged_false;_command_null;_without_advisory_locks_the_state_is_read_from_the_record_as_before")),
         ])));
         fields.push(("undo_lookup", j::obj(&[
             ("queries", strings(&["undo", "undo PATH", "undo --id OPERATION"])),
             ("by_id", j::str("opens_only_that_record_and_searches_no_other_to_choose_it;_other_records_are_read_only_to_keep_a_folder_they_may_need")),
             ("by_id_refusals", j::str("a_path_beside_it,_a_repeat,_an_empty_value_or_an_invalid_id_is_invalid_arguments;_an_id_no_record_holds_is_unknown_operation")),
             ("unreadable_record", j::str("undo_and_undo_path_stop_at_it;_details.records_that_open_lists_up_to_5_live_records,_newest_first,_each_with_its_step")),
+            ("same_time", j::str("undo_and_undo_path_refuse_with_journal_times_tied_when_two_records_they_could_choose_have_the_same_modification_time;_only_records_with_work_left_count,_and_for_undo_path_only_that_folder's;_no_record_is_guessed_newer;_details.same_time_records_lists_every_tied_id_with_its_undo_--id_step;_undo_--id_is_unaffected")),
         ])));
         fields.push(("tag_scheme", j::obj(&[
             ("flag", j::str("--scheme tags")),
@@ -654,9 +659,9 @@ pub fn declaration(
             ("origins", j::str("status_and_list_--show-origins:_explicit_opt_in_for_any_caller_including_an_agent;_root_is_the_stash's_folder_and_origins_lists_the_parent_folders_of_held_items'_original_paths,_sorted,_at_most_50;_never_an_item's_name;_without_it_root_is_<redacted>;_--paths_still_answers_only_to_a_terminal")),
             ("gc", j::str("stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible")),
             ("remaining_held", j::str("reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored")),
-            ("latest", j::str("latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier")),
+            ("latest", j::str("latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier_among_live_stashes_in_scope_only;_a_tie_is_journal_times_tied_with_details.same_time_records_listing_every_tied_id_with_its_pop_--id_step")),
             ("latest_scope", j::str("no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root")),
-            ("path_restore", j::str("one_live_batch_required;_multiple_matches_refused")),
+            ("path_restore", j::str("one_live_batch_required;_multiple_matches_refused;_no_order_consulted_so_modification_time_ties_do_not_block_it")),
             ("status", j::str("one_row_per_live_journal;_held_count_from_nofollow_destination_metadata;_redacted_roots_without_--paths_or_--show-origins;_read_only")),
             ("due", j::str("deadline_from_selected_journal_holding_name;_information_only;_if_due_refuses_early_explicit_pop")),
             ("no_journal", j::str("explicit_legacy_mode_has_no_restorable_stash_id;_manual_restore_required")),

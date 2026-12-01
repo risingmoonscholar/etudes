@@ -1,6 +1,8 @@
 //! pack, end to end: reproducible bytes, a round trip through unpack,
 //! .gitignore handling, secret refusal and the publication rules.
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -806,12 +808,5 @@ fn version_help_and_contract() {
 /// The binary, with its undo records kept in a throwaway state folder and
 /// sealed with a throwaway key, never the developer's own.
 fn pack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_pack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-pack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
+    test_tool::keyed_tool(env!("CARGO_BIN_EXE_pack"))
 }

@@ -1,5 +1,7 @@
 //! `--reason`, bytes and age in `status`/`list`, restore by file name, and
 //! opt-in `--ttl` with `stash gc`.
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
 use std::{
     fs,
     io::Write,
@@ -34,7 +36,7 @@ impl Fixture {
         path
     }
     fn run(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_stash"))
+        test_tool::keyed_tool(env!("CARGO_BIN_EXE_stash"))
             .env("ETUDE_STATE_DIR", self.0.join("state"))
             .env("ETUDE_JOURNAL_KEY", "3c".repeat(32))
             .current_dir(&self.0)

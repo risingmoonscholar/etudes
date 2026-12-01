@@ -1,12 +1,10 @@
 # JSON, exit codes and refusal reasons
 
-Sweep, stash, unpack and pack accept `--json` directly and through `etudes`.
-For MCP clients, see [driving Études from a program](agents.md).
-Back to the [README](../README.md).
+The result format that sweep, stash, unpack and pack share, run directly or through `etudes`. Back to the [README](../README.md). How to drive the tools from a script, an agent or an MCP client is in [driving the tools from a program](agents.md); each command's own keys and reason codes are on its tool's reference page.
 
-## For agents as well as people
+## The result
 
-**Structured output.** Read the result on stdout. Human diagnostics go to
+**Structured output.** `--json` on every tool prints one result on stdout. Human diagnostics go to
 stderr. `etudes history --json` uses `schema: "etudes.history/1"`.
 `etudes undo ID --json` returns the sweep or stash envelope when it dispatches
 to those tools. For pack or unpack records, and for an empty undo history,
@@ -32,20 +30,7 @@ Read receipts separate attempted, observed, verified and failed operations,
 and name unproven coverage. They contain categories and counts, never payloads,
 keys or environment values. Zero counts do not prove absence of access. See [the contract specification and witness limits](contracts/README.md).
 
-```sh
-sweep ~/Desktop --json          # the plan, including projects_skipped,
-                                # downloads_skipped, packages_skipped, and
-                                # unknown_extensions -- counts per extension
-                                # sweep has no rule for. blocked_folders appears
-                                # when a file holds a group folder's name: the
-                                # scan still exits 0, and apply will refuse
-stash ~/Desktop --for 3d --json # what moved, and when it is due
-stash status --json             # what is held, and whether it is overdue
-unpack a.zip --list --json      # inspect an archive without extracting
-unpack a.zip --json             # what happened, or why it was refused
-pack project --dry-run --json   # which files would go into the archive
-pack project --json             # archive digest, manifest and undo details
-```
+## Exit codes
 
 **Exit codes.** Exit 0 means the request finished. Exit 1 means there was
 nothing to do. Exit 2 reports a refusal. If another writer takes the manifest
@@ -74,7 +59,25 @@ message text:
   you are waiting for.
 
 Codes worth knowing by name: `journal_unreadable` means a saved undo record
-cannot be opened, and `journal_write_failed` means one cannot be saved.
+cannot be opened (`sweep status` also gives it, with a message that says the
+record is not damaged, while an apply or undo is still writing that record; run
+the command again), and `journal_write_failed` means one cannot be saved.
+`journal_times_tied` (`sweep undo`, `stash pop`) means two or more records have
+the same time, so the tool cannot tell which one is newer and guesses nothing;
+`details.same_time_records` lists each tied id with the `--id` step that opens
+only that record. See [records with the same time](undo-and-journals.md#records-with-the-same-time).
+
+`stash status --id ID --json` gives `"resume_or_undo": null` when `stash pop`
+cannot restore the stash from where its record says. Before 0.5.5 the key
+always held a `stash pop --id ID` step.
+
+`sweep status` reports a record's state as `refused`, `completed`, `interrupted`,
+`reversed`, `partly_reversed` or, while an apply is still running on it,
+`in_progress` (with `damaged` false and `command` null); sweep declaration 18
+lists these states.
+`plan_stale` (exit 2) means the folder changed under the plan. A `sweep apply
+FOLDER --yes` or `stash FOLDER` that loses a race with another run of the same
+folder, before it moved anything, also gets `plan_stale`; scan and run again.
 `profile_missing` means no saved profile exists, and `profile_invalid` means one
 exists and cannot be used. In unpack, `archive_unreadable` is a damaged or
 mislabelled archive, `size_limit_exceeded` is a limit reached while extracting,
@@ -90,15 +93,6 @@ See [pack](pack.md) for the exact matches and undo conditions.
 Each tool's `contract --json` lists its refusal and error codes in
 `details.refusal_codes`, with the retry class, subject kind and operations.
 `scripts/check-tool-contracts.py` reports which codes its probes exercised.
-
-`unknown_extensions` tells a caller which extensions have no group. Use
-`--map bpy=Blender` to supply a destination for this run. Sweep still
-checks each file's eligibility, journals the moves and lets `sweep undo`
-reverse them. A mapped apply refuses `--no-journal`.
-
-Sweep counts files held back as personal records by category and withholds
-their paths. Other results can name files, including eligible sweep items,
-unpack archive members and pack's manifest or secret matches.
 
 ## Progress
 

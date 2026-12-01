@@ -3,12 +3,12 @@
 
 mod common;
 
-use common::{Base, ETUDES, KEY_A, query, text};
+use common::{Base, KEY_A, etudes, query, text};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
 fn schema() -> String {
-    let out = Command::new(ETUDES).arg("--tool-schema").output().unwrap();
+    let out = etudes().arg("--tool-schema").output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
     text(&out.stdout)
 }
@@ -116,7 +116,7 @@ fn the_tool_schema_is_typed_and_names_every_tool() {
         "['id']"
     );
     // Both spellings print the same thing.
-    let spelled = Command::new(ETUDES).arg("tool-schema").output().unwrap();
+    let spelled = etudes().arg("tool-schema").output().unwrap();
     assert_eq!(text(&spelled.stdout), json);
 }
 

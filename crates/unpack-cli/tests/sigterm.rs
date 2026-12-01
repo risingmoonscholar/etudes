@@ -6,6 +6,10 @@ use std::process::{Child, Command, Output, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[path = "../../etude-cli-support/test-support/test_tool.rs"]
+mod test_tool;
+use test_tool::keyed_tool;
+
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
@@ -271,7 +275,7 @@ fn sigterm_stops_extractor_cleans_staging_and_reports_final_result() {
     let dir = TestDir::new();
     let archive = make_active_extractor_zip(&dir.0);
     let dest = dir.0.join("out");
-    let unpack = unpack_command()
+    let unpack = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
         .arg(&archive)
         .args(["--into", dest.to_str().unwrap(), "--max-size", "1G"])
         .stdout(Stdio::piped())
@@ -351,17 +355,4 @@ fn sigterm_stops_extractor_cleans_staging_and_reports_final_result() {
             .all(|entry| !entry.file_name().to_string_lossy().contains(".unpack-")),
         "staging was left behind"
     );
-}
-
-/// The binary, with its undo records kept in a throwaway state folder and
-/// sealed with a throwaway key, never the developer's own.
-fn unpack_command() -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_unpack"));
-    command
-        .env(
-            "ETUDE_STATE_DIR",
-            std::env::temp_dir().join("etudes-unpack-test-state"),
-        )
-        .env("ETUDE_JOURNAL_KEY", "5a".repeat(32));
-    command
 }

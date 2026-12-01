@@ -6,7 +6,21 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-pub const ETUDES: &str = env!("CARGO_BIN_EXE_etudes");
+#[path = "../../../etude-cli-support/test-support/test_tool.rs"]
+pub mod test_tool;
+
+const ETUDES: &str = env!("CARGO_BIN_EXE_etudes");
+
+/// The etudes binary with the test key, state folder and HOME.
+pub fn etudes() -> Command {
+    test_tool::keyed_tool(ETUDES)
+}
+
+/// Where the etudes binary is, for a test that links to it or hands it to a
+/// wrapper. Whatever then runs it must itself go through `test_tool`.
+pub fn etudes_path() -> PathBuf {
+    PathBuf::from(test_tool::keyed_tool(ETUDES).get_program())
+}
 pub const KEY_A: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 pub const KEY_B: &str = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
 
@@ -68,15 +82,19 @@ impl Base {
         self.command(key).args(args).output().unwrap()
     }
 
+    // keychain-fenced: a run with no key goes where the keychain cannot start.
     pub fn command(&self, key: Option<&str>) -> Command {
-        let mut command = Command::new(ETUDES);
+        let mut command = match key {
+            Some(key) => {
+                let mut command = test_tool::keyed_tool(ETUDES);
+                command.env("ETUDE_JOURNAL_KEY", key);
+                command
+            }
+            None => test_tool::fenced_tool(ETUDES),
+        };
         command
             .env("ETUDE_STATE_DIR", self.state())
-            .env_remove("ETUDE_JOURNAL_KEY")
             .stdin(Stdio::null());
-        if let Some(key) = key {
-            command.env("ETUDE_JOURNAL_KEY", key);
-        }
         command
     }
 

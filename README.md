@@ -22,8 +22,9 @@ has been added. [Undo and journals](docs/undo-and-journals.md)
 ## Install
 
 **0.6.0 is a release candidate.** Install from a clone to try it now. The five
-tagged commands below will work after those tags are published.
-[Published releases](https://github.com/risingmoonscholar/etudes/releases)
+tagged commands below will work after those tags are published. The newest
+published release is 0.5.5, which has sweep, stash and unpack only: see
+[Published releases](https://github.com/risingmoonscholar/etudes/releases).
 
 With Rust and Cargo installed, choose the binary you want. The last line
 installs the combined `etudes` binary. [Install Rust](https://rustup.rs)
@@ -67,6 +68,15 @@ etudes undo ID                      # remove that archive
 Use `--json` for structured results. Run `<tool> contract --json` for the
 capabilities of sweep, stash, unpack or pack. Start `etudes mcp` for the MCP
 server over standard input and output. [Agent guide](docs/agents.md)
+
+## Applying a plan you have seen
+
+`sweep apply ~/Desktop --yes` scans the folder again and moves what it finds
+then. It does not apply the plan you saw. To move only a plan you have seen,
+see [Applying an observed plan](docs/plan-binding.md).
+
+To see all the commands and options of a tool, run `sweep help`, `stash help`,
+`unpack help` or `pack help`.
 
 ## Documentation
 

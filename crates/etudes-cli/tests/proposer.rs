@@ -2,12 +2,12 @@
 
 mod common;
 
-use common::{Base, ETUDES, KEY_A, query, text};
+use common::{Base, KEY_A, etudes, etudes_path, query, text};
 use std::io::Write;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 fn ask(args: &[&str], request: &str) -> Output {
-    let mut child = Command::new(ETUDES)
+    let mut child = etudes()
         .arg("proposer")
         .args(args)
         .stdin(Stdio::piped())
@@ -117,7 +117,7 @@ fn sweep_accepts_it_as_a_proposer_through_a_symlink() {
             .unwrap();
     }
     let link = base.dir.join("etudes-proposer");
-    std::os::unix::fs::symlink(ETUDES, &link).unwrap();
+    std::os::unix::fs::symlink(etudes_path(), &link).unwrap();
     let out = base.run(
         Some(KEY_A),
         &[
