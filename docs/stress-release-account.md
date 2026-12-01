@@ -102,7 +102,7 @@ fallback or #12 progress implementation. It did find that the 9,999-file
 scenario had merged output streams, so it could not prove progress-channel
 separation or the output bound. The scenario now checks each stream and the
 ten-line limit; the follow-up review found these corrections sound. The review record is
-[`../release-evidence/0.5.3-independent-review-85d1946-20260925.json`](../release-evidence/0.5.3-independent-review-85d1946-20260925.json).
+[`release-evidence/0.5.3-independent-review-85d1946-20260925.json`](release-evidence/0.5.3-independent-review-85d1946-20260925.json).
 
 The 0.5.3 tags were absent during these September 24–25 checks, so those checks
 could not verify installation or behavior from the tags. The tags now exist
@@ -131,9 +131,9 @@ files. It only gates future deployments after the branch reaches the default
 branch. PR #107 is pushed and ready for review, but not merged; until it is,
 `origin/main`'s workflow can still deploy on demo-path pushes or manual
 dispatch. The earlier live-state review is retained in
-[`../release-evidence/0.5.3-independent-release-review-20260925.json`](../release-evidence/0.5.3-independent-release-review-20260925.json).
+[`release-evidence/0.5.3-independent-release-review-20260925.json`](release-evidence/0.5.3-independent-release-review-20260925.json).
 The current code and evidence review is retained in
-[`../release-evidence/0.5.3-independent-review-85d1946-20260925.json`](../release-evidence/0.5.3-independent-review-85d1946-20260925.json).
+[`release-evidence/0.5.3-independent-review-85d1946-20260925.json`](release-evidence/0.5.3-independent-review-85d1946-20260925.json).
 
 ## Local rerun (2026-09-25)
 
@@ -141,7 +141,7 @@ At product checkout `85d1946f3d566f3e89985e4be99c6065a958b023`, all three tools
 were installed locally and passed version, synthetic operation, and
 recovery/refusal checks. The claims check and all seven transcript
 reproductions passed. The exact results are retained in
-[`../release-evidence/0.5.3-candidate-checks-85d1946-20260925.json`](../release-evidence/0.5.3-candidate-checks-85d1946-20260925.json).
+[`release-evidence/0.5.3-candidate-checks-85d1946-20260925.json`](release-evidence/0.5.3-candidate-checks-85d1946-20260925.json).
 These were local candidate builds. The 0.5.3 tags were absent on 2026-09-25,
 so these checks did not install from them.
 
@@ -151,9 +151,9 @@ to ten lines, and reaches the final item. The updated 9,999-file run passed all
 15 assertions with no unproven cases: apply took 42.266 seconds and undo
 42.187 seconds on this Apple Silicon Mac. Its passing assertion output is
 retained in
-[`../release-evidence/0.5.3-progress-scale-9999-transcript-20260925.txt`](../release-evidence/0.5.3-progress-scale-9999-transcript-20260925.txt),
+[`release-evidence/0.5.3-progress-scale-9999-transcript-20260925.txt`](release-evidence/0.5.3-progress-scale-9999-transcript-20260925.txt),
 with timings and run identifiers in
-[`../release-evidence/0.5.3-progress-scale-20260925.json`](../release-evidence/0.5.3-progress-scale-20260925.json).
+[`release-evidence/0.5.3-progress-scale-20260925.json`](release-evidence/0.5.3-progress-scale-20260925.json).
 
 
 ## Release-version Pages ratchet

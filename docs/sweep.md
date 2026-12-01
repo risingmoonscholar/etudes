@@ -209,20 +209,20 @@ $ sweep ~/Downloads
 
 ### What it does not protect
 
-Sweep decides from filesystem and Finder organization metadata only; it never
-reads file contents to decide. When it moves a file it reads the first and last
-4 KiB, so undo can tell if that file changed. There is one exception, and only
-when you ask for it: the built-in proposer, described below, reads the start of
-some text files when you give `--plan` an `--intent`. If a Finder tag lands on a file
-while sweep is moving it and the file cannot be moved back because its original
+By default sweep groups files from filesystem and Finder metadata. A move
+reads the first and last 4 KiB so undo can tell if the file changed. With
+`--plan --intent TEXT` or `--plan --proposer builtin`, the built-in proposer
+can read the first 4 KiB of eligible text files when choosing a destination.
+
+If a Finder tag lands on a file while sweep is moving it and the file cannot be moved back because its original
 place has been taken, sweep leaves it where it is, counts it as an item it
 could not return, and records that in the journal. With `--scheme tags` it reads
 each taggable file's tag list and writes it back with one more tag; it moves
 nothing.
 
-That has a cost worth stating plainly. Sweep reads whole contents only if you
-pass `--inspect-content` and consent, or when a move crosses volumes and the
-file has to be copied.
+With `--inspect-content` and terminal consent, sweep can inspect up to 1 MiB
+of eligible text to hold back more files. A cross-volume move copies the
+whole file.
 
 A project *document* -- a `.blend`, an `.flp`, an `.als` -- references its
 assets relative to itself and freely upward, out of its own folder. Since
@@ -247,15 +247,14 @@ each needs its own undo. When you apply to a folder twice, run undo twice. After
 says what the next undo of that folder will reach, and gives a step that does
 it. When an undo restored every file and says nothing about another apply, no
 apply of that folder is left to undo. When an undo record does not open, sweep
-says it cannot tell. See [undo, status and journals](undo-and-journals.md).
+says it cannot tell. `etudes history --tool sweep` lists sweep records. `etudes undo ID` reverses one by ID. See [undo, status and journals](undo-and-journals.md).
 
 ## Rules the tools share
 
-**Never coin a label the filesystem did not already contain.** A folder named
-`Tax return 2024` is itself a disclosure, visible in Finder, indexed by
-Spotlight, captured by every backup. Group names come only from words your own
-filenames already carry. If *you* want a revealing name, `sweep review` will let
-you choose one after telling you what it costs.
+**Folder names are visible.** A folder named `Tax return 2024` can appear
+in Finder, Spotlight and backups. Sweep uses built-in groups unless you
+choose a route, supply a mapping or use a proposer. Interactive review also
+lets you choose a name.
 
 **Reading more must mean acting less.** `sweep --inspect-content` is off by
 default and needs consent separate from `--yes`. What it reads can only ever
@@ -288,8 +287,9 @@ sweep propose --plan ~/desktop.plan --plan-digest SHA --proposal proposal.json \
 sweep apply --plan ~/desktop-proposed.plan --plan-digest SHA2 --yes --json
 ```
 
-The folder must already exist directly under the plan's root and is one plain
-name. A file keeps its name. Files the proposal does not name stay where they
+The destination is one plain, visible folder name directly under the root.
+`require_existing` needs the folder to be there. Use `allow_create` to let
+apply make it for the first file moved into it. A file keeps its name. Files the proposal does not name stay where they
 are, and `rest` must say `"leave"`. One bad decision refuses the whole proposal
 and writes no plan. A proposal is at most 1 MiB and 5,000 decisions. The plan it
 writes applies, and undoes, like any other. `sweep propose` reads no file contents.

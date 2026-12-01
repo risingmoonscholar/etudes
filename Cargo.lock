@@ -75,21 +75,21 @@ dependencies = [
 
 [[package]]
 name = "etude-cli-support"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-core",
 ]
 
 [[package]]
 name = "etude-core"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "fixtures",
 ]
 
 [[package]]
 name = "etude-keep"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "chacha20poly1305",
  "etude-core",
@@ -97,11 +97,11 @@ dependencies = [
 
 [[package]]
 name = "etude-read"
-version = "0.5.5"
+version = "0.6.0"
 
 [[package]]
 name = "etudes-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-core",
  "etude-keep",
@@ -113,7 +113,7 @@ dependencies = [
 
 [[package]]
 name = "fixtures"
-version = "0.5.5"
+version = "0.6.0"
 
 [[package]]
 name = "generic-array"
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "journal-dump"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-core",
  "etude-keep",
@@ -167,7 +167,7 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "pack-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-cli-support",
  "etude-core",
@@ -197,7 +197,7 @@ dependencies = [
 
 [[package]]
 name = "stash-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-cli-support",
  "etude-core",
@@ -213,7 +213,7 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sweep-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-cli-support",
  "etude-core",
@@ -240,7 +240,7 @@ dependencies = [
 
 [[package]]
 name = "unpack-cli"
-version = "0.5.5"
+version = "0.6.0"
 dependencies = [
  "etude-cli-support",
  "etude-core",

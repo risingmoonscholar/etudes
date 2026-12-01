@@ -647,11 +647,14 @@ fn no_journal_and_dry_runs_leave_no_record_and_another_key_cannot_undo() {
     assert!(recorded.exists());
 }
 
+/// Exit 0 means `etudes undo` can take it back. A key that cannot be used is
+/// found before anything is written, so pack and unpack refuse as stash does.
 #[test]
-fn an_unusable_key_does_not_stop_the_work_but_says_no_record_was_saved() {
+fn an_unusable_key_refuses_pack_and_unpack_before_anything_is_written() {
     let base = Base::new("undo-nokey");
     let source = project(&base, "proj");
     let archive = base.dir.join("proj.tar");
+    let before = tree(&base.dir);
     let out = base.run(
         Some("not-a-key"),
         &[
@@ -662,30 +665,230 @@ fn an_unusable_key_does_not_stop_the_work_but_says_no_record_was_saved() {
             "--json",
         ],
     );
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(
+        query(
+            &text(&out.stdout),
+            "(value['status'], value['reason']['code'], value['reason']['retry'], value['reason']['subject']['kind'])"
+        ),
+        "('refused', 'journal_key_unavailable', 'after_change', 'journal')"
+    );
+    assert_eq!(tree(&base.dir), before, "a refused pack wrote something");
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("Nothing was changed."), "{stderr}");
+    assert!(stderr.contains("--no-journal"), "{stderr}");
+    assert!(!stderr.contains("not-a-key"));
+
+    // An archive to extract, made with a key that works.
+    packed(&base, &source, &archive, &[]);
+    let before = tree(&base.dir);
+    let out_dir = base.dir.join("out");
+    let extract = [
+        "unpack",
+        archive.to_str().unwrap(),
+        "--into",
+        out_dir.to_str().unwrap(),
+        "--json",
+    ];
+    let out = base.run(Some("not-a-key"), &extract);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(
+        query(
+            &text(&out.stdout),
+            "(value['status'], value['reason']['code'])"
+        ),
+        "('refused', 'journal_key_unavailable')"
+    );
+    assert_eq!(tree(&base.dir), before, "a refused unpack wrote something");
+    assert!(text(&out.stderr).contains("Nothing was changed."));
+
+    // --no-journal is the one way to work without undo, and it needs no key.
+    let mut unrecorded = extract.to_vec();
+    unrecorded.push("--no-journal");
+    let out = base.run(Some("not-a-key"), &unrecorded);
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(archive.exists());
+    assert!(out_dir.join("README.md").exists());
     assert_eq!(
         query(&text(&out.stdout), "value['details']['undo']"),
-        "{'recorded': False, 'reason': 'record_not_saved'}"
+        "{'recorded': False, 'reason': 'no_journal'}"
     );
-    assert!(text(&out.stderr).contains("no undo record was saved"));
-    assert!(!text(&out.stderr).contains("not-a-key"));
+    let second = base.dir.join("second.tar");
     let out = base.run(
         Some("not-a-key"),
         &[
-            "unpack",
-            archive.to_str().unwrap(),
-            "--into",
-            base.dir.join("out").to_str().unwrap(),
+            "pack",
+            source.to_str().unwrap(),
+            "-o",
+            second.to_str().unwrap(),
+            "--no-journal",
             "--json",
         ],
     );
     assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
-    assert!(base.dir.join("out/README.md").exists());
-    assert_eq!(
-        query(&text(&out.stdout), "value['details']['undo']['reason']"),
-        "record_not_saved"
+    assert!(second.exists());
+    // A dry run writes nothing, so it asks for no key.
+    let out = base.run(
+        Some("not-a-key"),
+        &["pack", source.to_str().unwrap(), "--dry-run", "--json"],
     );
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+}
+
+/// The record goes in the state folder. A state folder that cannot be written
+/// is found before the work, like the key, so nothing is extracted or packed.
+#[test]
+fn a_store_that_cannot_be_written_refuses_before_anything_is_written() {
+    let base = Base::new("undo-nostore");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar");
+    packed(&base, &source, &archive, &[]);
+    // A file where the journal store belongs: the key is fine, the store is not.
+    let blocked = base.dir.join("state-file");
+    std::fs::write(&blocked, b"not a folder").unwrap();
+    let before = tree(&base.dir);
+    let run = |args: &[&str]| {
+        base.command(Some(KEY_A))
+            .env("ETUDE_STATE_DIR", &blocked)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let second = base.dir.join("second.tar");
+    let out_dir = base.dir.join("out");
+    for args in [
+        &[
+            "pack",
+            source.to_str().unwrap(),
+            "-o",
+            second.to_str().unwrap(),
+            "--json",
+        ][..],
+        &[
+            "unpack",
+            archive.to_str().unwrap(),
+            "--into",
+            out_dir.to_str().unwrap(),
+            "--json",
+        ],
+    ] {
+        let out = run(args);
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert_eq!(
+            query(
+                &text(&out.stdout),
+                "(value['status'], value['reason']['code'], value['reason']['subject']['kind'])"
+            ),
+            "('refused', 'journal_write_failed', 'journal')"
+        );
+        let stderr = text(&out.stderr);
+        assert!(stderr.contains("Nothing was changed."), "{stderr}");
+        assert!(stderr.contains("--no-journal"), "{stderr}");
+        assert_eq!(tree(&base.dir), before, "{args:?} wrote something");
+    }
+    // --no-journal needs no store.
+    let out = run(&[
+        "unpack",
+        archive.to_str().unwrap(),
+        "--into",
+        out_dir.to_str().unwrap(),
+        "--no-journal",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(out_dir.join("README.md").exists());
+}
+
+/// The record is written after the output is published, because it holds the
+/// output's identity. The key and the store were checked first, and the write
+/// can still fail: here an extracted file cannot be read to be hashed, and an
+/// archive cannot be read back. The output stays, and the run is not a
+/// success: an agent that reads only the exit code is not told it has an undo
+/// it does not have.
+#[test]
+fn a_record_that_cannot_be_written_leaves_the_output_and_exits_incomplete() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = Base::new("undo-norecord");
+    let probe = base.dir.join("probe");
+    std::fs::write(&probe, b"x").unwrap();
+    std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read(&probe).is_ok() {
+        // The superuser reads through mode bits; the condition cannot be set up.
+        return;
+    }
+    let incomplete = "(value['status'], value['reason']['code'], value['reason']['subject']['kind'], value['details']['undo'], value['recovery']['operation'])";
+    let expected = "('incomplete', 'journal_write_failed', 'journal', {'recorded': False, 'reason': 'record_not_saved'}, '')";
+
+    // An archive holding a file whose mode lets nobody read it.
+    let archive = base.dir.join("locked.tar");
+    let made = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import io, sys, tarfile\n\
+             with tarfile.open(sys.argv[1], 'w') as t:\n\
+             \x20   for name, mode in (('a.txt', 0o644), ('locked.txt', 0o000)):\n\
+             \x20       info = tarfile.TarInfo(name); info.size = 3; info.mode = mode\n\
+             \x20       t.addfile(info, io.BytesIO(b'abc'))\n",
+            archive.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let out_dir = base.dir.join("out");
+    let extract = [
+        "unpack",
+        archive.to_str().unwrap(),
+        "--into",
+        out_dir.to_str().unwrap(),
+    ];
+    let mut with_json = extract.to_vec();
+    with_json.push("--json");
+    let out = base.run(Some(KEY_A), &with_json);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read(out_dir.join("a.txt")).unwrap(), b"abc");
+    assert!(
+        out_dir.join("locked.txt").symlink_metadata().is_ok(),
+        "the extraction was taken away"
+    );
+    assert_eq!(query(&text(&out.stdout), incomplete), expected);
+    assert!(text(&out.stderr).contains("no undo record was saved"));
+    assert_eq!(files_in(&base.state()), Vec::<String>::new());
+
+    // Without --json the exit code says the same, and no undo step is offered.
+    let plain_dir = base.dir.join("plain");
+    let mut plain = extract.to_vec();
+    plain[3] = plain_dir.to_str().unwrap();
+    let out = base.run(Some(KEY_A), &plain);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(plain_dir.join("a.txt").exists());
+    assert!(!text(&out.stdout).contains("etudes undo"));
+
+    // pack under a umask that publishes an archive nobody can read back.
+    let source = project(&base, "proj");
+    let packed_to = base.dir.join("proj.tar");
+    let out = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            "umask 777; exec \"$@\"",
+            "sh",
+            common::ETUDES,
+            "pack",
+            source.to_str().unwrap(),
+            "-o",
+            packed_to.to_str().unwrap(),
+            "--json",
+        ])
+        .env("ETUDE_STATE_DIR", base.state())
+        .env("ETUDE_JOURNAL_KEY", KEY_A)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(
+        packed_to.symlink_metadata().is_ok(),
+        "the published archive was taken away"
+    );
+    assert_eq!(query(&text(&out.stdout), incomplete), expected);
+    assert!(text(&out.stderr).contains("no undo record was saved"));
+    assert_eq!(files_in(&base.state()), Vec::<String>::new());
 }
 
 #[test]

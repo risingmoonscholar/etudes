@@ -290,13 +290,15 @@ assert_eq 0 "$(find "$ETUDE_STATE_DIR" -name '*.journal' | wc -l | tr -d ' ')" '
 # supplied-key environment and prove it leaves the encrypted history alone.
 make_tree "$W/unpack-history"
 assert_exit 0 'unpack control records an encrypted sweep' -- "$SWEEP" apply "$W/unpack-history" --yes
-journals=$(shasum "$ETUDE_STATE_DIR"/*.journal)
+journals=$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)
 mkdir -p "$W/unpack-input" "$W/unpack-source"
 printf 'archive payload' > "$W/unpack-source/payload.txt"
 tar -cf "$W/unpack-input/example.tar" -C "$W/unpack-source" payload.txt
 assert_exit 0 'unpack apply with supplied journal key' -- "$UNPACK" "$W/unpack-input/example.tar"
 assert_eq 'archive payload' "$(cat "$W/unpack-input/example/payload.txt" 2>/dev/null)" 'unpack extracted original bytes'
-assert_eq "$journals" "$(shasum "$ETUDE_STATE_DIR"/*.journal)" 'unpack leaves encrypted journal bytes unchanged'
+# unpack writes its own undo record; every other tool's record must be untouched.
+assert_eq "$journals" "$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)" 'unpack leaves encrypted journal bytes unchanged'
+assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name 'unpack-*.journal' | wc -l | tr -d ' ')" 'unpack wrote one undo record of its own'
 assert_exit 0 'sweep undo after unpack restores' -- "$SWEEP" undo "$W/unpack-history"
 restored "$W/unpack-history" 'sweep restores after unpack'
 

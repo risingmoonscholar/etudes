@@ -1,7 +1,7 @@
 {
   "checked_date": "2026-09-25",
   "revision": "02378728c998438662d37672a84182ac981a316a",
-  "reviewer": "Cursor CLI Agent mode, sandbox enabled, auto-review enabled; read-only prompt; no files edited",
+  "reviewer": "Night Watch, sandbox enabled, auto-review enabled; read-only prompt; no files edited",
   "public_tag_state": {
     "sweep-v0.5.3": "absent (GitHub API 404; git ls-remote and matching-refs checked)",
     "stash-v0.5.3": "absent (GitHub API 404; git ls-remote and matching-refs checked)",
@@ -27,7 +27,7 @@
   "gate": {
     "scripts/check-release.py --published": "Fails closed on missing advertised candidate tags; rejected all three 0.5.3 tags absent.",
     "scripts/check-pages-release.py": "Against live public tags, rejects the 0.5.3 page because latest tagged versions are sweep/stash 0.5.2 and unpack 0.5.1.",
-    "origin/main_pages_workflow": "Does not invoke scripts/check-pages-release.py; gate is absent from origin/main and current gate exists only on unpushed branch codex/0-5-3-release-demos.",
+    "origin/main_pages_workflow": "Does not invoke scripts/check-pages-release.py; gate is absent from origin/main and current gate exists only on the unpushed release-demo branch.",
     "consequence": "The local fail-closed gate did not protect the already-deployed Pages workflow; workflow wiring must reach main before future Pages runs can be gated."
   },
   "stress_account_audit": [

@@ -545,6 +545,12 @@ fn run(request: &Request) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    // The key is taken before anything is written: a successful pack is one
+    // `etudes undo` can take back, so a key that cannot be had refuses here.
+    let key = match undo_key(request.no_journal) {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
     let mut temp = match publish::Temp::beside(&dest) {
         Ok(temp) => temp,
         Err(error) => {
@@ -607,11 +613,8 @@ fn run(request: &Request) -> ExitCode {
                 etude_cli_support::envelope::status("incomplete");
                 etude_cli_support::envelope::detail(manifest_json);
                 // The archive is there, so it is still recorded.
-                let undo = record_undo(&root, &dest, &written.sha256, None, request.no_journal);
-                etude_cli_support::envelope::detail_field(
-                    "undo",
-                    undo_json(undo.as_deref(), request.no_journal),
-                );
+                let undo = record_undo(&root, &dest, &written.sha256, None, key.as_ref());
+                etude_cli_support::envelope::detail_field("undo", undo.json());
                 return match problem {
                     ManifestProblem::Exists => refusal(Code::DestinationExists, destination(path)),
                     ManifestProblem::Io(error) => io_failure(&error, path),
@@ -624,8 +627,19 @@ fn run(request: &Request) -> ExitCode {
         &dest,
         &written.sha256,
         manifest.as_deref(),
-        request.no_journal,
+        key.as_ref(),
     );
+    if matches!(undo, Undo::Failed) {
+        // The archive is whole and stays; what is missing is the promise that
+        // it can be taken back, so this is not a success.
+        etude_cli_support::envelope::status("incomplete");
+        etude_cli_support::envelope::detail(manifest_json);
+        etude_cli_support::envelope::detail_field("undo", undo.json());
+        return failure(
+            Code::JournalWriteFailed,
+            Some(Subject::wait("journal", None)),
+        );
+    }
     let folders = walked.items.len() - file_count;
     println!(
         "pack: packed {} ({}) into {}",
@@ -640,53 +654,99 @@ fn run(request: &Request) -> ExitCode {
     if let Some(text) = left_out(&walked) {
         println!("  left out: {text}");
     }
-    if let Some(id) = &undo {
+    if let Undo::Saved(id) = &undo {
         println!("  take it back while it is unchanged: etudes undo {id}");
     }
     etude_cli_support::envelope::detail(manifest_json);
-    etude_cli_support::envelope::detail_field(
-        "undo",
-        undo_json(undo.as_deref(), request.no_journal),
-    );
+    etude_cli_support::envelope::detail_field("undo", undo.json());
     ExitCode::SUCCESS
 }
 
-/// `details.undo`: whether `etudes undo` can take this archive back, and how.
-fn undo_json(id: Option<&str>, no_journal: bool) -> String {
-    match id {
-        Some(id) => j::obj(&[
-            ("recorded", j::bool(true)),
-            ("id", j::str(id)),
-            ("command", j::str(&format!("etudes undo {id}"))),
-        ]),
-        None => j::obj(&[
-            ("recorded", j::bool(false)),
-            (
-                "reason",
-                j::str(if no_journal {
-                    "no_journal"
-                } else {
-                    "record_not_saved"
-                }),
-            ),
-        ]),
+/// Whether `etudes undo` can take this archive back.
+enum Undo {
+    /// `--no-journal`.
+    Off,
+    Saved(String),
+    /// The archive is published and the record could not be written.
+    Failed,
+}
+
+impl Undo {
+    /// `details.undo`.
+    fn json(&self) -> String {
+        match self {
+            Self::Saved(id) => j::obj(&[
+                ("recorded", j::bool(true)),
+                ("id", j::str(id)),
+                ("command", j::str(&format!("etudes undo {id}"))),
+            ]),
+            Self::Off => j::obj(&[
+                ("recorded", j::bool(false)),
+                ("reason", j::str("no_journal")),
+            ]),
+            Self::Failed => j::obj(&[
+                ("recorded", j::bool(false)),
+                ("reason", j::str("record_not_saved")),
+            ]),
+        }
     }
+}
+
+/// The key the undo record will be sealed with, or `None` under
+/// `--no-journal`. A key that cannot be had, or a journal store
+/// that cannot be written, refuses with nothing written.
+fn undo_key(no_journal: bool) -> Result<Option<[u8; 32]>, ExitCode> {
+    if no_journal {
+        return Ok(None);
+    }
+    let key = match etude_keep::key() {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                etude_cli_support::journal_key_problem(
+                    "pack",
+                    &error,
+                    matches!(error, etude_keep::KeepError::SuppliedKey),
+                    true,
+                )
+            );
+            return Err(refusal(
+                Code::JournalKeyUnavailable,
+                Some(Subject::wait("journal", None)),
+            ));
+        }
+    };
+    // The record is written after the work, so ask now whether it could be:
+    // a store that cannot be written refuses here, with nothing done.
+    if let Err(error) = etude_core::journal::store_writable() {
+        eprintln!(
+            "pack: {}. Nothing was changed.\nFix the state folder, or pass --no-journal; it removes undo.",
+            etude_cli_support::journal_write_problem(&error)
+        );
+        etude_cli_support::envelope::status("refused");
+        return Err(failure(
+            Code::JournalWriteFailed,
+            Some(Subject::wait("journal", None)),
+        ));
+    }
+    Ok(Some(key))
 }
 
 /// Save the encrypted undo record of an archive (and manifest) that was just
 /// published: its path, SHA-256, device and inode. It is written afterwards
-/// because it holds the identity of the published file; when it cannot be,
-/// the archive stands and says so.
+/// because it holds the identity of the published file. When it cannot be,
+/// the archive stays and the run ends incomplete.
 fn record_undo(
     source: &Path,
     archive: &Path,
     sha256_hex: &str,
     manifest: Option<&Path>,
-    no_journal: bool,
-) -> Option<String> {
-    if no_journal {
-        return None;
-    }
+    key: Option<&[u8; 32]>,
+) -> Undo {
+    let Some(key) = key else {
+        return Undo::Off;
+    };
     let known: Option<[u8; 32]> = (0..32)
         .map(|i| {
             sha256_hex
@@ -699,25 +759,19 @@ fn record_undo(
     if let Some(manifest) = manifest {
         files.push((manifest, None));
     }
-    let saved = etude_keep::key()
-        .map_err(|error| error.to_string())
-        .and_then(|key| {
-            etude_core::output::record_files("pack", source, &files, &etude_keep::Keyed(key))
-                .map_err(|error| error.to_string())
-        });
-    match saved {
+    match etude_core::output::record_files("pack", source, &files, &etude_keep::Keyed(*key)) {
         Ok(recorded) => {
             etude_cli_support::envelope::recovery_operation(&recorded.id);
             etude_cli_support::envelope::effect("undo_records_saved", 1);
-            Some(recorded.id)
+            Undo::Saved(recorded.id)
         }
-        Err(why) => {
+        Err(error) => {
             eprintln!(
                 "pack: the archive is published, but no undo record was saved ({}). `etudes undo` cannot take it back; remove {} by hand if you need to.",
-                shown_text(&why),
+                shown_text(&error.to_string()),
                 shown(archive)
             );
-            None
+            Undo::Failed
         }
     }
 }

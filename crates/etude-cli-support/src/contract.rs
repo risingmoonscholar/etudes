@@ -24,7 +24,7 @@ pub const PACK_SUFFIXES: &[(&str, &str)] =
     &[(".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar", "tar")];
 
 /// The schema version of pack's declaration.
-pub const PACK_SCHEMA_VERSION: u32 = 2;
+pub const PACK_SCHEMA_VERSION: u32 = 3;
 
 /// This table is also the unpack dispatch table. Aliases are real formats on
 /// the command surface and must be enumerated, not hidden behind a family name.
@@ -156,7 +156,7 @@ pub fn declaration(
             j::num(match tool {
                 Tool::Sweep => SCHEMA_VERSION + 15,
                 Tool::Stash => 16,
-                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 7,
+                Tool::Unpack | Tool::Pack => SCHEMA_VERSION + 8,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -685,7 +685,9 @@ pub fn declaration(
         fields.push(("undo", j::obj(&[
             ("record", j::str("written_after_the_one_rename_that_publishes;_encrypted_in_the_journal_store_as_unpack-ID.journal;_one_entry_for_the_extracted_folder_and_each_folder_file_and_link_in_it")),
             ("identity", j::str("device_inode_size_modified_second_first_and_last_4096_bytes_hash_and_sha256_of_each_file's_whole_content;_sha256_of_a_link's_target;_device_and_inode_of_each_folder")),
-            ("not_saved", j::str("the_extraction_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal")),
+            ("key", j::str("acquired_before_anything_is_written_unless_--no-journal;_an_unusable_key_refuses_exit_2_reason_journal_key_unavailable_and_nothing_is_extracted")),
+            ("store", j::str("checked_before_anything_is_written_unless_--no-journal:_the_state_folder_is_made_and_one_empty_file_is_created_in_it_and_removed;_a_store_that_cannot_be_written_refuses_status_refused_exit_3_reason_journal_write_failed_and_nothing_is_extracted")),
+            ("not_saved", j::str("--no-journal:_exit_0_details.undo.recorded_false_reason_no_journal;_a_record_that_still_cannot_be_written_after_publication,_as_when_an_extracted_file_cannot_be_read_or_the_disk_fills:_the_extraction_stays,_status_incomplete_exit_3_reason_journal_write_failed,_stderr_says_so,_details.undo.recorded_false_reason_record_not_saved")),
             ("result", j::str("details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id")),
             ("command", j::str("etudes_undo_ID_or_etudes_undo;_unpack_has_no_undo_verb")),
             ("removes", j::str("the_extracted_folder_and_everything_recorded_in_it,_contents_before_folders;_never_the_archive")),
@@ -1116,9 +1118,21 @@ fn pack_declaration(version: &str) -> String {
                     ),
                 ),
                 (
+                    "key",
+                    j::str(
+                        "acquired_before_anything_is_written_unless_--no-journal_or_--dry-run;_an_unusable_key_refuses_exit_2_reason_journal_key_unavailable_and_nothing_is_written",
+                    ),
+                ),
+                (
+                    "store",
+                    j::str(
+                        "checked_before_anything_is_written_unless_--no-journal_or_--dry-run:_the_state_folder_is_made_and_one_empty_file_is_created_in_it_and_removed;_a_store_that_cannot_be_written_refuses_status_refused_exit_3_reason_journal_write_failed_and_nothing_is_written",
+                    ),
+                ),
+                (
                     "not_saved",
                     j::str(
-                        "the_archive_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal",
+                        "--no-journal:_exit_0_details.undo.recorded_false_reason_no_journal;_a_record_that_still_cannot_be_written_after_publication,_as_when_the_archive_cannot_be_read_back_or_the_disk_fills:_the_archive_stays,_status_incomplete_exit_3_reason_journal_write_failed,_stderr_says_so,_details.undo.recorded_false_reason_record_not_saved",
                     ),
                 ),
                 (

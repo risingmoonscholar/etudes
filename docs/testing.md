@@ -2,13 +2,13 @@
 
 Back to the [README](../README.md).
 
-## Check the claims in a minute
+## Run the tests
 
-Every étude ships the same two witnesses. Neither is a promise; both are
-commands you can run.
+The workspace tests cover sweep, stash, unpack, pack and the multi-call
+`etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 852 tests
+cargo test --all                # 1060 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -17,40 +17,41 @@ program that opens a TCP connection must succeed unsandboxed and be denied
 under the profile. On macOS, all tests except the SIGTERM process-control
 witness run under denial; Seatbelt hides child enumeration from that test, so
 the script runs it separately outside denial. That witness makes no network
-calls. The denied suite witnesses that its exercised code paths open no
-sockets; it does not exercise the `security`, `unzip`, `gunzip`, or `tar`
-subprocess call sites.
+calls. The denied suite checks the code paths these fixtures exercise. A pass
+does not establish what an untested invocation of a system tool can do.
 
 It uses `sandbox-exec`, so it is macOS like everything else here. Run it
 anywhere else and it exits `2` saying the claim cannot be made on this host,
 rather than passing. A witness that quietly passes where it cannot observe
 anything is worse than no witness.
 
-Beyond that, `etude-core` has **zero dependencies**, asserted by a test. There is no third-party code in the path that decides what happens
-to your files.
+The `etude-core` library declares **zero dependencies** for its classification
+and planning code. The tests use the workspace fixture generator.
 
 ## Try it without risking a real folder
 
 The fixture generator builds a deliberately adversarial tree: tax forms,
 medical records, an identity document, a filename containing a tab, a 200-character
-filename, symlinks that point outside the directory. No real file of yours is
-read during development or testing.
+filename, symlinks that point outside the directory. The generator supplies its own file contents.
 
 ```sh
 cargo run -p fixtures --bin mkfx -- /tmp/demo
 cargo run -p sweep-cli --bin sweep -- /tmp/demo
+cargo run -p etudes-cli --bin etudes -- pack /tmp/demo --dry-run
 cargo run -p stash-cli --bin stash -- /tmp/demo --for 3d
 ```
 
-## What is broken
+The pack dry run exits 2 with `secrets_found`. The fixture includes a file
+named `.ssh/id_rsa` and a PEM private-key header in `notes-d.txt`.
 
-I wrote an adversarial harness and pointed it at my own tools: 88 scenarios
-covering macOS filesystem hazards, crashes mid-apply, races between plan and
+## Filesystem stress tests
+
+The stress harness runs 95 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
 apply, exact item-cap boundaries, and real disk images for full, read-only and
 case-sensitive volumes.
 
 ```sh
-bash stress/run.sh        # 88 scenarios
+bash stress/run.sh        # 95 scenarios
 ```
 
 Every failed assertion is actionable. Timing is recorded as a measurement, but
@@ -87,11 +88,13 @@ Runs with only unproven assertions exit 2; a run with no assertions fails.
 ```
 crates/
   etude-core/    scan, plan, apply, journal-first undo, zero dependencies
-  etude-keep/    journal encryption (XChaCha20-Poly1305, keychain or supplied key)
+  etude-keep/    journal encryption (XChaCha20-Poly1305, supplied, local or keychain key)
   etude-read/    content inspection, mlock'd, zeroed, never persisted
   etude-cli-support/ the progress layer, result envelope, refusal codes and contracts shared by the CLIs
   sweep-cli/     bin: sweep
   stash-cli/     bin: stash
-  unpack-cli/    bin: unpack, dispatches to system tools, parses nothing
-  fixtures/      synthetic adversarial trees; no real file is read in testing
+  unpack-cli/    bin: unpack, checks archive members and runs system extractors
+  pack-cli/      bin: pack, writes tar and gzip-compressed tar archives
+  etudes-cli/    bin: etudes, runs the four tools, history, undo, proposer and MCP
+  fixtures/      builds synthetic adversarial trees
 ```

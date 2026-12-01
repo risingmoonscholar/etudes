@@ -10,6 +10,8 @@ kill criterion requires a new protocol revision, committed before the product
 change that relies on it. A failed or uninspectable claim is not silently
 reworded into a pass.
 
+The [Finder spike findings](FINDER-SPIKE-FINDINGS.md) record the platform measurements.
+
 ## 1. Decision summary
 
 Use Finder Quick Actions as the entry point, implemented as signed macOS Action

@@ -1,88 +1,85 @@
-# Contributing
+# Contributing to Études
 
-## Specifications carry their sources
+## Set up a test shell
 
-Before code that depends on how a platform behaves, the specification for that
-work names the document that says so. Syntax, environment, permissions,
-endpoints and state all come from the platform's own documentation. None of
-them are derived from what seems likely.
+Use macOS, the Xcode Command Line Tools, stable Rust with rustfmt and Clippy,
+and Python 3.11 or later. Run the following from the repository root. It opens a shell
+with a temporary home, a private state directory and a random journal key.
+Run the checks below in that shell. Exit it when finished.
 
-A specification section that rests on platform behaviour has a **Sources**
-list. Each entry is a document, a standard, or a manual page, with the
-specific claim taken from it. "Camera files are usually named `IMG_` plus a
-number" is not sourceable and does not belong in a spec. "DCF (JEITA CP-3461)
-names an image file as four alphanumeric characters followed by a number in
-0001..9999" is.
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+scratch=$(mktemp -d)
+mkdir -p "$scratch/home" "$scratch/state"
+env HOME="$scratch/home" ETUDE_STATE_DIR="$scratch/state" \
+    ETUDE_JOURNAL_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')" \
+    CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" \
+    bash --noprofile --norc
+rm -rf -- "$scratch"
+```
 
-Where the primary document is paywalled or unavailable, cite the best
-secondary source **and say which it is**. A secondary source is enough to
-build on and not enough to call verified.
+## Before opening a pull request
 
-An unsourced platform claim does not block thinking. It blocks the spec
-being called finished, and it blocks a test corpus being called evidence.
+Build the workspace, check formatting and lints, then run the tests. The test
+wrapper also checks whether the suite left files in its temporary directory.
 
-### Why this is a rule and not advice
+```sh
+cargo build --workspace
+cargo fmt --all --check
+cargo clippy --all-targets --all-features -- -D warnings
+bash scripts/check-temp-leak.sh -- cargo test --all
+python3 scripts/check-tool-contracts.py
+bash scripts/check-claims.sh
+```
 
-A guess about platform behaviour is the most expensive kind, because it
-survives every reviewer who has not read the document either, and it survives
-tests written from the same guess.
+CI runs formatting, Clippy and the Rust tests on macOS and Linux. macOS is the
+supported platform. Run the socket-denial check on an online Mac. It verifies
+that the host can open a connection before it tests the sandbox.
 
-This was written after an actual failure in this repository. The argument for
-matching `1099` as a bare substring rested on the claim that filenames have no
-reliable delimiters, with a set of macOS copy-name variants invented to support
-it. macOS names duplicates predictably and Apple documents it. The proposed fix
-was then measured against a corpus of thirty filenames that had also been
-invented, and it passed cleanly, which proved nothing at all: a corpus drawn
-from the same guesses as the rule will always agree with the rule.
+```sh
+bash scripts/no-network-test.sh
+```
 
-Reading the actual standard produced a better rule and a different bug. DCF
-specifies four digits; the fixture that reported the bug generates five. The
-filename in the issue title cannot come from a camera.
+For a tool or harness change, run the fast stress tier on macOS. It exercises
+everyday tool operations. The load tier covers scale and resource pressure.
+The platform tier covers host features such as mounted disk images. Pull
+requests run the fast tier unless every changed file is on the
+[skip list](scripts/stress-ci-scope.sh). CI reports the reason for a skip.
+Pushes, scheduled runs and manual runs select all three tiers. [CI workflow](.github/workflows/ci.yml)
 
-### Test corpora
+```sh
+python3 scripts/check-agent-demo.py --base origin/main
+python3 scripts/check-stress-catalog.py
+python3 scripts/check-stress-taste.py
+python3 scripts/test_stress_rules.py
+STRESS_TIER=fast bash scripts/check-temp-leak.sh -- bash scripts/stress-ratchet.sh
+```
 
-A corpus is evidence when its entries come from the platform's documented
-behaviour or from real observed files. A corpus assembled from imagination is
-a restatement of the author's assumptions, and its passing is not a result.
+Run the planted bugs for the scenario you changed against release binaries.
+The final argument selects scenarios by name. This example checks scenario
+131. Omit the argument to run every planted bug. See the [testing guide](docs/testing.md)
+and the [planted-bug guide](stress/mustfire/README.md) for details.
 
-Fixtures that stand in for a platform's output follow that platform's format.
-A camera fixture that does not conform to DCF is testing a filename no camera
-will produce.
+```sh
+cargo build --release --workspace
+BIN="$PWD/target/release" python3 stress/mustfire/run.py 131-
+```
 
-## Every change goes through a pull request
+CI also plants faults in its checkout to test ZIP extraction, progress
+reporting, journal keys, pack and stash garbage collection.
 
-Including one-line documentation commits. `main` has no branch protection, the
-pre-push hook only checks for orphaned merges, and nothing else will stop a
-direct push -- so this is a rule people keep rather than one a machine enforces.
+## Change requirements
 
-The size of a change is not the test. The commit that prompted writing this down
-was a README edit pinning the install command to a release tag: small, and also
-the kind of change a reviewer should see, and it moved `main` past a tag that had
-just been cut. If a change feels too trivial to justify a branch, that is the
-moment the habit is being tested rather than an exception to it.
+- **Cite platform behaviour.** Give each specification section a sources list for its platform claims so a reviewer can check each one against the manual or standard. If only a secondary source is available, identify it and mark the claim unverified.
+- **Build test corpora from documented behaviour or observed files.** A fixture based on the implementation's assumptions can repeat its mistake. For example, a DCF filename starts with four permitted characters followed by a number from 0001 through 9999. A fixture named `ABCD10000.JPG` cannot establish what a DCF camera produces. [DCF 2.0, §4.3.1](https://www.jeita.or.jp/cgi-bin/standard_e/pdf.cgi?jk_n=51&jk_pdf_file=CP-3461A_e.pdf#page=21)
+- **Open a pull request for every change**, including a one-line documentation edit. Reviewers can then check exactly what will land. After resolving a rebase, rerun the checks on the resolved tree.
+- **Exercise each changed tool in a new or updated stress scenario.** Run the actual binary against a disposable fixture and assert what the user would see or what happened to the files. Each scenario numbered 131 or higher needs a planted bug in [the case list](stress/mustfire/cases.json) that makes that scenario report a failed assertion.
+- **Keep stress results comparable.** Give each scenario a contract, capability, tier and disposition in the [catalog](stress/catalog.json). Record its measured passing assertion floor in the [baseline](stress/baseline.json) and any expected unproven count in [the pins](stress/unproven.json). Preserve existing floors. If the fixture cannot reproduce the condition, report it as unproven.
+- **Version a changed capability contract.** Bump the tool's declaration version, add its pin under `docs/contracts/vN/`, and update the current copy under `v1/`. Retain the previous declaration so callers can identify what changed. [Capability contracts](docs/contracts/README.md)
+- **Add a changelog entry.** Describe the change from the user's point of view so readers can tell what the release changes for them. [Changelog](CHANGELOG.md)
 
-This file is its own evidence. It was written on 2026-08-14, committed to a
-branch, and never merged -- four days sitting where nobody would find it, holding
-a rule that had been asked for explicitly. Work that does not go through a pull
-request does not reliably arrive.
-
-Two things worth having next to the rule:
-
-- **The stress suite runs on pull requests, and always reports.** It did not
-  once: the ratchet job was skipped on PRs, so a green page said nothing about
-  the scenarios, and one pull request existed *because* the ratchet was red
-  while its own page showed all-green throughout. It now runs whenever a change
-  touches code or the harness, and reports a skip -- rather than nothing -- for
-  documentation-only diffs. A required check that never reports leaves a pull
-  request pending forever, which is why it reports either way.
-- **A rebased branch is re-tested on the resolved tree.** Running the suite
-  during a rebase with unresolved conflicts still prints a passing count. That is
-  a number shaped like a result.
-
-### When changing a stress case
-
-Put the answer to these questions in the scenario header or the pull request,
-where the next reviewer can find it:
+For a new or changed stress case, answer these questions in the scenario
+header or the pull request.
 
 1. Which user operation and failure does this represent?
 2. What proves the fixture and any intervention actually occurred?
@@ -91,4 +88,15 @@ where the next reviewer can find it:
 5. What bounds its time and resources?
 6. Which existing contract does it replace, or which distinct gap does it fill?
 
-A case that cannot answer these is not ready to become permanent stress cost.
+## Issues and security reports
+
+Write a bug report with the steps to reproduce the problem, what you expected,
+what happened and the effect on the user. Keep design proposals and names of
+agents, models and vendors out of public reports. The [issue checker](scripts/check-issues.py)
+checks reports, comments and their edit history. Issues filed by the project's
+agent end with this line.
+
+> Filed by Night Watch, an agent running the Witness checks on this repo.
+
+Report suspected vulnerabilities through GitHub's private vulnerability
+reporting form. The [security policy](SECURITY.md) gives the reporting details.

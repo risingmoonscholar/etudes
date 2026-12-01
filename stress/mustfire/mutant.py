@@ -753,6 +753,82 @@ def unpack_extracts_dmg(tool, args, rs):
     return p.returncode
 
 
+def _bad_key_works_anyway(tool, args):
+    """The behaviour before the key was taken first: the work is done with no
+    undo record, and the exit is 0."""
+    p = run(tool, args)
+    if p.returncode == 2 and b"journal_key_unavailable" in p.stdout and "--no-journal" not in args:
+        again = run(tool, [*args, "--no-journal"])
+        emit(again, err=again.stderr + b"no undo record was saved\n")
+        return 0
+    emit(p)
+    return p.returncode
+
+
+def unpack_bad_key_extracts_anyway(tool, args, rs):
+    """unpack with an unusable key extracts anyway and exits 0."""
+    return _bad_key_works_anyway(tool, args)
+
+
+def pack_bad_key_packs_anyway(tool, args, rs):
+    """pack with an unusable key packs anyway and exits 0."""
+    return _bad_key_works_anyway(tool, args)
+
+
+def _blocked_store_works_anyway(tool, args):
+    """The store cannot be written and the tool goes ahead: the work is done
+    with no undo record, though the exit and the message still say refused."""
+    p = run(tool, args)
+    if p.returncode == 3 and b"Nothing was changed." in p.stderr and "--no-journal" not in args:
+        run(tool, [*args, "--no-journal"])
+    emit(p)
+    return p.returncode
+
+
+def unpack_blocked_store_extracts_anyway(tool, args, rs):
+    """unpack with a store it cannot write extracts anyway."""
+    return _blocked_store_works_anyway(tool, args)
+
+
+def pack_blocked_store_packs_anyway(tool, args, rs):
+    """pack with a store it cannot write packs anyway."""
+    return _blocked_store_works_anyway(tool, args)
+
+
+def _unsaved_record_exits_zero(tool, args):
+    """The output is in place and no undo record was written; the tool says
+    so on stderr and still exits 0."""
+    p = run(tool, args)
+    emit(p)
+    if p.returncode == 3 and b"no undo record was saved" in p.stderr:
+        return 0
+    return p.returncode
+
+
+def unpack_unsaved_record_exits_zero(tool, args, rs):
+    """unpack whose record could not be written exits 0."""
+    return _unsaved_record_exits_zero(tool, args)
+
+
+def pack_unsaved_record_exits_zero(tool, args, rs):
+    """pack whose record could not be written exits 0."""
+    return _unsaved_record_exits_zero(tool, args)
+
+
+def pack_unsaved_record_removes_archive(tool, args, rs):
+    """pack rolls back: with no record written, it deletes the archive it
+    published, which is a delete of bytes nothing recorded."""
+    p = run(tool, args)
+    _, output = _pack_paths(args)
+    if p.returncode == 3 and b"no undo record was saved" in p.stderr and output is not None:
+        try:
+            os.unlink(output)
+        except OSError:
+            pass
+    emit(p)
+    return p.returncode
+
+
 MUTANTS = {
     "apply_noop": ("sweep", "apply", apply_noop),
     "apply_returns_odd_name": ("sweep", "apply", apply_returns_odd_name),
@@ -804,6 +880,13 @@ MUTANTS = {
     "undo_removes_changed_archive": ("etudes", "undo", undo_removes_changed_archive),
     "pack_dot_writes_inside": ("pack", "", pack_dot_writes_inside),
     "unpack_extracts_dmg": ("unpack", "*", unpack_extracts_dmg),
+    "unpack_bad_key_extracts_anyway": ("unpack", "*", unpack_bad_key_extracts_anyway),
+    "pack_bad_key_packs_anyway": ("pack", "", pack_bad_key_packs_anyway),
+    "unpack_blocked_store_extracts_anyway": ("unpack", "*", unpack_blocked_store_extracts_anyway),
+    "pack_blocked_store_packs_anyway": ("pack", "", pack_blocked_store_packs_anyway),
+    "unpack_unsaved_record_exits_zero": ("unpack", "*", unpack_unsaved_record_exits_zero),
+    "pack_unsaved_record_exits_zero": ("pack", "", pack_unsaved_record_exits_zero),
+    "pack_unsaved_record_removes_archive": ("pack", "", pack_unsaved_record_removes_archive),
 }
 
 

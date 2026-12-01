@@ -1292,6 +1292,31 @@ impl Journal {
     }
 }
 
+/// Whether a record could be saved in the journal store right now: the state
+/// folder is made as a save would make it, and one empty file is created in
+/// it and removed.
+///
+/// For a tool whose record is written after its work (unpack, pack), this is
+/// asked before the work, so a store that cannot be written refuses with
+/// nothing done. It cannot promise the later save: the disk can still fill.
+pub fn store_writable() -> Result<(), JournalError> {
+    let dir = state_dir();
+    fs::create_dir_all(&dir).map_err(JournalError::Io)?;
+    restrict_dir(&dir);
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or_default();
+    // Not a `.journal` name, so nothing that lists records ever sees it.
+    let probe = dir.join(format!("store-check-{}-{nanos}.tmp", std::process::id()));
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+        .map_err(JournalError::Io)?;
+    fs::remove_file(&probe).map_err(JournalError::Io)
+}
+
 /// Journals older than this are dropped by the next run that opens records.
 ///
 /// A journal is an index of the user's filenames. Even sealed, keeping it

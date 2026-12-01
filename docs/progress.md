@@ -1,6 +1,6 @@
 # Structured progress
 
-Every operation that takes time or writes takes one flag, `--progress-json`, and writes newline-delimited JSON records on stderr alongside normal diagnostics. The flag, the schema, the writer and the human milestones are one layer, `crates/etude-cli-support/src/progress.rs`. A tool supplies counts it observed and nothing else.
+The operations below accept `--progress-json` and write newline-delimited JSON records on stderr alongside normal diagnostics. The flag, the schema, the writer and the human milestones are one layer, `crates/etude-cli-support/src/progress.rs`. A tool supplies counts it observed and nothing else.
 
 | Operation | Command | `planned` | `completed` | `journalled` |
 | --- | --- | --- | --- | --- |
@@ -11,7 +11,7 @@ Every operation that takes time or writes takes one flag, `--progress-json`, and
 | `extract` | `unpack ARCHIVE` | distinct members of the judged listing, without metadata unpack drops | planned members seen in private staging, see below | zero |
 | `list` | `unpack ARCHIVE --list` | members in the plain listing | the same, once the listing returned | zero |
 
-`--json` still writes one result envelope on stdout, unchanged by the flag. Records and the envelope share an operation ID. Without the flag, the same layer writes the human milestones to stderr: one updating line on a terminal, at most ten lines when redirected, and nothing below 100 items. Stdout carries neither. Other commands refuse the flag.
+On commands that accept `--json`, stdout still carries one result envelope. Records and the envelope share an operation ID. Without the flag, the same layer writes the human milestones to stderr: one updating line on a terminal, at most ten lines when redirected, and nothing below 100 items. Stdout carries neither. The same operations accept the flag through the `etudes` binary. Neither `pack SOURCE` nor `etudes pack SOURCE` accepts it. Both exit 2 with `unknown_option`.
 
 ## Schema 1
 
@@ -60,4 +60,4 @@ The ZIP difference is inside the spread of the runs in both directions, so no sl
 
 A new tool calls `Reporter::for_operation(label, operation)`, feeds it `StructuredProgress` values it observed, and calls `finish(exit_code)`. `indeterminate()` covers the time before it can count. It declares its operations through `structured_progress` in the contract, and its counts belong in the table above. A tool that cannot observe members while a system tool runs writes `planning` and the terminal record and no `advancing`. Bytes are not in schema 1: nothing on main has a denominator for them that does not come from an archive header. A byte count would need schema 2.
 
-`scripts/check-progress-records.py` is the independent reader used by every tool's tests and by `stress/scenarios/113-shared-progress.sh`. `scripts/check-progress-mutation.sh` plants faults that those tests must reject.
+`scripts/check-progress-records.py` is the independent reader used by the sweep, stash and unpack progress tests and by `stress/scenarios/113-shared-progress.sh`. `scripts/check-progress-mutation.sh` plants faults that those tests must reject.

@@ -53,13 +53,13 @@
       "result": "PASS_EXPECTED_REJECTION",
       "reason": "The live GitHub Release API lookup succeeded. The gate rejected the checked-out demo manifest (0.5.3 for all tools) against latest stable releases sweep 0.5.2, stash 0.5.2, and unpack 0.5.1. The gate reads local checkout files; it does not fetch hosted Pages content."
     },
-    "independent_cursor_review": {
+    "independent_review": {
       "result": "COMPLETED",
       "reviewed_revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
       "evidence_file": "0.5.3-independent-review-85d1946-20260925.json",
       "reason": "No product defect was found for #103 or #12. The first review identified stale checkout metadata, a broken evidence path, an overstated hosted-manifest gate claim, and a CLI-level progress stream/bound test gap. Those corrections passed a follow-up review; no remaining defect was reported."
     }
   },
-  "external_state": "A separate read-only Cursor review fetched the public tag state and hosted transcript manifest: all v0.5.3 tags are absent, stable versions are sweep/stash 0.5.2 and unpack 0.5.1, while hosted Pages still advertises 0.5.3. See 0.5.3-independent-review-85d1946-20260925.json.",
+  "external_state": "A separate read-only review fetched the public tag state and hosted transcript manifest: all v0.5.3 tags are absent, stable versions are sweep/stash 0.5.2 and unpack 0.5.1, while hosted Pages still advertises 0.5.3. See 0.5.3-independent-review-85d1946-20260925.json.",
   "publication": "The branch was subsequently pushed and PR #107 is ready for review. No tag, release, merge, or deployment was performed."
 }

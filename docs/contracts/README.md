@@ -660,14 +660,28 @@ domains `journal_store` and `keychain_if_no_supplied_key`;
 disables it. The new section `undo` declares the record, what `etudes undo`
 removes, and that it refuses with exit 3 and `output_changed`, removing
 nothing, when a recorded item differs or something was added.
-`status_lookup.support` is `etudes_history`. `--list` records nothing. A record
-that cannot be saved does not fail the extraction: `details.undo.recorded` is
-`false`. `v11/unpack.json` pins this declaration and `v1/unpack.json` mirrors
-it; `v10/unpack.json` remains retained.
+`status_lookup.support` is `etudes_history`. `--list` records nothing. In
+version 11 a record that could not be saved did not fail the extraction:
+`details.undo.recorded` was `false` and the exit was 0. `v11/unpack.json`
+retains that declaration.
+
+**Unpack version 12** makes exit 0 mean the extraction can be taken back,
+unless `--no-journal` was given. The journal key is acquired before anything
+is written; an unusable key refuses with exit 2 and `journal_key_unavailable`,
+and nothing is extracted. The state folder is checked next: it is made, and
+one empty file is created in it and removed; a store that cannot be written
+refuses with status `refused`, exit 3 and `journal_write_failed`, and nothing
+is extracted. A record that still cannot be written after publication (the
+disk fills, or an extracted file cannot be read to be hashed) leaves the
+extraction in place and ends with status `incomplete`, exit 3 and
+`journal_write_failed`; `details.undo.recorded` is `false`. `refusal_codes`
+gains both codes for `extract`, and `undo` gains `key` and `store`. This is breaking for a
+caller that relied on exit 0 with an unusable key. `v12/unpack.json` pins this
+declaration and `v1/unpack.json` mirrors it.
 
 ## pack
 
-`pack contract --json` declares schema version 2. Its operations are `pack`
+`pack contract --json` declares schema version 3. Its operations are `pack`
 and `dry_run` (`--dry-run`); a dry run reads the same tree and writes nothing.
 The source is never changed. `network.subprocesses` names `/usr/bin/gzip`,
 which runs only for `.tar.gz` and `.tgz` output, with an empty environment,
@@ -685,8 +699,9 @@ in `history/v1/pack.json`.
   `new_manifest_file_bytes_if_manifest` and the write domains `journal_store`
   and `keychain_if_no_supplied_key`. `persistent_state`, `reversibility`,
   `status_lookup` and the new section `undo` declare this. `--no-journal`
-  keeps no record, and a dry run records nothing. A record that cannot be
-  saved does not fail the run: `details.undo.recorded` is `false`.
+  keeps no record, and a dry run records nothing. In version 2 a record that
+  could not be saved did not fail the run: `details.undo.recorded` was `false`
+  and the exit was 0. `v2/pack.json` retains that declaration.
 - With no `--output`, the default is `./SOURCE-NAME.tar.gz`, unless the
   working folder is inside SOURCE (as in `pack .`); then it is
   `SOURCE-NAME.tar.gz` beside SOURCE. An explicit `--output` inside SOURCE is
@@ -696,6 +711,20 @@ in `history/v1/pack.json`.
   folder that is empty in SOURCE, or holds only symlinks, is still packed.
 - `secret_refusal.names` gains `kubeconfig`, `*.kubeconfig` and
   `.kube/config`.
+
+**Pack version 3** makes exit 0 mean the archive can be taken back, unless
+`--no-journal` was given. The journal key is acquired before anything is
+written, and not at all in a dry run; an unusable key refuses with exit 2 and
+`journal_key_unavailable`, and nothing is written. The state folder is checked
+next: it is made, and one empty file is created in it and removed; a store
+that cannot be written refuses with status `refused`, exit 3 and
+`journal_write_failed`, and nothing is written. A record that still cannot be
+written after publication (the disk fills, or the archive cannot be read back)
+leaves the archive in place and ends with status `incomplete`, exit 3 and
+`journal_write_failed`; `details.undo.recorded` is `false`. `refusal_codes`
+gains both codes for `pack`, and `undo` gains `key` and `store`.
+This is breaking for a caller that relied on exit 0 with an unusable key.
+`v3/pack.json` pins this declaration and `v1/pack.json` mirrors it.
 
 `formats.archive_creation` lists the output suffixes `.tar.gz`, `.tgz` and
 `.tar`; any other suffix is refused with `unsupported_format` before anything is

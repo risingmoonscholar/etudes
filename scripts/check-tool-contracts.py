@@ -1219,6 +1219,73 @@ def unpack_archive(probe):
     return zip_archive(probe.directory / "payload.zip", [("payload", os.urandom(200_000))])
 
 
+def output_bad_key(probe):
+    """unpack and pack take the key before writing: an unusable one refuses,
+    and nothing is extracted, packed or left behind."""
+    if probe.tool == "unpack":
+        arguments = (unpack_archive(probe),)
+    else:
+        arguments = (pack_source(probe), "-o", probe.directory / "out.tar.gz")
+    before = snapshot(probe.directory)
+    result = probe.run(*arguments, "--json", codes=(2,),
+                       environment={**probe.environment, "ETUDE_JOURNAL_KEY": "not-a-key"})
+    require(snapshot(probe.directory) == before, "a refused key still wrote something")
+    require(json.loads(result.stdout)["status"] == "refused", "an unusable key is not refused")
+    return result
+
+
+def output_store_unwritable(probe):
+    """The key is fine and the journal store is a file. That is found before
+    the work, so nothing is extracted or packed."""
+    if probe.tool == "unpack":
+        arguments = (unpack_archive(probe),)
+    else:
+        arguments = (pack_source(probe), "-o", probe.directory / "out.tar.gz")
+    blocked = probe.directory / "state-file"
+    blocked.write_bytes(b"synthetic file where the journal store belongs")
+    before = snapshot(probe.directory)
+    result = probe.run(*arguments, "--json", codes=(3,),
+                       environment={**probe.environment, "ETUDE_STATE_DIR": str(blocked)})
+    require(snapshot(probe.directory) == before,
+            "a journal store that cannot be written still let something be written")
+    require(json.loads(result.stdout)["status"] == "refused",
+            "a store that cannot be written, with nothing done, is not refused")
+    return result
+
+
+def output_record_unwritable(probe):
+    """The key and the store are fine, and the record still cannot be written
+    after publication: an extracted file nobody can read cannot be hashed, and
+    an archive published under umask 777 cannot be read back. The output
+    stays, and the run is not a success."""
+    needs_denied_permissions()
+    if probe.tool == "unpack":
+        archive = probe.directory / "locked.tar"
+        with tarfile.open(archive, "w") as writer:
+            for name, mode in (("a.txt", 0o644), ("locked.txt", 0o000)):
+                entry = tarfile.TarInfo(name)
+                entry.size, entry.mode = 3, mode
+                writer.addfile(entry, io.BytesIO(b"abc"))
+        made, command = probe.directory / "locked" / "locked.txt", [probe.binary, str(archive), "--json"]
+        mask = 0o022
+    else:
+        made = probe.directory / "out.tar.gz"
+        command, mask = [probe.binary, str(pack_source(probe)), "-o", str(made), "--json"], 0o777
+    result = subprocess.run(command, cwd=probe.directory, env=probe.environment,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                            preexec_fn=lambda: os.umask(mask))
+    require(result.returncode == 3, f"{probe.tool}: an unsaved record exited {result.returncode}, expected 3")
+    envelope = json.loads(result.stdout)
+    probe.envelope(envelope)
+    require(made.is_file(), "the published output was taken away without a record of it")
+    require(envelope["status"] == "incomplete" and
+            envelope["details"]["undo"] == {"recorded": False, "reason": "record_not_saved"} and
+            envelope["recovery"]["operation"] == "" and
+            not list(probe.state.glob("*.journal")),
+            "an unsaved undo record was reported as a success or as an undo")
+    return result
+
+
 def unpack_unsupported_format(probe):
     archive = probe.directory / "image.dmg"
     archive.write_bytes(b"not a supported format")
@@ -1364,6 +1431,8 @@ CODE_PROBES = {
         "unsafe_input": unpack_unsafe_input,
         "permission_denied": unpack_permission_denied,
         "extraction_stopped": unpack_extraction_stopped,
+        "journal_key_unavailable": output_bad_key,
+        "journal_write_failed": (output_store_unwritable, output_record_unwritable),
     },
     "pack": {
         "invalid_arguments": lambda p: p.run("--json", codes=(2,)),
@@ -1374,6 +1443,8 @@ CODE_PROBES = {
         "unsafe_input": (pack_output_inside_source, pack_special_file),
         "secrets_found": pack_secrets_found,
         "permission_denied": pack_permission_denied,
+        "journal_key_unavailable": output_bad_key,
+        "journal_write_failed": (output_store_unwritable, output_record_unwritable),
     },
 }
 

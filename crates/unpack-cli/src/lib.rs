@@ -1555,6 +1555,12 @@ fn unpack_checked(
     // SIGKILL cannot run cleanup and may leave the system extractor alive;
     // staging keeps that orphan's partial tree out of the requested path so a
     // retry is never refused because a half-extraction already exists.
+    // The key first: a successful extraction is one `etudes undo` can take
+    // back, so a key that cannot be had refuses before anything is written.
+    let key = match undo_key(args) {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
     staging::recover(&dest);
     let staged = match staging::Staging::reserve(&dest, &entries) {
         Ok(staged) => staged,
@@ -1802,7 +1808,19 @@ fn unpack_checked(
         selected_kept
     };
     etude_cli_support::envelope::effect("entries_published", kept);
-    let undo = record_undo(archive, &dest, args);
+    let undo = record_undo(archive, &dest, key.as_ref());
+    // The files are whole and stay; what is missing is the promise that they
+    // can be taken back, so this is not a success.
+    let finish = || match undo {
+        UndoRecord::Failed => {
+            etude_cli_support::envelope::status("incomplete");
+            failure(
+                ReasonCode::JournalWriteFailed,
+                Some(Subject::wait("journal", None)),
+            )
+        }
+        _ => ExitCode::SUCCESS,
+    };
     etude_cli_support::envelope::effect("paths_audited", audited);
     etude_cli_support::envelope::effect("metadata_files_removed", removed);
     if flag(args, "--json") {
@@ -1830,7 +1848,7 @@ fn unpack_checked(
                 ("undo", undo.json()),
             ])
         );
-        return ExitCode::SUCCESS;
+        return finish();
     }
 
     println!("\n  Extracted to {}/", dest.display());
@@ -1867,7 +1885,7 @@ fn unpack_checked(
     if let UndoRecord::Saved(id) = &undo {
         println!("  Take it back while it is unchanged: etudes undo {id}");
     }
-    ExitCode::SUCCESS
+    finish()
 }
 
 /// Whether the published folder can be taken back by `etudes undo`.
@@ -1900,22 +1918,64 @@ impl UndoRecord {
     }
 }
 
-/// Save the encrypted undo record of a folder that was just published. The
-/// record needs the identity of every published file, so it can only be
-/// written afterwards; when it cannot be, the extraction stands and says so.
-fn record_undo(archive: &Path, dest: &Path, args: &[String]) -> UndoRecord {
+/// The key the undo record will be sealed with, or `None` when no record is
+/// kept. A key that cannot be had, or a journal store
+/// that cannot be written, refuses with nothing written.
+fn undo_key(args: &[String]) -> Result<Option<[u8; 32]>, ExitCode> {
     // Unit tests run in this process with the developer's own state folder.
     if flag(args, "--no-journal") || cfg!(test) {
-        return UndoRecord::Off;
+        return Ok(None);
     }
-    let saved = etude_keep::key()
-        .map_err(|error| error.to_string())
-        .and_then(|key| {
-            let source = archive
-                .canonicalize()
-                .unwrap_or_else(|_| archive.to_path_buf());
-            let root = dest.canonicalize().map_err(|e| plain_io_error(&e))?;
-            etude_core::output::record_tree("unpack", &source, &root, &etude_keep::Keyed(key))
+    let key = match etude_keep::key() {
+        Ok(key) => key,
+        Err(error) => {
+            eprintln!(
+                "{}",
+                etude_cli_support::journal_key_problem(
+                    "unpack",
+                    &error,
+                    matches!(error, etude_keep::KeepError::SuppliedKey),
+                    true,
+                )
+            );
+            return Err(refusal(
+                ReasonCode::JournalKeyUnavailable,
+                Some(Subject::wait("journal", None)),
+            ));
+        }
+    };
+    // The record is written after the work, so ask now whether it could be:
+    // a store that cannot be written refuses here, with nothing done.
+    if let Err(error) = etude_core::journal::store_writable() {
+        eprintln!(
+            "unpack: {}. Nothing was changed.\nFix the state folder, or pass --no-journal; it removes undo.",
+            etude_cli_support::journal_write_problem(&error)
+        );
+        etude_cli_support::envelope::status("refused");
+        return Err(failure(
+            ReasonCode::JournalWriteFailed,
+            Some(Subject::wait("journal", None)),
+        ));
+    }
+    Ok(Some(key))
+}
+
+/// Save the encrypted undo record of a folder that was just published. The
+/// record needs the identity of every published file, so it can only be
+/// written afterwards. When it cannot be, the files stay and the run ends
+/// incomplete.
+fn record_undo(archive: &Path, dest: &Path, key: Option<&[u8; 32]>) -> UndoRecord {
+    let Some(key) = key else {
+        return UndoRecord::Off;
+    };
+    let source = archive
+        .canonicalize()
+        .unwrap_or_else(|_| archive.to_path_buf());
+    let saved = dest
+        .canonicalize()
+        .map_err(|e| plain_io_error(&e))
+        .and_then(|root| {
+            etude_core::output::record_tree("unpack", &source, &root, &etude_keep::Keyed(*key))
                 .map_err(|error| error.to_string())
         });
     match saved {

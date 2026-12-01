@@ -1,89 +1,96 @@
-<h1 align="center">Études</h1>
+# Études
 
-Études is a set of four command-line tools for files on macOS. You install
-and use each tool separately, or all of them as one `etudes` binary.
+Études has four command-line tools for files on macOS. Install one tool on its
+own, or install `etudes` to run all four as subcommands.
 
-- **sweep** sorts the files in a folder into groups. It shows you a plan
-  first and moves nothing until you apply the plan.
-  Sweep decides from filesystem and Finder organization metadata only; it never
-  reads file contents to decide. When it moves a file it reads the first and
-  last 4 KiB, so undo can tell if that file changed. There is one exception,
-  and only when you ask for it: with `--plan --intent TEXT`, a built-in proposer
-  reads at most the first 4 KiB of text files the plan may already move, on
-  this machine, to place them by what you asked for. `--proposer none` turns it
-  off. See [sweep](docs/sweep.md).
-- **stash** moves files into a hidden holding folder and does not delete them.
-  `stash pop` moves them back. The one exception is a stash you made with
-  `--ttl`: once that time has passed, `stash gc` or your next stash deletes
-  what it holds. See [stash](docs/stash.md).
-- **unpack** extracts an archive into one new folder. If the extraction
-  fails, it puts no files in place. See [unpack](docs/unpack.md).
-- **pack** packs a folder into one archive that is the same, byte for byte,
-  each time. It leaves out what `.gitignore` excludes and refuses to pack a
-  file that looks like a secret. `pack .` from inside a folder writes the
-  archive beside the folder.
+- **sweep** shows how it would group files in a folder. Apply the plan to move
+  them. [Sweep guide](docs/sweep.md)
+- **stash** moves items into a hidden holding folder. `stash pop` brings them
+  back. A batch given a `--ttl` can be permanently deleted after it expires,
+  by `stash gc` or the next successful stash. [Stash guide](docs/stash.md)
+- **unpack** lists an archive or extracts it into a new folder. It checks the
+  extracted files before moving the folder into place. [Unpack guide](docs/unpack.md)
+- **pack** writes a reproducible tar or gzip-compressed tar archive. It honors
+  `.gitignore` and refuses files that look like secrets. Run `pack .` inside
+  a folder to write its archive beside it. [Pack guide](docs/pack.md)
 
-`etudes history` lists what the four tools did, newest first, without a file
-name. `etudes undo` reverses one operation: it moves a sweep or a stash back,
-and it removes a folder that unpack extracted or an archive that pack made,
-but only while every file in it is unchanged and nothing has been added. See
-[undo and journals](docs/undo-and-journals.md).
+`etudes history` lists recorded operations from all four tools, newest first,
+without file names. `etudes undo ID` reverses one operation. For pack and
+unpack it removes the output if the recorded items are unchanged and nothing
+has been added. [Undo and journals](docs/undo-and-journals.md)
 
 ## Install
 
-You need Rust and Cargo. Get them from <https://rustup.rs>.
+**0.6.0 is a release candidate.** Install from a clone to try it now. The five
+tagged commands below will work after those tags are published.
+[Published releases](https://github.com/risingmoonscholar/etudes/releases)
 
-**Caution: 0.5.5 is a release candidate, not a published release.** The
-commands below use the 0.5.5 tags. They will work only when the project
-publishes those tags. For the published versions, see
-[Releases](https://github.com/risingmoonscholar/etudes/releases).
+With Rust and Cargo installed, choose the binary you want. The last line
+installs the combined `etudes` binary. [Install Rust](https://rustup.rs)
 
 ```sh
-cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag sweep-v0.5.5 sweep-cli
-cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag stash-v0.5.5 stash-cli
-cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag unpack-v0.5.5 unpack-cli
+cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag sweep-v0.6.0 sweep-cli
+cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag stash-v0.6.0 stash-cli
+cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag unpack-v0.6.0 unpack-cli
+cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag pack-v0.6.0 pack-cli
+cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag etudes-v0.6.0 etudes-cli
 ```
 
-The `--tag` flag pins each tool to a tagged version. Without `--tag`, you get
-the current state of `main`.
+Run these commands from the root of a clone of the candidate.
 
-To install this candidate from a clone of this repository, run
-`cargo install --path crates/sweep-cli --locked`. For the other tools, use
-`crates/stash-cli` or `crates/unpack-cli`.
+```sh
+cargo install --locked --path crates/etudes-cli
+etudes --version
+```
 
-Cargo puts the tools in `~/.cargo/bin`. To make sure that the tools are
-installed, run `sweep --version`. It prints `sweep 0.5.5`.
+It prints `etudes 0.6.0`. For a standalone tool, use the same install command
+with `crates/sweep-cli`, `crates/stash-cli`, `crates/unpack-cli` or `crates/pack-cli`.
 
 ## First use
 
+Try these commands from a directory containing a sample folder named `notes`.
+Give it a few ordinary text files. In the last command, replace `ID` with the
+operation ID printed by pack.
+
 ```sh
-sweep ~/Desktop                 # show the plan; nothing moves
-stash ~/Desktop                 # move the folder's contents into a hidden holding folder
-stash pop ~/Desktop             # move them back
-unpack a.zip --list             # show what is inside; extract nothing
+etudes sweep notes                 # preview groups
+etudes stash notes                 # hold the items
+etudes stash pop notes             # bring them back
+etudes pack notes                   # write notes.tar.gz
+etudes unpack notes.tar.gz --list   # list the archive members
+etudes history                      # find the pack operation
+etudes undo ID                      # remove that archive
 ```
 
-To see all the commands and options of a tool, run `sweep help`, `stash help`
-or `unpack help`.
+## Use from an agent
+
+Use `--json` for structured results. Run `<tool> contract --json` for the
+capabilities of sweep, stash, unpack or pack. Start `etudes mcp` for the MCP
+server over standard input and output. [Agent guide](docs/agents.md)
 
 ## Documentation
 
-- [Documentation site](https://risingmoonscholar.github.io/etudes/): how to
-  install, the docs for each tool, and recorded runs.
-- [SECURITY.md](SECURITY.md): the security properties of the tools, and the
-  properties that the tools do not have.
-- [JSON and exit codes](docs/json-and-exit-codes.md),
-  [undo and journals](docs/undo-and-journals.md) and
-  [testing](docs/testing.md).
+**Default sweep behavior.** Sweep decides from
+filesystem and Finder organization metadata only; it never reads file contents
+to decide. When it moves a file it reads the first and last 4 KiB, so undo can
+tell if that file changed. With `--plan --intent TEXT`, the built-in proposer
+can also read the first 4 KiB of eligible text files to choose a folder.
+`--proposer none` disables it. The combined binary also exposes it as
+`etudes proposer`. [Sweep guide](docs/sweep.md)
 
-The help and some messages of the tools point to this README. These are the
-pages that they mean:
+- **Existing folders.** The profile for `sweep --scheme existing` maps
+  extensions to folder names. [Profile format](docs/sweep.md#use-folders-you-already-have)
+- **Journal key.** Supply the same `ETUDE_JOURNAL_KEY` for the operation and
+  its undo to use encrypted journals without a login keychain.
+  [Key setup](docs/undo-and-journals.md#encrypted-undo-without-a-login-keychain)
+- **Unpack size limit.** Unpack can exceed its limit between checks. The
+  measured overshoot on the documented fixture reached 16,777,215 bytes.
+  [Measurement and limits](docs/unpack.md#an-audited-transaction)
 
-- [The profile format for `sweep --scheme existing`](docs/sweep.md#use-folders-you-already-have).
-- [The `ETUDE_JOURNAL_KEY` setup for undo without a login keychain](docs/undo-and-journals.md#encrypted-undo-without-a-login-keychain).
-- [The size limit of `unpack`](docs/unpack.md#an-audited-transaction). The
-  limit is soft. The largest measured amount above it was 16,777,215 bytes.
+[Documentation site](https://risingmoonscholar.github.io/etudes/) ·
+[Security](SECURITY.md) · [JSON and exit codes](docs/json-and-exit-codes.md) ·
+[Testing](docs/testing.md)
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE)

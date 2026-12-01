@@ -40,6 +40,6 @@ PY
   echo "wrote site/gifs/$name.gif"
 }
 
-record sweep-progress "sweep 0.5.5 — progress and undo" 2.4
-record stash-custody "stash 0.5.5 — clear now, restore later" 2.5
-record unpack-safety "unpack 0.5.5 — accept and refuse" 1.2
+record sweep-progress "$("$ETUDES_DEMO_BIN/sweep" --version) — progress and undo" 2.4
+record stash-custody "$("$ETUDES_DEMO_BIN/stash" --version) — clear now, restore later" 2.5
+record unpack-safety "$("$ETUDES_DEMO_BIN/unpack" --version) — accept and refuse" 1.2

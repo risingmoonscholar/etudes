@@ -1,7 +1,7 @@
 {
   "checked_date": "2026-09-25",
   "reviewed_revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
-  "method": "Cursor CLI, auto-review, sandbox enabled; read-only prompt",
+  "method": "Night Watch, auto-review, sandbox enabled; read-only prompt",
   "review_result": "No product defect found for the scoped #103 and #12 changes. The follow-up review found the evidence, documentation, scale scenario, and workflow corrections sound.",
   "product_review": {
     "issue_103": {
@@ -42,7 +42,7 @@
   },
   "evidence_findings": [
     "The Pages-workflow evidence described revision 0237872 and an uncommitted worktree although the reviewed state was clean at 85d1946.",
-    "The candidate-check evidence pointed to docs/0.5.3-independent-release-review-20260925.json; the actual file is under release-evidence/.",
+    "The candidate-check evidence pointed to the wrong folder for the independent review. The record is at docs/release-evidence/0.5.3-independent-release-review-20260925.json.",
     "The local Pages gate result was described as a rejection of the hosted manifest, which it does not fetch.",
     "The release account described the 0237872 state as current and did not distinguish a future-deployment gate from correction of already-hosted content."
   ],
@@ -55,6 +55,6 @@
   "remaining_external_limits": [
     "Candidate installs from proposed tags cannot run until the user publishes those tags.",
     "The live Pages manifest remains at 0.5.3; the release-only workflow is in PR #107, ready for review but not merged or deployed.",
-    "No Factory certification is claimed."
+    "This review did not certify the release."
   ]
 }

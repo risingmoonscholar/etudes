@@ -30,7 +30,7 @@ what = "etudes history and etudes undo: one newest-first log of sweep, stash, un
 watched_by = ["cargo test --all"]
 
 [surface.output-undo-records]
-what = "the undo record unpack and pack write after publishing (device, inode, size, modified second, edge hash and whole-file SHA-256 of every item made, sealed as unpack-ID.journal or pack-ID.journal), --no-journal, a record that cannot be saved leaving the work in place and saying so; and etudes undo of such a record: the one path outside stash gc that deletes files, removing what was made only while every recorded item still there matches and nothing was added, removing nothing and exiting 3 otherwise, never touching the source"
+what = "the undo record unpack and pack write after publishing (device, inode, size, modified second, edge hash and whole-file SHA-256 of every item made, sealed as unpack-ID.journal or pack-ID.journal), --no-journal, the journal key taken and the state folder checked before anything is written so an unusable key or an unwritable store refuses with nothing made, a record that cannot be written after publication leaving the work in place and ending incomplete with exit 3; and etudes undo of such a record: the one path outside stash gc that deletes files, removing what was made only while every recorded item still there matches and nothing was added, removing nothing and exiting 3 otherwise, never touching the source"
 watched_by = ["cargo test --all", "check-tool-contracts.py"]
 
 [surface.etudes-agent-surface]

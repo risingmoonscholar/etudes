@@ -5,13 +5,14 @@
 # behaves exactly as its standalone build does.
 #
 # Before publishing to a tap:
-#   - cut an `etudes-vX.Y.Z` tag and set `tag:` and `revision:` to it;
+#   - after tagging, replace the 40 zeros in revision: with the full commit SHA
+#     printed by git rev-parse 'etudes-v0.6.0^{commit}'.
 #   - `brew audit --new --formula ./etudes.rb` and `brew test etudes`.
 class Etudes < Formula
   desc "Local-first file tools: sweep, stash, unpack and pack in one binary"
   homepage "https://github.com/risingmoonscholar/etudes"
   url "https://github.com/risingmoonscholar/etudes.git",
-      tag:      "etudes-v0.5.5",
+      tag:      "etudes-v0.6.0",
       revision: "0000000000000000000000000000000000000000"
   license "Apache-2.0"
   head "https://github.com/risingmoonscholar/etudes.git", branch: "main"

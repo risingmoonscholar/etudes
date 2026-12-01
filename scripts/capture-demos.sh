@@ -34,9 +34,10 @@ mkdir -p "$caps"
 
 # The fixture is built inside a directory named Desktop so the captured output
 # reads naturally. Only its parent path is substituted at render time.
-home="$work/home"
-mkdir -p "$home"
-"$bin/mkfx" "$home/Desktop" >/dev/null
+export HOME="$work/home"
+mkdir -p "$HOME"
+cd "$work"
+"$bin/mkfx" "$HOME/Desktop" >/dev/null
 
 n=0
 capture() {
@@ -51,10 +52,10 @@ capture() {
   set -e
 }
 
-capture sweep-plan    'sweep ~/Desktop'                "$bin/sweep" "$home/Desktop"
-capture sweep-explain 'sweep ~/Desktop --explain'      "$bin/sweep" "$home/Desktop" --explain
-capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$home/Desktop" --json
-# The three helps are captured, not restated. The page used to carry a
+capture sweep-plan    'sweep ~/Desktop'                "$bin/sweep" "$HOME/Desktop"
+capture sweep-explain 'sweep ~/Desktop --explain'      "$bin/sweep" "$HOME/Desktop" --explain
+capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$HOME/Desktop" --json
+# The help texts are captured, not restated. The page used to carry a
 # hand-written table of usage and flags beside these, and it drifted exactly
 # the way a second copy always does: it omitted --since and --max-size, said
 # `forget` destroys all journals and the key, and said stash moves EVERYTHING
@@ -63,13 +64,15 @@ capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$home/Deskt
 capture sweep-help    'sweep help'                     "$bin/sweep" help
 capture stash-help    'stash help'                     "$bin/stash" help
 capture unpack-help   'unpack help'                    "$bin/unpack" help
+capture pack-help     'pack help'                      "$bin/pack" help
 
 # stash mutates the tree, so it runs last against its own copy.
-cp -R "$home/Desktop" "$home/Stashable"
-capture stash-put     'stash ~/Desktop --for 3d'       "$bin/stash" "$home/Stashable" --for 3d
+cp -R "$HOME/Desktop" "$HOME/Stashable"
+capture stash-put     'stash ~/Desktop --for 3d'       "$bin/stash" "$HOME/Stashable" --for 3d
 
+cd "$root"
 mkdir -p site
-python3 - "$caps" "$home" "$work" site/transcripts.json "$bin" <<'PY'
+python3 - "$caps" "$HOME" "$work" site/transcripts.json "$bin" <<'PY'
 import json, os, re, subprocess, sys
 
 caps, home, work, out = sys.argv[1:5]
@@ -77,14 +80,14 @@ caps, home, work, out = sys.argv[1:5]
 # rather than read from a manifest. The page used to hardcode "v0.3" in its
 # template, so it went on saying 0.3 through the whole of 0.4 and nothing
 # noticed -- a version is a claim like any other here.
-# Per tool, asked of each binary. One ambient version stamped onto all three
+# Per tool, asked of each binary. One ambient version stamped onto all
 # panels is how the site showed stash and unpack at a version they are frozen
 # below -- the tools version separately now, and the page has to say what
 # each binary says, not what the workspace happens to be.
 versions = {}
-for tool in ("sweep", "stash", "unpack"):
+for tool in ("sweep", "stash", "unpack", "pack"):
     versions[tool] = subprocess.run([os.path.join(sys.argv[5], tool), "--version"],
-                                    capture_output=True, text=True).stdout.strip().split()[-1]
+                                    cwd=work, capture_output=True, text=True, check=True).stdout.strip().split()[-1]
 version = versions["sweep"]  # legacy field; per-tool is authoritative
 
 rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"],

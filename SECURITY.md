@@ -1,345 +1,386 @@
 # Security
 
-Written from the code, not from intent. Every claim here names the thing that
-enforces it, so you can check rather than trust.
-
-This replaces `docs/sweep/THREAT-MODEL.md`, which claimed `openat` with
-`O_NOFOLLOW`, a path-scrubbing panic handler, `cargo vet`, reproducible builds
-and published checksums. None of those exist, and none ever did. A privacy
-tool asserting security machinery it does not have is worse than one that says
-nothing, so that file is deleted rather than corrected.
+Études runs with the permissions of one local user. Sweep organizes files, stash
+holds them for later, unpack extracts archives, and pack creates archives.
+The checks below cover accidental disclosure, changed files and untrusted
+archive input. Code already running as you can read your files, change them
+between checks, or use your journal key.
 
 ## What holds
 
-**No network.** `etude-core` declares zero dependencies, asserted by a test
-against the manifest. `scripts/no-network-test.sh` runs the suite under
-`sandbox-exec` with `socket(2)` denied, and proves the sandbox works first: a
-control program that opens a TCP connection must succeed unsandboxed and be
-denied under the profile. It is macOS-only, and exits `2` on any other host
-rather than passing — a witness that quietly passes where it cannot observe is
-worse than no witness.
+### Network and processes
 
-The suite witnesses the code paths it exercises. It does not exercise the
-`security`, `unzip`, `gunzip` or `tar` subprocess call sites.
+The built-in tools work locally. They install no daemon, menu-bar app or login
+item. `etudes mcp` serves requests on standard input and output when started.
+It runs the local `etudes` executable for tool calls. Stash has no scheduler
+that wakes up when a deadline passes.
 
-**Apply reads a small part of regular-file contents when journalling.** Before
-the first move, journalled apply fingerprints each planned regular-file source
-by reading the first up to 4 KiB and, when bytes remain beyond that, up to 4 KiB
-from the end. Files up to 8 KiB are read in full. Directories and symlinks are
-identified from metadata and are not opened for this fingerprint. The hash
-detects accidental changes; it is not an integrity check. With `--no-journal`,
-this fingerprint read is skipped. A cross-volume move still reads the full
-source to copy and verify it; same-volume rename does not read its payload.
-`--inspect-content` is separate and off by default; it needs consent at a
-prompt separate from `--yes`. Its plain-text inspection can only move a file
-*into* "left alone" — it never influences a destination. There is no PDF,
-Office or archive parsing.
+The classification engine, `etude-core`, has no normal or build dependencies.
+A test checks the resolved dependency tree. Another checks the built sweep
+binary for known networking symbols. On macOS, `scripts/no-network-test.sh`
+first requires a TCP connection to succeed outside the sandbox and fail inside
+it. It then runs the tests with network access denied. It exits 2 if it cannot
+establish the control. It runs one unpack process-control test outside the
+network sandbox because that test needs to observe a child process.
 
-**The built-in proposer reads the start of some text files, when asked.**
-`sweep PATH --plan --intent TEXT` with no `--proposer`, or `--proposer
-builtin`, runs a proposer that is part of sweep. It is the one path where file
-contents influence a destination, so its limits are stated here in full:
+The suite exercises unpack's system `unzip`, `tar` and `gunzip`, its `df`
+free-space query, pack's `gzip`, MCP dispatch and test proposer executables.
+The suite does not require a successful real login keychain operation through
+`/usr/bin/security`, or force the macOS package check to fall back to `mdls`.
+The developer diagnostic `journal-dump` uses `ps` in its process watchers.
+The sandbox establishes only that the exercised paths work under denial.
+An executable you supply to `sweep --proposer` inherits your environment and
+permissions. Sweep places no network restriction on it.
 
-- It is opt-in by flag. A scan, an apply, `--plan` without `--intent`, and
-  `--proposer none` never run it. There is no prompt, because the flag is the
-  request; `--proposer none` records an intent without it.
-- It is given the plan's eligible items and nothing else. A personal record, a
-  project file, a package, a download in progress, a recent file, a symlink
-  and a hidden item are held before it runs, so it never opens one.
-- It reads at most the first 4,096 bytes of an eligible regular file whose
-  extension is plain text, Markdown, code, JSON, CSV or a log, opened without
-  following a link. A file that holds a NUL byte is not used. Every other file
-  is judged by its name.
-- It runs in the sweep process. There is no subprocess, no network, no model,
-  no weights and no training, and it keeps no state between runs.
-- A folder name never comes from a file's contents. It comes from the intent,
-  from a folder that exists, or from a saved preference. No word read from a
-  file is printed, saved in a plan, or saved by `--remember`. What a caller
-  can learn is one fact for each file: that it matched a keyword the caller
-  supplied.
-- Its answer is an ordinary proposal, checked by `etude_core::proposal::propose`
-  like a stranger's. It can move nothing: only `sweep apply` moves files, with
-  the same plan binding and encrypted undo as any apply.
-- The plan summary stops saying `no contents read to decide` when it read any
-  file, `details.proposer.content_files_read` counts them, and the read
-  receipt counts them under `proposer_text_prefixes`.
+### Journal keys
 
-**Symlinks are not followed during traversal.** The scanner reads entry
-metadata with `symlink_metadata`, which does not resolve the target
-(`crates/etude-core/src/scan.rs`). A symlink is counted and skipped, never
-walked. The marker check is deliberately written the same way, after two
-earlier versions got it wrong in opposite directions — one dropped symlinked
-markers, one resolved a target outside the scan root.
+`etude-keep` seals each journal write with XChaCha20-Poly1305, a 256-bit key
+and a fresh random 192-bit nonce. It chooses the key in this order.
 
-**Journals are encrypted.** XChaCha20-Poly1305 from RustCrypto, a 256-bit key
-from the login keychain by default, a fresh random 192-bit nonce per write.
-`ETUDE_JOURNAL_KEY` explicitly supplies the same 256-bit key material without
-accessing the keychain. It requires exactly 64 ASCII hex digits and rejects
-invalid values without fallback. It is not a password derivation interface;
-the caller must generate a random key and retain it securely for undo.
-Supplied keys can be exposed through environment inspection, inherited child
-processes, or shell tracing. They are not stored by the tools and cannot be
-destroyed by `sweep forget`. See [docs/undo-and-journals.md](docs/undo-and-journals.md) for generation and restoration.
-Neither key source permits an unencrypted journal. Explicit `--no-journal`
-writes no journal and removes undo.
+1. If set, `ETUDE_JOURNAL_KEY` must contain exactly 64 ASCII hex digits. An
+   invalid value stops the operation. Supply random key material and retain it
+   for undo. There is no password derivation. The tools do not save this key.
+   Environment inspection, child processes and shell tracing can expose it.
+2. If the state directory contains `journal.key`, the reader checks the file
+   type, permissions and identity. An invalid file stops key lookup. Anyone
+   who obtains this file along with the journals can decrypt them.
+3. Otherwise the tools use the login keychain. Creating a key includes a
+   read-back check. If the keychain is unavailable and the state directory has
+   no undo records, the first write can create a random local `journal.key`
+   with mode 0600. Existing records prevent this fallback from minting a
+   second key.
 
-**`etudes undo` deletes only what it can show is unchanged.** Unpack and pack
-make something new, so undoing them means deleting it. After it publishes,
-each tool writes an encrypted record of every item it made: the device, inode,
-size and modified second, the first-and-last-4-KiB hash, and the SHA-256 of
-the whole file (of the target text, for a link). `etudes undo` reads every
-recorded item that is still there and compares all of those. If one differs,
-or if a created folder holds anything the record does not, it removes nothing
-and exits 3. A copy with the same bytes under a new inode is a different file
-and refuses. An item that is already gone holds nothing to lose and does not
-refuse. The source archive and the packed folder are never touched.
+There is no plaintext journal fallback. Where accepted, `--no-journal` skips
+the record and removes undo for that operation. Key loss also removes undo.
+[Journal storage and key recovery](docs/undo-and-journals.md)
 
-What this does not give: the check and the delete are separate system calls.
-Each item's metadata is checked once more immediately before its delete, but a
-file rewritten in place in that interval, with its size and modified time put
-back, would be deleted. The window is one item wide. Folders are removed with
-`rmdir`, which fails on a folder that is not empty, so a file added during the
-undo is not deleted with its folder.
+### Undo
 
-The record is written after publication, because it holds the identity of what
-was published. So it can fail when the work has succeeded: the extraction or
-archive then stays, the tool says no undo record was saved, and
-`details.undo.recorded` is `false`. `--no-journal` keeps no record. Writing a
-record acquires the journal key, which can create one in the login keychain,
-as for sweep and stash; `--no-journal`, `unpack --list` and `pack --dry-run`
-never touch the key.
+Sweep undo and stash pop move recorded items back. When choosing the latest
+operation, undo refuses an unreadable or non-regular journal or an ambiguous
+ordering, including a tie in modification times that would decide the choice.
+The journal reader compares the discovered file with the opened file before
+and after reading. This detects replacements and changes during the read.
+It does not serialize concurrent undo operations. `stash pop` also refuses
+when it cannot establish the requested batch from the journals.
 
-Undo and pop also refuse when journal discovery or reads fail, when a journal
-entry is not a regular file, or when journals have identical modification times
-and their order cannot be established. They do not guess which operation is newer.
-Journal reads also check the discovered file identity against the opened file
-before and after reading, refusing replacements or changes during that interval.
-This check does not serialize concurrent undo operations.
+Pack and unpack create new output. For a journalled run, each obtains the
+key and tests the state directory by creating and removing an empty file
+before packing or extracting. An unusable key returns exit 2 with
+`journal_key_unavailable`. A failed directory probe returns exit 3 with
+`journal_write_failed`. Neither publishes output. `pack --dry-run`,
+`unpack --list` and `--no-journal` do not acquire this key.
 
-Before each apply move, sweep checks that the destination folder is still a real
-directory with the device and inode recorded during planning (or immediately
-after sweep created it). Before each undo move-back, it checks the original
-source folder identity recorded in the journal. A replacement detected by
-these checks stops the operation before any further file moves. On macOS the
-move itself is made into the folder that passed the check: the folder is opened
-without following a link, its device and inode are checked on the open folder,
-and the file is renamed, or copied across disks, into that open folder. A
-folder replaced, or swapped for a link, after the check is refused, not
-followed. An item apply finds tagged after its move goes back to its source
-folder the same way, or stays at its destination and is counted as not
-returned. The source side is held the same way: on macOS the folder the item
-is in is opened without following a link and checked against the device and
-inode recorded before the first move, the item's own device and inode are
-checked inside that open folder, and the rename, the link-then-unlink fallback, and the cross-disk copy
-and removal of the original are all made relative to the two open folders. A
-source folder swapped for a link to somewhere else after the check is refused,
-and nothing is moved for that file. Undo takes each file back out of the
-folder apply moved it into, opened the same way. That folder is held to the
-identity apply recorded only if apply created it; a destination folder that
-already existed has no recorded identity, so undo holds it to its identity
-when undo checks the file, and a swap before that check is not detected. The
-file is held to the inode the journal recorded when it was renamed, and to its
-identity at undo's check when it was copied across disks. Two checks still go by path: the Finder tag
-check, because macOS has no call that reads an extended attribute relative to
-a folder descriptor, and the locked-flag check. A lock set after its check
-still makes the system refuse the rename. What remains: a checked folder can
-still be moved as a whole after the check, and the file then leaves or lands
-in it wherever it now is. On other systems both checks are made by path just
-before the move, so a swap in that instant is not stopped there. None of this
-defends against hostile code running as the same user.
+Both tools record the published output so the journal identifies what actually
+appeared. A successful journalled creation (exit 0) has an undo record. If
+publication succeeds but saving the final record fails, the output stays. A full disk or permissions
+that prevent reading the output back can cause this. The result is
+`incomplete`, exit 3, with `journal_write_failed` and
+`details.undo.recorded` set to `false`.
 
-**`--json` discloses less than the human output.** For files that look like
-personal records it carries counts by category and never the paths.
+For these records, `etudes undo` checks the entire surviving output before
+deleting anything. For each regular file it compares device, inode, size,
+modification time to the second, a hash of the file's edges and a full
+SHA-256. For a recorded symlink it hashes the link text. For a directory it
+checks device, inode and the names of its children. A changed item, a
+replacement with identical bytes, or an added child causes exit 3 with nothing
+removed. An already missing item is allowed. Undo leaves the input archive
+or source folder alone.
 
-**Nothing runs in the background.** The tools install no daemon (a program
-that runs in the background), no menu-bar app and no login item. A tool runs
-only when you start it. `stash` tells you when files are due back, but it does
-not move them back on that date. It moves them back only when you run
-`stash pop`.
+Deletion is a second pass. Undo checks each item's metadata again immediately
+before removing it. It does not hash the bytes again. An in-place edit after
+the hash check can be deleted if the metadata still matches. A change detected
+during deletion can leave the undo partly complete. Directories are removed
+with `rmdir`, so a new child prevents removal of its parent.
 
-## unpack: what it refuses, and what that is worth
+### What JSON reveals
 
-unpack dispatches to the system `unzip`, `tar` and `gunzip`. It parses no
-archive format itself, which is its main defence and also the shape of its
-limits.
+Sweep's plan JSON reports counts by category for files it classifies as
+personal records. It omits those paths. The same output can name the root,
+group members and ungrouped files. Redaction depends on the command. Pack
+can list relative paths and per-file hashes, and unpack can list member names.
+Stash has separate rules for disclosing origins.
 
-**Refused at preflight, before anything is written**, each naming the member
-and offering a recourse:
+## Sweep
 
-| refused | why |
+### What sweep reads
+
+The scanner uses `symlink_metadata` for directory entries and project markers.
+It counts and skips links during traversal. A symlink can mark a project
+without sweep reading its target.
+
+Before a journalled move run, sweep fingerprints each planned regular file.
+It reads up to 4 KiB at the start and up to 4 KiB of the remaining bytes at
+the end. Files up to 8 KiB are read in full. Directories and symlinks are
+fingerprinted from metadata. This hash detects accidental changes and cannot
+authenticate a file. `--no-journal` skips this read. A same-volume rename
+does not read the payload. A cross-volume move reads the whole file to copy
+it and verifies the byte count before removing the original.
+
+`--inspect-content` needs separate consent at a terminal. `--yes` does not
+grant it. Without consent, sweep continues without this inspection. The
+inspector reads selected plain-text formats and can only add files to the
+set left alone. It has no PDF, Office or archive parser.
+
+### When contents influence a destination
+
+`sweep PATH --plan --intent TEXT` selects the built-in proposer by default.
+`--plan --proposer builtin` also selects it. `--proposer none` records the
+intent without running it. An ordinary scan, apply or plan with neither
+option does not run the proposer. The flag is the consent for this read.
+
+Sweep gives the proposer only eligible items. Files held as personal records,
+project files, packages, downloads in progress, recent files, symlinks and
+hidden items are excluded. For eligible regular files with a recognized text,
+Markdown, code, data or log extension, the proposer can open the file with
+`O_NOFOLLOW` and read the first 4,096 bytes. It discards a prefix containing
+a NUL. Other file types are judged by name.
+
+The built-in proposer counts keyword matches in names and text locally. It
+has no model, weights, training, subprocess or persistent state of its own.
+A new destination name comes from the intent, an existing folder or a saved
+preference. It never copies words from the file into the plan, output or
+`--remember` preferences. An assignment can reveal which topic matched.
+`details.proposer.content_files_read` counts usable text prefixes. The plan
+summary changes when that count is nonzero. The read receipt also records
+prefix read attempts, including discarded reads, under `proposer_text_prefixes`.
+
+An external proposer receives eligible names, sizes, proposed groups, visible
+folder names, saved preferences and the intent over standard input. The
+request contains no file bytes. Both proposers return an ordinary proposal
+that sweep validates against the bound plan. Accepting a proposal moves
+nothing. Applying the plan uses the normal move and journal checks.
+
+The standalone `etudes proposer` reads its request from standard input.
+By default it has no file paths to open. With `--root DIR` it can read the
+same text prefixes for plain filenames in the request directly under DIR.
+Here the caller supplies the item list.
+
+### Apply and undo moves
+
+**Folder and item identity.** Before each move, apply checks the destination
+folder's device and inode against the identity seen during planning or when
+it created the folder. It also checks the source folder and item. Undo checks
+the original source folder against the journal before moving a file back.
+A detected folder replacement stops further moves.
+
+**On macOS.** Sweep opens both folders without following a link in the final
+component, checks their identities on the open descriptors, and checks the
+source item's identity inside its open folder. Rename, the link-then-unlink
+fallback, and cross-volume copy and source removal operate relative to those
+descriptors. Replacing a folder path with a symlink cannot redirect these
+operations. Unless `--include-tagged` was given, apply checks for a Finder
+tag just after each move and uses the same checks to return a tagged file. A file it cannot return stays at its destination and is
+reported.
+
+**Checks by path.** Finder tag and locked-flag checks still use paths. macOS
+also refuses a rename if the file becomes locked after the check. Off macOS,
+folder identity checks and the move itself use paths. A replacement between
+the check and the move can change the result.
+
+**Remaining races.** An open folder can itself be moved. The file then leaves
+or lands in that folder at its new location. On undo, a folder that apply
+created has a recorded identity. For a pre-existing destination, undo takes
+its identity when checking the moved file and cannot detect an earlier swap
+from that folder check. Undo uses the recorded inode for a rename. A
+cross-volume copy has a new inode, so undo binds it to its identity at undo's
+check.
+
+## Stash
+
+Stash moves items into a hidden holding folder. The files themselves remain
+readable to their owner. A return deadline (`--for`) is a reminder.
+Restoration requires a command such as `stash pop`.
+
+`--ttl` separately authorizes permanent deletion after expiry. `stash gc`
+checks expired batches. A successful journalled stash or selection runs the
+same purge unless given `--no-gc`. This automatic purge skips the batch just
+created, uses only an existing key and does not run after a refusal, plan
+export or `--no-journal`. Status and list never purge. A batch without
+`--ttl` is never eligible.
+
+Before purging, stash checks that the real holding folder is a directory
+named `.stash-…` directly under the recorded root, and that each remaining
+item's parent resolves inside it. It unlinks files and links and recursively
+removes held directories, including their contents. These are path checks.
+Deletion cannot be undone. Automatic purge reports `details.purged_expired`.
+Explicit `stash gc --dry-run` reports what it would delete.
+
+## Unpack
+
+Unpack opens the source archive without following a final symlink and copies
+it once. Listings and extraction use that private copy. Replacing or rewriting
+the original after preflight cannot change the bytes the extractor reads.
+Normally the mode-0600 copy is unlinked before any archive bytes are written
+and passed to child processes by a read-only descriptor. Where the descriptor
+path cannot be opened, unpack keeps a randomly named private file. Code
+running as you can find or alter the named copy. A killed process can leave
+it behind.
+
+The system tools decode archive members. Unpack checks their listings before
+extracting, including members outside a requested `--only` selection.
+
+| Refused in a ZIP or tar listing | Reason |
 |---|---|
-| symlink members | a dispatched extractor cannot be stopped from writing *through* a link, and the link itself points wherever the archive says |
-| hard link members | can name an inode outside the target, so writing "inside" changes data outside |
-| device nodes, FIFOs, sockets | nothing an archive of files needs; a surface this tool will not open |
-| setuid/setgid bits | an extracted file must not carry authority its extractor did not have |
-| traversal, absolute and UNC paths | the classic escapes |
-| a listing that reports names but not types | a check that cannot run is not a check that passed |
+| Symbolic or hard links | A link can point outside the destination or direct a later write there. |
+| Device nodes, FIFOs and sockets | Extracting these would create special filesystem objects. |
+| Setuid or setgid mode | The file would carry privileged permission bits. |
+| Traversal, absolute, drive or UNC paths | The member name can escape the destination. |
+| Missing or inconsistent type information | A name alone cannot establish that a member is safe to create. |
 
-Measured, not assumed: before this existed, `unpack lone.zip` reported
-*"Checked 2 paths before writing anything"* and then landed
-`shortcut -> /etc/passwd` in the target, because the name-only listing it
-used could not see a member's type. Both `bsdtar` and Info-ZIP refused to
-write *through* such a link on the machine this was measured on — but that
-is version-pinned platform behaviour, not a contract this tool offers, and
-the link itself was still delivered.
+Listing and extraction are separate parses. A deceptive listing or a bug in
+a system parser can cause a write the listing did not predict. Unpack runs
+the system tools with your permissions. Its staging audit happens after
+extraction and cannot contain writes while the extractor runs.
 
-**What this does not cover, stated plainly:**
+Unpack measures logical bytes in staging during extraction and after the
+child exits. The default limit is half the free space, clamped to 1–64 GiB,
+or 64 GiB if free space is unknown. `--max-size` sets a different limit.
+A writer can overshoot between checks and while stopping. There is no CPU
+or elapsed-time limit. Nested archives remain files. A later extraction has
+its own budget.
 
-- **A listing that lies about types.** Listing and extraction are separate
-  parses and can disagree. An archive that conceals a symlink from
-  `tar -tvf` could still cause one to be created. Preventing that needs
-  containment *during* extraction — libarchive's secure-extraction flags, or
-  a sandboxed extractor — which is a different tool than the one that parses
-  nothing.
-- **Publication on volumes without a no-replace rename.** unpack extracts
-  into private staging, audits it, and publishes with `renamex_np(RENAME_EXCL)`
-  on macOS. An existing destination, including an empty folder created after
-  preflight, is refused. When the volume returns ENOTSUP (for example exFAT),
-  unpack first claims the destination with `mkdir`, then renames staging onto
-  that folder. The destination is visible and empty for an instant. If another
-  process adds files in that interval, publication refuses and leaves those
-  files and the claimed folder intact, reporting what remains. A hostile
-  process able to remove or replace the claimed folder in that interval is
-  outside this protection; publication is not bound to an open folder handle.
+Before publication, unpack audits the staged tree for containment, ordinary
+file types, link counts and privileged modes. On macOS, if the input carries
+a quarantine attribute, unpack applies it to each output file and directory
+and verifies it by reading it back. It publishes with `renamex_np(RENAME_EXCL)` where supported. An existing destination,
+including an empty directory, causes refusal. On volumes without exclusive
+rename, unpack claims the destination with `mkdir`, then renames staging
+onto it. The claimed folder is briefly visible and empty. If another writer
+adds a file, publication fails and leaves the folder and its contents intact.
+The final rename uses a path. A same-user process can replace the claimed
+folder in that interval.
 
-- **A hostile process running as you.** unpack copies the archive into a
-  freshly created 0700 directory and runs every listing and the extraction
-  against that copy, so replacing or rewriting the original path after the
-  preflight cannot change what is extracted. That closes the attack from
-  another *user*. It does not close it from a process running under your own
-  account: 0700 keeps others out and never you, and such a process can list
-  the temporary directory and find the copy whatever it is named. A random
-  name stops it being predicted, not being found. Closing this needs a handle
-  with no name to find -- an unlinked descriptor -- which is a different
-  design than a private copy, and this tool does not have it. If another
-  process is already running as you, it does not need unpack to do anything.
+Cleanup of abandoned staging checks the expected name, an owned real
+directory, and an owned, singly linked regular lock file of the expected
+length. It verifies the directory device and inode in the marker and takes
+the lock. Code running as you can forge the marker for another folder or
+swap the path after the last check. Cleanup can then remove that folder.
 
-- **A forged staging marker.** Cleanup of an abandoned staging folder checks
-  the exact name, a real directory you own, a lock file that is not a link,
-  singly linked, the right length and yours, holding that folder's device and
-  inode, and a free lock. Code running as you can write all of that for a
-  folder of its choosing, so it can make unpack remove a folder it names. The
-  final removal also names the folder by path after the last check, so a swap
-  at that moment by code running as you could delete another folder.
+## Pack
 
-- **Nested archives.** A zip inside a zip is just a file here; unpack does
-  not recurse, so the bound applies per invocation, not to what you unpack
-  next.
-- **CPU and time.** The write bound is on bytes landing on disk. A small
-  archive that decompresses slowly is not bounded by it.
-- **Parser vulnerabilities in the system tools.** Dispatching means their
-  bugs are reachable. Keep macOS patched; unpack does not run privileged.
+Pack walks the selected tree with `symlink_metadata`. It skips symlinks
+without archiving or following them. It always omits entries named `.git`
+and non-directory entries named `.DS_Store` or starting with `._`. It
+applies `--exclude` and, by default, rules in `.gitignore` files. Selected
+FIFOs, sockets or devices cause refusal. `--dry-run` performs the walk and
+secret checks without writing an archive.
 
-The honest claim is: *unpack refuses every dangerous member its listing
-declares, writes nothing when it cannot judge one, and extracts the same
-bytes it judged unless something is already running as you.* Not "safe
-unarchive", and deliberately not "the checked bytes are the bytes
-extracted" without that last clause -- six review rounds went into finding
-out that the shorter sentence was not true.
+Before writing, pack checks the relative names of selected regular files,
+ignoring ASCII case. A match refuses the entire archive.
 
-**The attacks are public, on purpose.** `stress/scenarios/` ships in the
-clone and builds its hostile archives at run time -- a symlink pointing at
-`/etc/passwd`, a setuid bit, a FIFO, member names containing spaces,
-newlines, `->`, and strings that mimic a mode column. None of it is novel:
-Zip Slip, tar symlink traversal and setuid-in-archive are decades old and
-sit in every security curriculum and CVE record. Publishing the scenarios
-withholds nothing from anyone and is what lets a reader check the refusal
-rather than trust it. A security claim whose tests are private is a claim,
-not evidence.
-
-The fixtures are generated rather than committed, and the reasons are
-hygiene and reviewability, NOT secrecy -- an earlier draft of this section
-implied otherwise and was wrong. Anyone who runs the script gets the same
-archive a committed one would hand them. What differs is that a script is
-readable where a blob is not, and that a committed malicious archive lands
-on every clone's disk, gets indexed, and can trip endpoint scanners on
-machines belonging to people who never ran the tests. Neither reason is a
-security property.
-
-## What does not hold, and is not meant to
-
-**Ciphertext length leaks coarsely.** Journals are padded to the next 4 KiB
-bucket. The test is named `padding_hides_size_within_bucket_not_across`, which
-is exactly the claim: within a bucket, nothing; across buckets, an observer
-learns roughly how much work was done. File mtimes leak activity regardless.
-
-**Anyone with your login session has the key.** The keychain protects against
-someone reading the disk, not against code running as you. Nothing here
-defends against a local attacker who already has your account.
-
-**No supply-chain verification.** `cargo deny` bans dependency categories in
-CI. There is no `cargo vet`, no reproducible build, no published checksum, and
-no signature. If you install from git you are trusting this repository and
-whatever `cargo` resolves.
-
-**A power cut can leave the newest move without its record.** Each journal
-record is ordered behind its move with a barrier sync, not a full drive flush,
-and a finished run is flushed once. After a power cut, every surviving move
-except the newest has its record. The newest move may lack one, or a record
-may survive without its move. Undo reconciles both; no file is lost.
-
-**No protection against a filesystem race.** A file that changes between plan
-and apply is handled — the apply re-checks — but this is not a hardened
-against-an-adversary property, and the stress suite records where it could not
-be proven on this machine rather than claiming it passed.
-
-**Refusals are convenience gates, not boundaries.** `--inspect-content` and
-`review` require a TTY. That stops accidental non-interactive use; it does not
-stop a process driving a pty.
-
-**Machine-wide reads answer only to a person at a terminal.** The operating
-rule, applied wherever a command's reach exceeds the folder it was pointed
-at: refuse non-interactive callers, and state the reasoning in the refusal.
-Currently gated this way:
-
-| surface | what it reveals or does |
+| Name check | Matches |
 |---|---|
-| `stash status --all --paths` | every stashed folder's full path |
-| `journal-dump` | the decrypted pathname history of every move |
-| `sweep --inspect-content` | consent to reading contents at all |
-| `sweep review` | interactive renaming |
-| `sweep forget`'s key destruction | the key stash also relies on |
+| Environment files | `.env` and `.env.*`, except the exact variants `example`, `sample`, `template` and `dist` |
+| Keys and keystores | `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, or a name with a nonempty stem before `.pem`, `.key`, `.p12`, `.pfx`, `.jks` or `.ppk` |
+| Credentials | `.npmrc`, `.pypirc`, `.netrc`, `.htpasswd`, `credentials.json`, `secrets.yaml`, `secrets.yml`, `secrets.json`, `service-account*.json`, and `.aws/credentials` at any depth |
+| Kubernetes configuration | `kubeconfig`, any name ending in `.kubeconfig`, and `.kube/config` at any depth |
 
-A TTY gate is a default-flip, not a boundary: a process driving a pty walks
-through, deliberately and auditably. `stash status --all` without `--paths`
-stays agent-callable -- ids, ISO deadlines and redacted roots are enough to
-build a schedule against, which is the intended delegation surface.
+A name ending in `.pub` bypasses the name check. For each remaining nonempty
+file that passes by name, pack checks the first 64 bytes. A prefix starting
+with `-----BEGIN` followed by a space and containing `PRIVATE KEY-----`
+also refuses the archive, even under a template or public-key name. These checks cannot find
+arbitrary tokens, passwords or private data in ordinary files. The prefix
+check and the archive read are separate. Pack opens payload files with
+`O_NOFOLLOW` and compares device, inode and size with the walk. Directory
+traversal and reads of `.gitignore` still use paths. The walk does not freeze
+the source tree, and a same-size in-place edit can change the bytes packed.
 
-**One machine-wide read has an explicit opt-in instead of a terminal gate.**
-`stash status --all --show-origins` (also `stash list`, and
-`show_origins: true` on the MCP tool `etudes_stash` with `action: "list"`)
-answers any caller, an agent included. Each row then gives the stash's folder
-and the folders its held items came from: at most 50 folders for one stash,
-and never the name of an item. This is a deliberate exception to the rule
-above. An agent that restores a stash needs to know where its items go back
-to, and the caller must ask in so many words. It is never the default: with
-no flag, every root is `<redacted>` and no row has `origins`. `--paths` is
-unchanged and still refuses a caller that is not a terminal. A person who does
-not want an agent to learn these folders must not give it the stash tool:
-the flag is a statement of intent, not an access control.
+Pack refuses an output inside the source and an existing destination. It
+writes an exclusive mode-0600 temporary file beside the destination and
+syncs it before publication. On macOS it uses `renamex_np(RENAME_EXCL)`.
+Where exclusive rename is unsupported it creates a hard link to the complete
+file and removes the temporary name. Both operations refuse an occupied
+destination. An optional manifest is published separately. If that step
+fails, the published archive stays. Pack attempts to record the archive alone
+and reports the manifest error.
 
-**A stash can delete, and only what `--ttl` was given for.** `stash gc` is
-explicit. A `stash` or `stash select` that succeeds also ends by doing what
-`stash gc` does, unless `--no-gc`. Both go through one function. A stash
-without `--ttl` is never a candidate. An expired stash is purged only if every
-held path resolves inside its own `.stash-` holding folder directly under the
-stash's folder, with no link on the way; items are deleted without following
-links. The purge at the end of a stash never deletes the stash that run made,
-never creates a key, and does not run after a refusal, an export or
-`--no-journal`. `stash status` and `stash list` never delete. The result says
-what was deleted in `details.purged_expired`. A deletion by either path cannot
-be undone.
+Pack sorts entries by path bytes, zeros timestamps and ownership, normalizes
+permissions and omits extended attributes. For gzip output it pipes its tar
+stream to `/usr/bin/gzip -n -6 -c` with an empty environment. These choices
+make unchanged inputs reproducible with the same compressor. The reported
+SHA-256 allows comparison with a trusted digest. Determinism and an unsigned
+digest alone cannot establish authorship or integrity.
+
+## What does not hold
+
+**Journal metadata stays visible.** Each sealed payload is padded to a 4 KiB
+boundary. Length reveals the size bucket, and file modification times reveal
+activity. Encryption cannot protect against a process that can use your
+login session or read the local key file.
+
+**A power cut can separate a move from its record.** The move engine writes
+the base journal before moving anything. It records each completed move with
+a barrier before the next move and flushes at the end. With ordered writes,
+the newest surviving move can lack its progress record, or a record can
+survive without its move. Undo reconciles those cases against the filesystem.
+This ordering does not protect against disk failure or hostile changes.
+
+**Release verification is limited.** CI runs `cargo deny` on the dependency
+tree. The release process provides no `cargo vet` audit, reproducible binary
+build, published release checksum or signature. Installing from git requires
+trust in the source and the dependencies Cargo builds. There is no panic
+handler that scrubs paths.
+
+**Terminal gates limit accidental disclosure.** The following checks inspect
+standard input. A process controlling a pseudo-terminal can satisfy them.
+
+| Surface | What requires a terminal |
+|---|---|
+| `stash status --all --paths` (also `list --all --paths`) | Showing full stash roots when `--show-origins` is absent. |
+| `journal-dump FILE` (developer tool) | Printing the decrypted paths in that journal. |
+| `sweep --inspect-content` | Giving consent to optional content inspection. |
+| `sweep review` | Interactively accepting, skipping or renaming proposed groups. |
+| `sweep forget` | Confirming destruction of a shared key when stash records exist and `--yes` was omitted. |
+
+Without stash records, `sweep forget` can proceed without a terminal.
+`--yes` explicitly allows it with stash records present. Forget removes
+sweep, unpack and pack records. Destroying a stored key can strand stashes
+that rely on it. Forget cannot destroy an environment key or copies of a key.
+
+**Stash origins are an explicit disclosure to any caller.** By default
+`stash status --all` shows IDs, deadlines and redacted roots. The JSON root
+is `<redacted>` and rows omit `origins`. With `--show-origins`, status and
+its `list` alias reveal the stash root and up to 50 distinct parent folders
+per stash. These fields do not name the held items. The MCP tool
+`etudes_stash` accepts the same request with `action: "list"` and
+`show_origins: true`. This works without a terminal, including when the
+CLI also receives `--paths`. Giving a caller access to that tool gives it
+access to those folder names.
 
 ## Checking any of this
 
+With the tools on your path, each contract describes its own command's
+capabilities. Sweep also reports its compiled privacy settings.
+
 ```sh
-cargo test --all                # the suite
-scripts/no-network-test.sh      # the same suite, sockets denied by the OS
-sweep verify                    # what is compiled in, on this machine
-bash stress/run.sh              # the adversarial harness
+sweep verify
+sweep contract --json
+stash contract --json
+unpack contract --json
+pack contract --json
+```
+
+From the repository root, run the workspace tests and the macOS network
+check. The latter requires network access for its control connection.
+
+```sh
+cargo test --all
+scripts/no-network-test.sh
+```
+
+The stress harness builds its archive fixtures from scripts. It reports
+cases it could not exercise as unproven. To check pack's refusals, compare
+archive bytes and run an unpack round trip, select scenario 135.
+
+```sh
+bash stress/run.sh 135
 ```
 
 ## Reporting
 
-Open an issue. There are no users to coordinate a disclosure with, and
-pretending otherwise would be theatre.
+For a suspected vulnerability, open the repository’s Security tab and choose
+[Report a vulnerability](https://github.com/risingmoonscholar/etudes/security/advisories/new).
+The report is private. This is a small project with no guaranteed response time.
+
+Report ordinary bugs in [public issues](https://github.com/risingmoonscholar/etudes/issues).

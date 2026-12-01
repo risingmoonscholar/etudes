@@ -48,5 +48,12 @@
   {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "undo_removes_changed_extraction", "bug": "etudes undo of an unpack deletes extracted files the user edited or added"},
   {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "undo_removes_changed_archive", "bug": "etudes undo of a pack deletes an archive that was changed"},
   {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "pack_dot_writes_inside", "bug": "pack . writes its archive inside the folder instead of beside it"},
-  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "unpack_extracts_dmg", "bug": "unpack writes a folder for a .dmg it cannot read and exits 0"}
+  {"scenario": "136-real-agent-downloads-and-desktop", "mutant": "unpack_extracts_dmg", "bug": "unpack writes a folder for a .dmg it cannot read and exits 0"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_bad_key_extracts_anyway", "bug": "unpack with an unusable journal key extracts anyway, keeps no undo record and exits 0"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "pack_bad_key_packs_anyway", "bug": "pack with an unusable journal key writes the archive anyway, keeps no undo record and exits 0"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_blocked_store_extracts_anyway", "bug": "unpack with a journal store it cannot write extracts anyway while saying nothing was changed"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "pack_blocked_store_packs_anyway", "bug": "pack with a journal store it cannot write writes the archive anyway while saying nothing was changed"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_unsaved_record_exits_zero", "bug": "unpack whose undo record could not be written reports success with exit 0"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "pack_unsaved_record_exits_zero", "bug": "pack whose undo record could not be written reports success with exit 0"},
+  {"scenario": "137-unpack-pack-exit-zero-means-undoable", "mutant": "pack_unsaved_record_removes_archive", "bug": "pack whose undo record could not be written deletes the archive it published"}
 ]

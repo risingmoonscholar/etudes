@@ -7,7 +7,7 @@
 
 Example, at tag time:
 
-    scripts/release-runs.py sweep 0.5.5 --before sweep-v0.5.4 --after sweep-v0.5.5
+    scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.4 --after sweep-v0.6.0
 
 What it does:
   1. Refuses, before it builds anything, a ref whose sweep or stash source

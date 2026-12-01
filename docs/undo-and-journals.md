@@ -33,11 +33,25 @@ recorded item that is still there:
 - An item that is already gone holds nothing to lose, so it does not stop the
   undo.
 
-The record is written after the folder or archive is in place, because it
-holds the identity of what was published. If the record cannot be saved (for
-example, the journal key cannot be used), the extraction or the archive stays,
-the tool says that no undo record was saved, and `details.undo.recorded` is
-`false`. `--no-journal` on `unpack` or `pack` keeps no record. A record of
+When `unpack` or `pack` exits 0, `etudes undo` can take the work back, unless
+you gave `--no-journal`, which keeps no record.
+
+- The journal key is taken before anything is written. If it cannot be used,
+  the tool refuses with exit 2 and the reason `journal_key_unavailable`, and
+  nothing is extracted or packed. Fix the key, or pass `--no-journal` to work
+  without undo.
+- The state folder is checked next, also before anything is written. If a
+  record could not be saved there, the tool refuses with exit 3 and the reason
+  `journal_write_failed`, and nothing is extracted or packed.
+- The record is written after the folder or archive is in place, because it
+  holds the identity of what was published. That write can still fail: the
+  disk fills, or an extracted file cannot be read to be hashed because its
+  mode lets nobody read it. The extraction or the archive then stays, and the
+  tool exits 3 with status `incomplete` and the reason
+  `journal_write_failed`. It says that no undo record was saved, and
+  `details.undo.recorded` is `false`. Remove the output by hand if you do not
+  want it.
+ A record of
 unpack or pack expires after 30 days, like a record of sweep.
 
 ## Ask about an operation

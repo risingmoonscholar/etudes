@@ -1,7 +1,7 @@
 # Finder platform spike — findings
 
 Measured on macOS 26.2 / Xcode 26.4.1, against the gates in
-`FINDER-SCRUB-PROTOCOL.md`. Every finding below was observed directly, most
+[the Finder and scrub protocol](FINDER-SCRUB-PROTOCOL.md). Every finding below was observed directly, most
 of them twice: once when a wrong assumption failed silently, once when the
 corrected experiment confirmed why.
 

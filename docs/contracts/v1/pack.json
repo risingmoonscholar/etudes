@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 2,
+    "schema_version": 3,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -136,6 +136,24 @@
           "dry_run"
         ],
         "why": "The destination is occupied; choose or make a vacant destination before retrying."
+      },
+      {
+        "code": "journal_key_unavailable",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "pack"
+        ],
+        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain."
+      },
+      {
+        "code": "journal_write_failed",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "pack"
+        ],
+        "why": "The journal could not be written; free space or fix the state directory before retrying."
       },
       {
         "code": "unsafe_input",
@@ -426,7 +444,9 @@
     },
     "undo": {
       "record": "written_after_publication;_encrypted_in_the_journal_store_as_pack-ID.journal;_the_archive's_path_sha256_device_and_inode,_and_the_manifest_file's_when_--manifest",
-      "not_saved": "the_archive_stands_exit_0;_stderr_says_so;_details.undo.recorded_false_reason_record_not_saved_or_no_journal",
+      "key": "acquired_before_anything_is_written_unless_--no-journal_or_--dry-run;_an_unusable_key_refuses_exit_2_reason_journal_key_unavailable_and_nothing_is_written",
+      "store": "checked_before_anything_is_written_unless_--no-journal_or_--dry-run:_the_state_folder_is_made_and_one_empty_file_is_created_in_it_and_removed;_a_store_that_cannot_be_written_refuses_status_refused_exit_3_reason_journal_write_failed_and_nothing_is_written",
+      "not_saved": "--no-journal:_exit_0_details.undo.recorded_false_reason_no_journal;_a_record_that_still_cannot_be_written_after_publication,_as_when_the_archive_cannot_be_read_back_or_the_disk_fills:_the_archive_stays,_status_incomplete_exit_3_reason_journal_write_failed,_stderr_says_so,_details.undo.recorded_false_reason_record_not_saved",
       "result": "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
       "command": "etudes_undo_ID_or_etudes_undo;_pack_has_no_undo_verb",
       "removes": "the_archive_and_its_manifest_file;_never_anything_in_SOURCE",

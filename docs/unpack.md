@@ -2,12 +2,15 @@
 
 Unpack opens an archive without the surprises. Back to the [README](../README.md).
 
-`unpack` has no undo command of its own. It keeps an encrypted record of each
-extraction, and `etudes undo` uses that record to remove the extracted folder.
-It removes the folder only while every extracted file is unchanged and nothing
-has been added to it; if not, it removes nothing and exits 3. It never touches
-the archive. `--no-journal` keeps no record. See
-[undo and journals](undo-and-journals.md).
+By default a successful extraction saves an encrypted undo record.
+`etudes undo ID` removes the extracted folder while its remaining files are
+unchanged and nothing has been added. A changed or added item leaves the
+folder in place and gives exit 3. The source archive stays untouched.
+`--no-journal` skips the record. An unusable journal key stops extraction before publication with exit 2
+and `journal_key_unavailable`. An unwritable state folder stops it with
+exit 3, status `refused` and `journal_write_failed`. If the record cannot be saved
+after publication, the folder stays and unpack exits 3 with status
+`incomplete` and reason `journal_write_failed`. See [undo and journals](undo-and-journals.md).
 
 ## An audited transaction
 
@@ -83,6 +86,5 @@ Sources: Apple's [getxattr(2)](https://developer.apple.com/library/archive/docum
 and [fsetxattr(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsetxattr.2.html)
 document descriptor access, absent attributes, and unsupported storage. Extractor
 propagation and exFAT storage are measured behavior, rather than promises inferred
-from these manuals. The unpack capability declaration is version 9 and the result
-envelope is version 4. `docs/contracts/v9/unpack.json` is the canonical pin and
-`v1/unpack.json` mirrors it; earlier pins stay immutable.
+from these manuals. Run `unpack contract --json` for the current declaration and its
+schema version. See [capability contracts](contracts/README.md) for the pins.

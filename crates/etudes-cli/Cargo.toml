@@ -1,6 +1,6 @@
 [package]
 name = "etudes-cli"
-version.workspace = true
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -18,9 +18,9 @@ path = "src/main.rs"
 # wrote it; `mcp` and `--tool-schema` re-run this binary with typed arguments.
 # Every dependency is a workspace crate: no third-party code is added here.
 [dependencies]
-etude-core = { path = "../etude-core", version = "0.5.5" }
-etude-keep = { path = "../etude-keep", version = "0.5.5" }
-sweep-cli = { path = "../sweep-cli", version = "0.5.5" }
-stash-cli = { path = "../stash-cli", version = "0.5.5" }
-unpack-cli = { path = "../unpack-cli", version = "0.5.5" }
-pack-cli = { path = "../pack-cli", version = "0.5.5" }
+etude-core = { path = "../etude-core", version = "0.6.0" }
+etude-keep = { path = "../etude-keep", version = "0.6.0" }
+sweep-cli = { path = "../sweep-cli", version = "0.6.0" }
+stash-cli = { path = "../stash-cli", version = "0.6.0" }
+unpack-cli = { path = "../unpack-cli", version = "0.6.0" }
+pack-cli = { path = "../pack-cli", version = "0.6.0" }

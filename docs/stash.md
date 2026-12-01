@@ -1,6 +1,6 @@
 # stash
 
-Stash moves files into a hidden holding folder in the same folder, without deleting them. Nothing happens on its own; `stash pop` moves them back. Back to the [README](../README.md).
+Stash moves files into a hidden holding folder. Run `stash pop` to move them back. An optional `--ttl` lets a later stash or `stash gc` delete expired items. Back to the [README](../README.md).
 
 To save a plan and apply exactly that plan later, see [Apply the plan you exported](sweep.md#rules-the-tools-share). For restoring batches, see [independent stash batches](stash-batches.md).
 
@@ -64,7 +64,7 @@ and `stash list` never delete anything. A deletion by `gc` cannot be undone.
 
 ## Where a stash came from
 
-`stash status --all` and `stash list` show `<redacted>` in place of each
+`stash status --all` and `stash list --all` show `<redacted>` in place of each
 stash's folder. `--paths` shows the folders to a person at a terminal.
 `--show-origins` shows them to any caller that asks for them, including an
 agent: each row then gives the stash's folder and the folders its held items

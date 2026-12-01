@@ -27,7 +27,7 @@
       ],
       "exit_code": 1,
       "result": "REJECTED_AS_EXPECTED",
-      "tag_lookup": "Cursor CLI Agent mode, sandbox enabled, auto-review enabled",
+      "tag_lookup": "Night Watch, sandbox enabled, auto-review enabled",
       "latest_published_versions": {
         "sweep": "0.5.2",
         "stash": "0.5.2",
@@ -49,6 +49,6 @@
     }
   },
   "scope": "The gate selected current public release tags and rejected the 0.5.3 candidate page before artifact upload. After applying the v0.5.1 cutoff and boundary test, the 14-test suite passed and the real gate again rejected the page. This did not deploy, install candidate tags, or publish anything.",
-  "independent_review": "Cursor CLI read-only review found and prompted correction of newer generic-tag advancement; follow-up confirmed the cutoff and current release mapping with no remaining actionable selector defects.",
+  "independent_review": "A read-only review found and prompted correction of newer generic-tag advancement; follow-up confirmed the cutoff and current release mapping with no remaining actionable selector defects.",
   "publication": "not performed"
 }

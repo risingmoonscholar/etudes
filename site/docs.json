@@ -22,6 +22,10 @@
       "title": "Reference",
       "pages": [
         {
+          "source": "docs/agents.md",
+          "title": "Driving Études from a program"
+        },
+        {
           "source": "docs/json-and-exit-codes.md",
           "title": "JSON and exit codes"
         }
