@@ -55,7 +55,7 @@ tag shows “Tagged” without a date and fails the release checks for a current
 1. In `site/changelog/<tool>-<version>.fixture`, specify the shell lines that
    make the test folder, the commands and the whole output lines the page shows. Use `site/changelog/stash-0.5.4.fixture` as an example.
 2. While the release is in review, run it on the candidate, for example
-   `scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.4 --after HEAD`.
+   `scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.5 --after HEAD`.
    Write the label, headline, lead and next note in the JSON. Commit the entry
    and its logs in `site/changelog/logs/sweep-0.6.0/`.
 3. After the annotated tags are created, the site shows the release date for
@@ -63,7 +63,7 @@ tag shows “Tagged” without a date and fails the release checks for a current
    the fixture on the tagged source and commit the new entry and logs.
 
    ```sh
-   scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.4 --after sweep-v0.6.0
+   scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.5 --after sweep-v0.6.0
    ```
 
 4. Render the entry image for sharing.

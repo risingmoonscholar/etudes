@@ -333,7 +333,10 @@ restored "$W/unpack-history" 'sweep restores after unpack'
 # shipped (release) binaries must not contain that check at all. With the flag
 # set, a keyless run inside the fence still gives the ordinary keychain
 # refusal, never the test-build stop, and keyed runs behave as before.
-rm -f "$ETUDE_STATE_DIR"/*.journal
+# The undo records above stay in the state folder: with none there, a keyless
+# run that cannot use the keychain makes a local journal.key and does not
+# refuse. With records there it must refuse and make no key.
+assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name '*.journal' | head -1 | wc -l | tr -d ' ')" 'the state folder holds an undo record before the keyless runs'
 make_tree "$W/release-guard"
 if keychain_fence_works; then
   out=$(keychain_fenced env ETUDE_TEST_NO_KEYCHAIN=1 "$SWEEP" apply "$W/release-guard" --yes 2>&1); code=$?
@@ -343,6 +346,7 @@ if keychain_fence_works; then
   assert_eq 2 "$code" 'release stash with the test flag refuses as before, not with the test-build stop'
   [[ "$out" != *'off-limits in tests'* ]] && pass 'release stash gives the ordinary keychain refusal' || fail "release stash honoured the test-build flag: $out"
   restored "$W/release-guard" 'release keychain refusals with the test flag move nothing'
+  assert_eq 0 "$(find "$ETUDE_STATE_DIR" -name 'journal.key' | wc -l | tr -d ' ')" 'the refused keyless runs made no local key'
 else
   unproven 'release builds ignore the test-build flag' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
 fi

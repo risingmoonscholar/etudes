@@ -9,12 +9,18 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES_API = "https://api.github.com/repos/risingmoonscholar/etudes/releases"
-TOOLS = ("sweep", "stash", "unpack")
-TAG = re.compile(r"^refs/tags/(?:(sweep|stash|unpack)-v|v)(\d+)\.(\d+)\.(\d+)$")
+# The tools whose versions the page states. The etudes binary has a release
+# tag of its own, which may start a deploy, but the page states no version for
+# it, so no etudes release is required or compared.
+TOOLS = ("sweep", "stash", "unpack", "pack")
+TAG = re.compile(r"^refs/tags/(?:(sweep|stash|unpack|pack|etudes)-v|v)(\d+)\.(\d+)\.(\d+)$")
 # v0.5.1 is the last confirmed shared workspace release. Later releases use
 # per-tool tags; a new generic tag must not silently advance a tool that was
 # omitted from that release.
 LEGACY_SHARED_TAG_CUTOFF = (0, 5, 1)
+# The tools those shared releases held. pack did not exist then, so a shared
+# tag never supplies a pack version.
+LEGACY_SHARED_TOOLS = ("sweep", "stash", "unpack")
 
 
 def latest_published_versions(releases):
@@ -39,9 +45,9 @@ def latest_published_versions(releases):
             if tool is None and tuple(map(int, parts)) <= LEGACY_SHARED_TAG_CUTOFF:
                 # Historical monorepo release tags apply to every workspace
                 # tool only through the confirmed transition point.
-                for release_tool in TOOLS:
+                for release_tool in LEGACY_SHARED_TOOLS:
                     versions[release_tool].append(entry)
-            elif tool is not None:
+            elif tool in versions:
                 versions[tool].append(entry)
     missing = [tool for tool in TOOLS if not versions[tool]]
     if missing:

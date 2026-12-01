@@ -76,7 +76,7 @@ retained in
 [`release-evidence/0.5.3-published-tags-20260924.json`](release-evidence/0.5.3-published-tags-20260924.json).
 The gate treats shared workspace tags only through `v0.5.1`; newer releases
 must publish per-tool tags so one tool cannot be advanced by another tool's
-release. Cursor's follow-up review found no remaining selector defect.
+release. A follow-up independent review found no remaining selector defect.
 
 ## Repository and release gates
 
@@ -85,8 +85,7 @@ The candidate work merged through PR #105 as
 `ac1c106962e008f289c02093570cf61efde76b73`; this closes issue #103 with the
 deterministic NFC/NFD fallback evidence above.
 
-A read-only independent Cursor CLI review (Composer 2.5, Auto review, sandbox
-enabled) examined product commit `484feef` and the local demo/evidence branch
+A read-only independent review, run in a sandbox, examined product commit `484feef` and the local demo/evidence branch
 against `main` at `ba70552`. It found no definite product defect in the macOS
 fallback or progress code, and identified two definite demo-evidence wording
 defects: a stale stress summary and a transcript field that called combined
@@ -97,7 +96,7 @@ rerun the stress suite or candidate-install checks. It is not Factory
 certification, and it does not verify published tags. No Factory observer
 result is claimed.
 
-A second read-only Cursor review at `85d1946` again found no defect in the #103
+A second read-only independent review at `85d1946` again found no defect in the #103
 fallback or #12 progress implementation. It did find that the 9,999-file
 scenario had merged output streams, so it could not prove progress-channel
 separation or the output bound. The scenario now checks each stream and the
@@ -115,7 +114,7 @@ creating and mounting the test disk images; they are not recorded as passes.
 
 ## Live Pages mismatch
 
-On 2026-09-25, an independent read-only Cursor CLI check fetched the public
+On 2026-09-25, an independent read-only check fetched the public
 tags and hosted transcript manifest successfully. All three proposed 0.5.3
 tags remain absent; the latest public versions are sweep 0.5.2, stash 0.5.2,
 and unpack 0.5.1. However, the hosted Pages transcript manifest reports 0.5.3

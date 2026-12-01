@@ -28,9 +28,15 @@ cargo build --workspace
 cargo fmt --all --check
 cargo clippy --all-targets --all-features -- -D warnings
 bash scripts/check-temp-leak.sh -- cargo test --all
+python3 scripts/check-test-keys.py
 python3 scripts/check-tool-contracts.py
 bash scripts/check-claims.sh
 ```
+
+Tests never use the login keychain. A test that runs a tool starts it through
+the shared helper in `crates/etude-cli-support/test-support/test_tool.rs`, which
+gives the run a throwaway journal key, state folder and home folder.
+`check-test-keys.py` fails when a test starts a tool any other way.
 
 CI runs formatting, Clippy and the Rust tests on macOS and Linux. macOS is the
 supported platform. Run the socket-denial check on an online Mac. It verifies
