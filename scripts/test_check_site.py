@@ -504,6 +504,12 @@ class ReleaseStateTest(unittest.TestCase):
     def commit_on(self, base, path, text):
         """A commit on BASE that changes PATH; HEAD goes back where it was."""
         head = self.git("rev-parse", "HEAD")
+        # setUpClass left the manifest edited and uncommitted. When this
+        # checkout's version differs from the entry's, that edit would stop the
+        # checkout below, so it is taken off here and put back at the end.
+        manifest = self.clone / "crates/sweep-cli/Cargo.toml"
+        pinned = manifest.read_text()
+        self.git("checkout", "--", "crates/sweep-cli/Cargo.toml")
         self.git("checkout", "--quiet", "--detach", base)
         (self.clone / path).parent.mkdir(parents=True, exist_ok=True)
         with open(self.clone / path, "a") as f:
@@ -512,6 +518,7 @@ class ReleaseStateTest(unittest.TestCase):
         self.git("commit", "--quiet", "-m", "change")
         rev = self.git("rev-parse", "HEAD")
         self.git("checkout", "--quiet", "--detach", head)
+        manifest.write_text(pinned)
         return rev
 
     def test_lightweight_tag_shows_tagged_without_a_date(self):
