@@ -127,12 +127,20 @@ impl etude_core::journal::Sealer for Keyed {
 /// directory, then the login keychain. When the keychain cannot be used and
 /// the state directory holds no undo records, a local `journal.key` is made.
 pub fn key() -> Result<[u8; 32], KeepError> {
+    key_noting(|_| {})
+}
+
+/// [`key`], calling `created` with the path of a `journal.key` this call
+/// made. The stderr line is printed either way; `created` lets a tool put
+/// the same fact in its structured result.
+pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
     key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
         stored_key(&state_dir(), keychain_key, |path| {
             eprintln!(
                 "etudes: created local journal key at {} (0600)",
                 path.display()
             );
+            created(path);
         })
     })
 }

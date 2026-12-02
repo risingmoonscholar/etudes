@@ -4417,7 +4417,7 @@ fn stash_elsewhere(here: &Path) -> Option<Elsewhere> {
     // Quietly: a missing key or a record that will not open means status
     // cannot look, which is not worth an error on a read-only command.
     let sl = KeychainSeal {
-        key: etude_keep::key().ok()?,
+        key: etude_keep::key_noting(etude_cli_support::envelope::key_file_created).ok()?,
     };
     restorable_elsewhere(here, &sl)
 }
@@ -4905,7 +4905,7 @@ fn prune_popped(sl: &dyn etude_core::journal::Sealer) {
 }
 
 fn sealer(takes_no_journal: bool) -> Option<KeychainSeal> {
-    let result = etude_keep::key();
+    let result = etude_keep::key_noting(etude_cli_support::envelope::key_file_created);
     etude_core::scan::record_read_outcome("key_material", result.is_ok());
     match result {
         Ok(key) => Some(KeychainSeal { key }),

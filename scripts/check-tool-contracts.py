@@ -1255,25 +1255,28 @@ def output_store_unwritable(probe):
 
 def output_record_unwritable(probe):
     """The key and the store are fine, and the record still cannot be written
-    after publication: an extracted file nobody can read cannot be hashed, and
-    an archive published under umask 777 cannot be read back. The output
+    after publication. A file size limit smaller than one record stands in for
+    a disk that fills: the small output fits, the record does not. The output
     stays, and the run is not a success."""
-    needs_denied_permissions()
+    import resource
+    limit = 2048
     if probe.tool == "unpack":
-        archive = probe.directory / "locked.tar"
-        with tarfile.open(archive, "w") as writer:
-            for name, mode in (("a.txt", 0o644), ("locked.txt", 0o000)):
-                entry = tarfile.TarInfo(name)
-                entry.size, entry.mode = 3, mode
-                writer.addfile(entry, io.BytesIO(b"abc"))
-        made, command = probe.directory / "locked" / "locked.txt", [probe.binary, str(archive), "--json"]
-        mask = 0o022
+        archive = zip_archive(probe.directory / "small.zip", [("small.txt", b"abc")])
+        require(archive.stat().st_size < limit, "the unsaved-record fixture is not smaller than the limit")
+        made, command = probe.directory / "small" / "small.txt", [probe.binary, str(archive), "--json"]
     else:
         made = probe.directory / "out.tar.gz"
-        command, mask = [probe.binary, str(pack_source(probe)), "-o", str(made), "--json"], 0o777
+        command = [probe.binary, str(pack_source(probe)), "-o", str(made), "--json"]
+
+    def limited():
+        # An ignored signal stays ignored across exec, so a write past the
+        # limit fails with an error, as a write to a full disk does.
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
     result = subprocess.run(command, cwd=probe.directory, env=probe.environment,
                             stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
-                            preexec_fn=lambda: os.umask(mask))
+                            preexec_fn=limited)
     require(result.returncode == 3, f"{probe.tool}: an unsaved record exited {result.returncode}, expected 3")
     envelope = json.loads(result.stdout)
     probe.envelope(envelope)
@@ -1281,8 +1284,9 @@ def output_record_unwritable(probe):
     require(envelope["status"] == "incomplete" and
             envelope["details"]["undo"] == {"recorded": False, "reason": "record_not_saved"} and
             envelope["recovery"]["operation"] == "" and
-            not list(probe.state.glob("*.journal")),
-            "an unsaved undo record was reported as a success or as an undo")
+            not list(probe.state.glob("*.journal")) and
+            not list(probe.state.glob("*.journal.tmp")),
+            "an unsaved undo record was reported as a success or as an undo, or left a partial record")
     return result
 
 

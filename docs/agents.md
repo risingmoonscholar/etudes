@@ -80,6 +80,16 @@ failure gives `isError: true`. Invalid tool arguments can instead produce a
 JSON-RPC error. The separate `etudes proposer` command reads a sweep proposer
 request on stdin and writes a proposal on stdout. See [the built-in proposer](sweep.md#the-built-in-proposer).
 
+## Where the journal key comes from
+
+A tool takes its journal key from `ETUDE_JOURNAL_KEY`, then from `journal.key`
+in the state folder, then from the login keychain. An agent host often has no
+usable keychain. There, the first run that keeps a record makes `journal.key`
+itself, and that run's result has the counter `journal_key_files_created` in
+`effects.counters`. From then on the key sits beside the records it protects.
+Set `ETUDE_JOURNAL_KEY` in the tool's environment to keep it elsewhere.
+[Journal keys](undo-and-journals.md#when-no-keychain-can-be-used)
+
 ## Which paths a caller sees
 
 History gives IDs, counts and states without item paths. The machine-wide

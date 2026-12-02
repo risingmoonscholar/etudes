@@ -16,14 +16,20 @@
 #    "Nothing was changed." and names --no-journal, and the blocking file
 #    keeps its bytes.
 # 4. With a good key and a usable state folder, the record can still fail
-#    after publication: an extracted file whose mode lets nobody read it
-#    cannot be hashed, and an archive published under umask 777 cannot be
-#    read back. The extraction and the archive stay; the run is not a success
-#    (exit 3, status incomplete, journal_write_failed, details.undo.recorded
-#    false, reason record_not_saved, no recovery id, no record in the state
-#    folder); the text run exits 3 too and prints no `etudes undo` step.
+#    after publication. Here a file size limit smaller than one record stands
+#    in for a disk that fills: the small archive and its files fit, the
+#    record does not. The extraction and the archive stay; the run is not a
+#    success (exit 3, status incomplete, journal_write_failed,
+#    details.undo.recorded false, reason record_not_saved, no recovery id, no
+#    record and no partial record in the state folder); the text run exits 3
+#    too and prints no `etudes undo` step.
 # 5. With a good key and a usable state folder, both exit 0 with an undo id,
 #    and `etudes undo` of each removes what was made and leaves the source.
+# 6. An archive holding files whose modes let nobody read them, even their
+#    owner, is still undoable: unpack exits 0 with an undo id, the files keep
+#    the modes the archive gave them, and `etudes undo` removes the folder.
+#    A file edited after extraction, unreadable or not, still stops undo.
+#    The same holds for an archive pack publishes under umask 777.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -155,44 +161,48 @@ assert_eq "a file where the state folder belongs" "$(cat "$BLOCK")" "the file wh
 # --- 4. a record that still cannot be written: the output stays, the run is not a success
 INCOMPLETE='(r["status"], r["reason"]["code"], r["reason"]["subject"]["kind"], r["details"]["undo"], r["recovery"]["operation"])'
 WANT="('incomplete', 'journal_write_failed', 'journal', {'recorded': False, 'reason': 'record_not_saved'}, '')"
-if [ "$(id -u)" = 0 ]; then
-  unproven "a record that cannot be written after publication" "root reads through file modes"
-else
-  python3 - "$A/locked.tar" <<'PY'
-import io, sys, tarfile
-with tarfile.open(sys.argv[1], "w") as t:
-    for name, mode in (("a.txt", 0o644), ("locked.txt", 0o000)):
-        info = tarfile.TarInfo(name)
-        info.size, info.mode = 12, mode
-        t.addfile(info, io.BytesIO(b"synthetic a\n"))
+# limited COMMAND...: run with a 2048-byte file size limit. A write past it
+# fails as a write to a full disk does. One record is over 4096 bytes. The
+# result goes through a pipe, which the limit does not apply to; under
+# pipefail the pipeline's exit is the tool's.
+limited() { (ulimit -f 2 && trap '' XFSZ && exec "$@"); }
+python3 - "$A/small.zip" <<'PY'
+import stat, sys, zipfile
+with zipfile.ZipFile(sys.argv[1], "w") as z:
+    info = zipfile.ZipInfo("a.txt")
+    info.create_system = 3
+    info.external_attr = (stat.S_IFREG | 0o644) << 16
+    z.writestr(info, "synthetic a\n")
 PY
-  "$UNPACK" "$A/locked.tar" --into "$A/out-late" --json >"$W/u-late.json" 2>"$W/u-late.err"; code=$?
+if ! (ulimit -f 2) 2>/dev/null; then
+  unproven "a record that cannot be written after publication" "this shell cannot lower the file size limit"
+else
+  limited "$UNPACK" "$A/small.zip" --into "$A/out-late" --json 2>"$W/u-late.err" | cat >"$W/u-late.json"; code=$?
   assert_eq 3 "$code" "unpack whose record cannot be written exits 3"
-  assert_no_panic "unpack, unreadable extracted file" "$(cat "$W/u-late.err")"
+  assert_no_panic "unpack, record too large to write" "$(cat "$W/u-late.err")"
   assert_eq "$WANT" "$(field "$W/u-late.json" "$INCOMPLETE")" \
     "unpack reports incomplete, journal_write_failed, no record and no undo id"
-  assert_eq "synthetic a|12" "$(cat "$A/out-late/a.txt" 2>/dev/null)|$(ls -l "$A/out-late/locked.txt" 2>/dev/null | awk '{print $5}')" \
-    "the extraction stays, both files in place"
+  assert_eq "synthetic a" "$(cat "$A/out-late/a.txt" 2>/dev/null)" "the extraction stays"
   grep -q 'no undo record was saved' "$W/u-late.err" && pass "unpack says no undo record was saved" \
     || fail "unpack does not say the record was not saved: $(head -c 400 "$W/u-late.err")"
 
-  "$UNPACK" "$A/locked.tar" --into "$A/out-late-text" >"$W/u-late.txt" 2>"$W/u-late-text.err"; code=$?
+  limited "$UNPACK" "$A/small.zip" --into "$A/out-late-text" 2>"$W/u-late-text.err" | cat >"$W/u-late.txt"; code=$?
   assert_eq 3 "$code" "the text unpack whose record cannot be written exits 3"
   [ -f "$A/out-late-text/a.txt" ] && pass "the text run's extraction stays" || fail "the text run's extraction is gone"
   grep -q 'etudes undo' "$W/u-late.txt" && fail "the text run offers an undo it does not have" \
     || pass "the text run offers no undo step"
 
-  (umask 777; exec "$PACK" "$A/proj" -o "$A/late.tar.gz" --json) >"$W/p-late.json" 2>"$W/p-late.err"; code=$?
+  limited "$PACK" "$A/proj" -o "$A/late.tar.gz" --json 2>"$W/p-late.err" | cat >"$W/p-late.json"; code=$?
   assert_eq 3 "$code" "pack whose record cannot be written exits 3"
-  assert_no_panic "pack, archive it cannot read back" "$(cat "$W/p-late.err")"
+  assert_no_panic "pack, record too large to write" "$(cat "$W/p-late.err")"
   assert_eq "$WANT" "$(field "$W/p-late.json" "$INCOMPLETE")" \
     "pack reports incomplete, journal_write_failed, no record and no undo id"
-  chmod 600 "$A/late.tar.gz" 2>/dev/null
   assert_eq "$(field "$W/p-late.json" 'r["details"]["sha256"]')" "$(shasum -a 256 "$A/late.tar.gz" 2>/dev/null | cut -d' ' -f1)" \
     "the archive stays, with the SHA-256 the result reports"
   grep -q 'no undo record was saved' "$W/p-late.err" && pass "pack says no undo record was saved" \
     || fail "pack does not say the record was not saved: $(head -c 400 "$W/p-late.err")"
-  assert_eq 0 "$(find "$W/state" -name '*.journal' 2>/dev/null | wc -l | tr -d ' ')" "no record was left in the state folder"
+  assert_eq 0 "$(find "$W/state" \( -name '*.journal' -o -name '*.journal.tmp' \) 2>/dev/null | wc -l | tr -d ' ')" \
+    "no record and no partial record was left in the state folder"
 fi
 
 # --- 5. the ordinary run: exit 0, and undo takes it back ---------------------------
@@ -213,3 +223,43 @@ assert_eq 0 "$code" "etudes undo of that archive exits 0"
 snapshot_tree "$A/proj" "$W/proj-after.txt"
 assert_snapshot_eq "$W/proj-orig.txt" "$W/proj-after.txt" "the packed folder was never touched"
 assert_eq "$ZIP_SHA" "$(shasum -a 256 "$A/in.zip" 2>/dev/null | cut -d' ' -f1)" "the source archive keeps its bytes"
+
+# --- 6. files nobody can read are still undoable --------------------------------
+if [ "$(id -u)" = 0 ]; then
+  unproven "unreadable members are recorded" "root reads through file modes"
+else
+  python3 - "$A/locked.tar" <<'PY'
+import io, sys, tarfile
+with tarfile.open(sys.argv[1], "w") as t:
+    for name, mode in (("a.txt", 0o644), ("locked.txt", 0o000), ("write-only.txt", 0o200)):
+        info = tarfile.TarInfo(name)
+        info.size, info.mode = 12, mode
+        t.addfile(info, io.BytesIO(b"synthetic a\n"))
+PY
+  modes() { stat -f '%Lp' "$1/a.txt" "$1/locked.txt" "$1/write-only.txt" 2>/dev/null | tr '\n' ' '; }
+  "$UNPACK" "$A/locked.tar" --into "$A/out-locked" --json >"$W/u-locked.json" 2>"$W/u-locked.err"; code=$?
+  assert_eq 0 "$code" "unpack of an archive with unreadable files exits 0"
+  assert_eq True "$(field "$W/u-locked.json" 'r["details"]["undo"]["recorded"] and r["recovery"]["operation"] == r["details"]["undo"]["id"]')" \
+    "that exit 0 comes with an undo id"
+  assert_eq "644 0 200 " "$(modes "$A/out-locked")" "the extracted files keep the archive's modes"
+  cat "$A/out-locked/locked.txt" >/dev/null 2>&1 && fail "the unreadable file was left readable" \
+    || pass "the unreadable file is still unreadable"
+  "$ETUDES" undo "$(field "$W/u-locked.json" 'r["details"]["undo"]["id"]')" --json >"$W/undo-locked.json" 2>"$W/undo-locked.err"; code=$?
+  assert_eq 0 "$code" "etudes undo of that extraction exits 0"
+  [ ! -e "$A/out-locked" ] && pass "undo removed the folder with the unreadable files" || fail "undo left the folder"
+
+  # An unreadable file that was edited is still a changed file.
+  "$UNPACK" "$A/locked.tar" --into "$A/out-edited" --json >"$W/u-edited.json" 2>"$W/u-edited.err"
+  chmod 600 "$A/out-edited/locked.txt" && printf 'synthetic b\n' >"$A/out-edited/locked.txt" && chmod 000 "$A/out-edited/locked.txt"
+  "$ETUDES" undo "$(field "$W/u-edited.json" 'r["details"]["undo"]["id"]')" --json >"$W/undo-edited.json" 2>"$W/undo-edited.err"; code=$?
+  assert_eq 3 "$code" "undo of an extraction whose unreadable file was edited exits 3"
+  assert_eq output_changed "$(field "$W/undo-edited.json" 'r.get("reason")')" "that undo reports output_changed"
+  assert_eq "644 0 200 " "$(modes "$A/out-edited")" "the refused undo removes nothing and leaves the modes"
+
+  (umask 777; exec "$PACK" "$A/proj" -o "$A/sealed.tar.gz" --json) >"$W/p-sealed.json" 2>"$W/p-sealed.err"; code=$?
+  assert_eq 0 "$code" "pack under umask 777 exits 0"
+  assert_eq 0 "$(stat -f '%Lp' "$A/sealed.tar.gz" 2>/dev/null)" "the archive keeps the mode the umask gave it"
+  "$ETUDES" undo "$(field "$W/p-sealed.json" 'r["details"]["undo"]["id"]')" --json >"$W/undo-sealed.json" 2>"$W/undo-sealed.err"; code=$?
+  assert_eq 0 "$code" "etudes undo of that archive exits 0"
+  [ ! -e "$A/sealed.tar.gz" ] && pass "undo removed the unreadable archive" || fail "undo left the unreadable archive"
+fi

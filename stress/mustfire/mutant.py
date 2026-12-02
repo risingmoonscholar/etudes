@@ -97,8 +97,17 @@ def walk(rs, hidden=False):
     return out
 
 
+def _child_signals():
+    # Python ignores SIGPIPE and SIGXFSZ for itself, and by default resets both
+    # in a child. The real tool must see what the scenario gave this shim: a
+    # default SIGPIPE, and SIGXFSZ left ignored, which is how a scenario makes
+    # a write past a file size limit fail instead of killing the tool.
+    signal.signal(signal.SIGPIPE, signal.SIG_DFL)
+
+
 def run(tool, args, capture=True):
-    return subprocess.run([real(tool), *args], capture_output=capture)
+    return subprocess.run([real(tool), *args], capture_output=capture,
+                          restore_signals=False, preexec_fn=_child_signals)
 
 
 def emit(proc, out=None, err=None):
@@ -829,6 +838,21 @@ def pack_unsaved_record_removes_archive(tool, args, rs):
     return p.returncode
 
 
+def unpack_leaves_unreadable_files_readable(tool, args, rs):
+    """unpack makes a file nobody could read readable so it can hash it, and
+    never puts the mode back."""
+    p = run(tool, args)
+    if p.returncode == 0 and "--into" in args:
+        dest = Path(args[args.index("--into") + 1])
+        for path in dest.rglob("*"):
+            if path.is_file() and not path.is_symlink():
+                mode = path.stat().st_mode & 0o7777
+                if not mode & 0o400:
+                    os.chmod(path, mode | 0o400)
+    emit(p)
+    return p.returncode
+
+
 MUTANTS = {
     "apply_noop": ("sweep", "apply", apply_noop),
     "apply_returns_odd_name": ("sweep", "apply", apply_returns_odd_name),
@@ -887,6 +911,7 @@ MUTANTS = {
     "unpack_unsaved_record_exits_zero": ("unpack", "*", unpack_unsaved_record_exits_zero),
     "pack_unsaved_record_exits_zero": ("pack", "", pack_unsaved_record_exits_zero),
     "pack_unsaved_record_removes_archive": ("pack", "", pack_unsaved_record_removes_archive),
+    "unpack_leaves_unreadable_files_readable": ("unpack", "*", unpack_leaves_unreadable_files_readable),
 }
 
 

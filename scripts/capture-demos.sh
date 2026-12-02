@@ -112,6 +112,13 @@ capture_json unpack-list-json  'unpack ~/Downloads/notes.zip --list --json' "$bi
 capture_json unpack-json       'unpack ~/Downloads/notes.zip --into ~/Downloads/notes --json' \
   "$bin/unpack" "$home/Downloads/notes.zip" --into "$home/Downloads/notes" --json
 
+# pack takes the folder unpack just made. The output is a plain .tar, which
+# pack writes itself, so its bytes do not depend on this machine's gzip.
+capture_json pack-dry-run-json 'pack ~/Downloads/notes -o ~/Downloads/notes.tar --dry-run --json' \
+  "$bin/pack" "$home/Downloads/notes" -o "$home/Downloads/notes.tar" --dry-run --json
+capture_json pack-json         'pack ~/Downloads/notes -o ~/Downloads/notes.tar --json' \
+  "$bin/pack" "$home/Downloads/notes" -o "$home/Downloads/notes.tar" --json
+
 mkdir -p site
 python3 - "$caps" "$HOME" "$work" site/transcripts.json "$bin" <<'PY'
 import json, os, re, subprocess, sys

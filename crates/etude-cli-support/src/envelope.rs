@@ -251,6 +251,15 @@ pub fn recovery_operation(id: &str) {
     RESULT.with(|state| state.borrow_mut().recovery_operation = Some(id.to_owned()));
 }
 
+/// Record that this run made the local journal key file.
+///
+/// The result counts it in `effects.counters` as `journal_key_files_created`,
+/// so a caller that reads only standard output learns that the key now sits
+/// in the state folder beside the records. Its path is on standard error.
+pub fn key_file_created(_path: &std::path::Path) {
+    effect("journal_key_files_created", 1);
+}
+
 /// The durable id attached by [`recovery_operation`], if any.
 pub fn recovery_id() -> Option<String> {
     RESULT.with(|state| state.borrow().recovery_operation.clone())

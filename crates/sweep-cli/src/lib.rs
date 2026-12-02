@@ -3677,7 +3677,7 @@ fn prune_old_records(seal: &dyn etude_core::journal::Sealer) {
 /// On failure sweep refuses rather than falling back to a plaintext journal.
 /// Silently degrading is the failure mode a privacy tool must not have.
 fn sealer(takes_no_journal: bool) -> Option<KeychainSeal> {
-    let result = etude_keep::key();
+    let result = etude_keep::key_noting(etude_cli_support::envelope::key_file_created);
     etude_core::scan::record_read_outcome("key_material", result.is_ok());
     match result {
         Ok(key) => Some(KeychainSeal { key }),

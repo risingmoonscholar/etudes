@@ -32,6 +32,9 @@ recorded item that is still there:
 - If every item matches, undo deletes the files and then the folders.
 - An item that is already gone holds nothing to lose, so it does not stop the
   undo.
+- An archive can hold a file whose mode lets nobody read it, even its owner.
+  To hash such a file, unpack adds the owner-read bit, reads the file and
+  puts the mode back exactly. Undo does the same when it checks the file.
 
 When `unpack` or `pack` exits 0, `etudes undo` can take the work back, unless
 you gave `--no-journal`, which keeps no record.
@@ -44,9 +47,8 @@ you gave `--no-journal`, which keeps no record.
   record could not be saved there, the tool refuses with exit 3 and the reason
   `journal_write_failed`, and nothing is extracted or packed.
 - The record is written after the folder or archive is in place, because it
-  holds the identity of what was published. That write can still fail: the
-  disk fills, or an extracted file cannot be read to be hashed because its
-  mode lets nobody read it. The extraction or the archive then stays, and the
+  holds the identity of what was published. That write can still fail, as
+  when the disk fills. The extraction or the archive then stays, and the
   tool exits 3 with status `incomplete` and the reason
   `journal_write_failed`. It says that no undo record was saved, and
   `details.undo.recorded` is `false`. Remove the output by hand if you do not
@@ -235,6 +237,27 @@ of a supplied secret. Do not paste a literal key into command arguments or
 shell history, print it in logs, or enable shell tracing while supplying it.
 Child processes inherit environment variables, and code running as you may
 be able to read them. Unset the variable when the session is finished.
+
+### When no keychain can be used
+
+Over SSH or in CI the login keychain is often out of reach. If
+`ETUDE_JOURNAL_KEY` is not set and the state folder holds no undo records, the
+first run that keeps a record makes a random key file there, `journal.key`,
+readable only by you (mode 0600). Later runs read that file before trying the
+keychain.
+
+- The run that makes the file prints
+  `etudes: created local journal key at PATH (0600)` on standard error. With
+  `--json`, its result has the counter `journal_key_files_created` with count
+  1 in `effects.counters`. A run that made no key file has no such counter.
+- The key file sits in the same folder as the records it protects. Anyone who
+  can read that folder, or a backup of it, can read the records: the names and
+  paths of the files a tool handled and hashes of their contents, not the
+  contents themselves. Set
+  `ETUDE_JOURNAL_KEY` to keep the key somewhere else.
+- If the state folder already holds undo records and no key can be had, the
+  tool refuses with exit 2 and the reason `journal_key_unavailable`. Making a
+  second key would leave those records unreadable.
 
 The encrypted journal format and cipher are unchanged. `sweep forget` cannot
 destroy a supplied key and refuses key destruction while the variable is set;

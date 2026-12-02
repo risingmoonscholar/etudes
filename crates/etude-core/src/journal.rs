@@ -1286,15 +1286,23 @@ impl Journal {
         // is no separate truncate step, so a crash cannot pair a new base with
         // stale progress that would over-claim on the next load.
         let tmp = p.with_extension("journal.tmp");
-        let mut f = fs::File::create(&tmp).map_err(JournalError::Io)?;
-        restrict(&tmp);
         let len =
             u32::try_from(bytes.len()).map_err(|_| JournalError::Malformed("journal too large"))?;
-        f.write_all(&len.to_le_bytes()).map_err(JournalError::Io)?;
-        f.write_all(bytes).map_err(JournalError::Io)?;
-        f.sync_all().map_err(JournalError::Io)?;
-        drop(f);
-        fs::rename(&tmp, &p).map_err(JournalError::Io)?;
+        let written = (|| {
+            let mut f = fs::File::create(&tmp)?;
+            restrict(&tmp);
+            f.write_all(&len.to_le_bytes())?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            drop(f);
+            fs::rename(&tmp, &p)
+        })();
+        if let Err(error) = written {
+            // A save that failed (a full disk) must not leave its partial
+            // temporary file behind as if it were a record.
+            let _ = fs::remove_file(&tmp);
+            return Err(JournalError::Io(error));
+        }
         // fsyncing the file's data does not make the rename durable: the
         // directory entry that makes the new name visible is separate on-disk
         // state. Without syncing the parent, a crash right after rename can

@@ -1926,7 +1926,7 @@ fn undo_key(args: &[String]) -> Result<Option<[u8; 32]>, ExitCode> {
     if flag(args, "--no-journal") || cfg!(test) {
         return Ok(None);
     }
-    let key = match etude_keep::key() {
+    let key = match etude_keep::key_noting(etude_cli_support::envelope::key_file_created) {
         Ok(key) => key,
         Err(error) => {
             eprintln!(

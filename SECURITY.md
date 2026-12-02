@@ -47,8 +47,9 @@ and a fresh random 192-bit nonce. It chooses the key in this order.
 3. Otherwise the tools use the login keychain. Creating a key includes a
    read-back check. If the keychain is unavailable and the state directory has
    no undo records, the first write can create a random local `journal.key`
-   with mode 0600. Existing records prevent this fallback from minting a
-   second key.
+   with mode 0600. That run reports the path on standard error and the
+   counter `journal_key_files_created` in its JSON result. Existing records
+   prevent this fallback from minting a second key.
 
 There is no plaintext journal fallback. Where accepted, `--no-journal` skips
 the record and removes undo for that operation. Key loss also removes undo.
@@ -73,10 +74,19 @@ before packing or extracting. An unusable key returns exit 2 with
 
 Both tools record the published output so the journal identifies what actually
 appeared. A successful journalled creation (exit 0) has an undo record. If
-publication succeeds but saving the final record fails, the output stays. A full disk or permissions
-that prevent reading the output back can cause this. The result is
-`incomplete`, exit 3, with `journal_write_failed` and
-`details.undo.recorded` set to `false`.
+publication succeeds but saving the final record fails, the output stays. A
+full disk can cause this, as can an access rule other than the file's own mode
+that stops the output being read back. The result is `incomplete`, exit 3,
+with `journal_write_failed` and `details.undo.recorded` set to `false`. A
+failed save removes its partial temporary file.
+
+An archive can hold a file whose mode denies even its owner the read, and a
+umask can give a new archive such a mode. To hash that file, the tool adds
+the owner-read bit without following a link, reads the file, checks that the
+same file is still at that path and puts the mode back exactly. `etudes undo`
+does the same when it checks the file. Between those two steps the file is
+readable by its owner only. If the process is killed in that interval, the
+owner-read bit stays set.
 
 For these records, `etudes undo` checks the entire surviving output before
 deleting anything. For each regular file it compares device, inode, size,

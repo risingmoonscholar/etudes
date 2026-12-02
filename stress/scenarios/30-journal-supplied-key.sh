@@ -73,6 +73,33 @@ if keychain_fence_works; then
   [[ "$out" == *'only alternative is --no-journal'* && "$out" == *'removes undo'* ]] && pass 'stash refusal names loss of undo' || fail "stash refusal hides loss of undo: $out"
   [ -e "$ETUDE_STATE_DIR/journal.key" ] && fail 'a refusal minted a second key' || pass 'refusals mint no second key'
   restored "$W/split" 'keychain refusals move nothing'
+
+  # A caller reading only standard output must learn of the key file too: the
+  # result of the run that made it has the effects counter
+  # journal_key_files_created, and a later run that made none does not. Each
+  # tool gets its own fresh state folder, so each one is the first run there.
+  key_field() { printf '%s\n' "$1" | tail -n 1 | python3 -c 'import json,sys; print([c["count"] for c in json.load(sys.stdin)["effects"]["counters"] if c["name"] == "journal_key_files_created"])' 2>/dev/null || echo unreadable; }
+  make_tree "$W/key-stash"; make_tree "$W/key-sweep"; make_tree "$W/key-pack"
+  mkdir -p "$W/key-unpack"; printf 'archive payload' > "$W/key-unpack/payload.txt"
+  tar -cf "$W/key-unpack.tar" -C "$W/key-unpack" payload.txt; rm -rf "$W/key-unpack"
+  for tool in stash sweep unpack pack; do
+    state="$W/key-state-$tool"
+    case "$tool" in
+      stash)  first=("$STASH" "$W/key-stash" --json);             again=("$STASH" pop "$W/key-stash" --json) ;;
+      sweep)  first=("$SWEEP" apply "$W/key-sweep" --yes --json); again=("$SWEEP" undo "$W/key-sweep" --json) ;;
+      unpack) first=("$UNPACK" "$W/key-unpack.tar" --json);       again=("${first[@]}") ;;
+      pack)   first=("$PACK" "$W/key-pack" -o "$W/key-pack.tar.gz" --json);               again=("${first[@]}") ;;
+    esac
+    out=$(ETUDE_STATE_DIR="$state" keychain_fenced "${first[@]}" 2>/dev/null); code=$?
+    assert_eq 0 "$code" "$tool first keyless run with --json"
+    assert_eq '[1]' "$(key_field "$out")" "$tool result counts the key file it made"
+    [ -f "$state/journal.key" ] && pass "$tool key file counted in the result exists" || fail "$tool counted a key file that is not there"
+    # Clear the first run's output so the second run journals again.
+    rm -rf "$W/key-unpack" "$W/key-pack.tar.gz"
+    out=$(ETUDE_STATE_DIR="$state" keychain_fenced "${again[@]}" 2>/dev/null); code=$?
+    assert_eq 0 "$code" "$tool second keyless run with --json"
+    assert_eq '[]' "$(key_field "$out")" "$tool later run counts no key file"
+  done
 else
   unproven 'keychain unavailable control' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
 fi

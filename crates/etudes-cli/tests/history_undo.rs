@@ -797,16 +797,102 @@ fn a_store_that_cannot_be_written_refuses_before_anything_is_written() {
     assert!(out_dir.join("README.md").exists());
 }
 
+/// Run `etudes ARGS` with a file size limit smaller than one undo record. A
+/// write past the limit fails as a write to a full disk does; the small
+/// output and the piped result are not affected.
+fn run_with_small_file_limit(base: &Base, args: &[&str]) -> std::process::Output {
+    let etudes = common::etudes_path();
+    let mut shell = std::process::Command::new("/bin/sh");
+    common::test_tool::with_test_key(&mut shell)
+        // 1536 or 3072 bytes, as the shell counts blocks; a record is over 4096.
+        .args(["-c", "ulimit -f 3; trap '' XFSZ; exec \"$@\"", "sh"])
+        .arg(etudes)
+        .args(args)
+        .env("ETUDE_STATE_DIR", base.state())
+        .env("ETUDE_JOURNAL_KEY", KEY_A)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap()
+}
+
 /// The record is written after the output is published, because it holds the
 /// output's identity. The key and the store were checked first, and the write
-/// can still fail: here an extracted file cannot be read to be hashed, and an
-/// archive cannot be read back. The output stays, and the run is not a
-/// success: an agent that reads only the exit code is not told it has an undo
-/// it does not have.
+/// can still fail, as when the disk fills. The output stays, and the run is
+/// not a success: an agent that reads only the exit code is not told it has
+/// an undo it does not have. A failed save leaves no partial record behind.
 #[test]
 fn a_record_that_cannot_be_written_leaves_the_output_and_exits_incomplete() {
-    use std::os::unix::fs::PermissionsExt;
     let base = Base::new("undo-norecord");
+    let incomplete = "(value['status'], value['reason']['code'], value['reason']['subject']['kind'], value['details']['undo'], value['recovery']['operation'])";
+    let expected = "('incomplete', 'journal_write_failed', 'journal', {'recorded': False, 'reason': 'record_not_saved'}, '')";
+
+    let archive = base.dir.join("small.zip");
+    let made = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import stat, sys, zipfile\n\
+             with zipfile.ZipFile(sys.argv[1], 'w') as z:\n\
+             \x20   info = zipfile.ZipInfo('a.txt'); info.create_system = 3\n\
+             \x20   info.external_attr = (stat.S_IFREG | 0o644) << 16\n\
+             \x20   z.writestr(info, 'abc')\n",
+            archive.to_str().unwrap(),
+        ])
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let out_dir = base.dir.join("out");
+    let extract = [
+        "unpack",
+        archive.to_str().unwrap(),
+        "--into",
+        out_dir.to_str().unwrap(),
+    ];
+    let mut with_json = extract.to_vec();
+    with_json.push("--json");
+    let out = run_with_small_file_limit(&base, &with_json);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(std::fs::read(out_dir.join("a.txt")).unwrap(), b"abc");
+    assert_eq!(query(&text(&out.stdout), incomplete), expected);
+    assert!(text(&out.stderr).contains("no undo record was saved"));
+    assert_eq!(files_in(&base.state()), Vec::<String>::new());
+
+    // Without --json the exit code says the same, and no undo step is offered.
+    let plain_dir = base.dir.join("plain");
+    let mut plain = extract.to_vec();
+    plain[3] = plain_dir.to_str().unwrap();
+    let out = run_with_small_file_limit(&base, &plain);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(plain_dir.join("a.txt").exists());
+    assert!(!text(&out.stdout).contains("etudes undo"));
+
+    let source = project(&base, "proj");
+    let packed_to = base.dir.join("proj.tar.gz");
+    let out = run_with_small_file_limit(
+        &base,
+        &[
+            "pack",
+            source.to_str().unwrap(),
+            "-o",
+            packed_to.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert!(
+        packed_to.symlink_metadata().is_ok(),
+        "the published archive was taken away"
+    );
+    assert_eq!(query(&text(&out.stdout), incomplete), expected);
+    assert!(text(&out.stderr).contains("no undo record was saved"));
+    assert_eq!(files_in(&base.state()), Vec::<String>::new());
+}
+
+/// An archive can hold a file whose mode lets nobody read it, even its owner.
+/// It is still recorded and still undoable, and its mode is left as archived.
+#[test]
+fn a_file_nobody_can_read_is_still_recorded_and_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = Base::new("undo-unreadable");
     let probe = base.dir.join("probe");
     std::fs::write(&probe, b"x").unwrap();
     std::fs::set_permissions(&probe, std::fs::Permissions::from_mode(0o000)).unwrap();
@@ -814,10 +900,6 @@ fn a_record_that_cannot_be_written_leaves_the_output_and_exits_incomplete() {
         // The superuser reads through mode bits; the condition cannot be set up.
         return;
     }
-    let incomplete = "(value['status'], value['reason']['code'], value['reason']['subject']['kind'], value['details']['undo'], value['recovery']['operation'])";
-    let expected = "('incomplete', 'journal_write_failed', 'journal', {'recorded': False, 'reason': 'record_not_saved'}, '')";
-
-    // An archive holding a file whose mode lets nobody read it.
     let archive = base.dir.join("locked.tar");
     let made = std::process::Command::new("python3")
         .args([
@@ -833,64 +915,16 @@ fn a_record_that_cannot_be_written_leaves_the_output_and_exits_incomplete() {
         .unwrap();
     assert!(made.success());
     let out_dir = base.dir.join("out");
-    let extract = [
-        "unpack",
-        archive.to_str().unwrap(),
-        "--into",
-        out_dir.to_str().unwrap(),
-    ];
-    let mut with_json = extract.to_vec();
-    with_json.push("--json");
-    let out = base.run(Some(KEY_A), &with_json);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
-    assert_eq!(std::fs::read(out_dir.join("a.txt")).unwrap(), b"abc");
-    assert!(
-        out_dir.join("locked.txt").symlink_metadata().is_ok(),
-        "the extraction was taken away"
+    let result = unpacked(&base, &archive, &out_dir, &[]);
+    let id = query(&result, "value['details']['undo']['id']");
+    let locked = out_dir.join("locked.txt");
+    assert_eq!(
+        locked.symlink_metadata().unwrap().permissions().mode() & 0o7777,
+        0o000
     );
-    assert_eq!(query(&text(&out.stdout), incomplete), expected);
-    assert!(text(&out.stderr).contains("no undo record was saved"));
-    assert_eq!(files_in(&base.state()), Vec::<String>::new());
-
-    // Without --json the exit code says the same, and no undo step is offered.
-    let plain_dir = base.dir.join("plain");
-    let mut plain = extract.to_vec();
-    plain[3] = plain_dir.to_str().unwrap();
-    let out = base.run(Some(KEY_A), &plain);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
-    assert!(plain_dir.join("a.txt").exists());
-    assert!(!text(&out.stdout).contains("etudes undo"));
-
-    // pack under a umask that publishes an archive nobody can read back.
-    let source = project(&base, "proj");
-    let packed_to = base.dir.join("proj.tar");
-    let etudes = common::etudes_path();
-    let mut shell = std::process::Command::new("/bin/sh");
-    let out = common::test_tool::with_test_key(&mut shell)
-        .args([
-            "-c",
-            "umask 777; exec \"$@\"",
-            "sh",
-            etudes.to_str().unwrap(),
-            "pack",
-            source.to_str().unwrap(),
-            "-o",
-            packed_to.to_str().unwrap(),
-            "--json",
-        ])
-        .env("ETUDE_STATE_DIR", base.state())
-        .env("ETUDE_JOURNAL_KEY", KEY_A)
-        .stdin(std::process::Stdio::null())
-        .output()
-        .unwrap();
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
-    assert!(
-        packed_to.symlink_metadata().is_ok(),
-        "the published archive was taken away"
-    );
-    assert_eq!(query(&text(&out.stdout), incomplete), expected);
-    assert!(text(&out.stderr).contains("no undo record was saved"));
-    assert_eq!(files_in(&base.state()), Vec::<String>::new());
+    let out = base.run(Some(KEY_A), &["undo", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert!(out_dir.symlink_metadata().is_err(), "undo left the folder");
 }
 
 #[test]

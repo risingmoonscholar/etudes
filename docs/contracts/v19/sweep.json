@@ -672,7 +672,7 @@
       "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
       "journal_namespace": "sweep",
       "journal_ttl_days": 30,
-      "key": "supplied_environment_or_shared_login_keychain",
+      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
       "result_artifacts": [
         "group_directories"
       ]

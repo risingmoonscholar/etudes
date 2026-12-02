@@ -18,7 +18,7 @@
   "30-concurrent-applies": 9,
   "30-graceful-signal-mid-apply": 2,
   "30-interrupted-stash-pop": 15,
-  "30-journal-supplied-key": 273,
+  "30-journal-supplied-key": 309,
   "30-journal-truncation": 41,
   "30-kill-mid-undo": 38,
   "30-same-root-contention": 307,
@@ -100,5 +100,5 @@
   "141-sweep-plan-id-proposer-memory": 57,
   "142-pack-repro-secrets-and-atomic": 49,
   "143-real-agent-downloads-and-desktop": 86,
-  "144-unpack-pack-exit-zero-means-undoable": 56
+  "144-unpack-pack-exit-zero-means-undoable": 69
 }

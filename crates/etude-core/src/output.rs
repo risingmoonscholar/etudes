@@ -114,6 +114,69 @@ fn digest(path: &Path, metadata: &fs::Metadata) -> io::Result<[u8; 32]> {
     }
 }
 
+/// Set a path's permission bits without following a link.
+#[cfg(target_os = "macos")]
+fn set_mode_nofollow(path: &Path, mode: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    const AT_FDCWD: core::ffi::c_int = -2;
+    const AT_SYMLINK_NOFOLLOW: core::ffi::c_int = 0x20;
+    unsafe extern "C" {
+        fn fchmodat(
+            fd: core::ffi::c_int,
+            path: *const core::ffi::c_char,
+            mode: u16,
+            flag: core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path holds a NUL byte"))?;
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    if unsafe { fchmodat(AT_FDCWD, path.as_ptr(), mode as u16, AT_SYMLINK_NOFOLLOW) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Run `read` on `path`. An archive can hold a file whose mode gives even
+/// its owner no read permission; reading such a file back fails, and then
+/// nothing could show it unchanged. So when `read` is denied and `path` is a
+/// regular file without the owner-read bit, the bit is added, `read` runs
+/// again, and the file's mode is put back exactly. Only this user gains
+/// access, and only for that long. Anything else that denies the read (an
+/// ACL, another owner) is reported as the denial it is.
+fn reading<T>(path: &Path, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let denied = match read() {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+        other => return other,
+    };
+    #[cfg(target_os = "macos")]
+    {
+        const OWNER_READ: u32 = 0o400;
+        let before = fs::symlink_metadata(path)?;
+        let mode = before.mode() & 0o7777;
+        if !before.is_file() || mode & OWNER_READ != 0 {
+            return Err(denied);
+        }
+        if set_mode_nofollow(path, mode | OWNER_READ).is_err() {
+            return Err(denied);
+        }
+        let outcome = read();
+        // Put the mode back on the same file, whatever the read said. If the
+        // name now holds something else, that is not ours to change.
+        let after = fs::symlink_metadata(path)?;
+        if after.dev() != before.dev() || after.ino() != before.ino() {
+            return Err(io::Error::other(
+                "an item was replaced while it was being read",
+            ));
+        }
+        set_mode_nofollow(path, mode)?;
+        outcome
+    }
+    #[cfg(not(target_os = "macos"))]
+    Err(denied)
+}
+
 /// Every path under `dir`, a folder before its contents, in name order.
 /// Nothing is followed.
 fn walk(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> io::Result<()> {
@@ -163,8 +226,16 @@ impl Builder {
     ) -> Result<(), RecordError> {
         let kind = metadata.file_type();
         let index = self.journal.entries.len();
-        let (size, mtime_secs, inode, edge_hash) =
-            journal::fingerprint(path).map_err(RecordError::Io)?;
+        let ((size, mtime_secs, inode, edge_hash), read_back) = reading(path, || {
+            let fingerprint = journal::fingerprint(path)?;
+            let read_back = if known.is_none() && (kind.is_file() || kind.is_symlink()) {
+                Some(digest(path, metadata)?)
+            } else {
+                None
+            };
+            Ok((fingerprint, read_back))
+        })
+        .map_err(RecordError::Io)?;
         if inode != metadata.ino() {
             return Err(RecordError::Unsupported(
                 "an item changed while it was being recorded",
@@ -178,10 +249,9 @@ impl Builder {
             });
             self.directories += 1;
         } else if kind.is_file() || kind.is_symlink() {
-            let sha256 = match known {
-                Some(sha256) => sha256,
-                None => digest(path, metadata).map_err(RecordError::Io)?,
-            };
+            let sha256 = known
+                .or(read_back)
+                .expect("a file or link without a given digest was read back above");
             self.journal.metadata.created.push(CreatedDigest {
                 index,
                 sha256,
@@ -350,7 +420,9 @@ fn same_item(
 }
 
 /// Compare everything still recorded as made with what is on disk. Reads
-/// every remaining file in full. Changes nothing.
+/// every remaining file in full. Changes nothing, except that a file whose
+/// own mode denies its owner the read has that bit added while it is read
+/// and its mode put back after (see [`reading`]).
 pub fn check(journal: &Journal) -> io::Result<Changed> {
     let mut changed = Changed::default();
     let digests: HashMap<usize, &CreatedDigest> = journal
@@ -408,9 +480,11 @@ pub fn check(journal: &Journal) -> io::Result<Changed> {
             continue;
         };
         let metadata = fs::symlink_metadata(&entry.to)?;
-        let unchanged = (metadata.file_type().is_symlink()
-            || journal::edge_hash(&entry.to, entry.size)? == entry.edge_hash)
-            && digest(&entry.to, &metadata)? == recorded.sha256;
+        let unchanged = reading(&entry.to, || {
+            Ok((metadata.file_type().is_symlink()
+                || journal::edge_hash(&entry.to, entry.size)? == entry.edge_hash)
+                && digest(&entry.to, &metadata)? == recorded.sha256)
+        })?;
         if !unchanged {
             modified(&entry.to, &mut changed);
         }
@@ -614,6 +688,59 @@ mod tests {
                 (path, bytes)
             })
             .collect()
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_file_its_owner_cannot_read_is_recorded_checked_and_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("unreadable");
+        let root = f.tree();
+        let locked = root.join("a.txt");
+        let write_only = root.join("sub/b.bin");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&write_only, fs::Permissions::from_mode(0o200)).unwrap();
+        if fs::File::open(&locked).is_ok() {
+            // Root reads through file modes, so there is nothing to show.
+            return;
+        }
+        let mode = |path: &Path| fs::symlink_metadata(path).unwrap().mode() & 0o7777;
+        let recorded = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain).unwrap();
+        assert_eq!((mode(&locked), mode(&write_only)), (0o000, 0o200));
+        let journal = f.load(&recorded.id);
+        assert!(!check(&journal).unwrap().any());
+        assert_eq!((mode(&locked), mode(&write_only)), (0o000, 0o200));
+
+        // The same bytes are still compared: an edit that keeps the size and
+        // the time is caught, and the mode is left as it was found.
+        let before = fs::symlink_metadata(&write_only).unwrap();
+        let mut bytes = vec![7u8; 20_000];
+        bytes[10_000] = 8;
+        fs::write(&write_only, bytes).unwrap();
+        let times = fs::FileTimes::new().set_modified(before.modified().unwrap());
+        fs::File::options()
+            .write(true)
+            .open(&write_only)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        let changed = check(&journal).unwrap();
+        assert_eq!(changed.modified_examples, vec![write_only.clone()]);
+        assert_eq!((mode(&locked), mode(&write_only)), (0o000, 0o200));
+
+        fs::write(&write_only, vec![7u8; 20_000]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&write_only)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+        let mut journal = journal;
+        assert!(matches!(
+            undo(&mut journal, &Plain).unwrap(),
+            Outcome::Removed(_)
+        ));
+        assert!(fs::symlink_metadata(&root).is_err());
     }
 
     #[test]

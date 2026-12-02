@@ -699,7 +699,7 @@ fn undo_key(no_journal: bool) -> Result<Option<[u8; 32]>, ExitCode> {
     if no_journal {
         return Ok(None);
     }
-    let key = match etude_keep::key() {
+    let key = match etude_keep::key_noting(etude_cli_support::envelope::key_file_created) {
         Ok(key) => key,
         Err(error) => {
             eprintln!(

@@ -42,6 +42,10 @@
           "title": "unpack reference"
         },
         {
+          "reference": "pack",
+          "title": "pack reference"
+        },
+        {
           "source": "docs/json-and-exit-codes.md",
           "title": "JSON and exit codes"
         }

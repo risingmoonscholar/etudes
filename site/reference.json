@@ -351,6 +351,56 @@
           "operations": []
         }
       ]
+    },
+    {
+      "tool": "pack",
+      "help": "pack-help",
+      "common": [
+        "--json",
+        "--version",
+        "pack help"
+      ],
+      "commands": [
+        {
+          "title": "Pack",
+          "says": "Writes a folder into one new archive, or writes nothing.",
+          "claims": [
+            "pack SOURCE [-o FILE]",
+            "-o, --output FILE",
+            "--exclude GLOB",
+            "--no-gitignore",
+            "--manifest FILE",
+            "--no-journal"
+          ],
+          "operations": [
+            "pack"
+          ],
+          "examples": [
+            "pack-json"
+          ]
+        },
+        {
+          "title": "Dry run",
+          "says": "Lists what would be packed and what would be refused. Nothing is written and no undo record is kept.",
+          "claims": [
+            "--dry-run"
+          ],
+          "operations": [
+            "dry_run"
+          ],
+          "examples": [
+            "pack-dry-run-json"
+          ]
+        },
+        {
+          "title": "Contract",
+          "says": "Prints the versioned capability contract as JSON. It reads no application files and changes no application state.",
+          "claims": [
+            "pack contract --json"
+          ],
+          "operations": []
+        }
+      ]
     }
   ]
 }
