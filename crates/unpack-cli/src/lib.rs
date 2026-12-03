@@ -45,23 +45,22 @@ use safety::Unsafe;
 
 use etude_cli_support::system_tool::{self, SystemTool};
 
-// Resolve extractors only from trusted system directories (`/usr/bin`, then
-// `/bin`), never from `$PATH`: a writable `$PATH` entry would let an untrusted
-// executable substitute the extractor inside unpack's safety boundary.
+// Resolve extractors only from trusted system directories (`/usr/bin`, `/bin`,
+// then `/run/current-system/sw/bin`), never from `$PATH`: a writable `$PATH`
+// entry would let an untrusted executable substitute the extractor inside
+// unpack's safety boundary.
 const UNZIP_TOOL: &str = "unzip";
 const TAR_TOOL: &str = "tar";
-const GUNZIP_TOOL: &str = "gunzip";
+const GZIP_TOOL: &str = "gzip";
 
-fn resolve_extractor(tool: SystemTool) -> Result<PathBuf, String> {
+fn resolve_extractor(tool: SystemTool) -> Result<system_tool::ResolvedTool, String> {
     let name = match tool {
         SystemTool::Unzip => UNZIP_TOOL,
         SystemTool::Tar => TAR_TOOL,
-        SystemTool::Gunzip => GUNZIP_TOOL,
+        SystemTool::Gzip => GZIP_TOOL,
         other => other.binary_name(),
     };
-    system_tool::resolve_named(tool, name)
-        .map(|resolved| resolved.path)
-        .map_err(|error| error.to_string())
+    system_tool::resolve_named(tool, name).map_err(|error| error.to_string())
 }
 
 #[cfg(unix)]
@@ -1284,8 +1283,11 @@ fn unpack_checked(
     }
 
     // --- 1. list -----------------------------------------------------------
-    let entries = match list(&pinned, fmt) {
-        Ok(e) => e,
+    let PlainListing {
+        entries,
+        raw_lines: plain_raw_lines,
+    } = match list(&pinned, fmt) {
+        Ok(listing) => listing,
         Err(ListError::Unreadable) => {
             // unzip answers an empty ZIP as a failure. The record decides it,
             // so a damaged file never gets this answer.
@@ -1296,7 +1298,10 @@ fn unpack_checked(
             if !empty {
                 return unreadable(archive, fmt);
             }
-            Vec::new()
+            PlainListing {
+                entries: Vec::new(),
+                raw_lines: 0,
+            }
         }
         Err(ListError::CopyUnopened) => {
             eprintln!(
@@ -1317,11 +1322,8 @@ fn unpack_checked(
             );
             return failure(ReasonCode::InternalError, None);
         }
-        Err(ListError::UnsafeTarPrefix) => {
-            eprintln!(
-                "unpack: refused: {} contains an unsafe member path (tar reported stripping a leading '/' or '..' prefix while listing). Nothing was extracted.",
-                shown(archive)
-            );
+        Err(ListError::TypedRowMismatch) => {
+            eprintln!("{}", type_unknown_message(archive, fmt, &dest));
             return refusal(ReasonCode::UnsafeInput, input_subject(archive));
         }
     };
@@ -1343,7 +1345,7 @@ fn unpack_checked(
     // TYPE, from the verbose listing's mode string -- symlink, hard link,
     // device node, setuid. A member is refused if either says so.
     let mut blocked: Vec<Unsafe> = entries.iter().filter_map(|p| safety::judge(p)).collect();
-    let TypedListing { members, encrypted } = match list_members(&pinned, fmt) {
+    let TypedListing { members, encrypted } = match list_members(&pinned, fmt, plain_raw_lines) {
         Ok(listing) => {
             if let Err(missing) = typed_rows_cover_entries(&entries, &listing.members) {
                 eprintln!("{}", untyped_member_message(archive, fmt, &dest, &missing));
@@ -1363,11 +1365,11 @@ fn unpack_checked(
             return failure(ReasonCode::PrivateCopyUnopened, input_subject(archive));
         }
         Err(_) => {
-            // The verbose listing failed where the plain one worked. That is
-            // a parse disagreement between two reads of the same archive, and
-            // The rule is: never treat agreement as proof, and never
-            // treat a failed check as a pass. Refuse rather than extract with
-            // one of the two judgements missing.
+            // The verbose listing failed or disagreed in row count with the
+            // plain one. That is a parse disagreement between two reads of the
+            // same archive, and the rule is: never treat agreement as proof,
+            // and never treat a failed check as a pass. Refuse rather than
+            // extract with one of the two judgements missing.
             eprintln!("{}", type_unknown_message(archive, fmt, &dest));
             return refusal(ReasonCode::UnsafeInput, input_subject(archive));
         }
@@ -2092,6 +2094,13 @@ pub struct Member {
     pub path: String,
 }
 
+/// What the plain listing found: normalized member names and raw stdout line
+/// count (used as a defence-in-depth cross-check against `tar -tv`).
+struct PlainListing {
+    entries: Vec<String>,
+    raw_lines: usize,
+}
+
 /// What the typed listing found.
 struct TypedListing {
     members: Vec<Member>,
@@ -2099,7 +2108,8 @@ struct TypedListing {
     encrypted: usize,
 }
 
-/// Why a plain listing gave no names.
+/// Why a listing failed or could not be trusted.
+#[derive(Debug)]
 enum ListError {
     /// The tool ran and could not read this file.
     Unreadable,
@@ -2107,9 +2117,9 @@ enum ListError {
     Tool(String),
     /// The tool could not open unpack's private copy, on every attempt.
     CopyUnopened,
-    /// BusyBox `tar` stripped a leading `/` or `..` prefix during `-t`, hiding
-    /// an unsafe member path from stdout (BusyBox 1.36.1 `unsafe_prefix.c`).
-    UnsafeTarPrefix,
+    /// The typed tar listing had unparseable lines or a different row count
+    /// from the plain `-tf` listing.
+    TypedRowMismatch,
 }
 
 /// zipinfo's fifth column starts with `t` or `b`, in upper case when the member
@@ -2151,13 +2161,41 @@ fn typed_rows_cover_entries(entries: &[String], members: &[Member]) -> Result<()
     Ok(())
 }
 
+/// Parse the complete verbose listing of a tar archive (`tar --numeric-owner -tv*f`).
+///
+/// Unlike `unzip -Z`, tar emits no header or footer lines: every archive member
+/// produces strictly one stdout line. As defence in depth against any future
+/// listing injection (for example a newline injected into an archive metadata
+/// field splitting one entry across multiple lines), every line must parse as a
+/// typed member row and the raw line count must match the plain `-tf` listing
+/// line count.
+fn parse_tar_typed_listing(stdout: &str, expected_rows: usize) -> Result<Vec<Member>, ListError> {
+    let mut members = Vec::new();
+    let mut raw_lines = 0usize;
+    for line in stdout.lines() {
+        raw_lines += 1;
+        let Some(member) = member_from_typed_line(line) else {
+            return Err(ListError::TypedRowMismatch);
+        };
+        members.push(member);
+    }
+    if raw_lines != expected_rows || members.len() != expected_rows {
+        return Err(ListError::TypedRowMismatch);
+    }
+    Ok(members)
+}
+
 /// Members with their modes, so a member's TYPE is visible.
 ///
 /// The name-only listings this replaced (`-Z1`, `-tf`) could not see that a
 /// member was a symlink, so `unpack` printed "Checked 2 paths before writing
 /// anything" and then landed `shortcut -> /etc/passwd` in the target.
 /// Measured on both formats before this existed.
-fn list_members(anchor: &ArchiveAnchor, fmt: Format) -> Result<TypedListing, ListError> {
+fn list_members(
+    anchor: &ArchiveAnchor,
+    fmt: Format,
+    plain_raw_lines: usize,
+) -> Result<TypedListing, ListError> {
     if fmt == Format::Gz {
         return Ok(TypedListing {
             members: vec![Member {
@@ -2168,11 +2206,19 @@ fn list_members(anchor: &ArchiveAnchor, fmt: Format) -> Result<TypedListing, Lis
         });
     }
     let out = listing_output(anchor, fmt, true)?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if fmt != Format::Zip {
+        let members = parse_tar_typed_listing(&stdout, plain_raw_lines)?;
+        return Ok(TypedListing {
+            members,
+            encrypted: 0,
+        });
+    }
     let mut members = Vec::new();
     let mut encrypted = 0;
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    for line in stdout.lines() {
         if let Some(member) = member_from_typed_line(line) {
-            if fmt == Format::Zip && zip_row_is_encrypted(line) {
+            if zip_row_is_encrypted(line) {
                 encrypted += 1;
             }
             members.push(member);
@@ -2186,25 +2232,43 @@ fn list_members(anchor: &ArchiveAnchor, fmt: Format) -> Result<TypedListing, Lis
 /// These are deliberately distinct from `extractor_command`: their output is
 /// the evidence used for the safety decision, and their argv must not inherit
 /// extraction flags by accident.
+///
+/// For typed tar listings (`-tv*f`), `--numeric-owner` is passed so neither
+/// GNU tar 1.35 (`src/list.c` `simple_print_header`, lines 1236–1250:
+/// `if (... && !numeric_owner_option) user = st->uname; else user = STRINGIFY_BIGINT(...)`)
+/// nor bsdtar / libarchive v3.7.7 (`tar/bsdtar.c` lines 590–594, `tar/read.c`
+/// lines 271–274, `tar/util.c` lines 691–713) prints raw archive `uname`/`gname`
+/// strings, which could otherwise contain a newline to forge a regular-file row
+/// and hide a symlink, hardlink, or setgid member.
+///
+/// Member names and link targets cannot inject newlines either:
+/// - GNU tar 1.35 compiles with `DEFAULT_QUOTING_STYLE="escape"` (`configure.ac`
+///   line 349, `src/tar.c` line 2769, `gnu/quotearg.c` lines 322–325), which
+///   escapes control characters including `\n` via `quotearg` in both `-tf` and
+///   `-tvf` (`src/list.c` lines 1164, 1282, 1289, 1293), and `TAR_OPTIONS` is
+///   cleared by `ResolvedTool::command()`.
+/// - bsdtar / libarchive v3.7.7 prints all member names and link targets through
+///   `safe_fprintf` (`tar/read.c` line 301, `tar/util.c` lines 184–211, 753–760),
+///   which escapes `\n` and other non-printable characters unconditionally.
 fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, String> {
     let (tool, args): (SystemTool, &[&str]) = match (fmt, typed) {
         (Format::Zip, false) => (SystemTool::Unzip, &["-Z1"]),
         (Format::Zip, true) => (SystemTool::Unzip, &["-Z"]),
         (Format::Tar, false) => (SystemTool::Tar, &["-tf"]),
-        (Format::Tar, true) => (SystemTool::Tar, &["-tvf"]),
+        (Format::Tar, true) => (SystemTool::Tar, &["--numeric-owner", "-tvf"]),
         (Format::TarGz, false) => (SystemTool::Tar, &["-tzf"]),
-        (Format::TarGz, true) => (SystemTool::Tar, &["-tvzf"]),
+        (Format::TarGz, true) => (SystemTool::Tar, &["--numeric-owner", "-tvzf"]),
         (Format::TarBz2, false) => (SystemTool::Tar, &["-tjf"]),
-        (Format::TarBz2, true) => (SystemTool::Tar, &["-tvjf"]),
+        (Format::TarBz2, true) => (SystemTool::Tar, &["--numeric-owner", "-tvjf"]),
         (Format::TarXz, false) => (SystemTool::Tar, &["-tJf"]),
-        (Format::TarXz, true) => (SystemTool::Tar, &["-tvJf"]),
+        (Format::TarXz, true) => (SystemTool::Tar, &["--numeric-owner", "-tvJf"]),
         (Format::Gz, _) => {
             return Err("gzip has no member listing command".into());
         }
         (Format::Dmg, _) => return Err("dmg unsupported".into()),
     };
-    let bin = resolve_extractor(tool)?;
-    let mut command = Command::new(bin);
+    let resolved = resolve_extractor(tool)?;
+    let mut command = resolved.command();
     // Read only to tell a copy unzip could not open from a damaged archive.
     command.args(args).arg(archive).stderr(Stdio::piped());
     Ok(command)
@@ -2274,32 +2338,14 @@ fn after_first_time_column(rest: &str) -> Option<&str> {
                 continue;
             };
             let token = &rest[begin..end];
-            // BSD tar, GNU tar, and zipinfo print `HH:MM`. BusyBox tar prints
-            // `YYYY-MM-DD HH:MM:SS` (`archival/libarchive/header_verbose_list.c`
-            // in BusyBox 1.36.1). Require the preceding `YYYY-MM-DD` token for
-            // `HH:MM:SS` so a filename containing a timestamp is never split.
-            let is_time = (token.len() == 5
+            // BSD tar, GNU tar (`src/list.c` `tartime`, line 1081: `%Y-%m-%d %H:%M`),
+            // and Info-ZIP zipinfo all print `HH:MM`.
+            let is_time = token.len() == 5
                 && token.as_bytes()[2] == b':'
                 && token
                     .bytes()
                     .enumerate()
-                    .all(|(i, b)| i == 2 || b.is_ascii_digit()))
-                || (token.len() == 8
-                    && token.as_bytes()[2] == b':'
-                    && token.as_bytes()[5] == b':'
-                    && token
-                        .bytes()
-                        .enumerate()
-                        .all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit())
-                    && previous.is_some_and(|date: &str| {
-                        date.len() == 10
-                            && date.as_bytes()[4] == b'-'
-                            && date.as_bytes()[7] == b'-'
-                            && date
-                                .bytes()
-                                .enumerate()
-                                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
-                    }));
+                    .all(|(i, b)| i == 2 || b.is_ascii_digit());
             // BSD tar prints an old timestamp as `Jan  1  2024`. GNU tar and
             // zip both retain a time column, so a hyphen in an owner or group
             // name is never evidence that a preceding four-digit size is a
@@ -2342,17 +2388,6 @@ fn listing_output(
                 .output()
                 .map_err(|e| ListError::Tool(e.to_string()))?;
             if out.status.success() {
-                if !matches!(fmt, Format::Zip | Format::Gz) {
-                    // BusyBox tar calls `strip_unsafe_prefix()` even during
-                    // `-tf`/`-tvf`, removing leading `/` and `../` from stdout
-                    // while logging `removing leading '...' from member names`
-                    // to stderr (BusyBox 1.36.1 `unsafe_prefix.c`). Refuse
-                    // rather than trusting sanitized member names.
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    if stderr.contains("removing leading ") {
-                        return Err(ListError::UnsafeTarPrefix);
-                    }
-                }
                 Ok(out)
             } else if fmt == Format::Zip
                 // Measured: `unzip -Z` prints the message on stdout, `-Z1` on
@@ -2378,16 +2413,22 @@ fn listing_output(
     )
 }
 
-fn list(anchor: &ArchiveAnchor, fmt: Format) -> Result<Vec<String>, ListError> {
+fn list(anchor: &ArchiveAnchor, fmt: Format) -> Result<PlainListing, ListError> {
     if fmt == Format::Gz {
-        return Ok(vec![stem(anchor.name())]);
+        return Ok(PlainListing {
+            entries: vec![stem(anchor.name())],
+            raw_lines: 1,
+        });
     }
     let out = listing_output(anchor, fmt, false)?;
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let raw_lines = stdout.lines().count();
+    let entries = stdout
         .lines()
         .map(|l| l.trim_end_matches('/').to_string())
         .filter(|l| !l.is_empty())
-        .collect())
+        .collect();
+    Ok(PlainListing { entries, raw_lines })
 }
 
 /// `--max-size N[G|M]`: the caller's monitored soft limit, replacing the default.
@@ -2472,7 +2513,7 @@ fn folder_of(dest: &Path) -> &Path {
 
 fn free_bytes(p: &Path) -> Option<u64> {
     let df = system_tool::resolve(SystemTool::Df).ok()?;
-    let out = Command::new(&df.path).arg("-Pk").arg(p).output().ok()?;
+    let out = df.command().arg("-Pk").arg(p).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // POSIX -P guarantees one line per filesystem, columns:
     // Filesystem 1024-blocks Used Available Capacity Mounted-on
@@ -3268,15 +3309,18 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
         // presentation only. In particular, do not add unzip's -j (junk
         // paths): path containment is part of the archive contract.
         Format::Zip => {
-            let bin = resolve_extractor(SystemTool::Unzip)?;
-            let mut command = Command::new(bin);
+            let resolved = resolve_extractor(SystemTool::Unzip)?;
+            let mut command = resolved.command();
             command.args(["-o", "-q"]).arg(archive).arg("-d").arg(dest);
             Ok(command)
         }
+        // Invoke the resolved `gzip` binary directly with `-d -c` rather than
+        // `gunzip`, because Debian's /usr/bin/gunzip (GNU gzip 1.13 `gunzip.in`
+        // line 57: `exec 'gzip' -d "$@"`) is a shell wrapper that searches `$PATH`.
         Format::Gz => {
-            let bin = resolve_extractor(SystemTool::Gunzip)?;
-            let mut command = Command::new(bin);
-            command.arg("-c").arg(archive);
+            let resolved = resolve_extractor(SystemTool::Gzip)?;
+            let mut command = resolved.command();
+            command.args(["-d", "-c"]).arg(archive);
             Ok(command)
         }
         _ => {
@@ -3287,8 +3331,8 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
                 Format::TarXz => "-xJf",
                 _ => unreachable!("dmg and zip handled above"),
             };
-            let bin = resolve_extractor(SystemTool::Tar)?;
-            let mut command = Command::new(bin);
+            let resolved = resolve_extractor(SystemTool::Tar)?;
+            let mut command = resolved.command();
             command.arg(flag).arg(archive).arg("-C").arg(dest);
             Ok(command)
         }
@@ -3579,6 +3623,84 @@ mod tests {
         );
     }
 
+    fn assert_fixed_tool_env(command: &Command) {
+        let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+        assert!(
+            envs.contains(&(
+                OsStr::new("PATH"),
+                Some(OsStr::new(system_tool::TRUSTED_PATH))
+            )),
+            "expected PATH={}",
+            system_tool::TRUSTED_PATH
+        );
+        assert!(
+            envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))),
+            "expected LC_ALL=C"
+        );
+        for var in [
+            "TAR_OPTIONS",
+            "GZIP",
+            "GZIP_BINDIR",
+            "BZIP",
+            "BZIP2",
+            "XZ_OPT",
+            "XZ_DEFAULTS",
+            "UNZIP",
+            "UNZIPOPT",
+            "ZIPINFO",
+            "ZIPINFOOPT",
+        ] {
+            assert!(
+                envs.contains(&(OsStr::new(var), None)),
+                "expected {var} to be cleared"
+            );
+        }
+    }
+
+    fn run_zip_fixture(command: &mut Command) {
+        let status = match command.status() {
+            Ok(status) => status,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                panic!(
+                    "zip test fixture requires `zip` — install zip \
+                     (for example: apt install zip, apk add zip, or dnf install zip)"
+                );
+            }
+            Err(err) => panic!("build zip fixture failed: {err}"),
+        };
+        assert!(status.success(), "zip fixture creation failed");
+    }
+
+    #[test]
+    fn tar_typed_listing_refuses_injected_row_count_mismatch() {
+        // Without --numeric-owner, a crafted ustar uname containing a newline
+        // splits a symlink row into three lines whose middle line looks like a
+        // regular file. Defence in depth refuses both unparseable lines and any
+        // raw line count disagreement with `-tf`.
+        let injected = "\
+lrwxrwxrwx  0 u
+-rw-r--r-- 0 00:00 evil
+x root        0 Dec 31  1969 evil -> /etc/passwd
+";
+        assert!(matches!(
+            parse_tar_typed_listing(injected, 1),
+            Err(ListError::TypedRowMismatch)
+        ));
+        // Even if every line parsed, a row count mismatch with `-tf` is refused.
+        let extra_row = "\
+-rw-r--r--  0 0      0           0 Dec 31  1969 a.txt
+-rw-r--r--  0 0      0           0 Dec 31  1969 b.txt
+";
+        assert!(matches!(
+            parse_tar_typed_listing(extra_row, 1),
+            Err(ListError::TypedRowMismatch)
+        ));
+        let clean = "-rw-r--r--  0 0      0           0 Dec 31  1969 a.txt\n";
+        let members = parse_tar_typed_listing(clean, 1).expect("matching clean row parses");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].path, "a.txt");
+    }
+
     #[test]
     fn extractor_commands_are_pinned_at_the_process_boundary() {
         let archive = Path::new("/tmp/archive.tar.gz");
@@ -3611,22 +3733,24 @@ mod tests {
             ),
             (
                 Format::Gz,
-                SystemTool::Gunzip,
-                vec!["-c", "/tmp/archive.tar.gz"],
+                SystemTool::Gzip,
+                vec!["-d", "-c", "/tmp/archive.tar.gz"],
             ),
         ] {
             match resolve_extractor(tool) {
                 Ok(expected_bin) => {
                     let command = extractor_command(format, archive, dest).unwrap();
-                    assert_eq!(command.get_program(), expected_bin.as_os_str());
+                    assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                     assert_eq!(
                         command.get_args().collect::<Vec<_>>(),
                         expected.iter().map(OsStr::new).collect::<Vec<_>>()
                     );
+                    assert_fixed_tool_env(&command);
                 }
                 Err(reason) => {
-                    // On minimal Linux hosts without Info-ZIP unzip, extractor_command
-                    // must refuse with the same clear diagnostic rather than panicking.
+                    // On minimal Linux hosts without Info-ZIP unzip or GNU tar,
+                    // extractor_command must refuse with the same clear diagnostic
+                    // rather than panicking.
                     assert_eq!(
                         extractor_command(format, archive, dest).unwrap_err(),
                         reason
@@ -3641,16 +3765,36 @@ mod tests {
         let archive = Path::new("/tmp/archive.tar.gz");
         for (format, tool, plain, typed) in [
             (Format::Zip, SystemTool::Unzip, vec!["-Z1"], vec!["-Z"]),
-            (Format::Tar, SystemTool::Tar, vec!["-tf"], vec!["-tvf"]),
-            (Format::TarGz, SystemTool::Tar, vec!["-tzf"], vec!["-tvzf"]),
-            (Format::TarBz2, SystemTool::Tar, vec!["-tjf"], vec!["-tvjf"]),
-            (Format::TarXz, SystemTool::Tar, vec!["-tJf"], vec!["-tvJf"]),
+            (
+                Format::Tar,
+                SystemTool::Tar,
+                vec!["-tf"],
+                vec!["--numeric-owner", "-tvf"],
+            ),
+            (
+                Format::TarGz,
+                SystemTool::Tar,
+                vec!["-tzf"],
+                vec!["--numeric-owner", "-tvzf"],
+            ),
+            (
+                Format::TarBz2,
+                SystemTool::Tar,
+                vec!["-tjf"],
+                vec!["--numeric-owner", "-tvjf"],
+            ),
+            (
+                Format::TarXz,
+                SystemTool::Tar,
+                vec!["-tJf"],
+                vec!["--numeric-owner", "-tvJf"],
+            ),
         ] {
             for (typed_row, flags) in [(false, plain), (true, typed)] {
                 match resolve_extractor(tool) {
                     Ok(expected_bin) => {
                         let command = listing_command(format, archive, typed_row).unwrap();
-                        assert_eq!(command.get_program(), expected_bin.as_os_str());
+                        assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                         assert_eq!(
                             command.get_args().collect::<Vec<_>>(),
                             flags
@@ -3659,6 +3803,7 @@ mod tests {
                                 .chain(std::iter::once(archive.as_os_str()))
                                 .collect::<Vec<_>>()
                         );
+                        assert_fixed_tool_env(&command);
                     }
                     Err(reason) => {
                         assert_eq!(
@@ -3849,13 +3994,12 @@ mod tests {
         std::fs::write(&replacement_source, b"replacement archive")
             .expect("write replacement content");
         for (input, output) in [(&source, &archive), (&replacement_source, &replacement)] {
-            let status = Command::new("/usr/bin/zip")
-                .args(["-q", "-j"])
-                .arg(output)
-                .arg(input)
-                .status()
-                .expect("build zip fixture");
-            assert!(status.success(), "zip fixture creation failed");
+            run_zip_fixture(
+                Command::new("zip")
+                    .args(["-q", "-j"])
+                    .arg(output)
+                    .arg(input),
+            );
         }
 
         #[cfg(target_os = "macos")]
@@ -3937,7 +4081,9 @@ mod tests {
         let archive = root.join("dump.sql.gz");
         let dest = root.join("out");
         std::fs::write(&source, b"select 1;\n").expect("write gzip fixture");
-        let compressed = Command::new("/usr/bin/gzip")
+        let gzip_bin = system_tool::resolve(SystemTool::Gzip).expect("resolve system gzip");
+        let compressed = gzip_bin
+            .command()
             .args(["-c"])
             .arg(&source)
             .output()
@@ -4225,10 +4371,10 @@ mod tests {
         }
         let fifo = staging.join("fifo");
         assert!(
-            Command::new("/usr/bin/mkfifo")
+            Command::new("mkfifo")
                 .arg(&fifo)
                 .status()
-                .unwrap()
+                .expect("run mkfifo for fixture")
                 .success()
         );
         assert!(fifo.symlink_metadata().unwrap().file_type().is_fifo());
@@ -4625,13 +4771,12 @@ mod tests {
         let source = root.join("plain.txt");
         std::fs::write(&source, b"plain").expect("write member");
         let archive = root.join("input.zip");
-        let status = Command::new("/usr/bin/zip")
-            .args(["-q", "-j"])
-            .arg(&archive)
-            .arg(&source)
-            .status()
-            .expect("build zip fixture");
-        assert!(status.success(), "zip fixture creation failed");
+        run_zip_fixture(
+            Command::new("zip")
+                .args(["-q", "-j"])
+                .arg(&archive)
+                .arg(&source),
+        );
         let dest = root.join("out");
         (root, archive, dest)
     }
@@ -4867,14 +5012,13 @@ mod tests {
             }
         }
         let archive = root.join("names.zip");
-        let status = Command::new("/usr/bin/zip")
-            .args(["-q", "-r", "-0"])
-            .arg(&archive)
-            .arg(".")
-            .current_dir(&tree)
-            .status()
-            .expect("build zip fixture");
-        assert!(status.success(), "zip fixture creation failed");
+        run_zip_fixture(
+            Command::new("zip")
+                .args(["-q", "-r", "-0"])
+                .arg(&archive)
+                .arg(".")
+                .current_dir(&tree),
+        );
         // Stored members keep their bytes as written, so flipping one byte of
         // each makes every member fail its CRC check.
         let mut bytes = std::fs::read(&archive).expect("read fixture");

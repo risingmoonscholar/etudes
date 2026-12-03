@@ -805,6 +805,52 @@ fn version_help_and_contract() {
     );
 }
 
+#[test]
+fn fake_gzip_in_path_and_gzip_env_vars_never_affect_pack() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = Base::new("fake-gzip");
+    base.write("src/a.txt", b"reproducible payload\n");
+    let fake_bin = base.path("fake-bin");
+    let sentinel = base.path("hit-gzip");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let fake_gzip = fake_bin.join("gzip");
+    std::fs::write(
+        &fake_gzip,
+        format!("#!/bin/sh\necho hit > '{}'\nexit 99\n", sentinel.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_gzip, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let clean = base.pack(&["src", "-o", "clean.tar.gz", "--json"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", text(&clean.stderr));
+
+    let poisoned_path = format!(
+        "{}:{}",
+        fake_bin.display(),
+        etude_cli_support::system_tool::TRUSTED_PATH
+    );
+    let poisoned = test_tool::keyed_tool(env!("CARGO_BIN_EXE_pack"))
+        .current_dir(&base.0)
+        .args(["src", "-o", "poisoned.tar.gz", "--json"])
+        .env("PATH", &poisoned_path)
+        .env("GZIP", "-9 --no-such-flag")
+        .env("GZIP_BINDIR", &fake_bin)
+        .output()
+        .unwrap();
+    assert_eq!(
+        poisoned.status.code(),
+        Some(0),
+        "{}",
+        text(&poisoned.stderr)
+    );
+    assert!(!sentinel.exists(), "fake gzip in PATH was executed");
+    assert_eq!(
+        std::fs::read(base.path("clean.tar.gz")).unwrap(),
+        std::fs::read(base.path("poisoned.tar.gz")).unwrap(),
+        "poisoned PATH or GZIP env altered pack output bytes"
+    );
+}
+
 /// The binary, with its undo records kept in a throwaway state folder and
 /// sealed with a throwaway key, never the developer's own.
 fn pack_command() -> Command {

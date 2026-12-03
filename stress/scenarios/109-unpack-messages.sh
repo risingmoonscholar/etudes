@@ -164,7 +164,7 @@ hasnt "crc.zip: no private path" "$LAST" "$A/."
 say clash.zip 3 error archive_unreadable "$A/clash.zip could not be fully extracted" -- "$A/clash.zip"
 hasnt "clash.zip: no private path" "$LAST" "$A/."
 say garbage.gz 3 error archive_unreadable "$A/garbage.gz could not be fully extracted. It may be damaged, incomplete, or not a gzip file. Nothing was left behind." -- "$A/garbage.gz"
-has "garbage.gz: labelled detail" "$LAST" "Detail from the system tool: gunzip: garbage.gz: not in gzip format"
+has "garbage.gz: labelled detail" "$LAST" "Detail from the system tool: gzip: garbage.gz: not in gzip format"
 hasnt "garbage.gz: no descriptor path" "$LAST" "/dev/fd"
 say cut.gz 3 error archive_unreadable "$A/cut.gz could not be fully extracted" -- "$A/cut.gz"
 for d in crc clash garbage cut; do

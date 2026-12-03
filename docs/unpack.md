@@ -61,6 +61,22 @@ limits, three repetitions each (18 trials), and prints
 This maximum describes that fixture on that host; larger or faster extractions
 can overshoot further. There is no guaranteed maximum overshoot.
 
+## System tools and child environment
+
+Unpack resolves `unzip`, `tar`, `gzip`, and `df` only from fixed
+administrator-controlled directories (`/usr/bin`, `/bin`, and NixOS
+`/run/current-system/sw/bin`, in that order), never from `$PATH`, and checks
+that each resolved path is a regular executable file. Bare `.gz` files are
+decompressed by invoking the resolved `gzip` directly with `-d -c` rather than
+the `gunzip` wrapper script. Every system tool child runs with a fixed
+environment (`PATH` set to those trusted directories and `LC_ALL=C`), clearing
+inherited variables such as `TAR_OPTIONS`, `GZIP`, `GZIP_BINDIR`, `BZIP`,
+`BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`, `ZIPINFO`, and
+`ZIPINFOOPT`. BusyBox `unzip` and BusyBox `tar` are refused with per-distro
+install hints (for example `apk add tar` / `apk add unzip`); BusyBox `gzip`
+remains supported. Typed `tar` listings pass `--numeric-owner` and cross-check
+their row count against plain `-tf` output.
+
 ## Download quarantine on extracted archives (macOS only)
 
 On macOS, unpack captures `com.apple.quarantine` from the same no-follow source

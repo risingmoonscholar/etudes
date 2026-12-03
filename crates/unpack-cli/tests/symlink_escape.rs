@@ -114,14 +114,23 @@ fn a_zip_carrying_a_symlink_is_refused_and_touches_nothing() {
     std::os::unix::fs::symlink(&outside, source.join("outside-link")).unwrap();
 
     let archive = root.0.join("input.zip");
-    let zip = Command::new("zip")
+    let zip = match Command::new("zip")
         .arg("-y")
         .arg(&archive)
         .arg("ordinary.txt")
         .arg("outside-link")
         .current_dir(&source)
         .status()
-        .unwrap();
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("zip failed to start: {err}"),
+    };
     assert!(zip.success(), "zip failed with {zip}");
 
     let dest = root.0.join("target");
@@ -176,7 +185,7 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
     std::fs::write(source.join("literal -> arrow.txt"), b"arrow").unwrap();
 
     let archive = root.0.join("input.zip");
-    let zip = Command::new("zip")
+    let zip = match Command::new("zip")
         .args(["-r", "-q"])
         .arg(&archive)
         .arg("nested")
@@ -184,7 +193,16 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
         .arg("literal -> arrow.txt")
         .current_dir(&source)
         .status()
-        .unwrap();
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("zip failed to start: {err}"),
+    };
     assert!(zip.success(), "zip failed with {zip}");
 
     let dest = root.0.join("target");
