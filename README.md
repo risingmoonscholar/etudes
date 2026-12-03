@@ -21,13 +21,66 @@ has been added. [Undo and journals](docs/undo-and-journals.md)
 
 ## Install
 
-**0.6.0 is a release candidate.** Install from a clone to try it now. The five
-tagged commands below will work after those tags are published. The newest
-published release is 0.5.5, which has sweep, stash and unpack only: see
+**0.6.0 is a release candidate.** The commands below work once the
+`etudes-v0.6.0` release is published. Until then, build it from a clone, as
+the last part of this section shows. The newest published release is 0.5.5,
+which has sweep, stash and unpack only: see
 [Published releases](https://github.com/risingmoonscholar/etudes/releases).
 
-With Rust and Cargo installed, choose the binary you want. The last line
-installs the combined `etudes` binary. [Install Rust](https://rustup.rs)
+One binary, `etudes`, runs all four tools. With Homebrew, on macOS or Linux:
+
+```sh
+brew install risingmoonscholar/etudes/etudes
+```
+
+Or run the install script. It downloads the build for your machine from the
+GitHub release and checks its SHA-256 against the release's checksum file.
+If the GitHub CLI is installed and signed in, it also verifies the build's
+attestation, and it says whether it did. It puts `etudes` in `~/.local/bin`
+(set `ETUDES_INSTALL_DIR` to choose another folder) and never uses sudo.
+
+```sh
+curl -fsSL https://risingmoonscholar.github.io/etudes/install.sh | sh
+```
+
+There are builds for macOS on Apple silicon and Intel, signed with a
+Developer ID and notarized by Apple, and for Linux on x86_64 and aarch64, as
+static binaries. On Windows, use the Linux build inside WSL.
+
+To download and check a build by hand, set `t` to `aarch64-apple-darwin`,
+`x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or
+`aarch64-unknown-linux-musl`. On Linux, use `sha256sum` in place of
+`shasum -a 256`. The `gh` line verifies that the release workflow built the
+tarball from this repository.
+
+```sh
+v=0.6.0 t=aarch64-apple-darwin
+base=https://github.com/risingmoonscholar/etudes/releases/download/etudes-v$v
+curl -fsSLO "$base/etudes-$v-$t.tar.gz"
+curl -fsSLO "$base/etudes-$v-SHA256SUMS"
+shasum -a 256 --check --ignore-missing "etudes-$v-SHA256SUMS"
+gh attestation verify "etudes-$v-$t.tar.gz" --repo risingmoonscholar/etudes
+tar -xzf "etudes-$v-$t.tar.gz"
+mkdir -p ~/.local/bin && cp "etudes-$v-$t/etudes" ~/.local/bin/
+```
+
+`etudes --version` prints `etudes 0.6.0`.
+
+To use the tools from an agent, register a local stdio server in your MCP
+client's settings. The command is the installed `etudes` binary, and its one
+argument is `mcp`. `command -v etudes` prints the binary's absolute path, for
+a client with a different search path. `etudes --tool-schema` prints the tool
+definitions the client receives. [Agent guide](docs/agents.md)
+
+```sh
+etudes mcp
+```
+
+### Standalone tools and building from source
+
+Each tool also builds on its own with Rust and Cargo.
+[Install Rust](https://rustup.rs). The last line builds the combined
+`etudes` binary from source.
 
 ```sh
 cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag sweep-v0.6.0 sweep-cli
@@ -37,15 +90,13 @@ cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag p
 cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag etudes-v0.6.0 etudes-cli
 ```
 
-Run these commands from the root of a clone of the candidate.
+Until the tags are published, run this from the root of a clone of the
+candidate. For a standalone tool, use `crates/sweep-cli`, `crates/stash-cli`,
+`crates/unpack-cli` or `crates/pack-cli`.
 
 ```sh
 cargo install --locked --path crates/etudes-cli
-etudes --version
 ```
-
-It prints `etudes 0.6.0`. For a standalone tool, use the same install command
-with `crates/sweep-cli`, `crates/stash-cli`, `crates/unpack-cli` or `crates/pack-cli`.
 
 ## First use
 

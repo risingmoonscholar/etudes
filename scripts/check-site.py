@@ -20,7 +20,9 @@ Fails when:
     panels check-transcripts-reproduce.sh proves are the panels published;
   - the home page's install block names a version other than the one in that
     tool's Cargo.toml (the source check-release.py holds the README pins to),
-    or leaves a tool out;
+    or leaves a tool or the combined etudes binary out;
+  - the published install.sh differs from scripts/install.sh, or the home
+    page does not name its URL;
   - captured output on the home page differs from site/transcripts.json, or a
     command it explains is not a usage line of that tool's captured help;
   - the home page is not what the build renders from its data, or its What's
@@ -167,6 +169,9 @@ def check_home(out):
     # Install versions: every install line names the version in that tool's
     # Cargo.toml, the same source check-release.py holds the README pins to.
     expected = manifest_versions(tools)
+    # The combined binary is not a tool in site/tools.json; it has its own line.
+    expected.update(manifest_versions([{"name": "etudes", "crate": "crates/etudes-cli"}]))
+    tools = tools + [{"name": "etudes", "crate": "crates/etudes-cli"}]
     lines = INSTALL.findall(html.unescape(text))
     named = set()
     for repo, tool, version, package in lines:
@@ -612,6 +617,14 @@ def check(out):
         if not built.is_file() or built.read_bytes() != (ROOT / "site" / name).read_bytes():
             problems.append(f"the published {name} is not byte-identical to site/{name}")
     notes.append("the published demo page and transcripts.json are byte-identical to site/")
+
+    # `curl -fsSL .../install.sh | sh` runs this file; it is the reviewed one.
+    built = out / "install.sh"
+    if not built.is_file() or built.read_bytes() != (ROOT / "scripts/install.sh").read_bytes():
+        problems.append("the published install.sh is not byte-identical to scripts/install.sh")
+    elif "https://risingmoonscholar.github.io/etudes/install.sh" not in (out / "index.html").read_text(encoding="utf-8"):
+        problems.append("the home page does not give the published install.sh URL")
+    notes.append("the published install.sh is byte-identical to scripts/install.sh, and the home page names it")
 
     home_problems, home_notes = check_home(out)
     problems += home_problems

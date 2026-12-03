@@ -20,7 +20,9 @@ the newest entry in site/changelog/, and captured output from
 site/transcripts.json. check-site.py renders it again and compares.
 
 Which docs are public is data: site/tools.json (one entry per tool) and
-site/docs.json (the shared pages). Nothing else from the repo goes on the site.
+site/docs.json (the shared pages). One more file goes on the site:
+scripts/install.sh, as /install.sh, for the install command on the home page.
+Nothing else from the repo does.
 
 The Markdown converter below renders: ATX headings, paragraphs, flat bullet
 and ordered lists (any start number), fenced code at the left margin, tables,
@@ -67,6 +69,9 @@ BUILD_ONLY = ("tools.json", "docs.json", "reference.json", "brand.json", ".DS_St
 # Folders under site/ the build reads and does not publish as they are.
 BUILD_ONLY_DIRS = ("changelog",)
 SCHEMES = ("http", "https", "mailto")
+# Served at the site root; the install lines name SITE_URL + INSTALL_SCRIPT.
+INSTALL_SCRIPT = "install.sh"
+SITE_URL = "https://risingmoonscholar.github.io/etudes/"
 
 
 class BuildError(Exception):
@@ -1061,6 +1066,93 @@ def install_block(tools, versions):
 
 NUMBER_WORDS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
 
+# The combined binary. It is not one of the tools in site/tools.json, so its
+# crate is named here; check-site.py reads the same manifest.
+ETUDES_CRATE = "crates/etudes-cli"
+RELEASE_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
+                   "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+
+
+def etudes_version():
+    """(package name, version) of the combined binary, from its Cargo.toml."""
+    manifest = ROOT / ETUDES_CRATE / "Cargo.toml"
+    try:
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+        raise BuildError(f"cannot read the etudes version from {ETUDES_CRATE}/Cargo.toml: {error}") from error
+    return package["name"], package["version"]
+
+
+def install_section(tools, versions, count):
+    """Install: Homebrew, the script, a checked download and MCP, then Cargo last.
+
+    Until the etudes-v<version> tag exists the release is a candidate, and the
+    section says so, as README.md does.
+    """
+    package, version = etudes_version()
+    tag = f"etudes-v{version}"
+    candidate = not git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    notice = (f'<p class="needs"><strong>{esc(version)} is a release candidate.</strong> These commands '
+              f'work once the <code>{esc(tag)}</code> release is published. Until then, build it from '
+              f'a clone with Cargo, as the last part of this section shows.</p>') if candidate else ""
+    release_page = f"{REPO_URL}/releases/tag/{tag}"
+    from_clone = (f'<p>Until the tags are published, run this from the root of a clone of the candidate.</p>'
+                  f'{copyable(f"cargo install --locked --path {ETUDES_CRATE}", "the clone install command")}'
+                  ) if candidate else ""
+    manual = "\n".join([
+        f"v={version} t={RELEASE_TARGETS[0]}",
+        f"base={REPO_URL}/releases/download/etudes-v$v",
+        'curl -fsSLO "$base/etudes-$v-$t.tar.gz"',
+        'curl -fsSLO "$base/etudes-$v-SHA256SUMS"',
+        'shasum -a 256 --check --ignore-missing "etudes-$v-SHA256SUMS"',
+        'gh attestation verify "etudes-$v-$t.tar.gz" --repo risingmoonscholar/etudes',
+        'tar -xzf "etudes-$v-$t.tar.gz"',
+        'mkdir -p ~/.local/bin && cp "etudes-$v-$t/etudes" ~/.local/bin/',
+    ])
+    targets = ", ".join(f"<code>{t}</code>" for t in RELEASE_TARGETS[:-1]) + f" or <code>{RELEASE_TARGETS[-1]}</code>"
+    return f"""<section class="band" id="install" aria-labelledby="install-title">
+<h2 id="install-title">Install</h2>
+<p class="intro">One binary, <code>etudes</code>, runs all {count} tools. Install it with Homebrew, on macOS or Linux.</p>
+{notice}
+{copyable("brew install risingmoonscholar/etudes/etudes", "the Homebrew command")}
+<p class="visually-hidden" id="copy-status" role="status" aria-live="polite"></p>
+<div class="after-install">
+<div>
+<h3 id="install-script">Or run the install script</h3>
+<p>It downloads the build for your machine from the GitHub release and checks its SHA-256 against the release's checksum file. If the GitHub CLI is installed and signed in, it also verifies the build's attestation, and says whether it did. It puts <code>etudes</code> in <code>~/.local/bin</code> and never uses sudo.</p>
+{copyable(f"curl -fsSL {SITE_URL}{INSTALL_SCRIPT} | sh", "the install script command")}
+<p>There are builds for macOS on Apple silicon and Intel, signed with a Developer ID and notarized by Apple, and for Linux on x86_64 and aarch64, as static binaries. On Windows, use the Linux build inside WSL.</p>
+</div>
+<div>
+<h3 id="download">Or download and check it by hand</h3>
+<p>Set <code>t</code> to {targets}. On Linux, use <code>sha256sum</code> in place of <code>shasum -a 256</code>. The <code>gh</code> line verifies that the release workflow built the tarball from this repository. The files are in the <a href="{esc_attr(release_page)}">{esc(tag)}</a> release.</p>
+{copyable(manual, "the download and check commands")}
+</div>
+<div>
+<h3 id="check-it-worked">Check it worked</h3>
+<p>It prints its name and version.</p>
+{copyable("etudes --version", "the version check")}
+</div>
+<div>
+<h3 id="mcp">Use it from an agent</h3>
+<p>Register a local stdio server in your MCP client's settings. The command is the installed <code>etudes</code> binary, and its one argument is <code>mcp</code>. <code>command -v etudes</code> prints the binary's absolute path, for a client with a different search path. <code>etudes --tool-schema</code> prints the tool definitions the client receives.</p>
+{copyable("etudes mcp", "the MCP server command")}
+</div>
+<div>
+<h3 id="update">Update</h3>
+<p>Run <code>brew upgrade etudes</code>, or the install script again.</p>
+</div>
+<div>
+<h3 id="from-source">Standalone tools and building from source</h3>
+<p>Each tool also builds on its own with Rust and Cargo. Get Rust from <a href="https://rustup.rs">rustup.rs</a>.</p>
+{install_block(tools, versions)}
+<p>The combined binary, from source:</p>
+{copyable(install_line("etudes", package, version), "the etudes source install command")}
+{from_clone}
+</div>
+</div>
+</section>"""
+
 
 def tool_block(tool, transcripts, root):
     name = tool["name"]
@@ -1181,9 +1273,6 @@ def build_home(pages):
         f'<span class="desc">{code_text(t["what"])}</span>'
         f'<span class="more">{esc(t["name"])} docs</span></a></li>'
         for t in tools)
-    checks = "\n".join(f"{t['name']} --version" for t in tools)
-    first = tools[0]["name"]
-    update = install_line(first, versions[first][0], "X.Y.Z")
     tagline = "<br>".join(
         " ".join(f'<span class="w">{esc(word)}</span>' for word in line.split()) for line in TAGLINE)
     blocks = "".join(tool_block(t, captured, root) for t in tools)
@@ -1221,25 +1310,7 @@ def build_home(pages):
 <ul class="toolrow" aria-label="The tools">{cards}</ul>
 </section>
 
-<section class="band" id="install" aria-labelledby="install-title">
-<h2 id="install-title">Install</h2>
-<p class="intro">Each tool installs on its own with Cargo. Pick one, or all {count}.</p>
-{install_block(tools, versions)}
-<p class="needs">Needs Rust. Get it from <a href="https://rustup.rs">rustup.rs</a>.</p>
-<p class="visually-hidden" id="copy-status" role="status" aria-live="polite"></p>
-<div class="after-install">
-<div>
-<h3 id="check-it-worked">Check it worked</h3>
-<p>Each tool prints its name and version.</p>
-{copyable(checks, "the version checks")}
-</div>
-<div>
-<h3 id="update">Update</h3>
-<p>Run the same line with the new tag. Replace <code>X.Y.Z</code> with the version from the <a href="changelog/">changelog</a>.</p>
-<div class="cmd"><pre><code>{html.escape(update, quote=False)}</code></pre></div>
-</div>
-</div>
-</section>
+{install_section(tools, versions, count)}
 
 <section class="band" id="whats-new" aria-labelledby="whats-new-title">
 <h2 id="whats-new-title">What's new</h2>
@@ -1799,6 +1870,12 @@ def build(out):
             raise BuildError(f"{page_dir}/index.html is both a file in site/ and a built page")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(page_html, encoding="utf-8")
+    # The install script is served from the site, so `curl -fsSL
+    # .../install.sh | sh` reads the copy from the tagged tree Pages built.
+    # check-site.py holds it byte-identical to scripts/install.sh.
+    if (out / INSTALL_SCRIPT).exists():
+        raise BuildError(f"{INSTALL_SCRIPT} is both a file in site/ and scripts/install.sh")
+    shutil.copyfile(ROOT / "scripts" / INSTALL_SCRIPT, out / INSTALL_SCRIPT)
     return pages
 
 
