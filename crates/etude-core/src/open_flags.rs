@@ -15,9 +15,14 @@
 //! - mips, sparc, alpha and parisc number O_NONBLOCK or O_NOFOLLOW differently
 //!   again. Nobody has checked them for these tools, so they do not build.
 //!
-//! Source: https://github.com/torvalds/linux/tree/master/include/uapi/asm-generic/fcntl.h
+//! Source: https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h
 //! and the arch headers above. The test below opens a real symlink on
 //! whichever machine runs it, so CI on each CPU checks the number.
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
+compile_error!(
+    "open_flags: only macOS and Linux numbers are checked; read this system's sys/fcntl.h and sys/errno.h and add them"
+);
 
 #[cfg(all(
     target_os = "linux",
@@ -95,6 +100,42 @@ mod tests {
     // The number is only right if the kernel running this says so: open a
     // real symlink and expect ELOOP. With the x86 number on ARM this opens
     // the target and fails.
+    // O_NONBLOCK, checked the same way: opening a FIFO for writing with no
+    // reader blocks without it, and with it fails at once with ENXIO
+    // (open(2), https://man7.org/linux/man-pages/man2/open.2.html; macOS
+    // open(2) says the same). ENXIO is 6 in include/uapi/asm-generic/errno-base.h
+    // and in the Darwin SDK's sys/errno.h. A wrong number would hang, so the
+    // open runs on a thread and the test gives up after a few seconds.
+    #[test]
+    fn o_nonblock_does_not_wait_for_a_fifo_on_this_machine() {
+        const ENXIO: i32 = 6;
+        let dir = scratch("fifo");
+        let fifo = dir.join("fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(status.success(), "mkfifo failed");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let opened = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(O_NONBLOCK)
+                .open(&path);
+            let _ = tx.send(opened.map(|_| ()).map_err(|e| e.raw_os_error()));
+        });
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("O_NONBLOCK is wrong on this machine: opening a FIFO blocked");
+        assert_eq!(
+            result,
+            Err(Some(ENXIO)),
+            "a FIFO with no reader must refuse a non-blocking writer"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn o_nofollow_refuses_a_symlink_on_this_machine() {
         let dir = scratch("link");
