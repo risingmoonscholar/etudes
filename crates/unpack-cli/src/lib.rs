@@ -2161,26 +2161,124 @@ fn typed_rows_cover_entries(entries: &[String], members: &[Member]) -> Result<()
     Ok(())
 }
 
+/// Decode C/octal escape sequences emitted by `bsdtar` and `GNU tar` under
+/// `LC_ALL=C`.
+///
+/// Both accepted `tar` implementations use the exact same byte-level grammar
+/// for non-NUL member paths under `LC_ALL=C`:
+/// - **bsdtar / libarchive v3.7.7**
+///   (<https://github.com/libarchive/libarchive/tree/v3.7.7>, `tar/util.c`
+///   `safe_fprintf` lines 75–178 and `bsdtar_expand_char` lines 184–211;
+///   invoked from `tar/read.c` line 301 and `tar/util.c` lines 753–760):
+///   under `LC_ALL=C`, `isprint((unsigned char)c) && c != '\\'` emits ASCII
+///   `0x20..=0x7E` (except `\`) verbatim; every other byte is emitted as
+///   `\a`, `\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, or `%03o` (three octal
+///   digits `000`–`377`).
+/// - **GNU tar 1.35** (<https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz>,
+///   `configure.ac` line 349 `DEFAULT_QUOTING_STYLE="escape"`, `src/tar.c`
+///   line 2769, `src/list.c` lines 1164, 1282, 1289, 1293, `gnu/quotearg.c`
+///   `quotearg_buffer_restyled` lines 261, 322–325, 483–515, 606–610, 672–700):
+///   with `--quoting-style=escape` and `LC_ALL=C` (`MB_CUR_MAX == 1`, so
+///   `unibyte_locale == true`, `backslash_escapes == true`,
+///   `elide_outer_quotes == false`, no outer quotes, and empty
+///   `quote_these_too`), printable ASCII except `\` is emitted verbatim,
+///   `\a`/`\b`/`\f`/`\n`/`\r`/`\t`/`\v`/`\\` use the identical single-letter
+///   escapes, and every other byte (`!isprint(c)`) is emitted as `\` followed
+///   by three octal digits (`'0' + (c >> 6)`, `'0' + ((c >> 3) & 7)`,
+///   `'0' + (c & 7)`).
+///
+/// Because `\` itself is always emitted as `\\` and octal escapes are always
+/// fixed-width three digits (`000`–`377`), the encoding is prefix-free and
+/// uniquely invertible for every non-NUL byte `0x01..=0xFF`. Returns `None`
+/// on any unexpected or truncated escape sequence so callers fail closed.
+fn decode_tar_escape(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let next = *bytes.get(i + 1)?;
+        match next {
+            b'a' => {
+                out.push(0x07);
+                i += 2;
+            }
+            b'b' => {
+                out.push(0x08);
+                i += 2;
+            }
+            b'f' => {
+                out.push(0x0C);
+                i += 2;
+            }
+            b'n' => {
+                out.push(b'\n');
+                i += 2;
+            }
+            b'r' => {
+                out.push(b'\r');
+                i += 2;
+            }
+            b't' => {
+                out.push(b'\t');
+                i += 2;
+            }
+            b'v' => {
+                out.push(0x0B);
+                i += 2;
+            }
+            b'\\' => {
+                out.push(b'\\');
+                i += 2;
+            }
+            b'0'..=b'3' => {
+                let d1 = *bytes.get(i + 2)?;
+                let d2 = *bytes.get(i + 3)?;
+                if !matches!(d1, b'0'..=b'7') || !matches!(d2, b'0'..=b'7') {
+                    return None;
+                }
+                let byte = ((next - b'0') << 6) | ((d1 - b'0') << 3) | (d2 - b'0');
+                out.push(byte);
+                i += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(String::from_utf8_lossy(&out).into_owned())
+}
+
 /// Parse the complete verbose listing of a tar archive (`tar --numeric-owner -tv*f`).
 ///
 /// Unlike `unzip -Z`, tar emits no header or footer lines: every archive member
 /// produces strictly one stdout line. As defence in depth against any future
 /// listing injection (for example a newline injected into an archive metadata
-/// field splitting one entry across multiple lines), every line must parse as a
-/// typed member row and the raw line count must match the plain `-tf` listing
-/// line count.
+/// field splitting one entry across multiple lines), the raw stdout line count
+/// is checked against the plain `-tf` raw line count **before** decoding any
+/// escape sequences (such as `\n` inside a member name), and every line must
+/// parse as a typed member row with valid tar escape sequences.
 fn parse_tar_typed_listing(stdout: &str, expected_rows: usize) -> Result<Vec<Member>, ListError> {
-    let mut members = Vec::new();
-    let mut raw_lines = 0usize;
-    for line in stdout.lines() {
-        raw_lines += 1;
-        let Some(member) = member_from_typed_line(line) else {
+    let raw_lines: Vec<&str> = stdout.lines().collect();
+    if raw_lines.len() != expected_rows {
+        return Err(ListError::TypedRowMismatch);
+    }
+    let mut members = Vec::with_capacity(raw_lines.len());
+    for line in raw_lines {
+        let Some(mut member) = member_from_typed_line(line) else {
             return Err(ListError::TypedRowMismatch);
         };
+        let Some(decoded) = decode_tar_escape(&member.path) else {
+            return Err(ListError::TypedRowMismatch);
+        };
+        let trimmed = decoded.trim_end_matches('/').to_string();
+        if trimmed.is_empty() {
+            return Err(ListError::TypedRowMismatch);
+        }
+        member.path = trimmed;
         members.push(member);
-    }
-    if raw_lines != expected_rows || members.len() != expected_rows {
-        return Err(ListError::TypedRowMismatch);
     }
     Ok(members)
 }
@@ -2269,6 +2367,11 @@ fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, 
     };
     let resolved = resolve_extractor(tool)?;
     let mut command = resolved.command();
+    // Pin GNU tar's quoting style explicitly so even a build compiled with a
+    // non-default `DEFAULT_QUOTING_STYLE` matches `decode_tar_escape`.
+    if tool == SystemTool::Tar && resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu) {
+        command.arg("--quoting-style=escape");
+    }
     // Read only to tell a copy unzip could not open from a damaged archive.
     command.args(args).arg(archive).stderr(Stdio::piped());
     Ok(command)
@@ -2423,11 +2526,18 @@ fn list(anchor: &ArchiveAnchor, fmt: Format) -> Result<PlainListing, ListError> 
     let out = listing_output(anchor, fmt, false)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let raw_lines = stdout.lines().count();
-    let entries = stdout
-        .lines()
-        .map(|l| l.trim_end_matches('/').to_string())
-        .filter(|l| !l.is_empty())
-        .collect();
+    let mut entries = Vec::with_capacity(raw_lines);
+    for line in stdout.lines() {
+        let decoded = if fmt == Format::Zip {
+            line.to_string()
+        } else {
+            decode_tar_escape(line).ok_or(ListError::TypedRowMismatch)?
+        };
+        let trimmed = decoded.trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            entries.push(trimmed);
+        }
+    }
     Ok(PlainListing { entries, raw_lines })
 }
 
@@ -3625,6 +3735,7 @@ mod tests {
 
     fn assert_fixed_tool_env(command: &Command) {
         let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
+        assert_eq!(envs.len(), 2, "expected only PATH and LC_ALL, got {envs:?}");
         assert!(
             envs.contains(&(
                 OsStr::new("PATH"),
@@ -3637,24 +3748,6 @@ mod tests {
             envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))),
             "expected LC_ALL=C"
         );
-        for var in [
-            "TAR_OPTIONS",
-            "GZIP",
-            "GZIP_BINDIR",
-            "BZIP",
-            "BZIP2",
-            "XZ_OPT",
-            "XZ_DEFAULTS",
-            "UNZIP",
-            "UNZIPOPT",
-            "ZIPINFO",
-            "ZIPINFOOPT",
-        ] {
-            assert!(
-                envs.contains(&(OsStr::new(var), None)),
-                "expected {var} to be cleared"
-            );
-        }
     }
 
     fn run_zip_fixture(command: &mut Command) {
@@ -3699,6 +3792,53 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         let members = parse_tar_typed_listing(clean, 1).expect("matching clean row parses");
         assert_eq!(members.len(), 1);
         assert_eq!(members[0].path, "a.txt");
+    }
+
+    #[test]
+    fn decode_tar_escape_inverts_bsdtar_and_gnu_tar_c_locale_grammar() {
+        assert_eq!(decode_tar_escape("caf\\303\\251").as_deref(), Some("café"));
+        let sixteen_e_escaped = format!("a{}", "\\303\\251".repeat(16));
+        let sixteen_e_decoded = decode_tar_escape(&sixteen_e_escaped).unwrap();
+        assert_eq!(sixteen_e_decoded, format!("a{}", "é".repeat(16)));
+        assert_eq!(safety::judge(&sixteen_e_decoded), None);
+
+        // Literal backslash and backslash before octal digits or `n`.
+        assert_eq!(decode_tar_escape("foo\\\\bar").as_deref(), Some("foo\\bar"));
+        assert_eq!(
+            decode_tar_escape("foo\\\\303\\\\251").as_deref(),
+            Some("foo\\303\\251")
+        );
+        assert_eq!(decode_tar_escape("a\\\\nb").as_deref(), Some("a\\nb"));
+
+        // Embedded newline and all single-letter C escapes.
+        assert_eq!(
+            decode_tar_escape("line1\\nline2").as_deref(),
+            Some("line1\nline2")
+        );
+        assert_eq!(
+            decode_tar_escape("\\a\\b\\f\\n\\r\\t\\v\\\\").as_deref(),
+            Some("\x07\x08\x0c\n\r\t\x0b\\")
+        );
+
+        // Fixed-width 3-digit octal followed by a literal ASCII digit.
+        assert_eq!(decode_tar_escape("\\0012").as_deref(), Some("\x012"));
+
+        // Invalid / truncated escapes fail closed.
+        for bad in [
+            "trailing\\",
+            "bad\\z",
+            "short\\01",
+            "overflow\\400",
+            "non_oct\\089",
+        ] {
+            assert_eq!(decode_tar_escape(bad), None, "should reject {bad:?}");
+        }
+
+        // Typed listing decodes escaped paths while checking raw row counts first.
+        let typed = "-rw-r--r--  0 0      0           1 Dec 31  1969 line1\\nline2\n";
+        let members = parse_tar_typed_listing(typed, 1).expect("escaped newline stays one raw row");
+        assert_eq!(members.len(), 1);
+        assert_eq!(members[0].path, "line1\nline2");
     }
 
     #[test]
@@ -3795,14 +3935,15 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
                     Ok(expected_bin) => {
                         let command = listing_command(format, archive, typed_row).unwrap();
                         assert_eq!(command.get_program(), expected_bin.path.as_os_str());
-                        assert_eq!(
-                            command.get_args().collect::<Vec<_>>(),
-                            flags
-                                .iter()
-                                .map(OsStr::new)
-                                .chain(std::iter::once(archive.as_os_str()))
-                                .collect::<Vec<_>>()
-                        );
+                        let mut expected_args: Vec<&OsStr> = Vec::new();
+                        if tool == SystemTool::Tar
+                            && expected_bin.tar_flavor == Some(system_tool::TarFlavor::Gnu)
+                        {
+                            expected_args.push(OsStr::new("--quoting-style=escape"));
+                        }
+                        expected_args.extend(flags.iter().map(OsStr::new));
+                        expected_args.push(archive.as_os_str());
+                        assert_eq!(command.get_args().collect::<Vec<_>>(), expected_args);
                         assert_fixed_tool_env(&command);
                     }
                     Err(reason) => {

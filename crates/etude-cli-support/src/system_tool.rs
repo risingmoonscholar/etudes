@@ -1,12 +1,15 @@
-//! Resolve trusted system archive tools from fixed OS directories, never `$PATH`,
-//! and run every child with a fixed environment.
+//! Resolve trusted system archive and `df` tools from fixed OS directories,
+//! never `$PATH`, and run every archive and `df` child with a fixed environment.
 //!
 //! Resolving extractors or compressors through `$PATH` would let any writable
 //! `$PATH` entry substitute the executable that runs inside `unpack`'s and
-//! `pack`'s safety boundary. Every tool is therefore looked up only in
-//! [`TRUSTED_DIRS`] (`/usr/bin`, `/bin`, then `/run/current-system/sw/bin`),
+//! `pack`'s safety boundary. Every archive and `df` tool is therefore looked up
+//! only in [`TRUSTED_DIRS`] (`/usr/bin`, `/bin`, then `/run/current-system/sw/bin`),
 //! verified to be a regular executable file, and started with a fixed
-//! environment whose `PATH` is [`TRUSTED_PATH`] and whose locale is `LC_ALL=C`.
+//! environment (`env_clear()`, then `PATH` set to [`TRUSTED_PATH`] and
+//! `LC_ALL=C`). On macOS, `/usr/bin/security` (invoked by `etude-keep` for the
+//! login keychain unless `--no-journal`, `ETUDE_JOURNAL_KEY`, or `journal.key`
+//! is used) is the sole exception and inherits the caller's environment.
 //!
 //! Per our threat model (`docs/undo-and-journals.md`), administrators are out
 //! of scope and `/usr/bin`, `/bin`, and `/run/current-system/sw/bin` are
@@ -15,11 +18,13 @@
 //! against an administrator, wrongly refuse mapped-root user namespaces, and
 //! fail open in single-UID user namespaces.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -38,7 +43,7 @@ use std::os::unix::fs::MetadataExt;
 ///   <https://github.com/NixOS/nixpkgs/blob/24.11/nixos/modules/system/activation/top-level.nix#L29>).
 pub const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/bin", "/run/current-system/sw/bin"];
 
-/// Fixed `PATH` passed to every system tool child process.
+/// Fixed `PATH` passed to every archive and `df` child process.
 ///
 /// Matches [`TRUSTED_DIRS`] in order so tools that invoke helper programs via
 /// `execvp(3)`—such as GNU tar 1.35 `src/system.c` `run_decompress_program`
@@ -46,55 +51,6 @@ pub const TRUSTED_DIRS: &[&str] = &["/usr/bin", "/bin", "/run/current-system/sw/
 /// (<https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz>)—only ever resolve helpers
 /// inside the trusted system directories.
 pub const TRUSTED_PATH: &str = "/usr/bin:/bin:/run/current-system/sw/bin";
-
-/// Option-injection and helper-selection environment variables read by the
-/// system tools we invoke, verified against primary tagged sources:
-/// - GNU tar 1.35 (`src/tar.c`, `src/system.c`, `src/xheader.c`,
-///   `src/checkpoint.c`): `TAR_OPTIONS`, `TAPE`, `SIMPLE_BACKUP_SUFFIX`,
-///   `POSIXLY_CORRECT`, `SHELL`, `TMPDIR`, `COLUMNS`.
-/// - bsdtar / libarchive v3.7.7 (`tar/bsdtar.c`): `TAPE`, `COPYFILE_DISABLE`.
-/// - GNU gzip 1.13 (`gzip.c`, `gunzip.in`, `dfltcc.c`): `GZIP`, `GZIP_BINDIR`,
-///   `SOURCE_DATE_EPOCH`, `DFLTCC`, `DFLTCC_RIBM`, `DFLTCC_LEVEL_MASK`,
-///   `DFLTCC_BLOCK_SIZE`, `DFLTCC_FIRST_FHT_BLOCK_SIZE`.
-/// - bzip2 1.0.8 (`bzip2.c` lines 1828–1829): `BZIP2`, `BZIP`.
-/// - xz v5.6.3 (`src/xz/args.c` lines 790–791): `XZ_DEFAULTS`, `XZ_OPT`.
-/// - Info-ZIP UnZip 6.0 (`unzpriv.h` lines 1867–1871, `unzip.c` lines
-///   112–115, `envargs.c` lines 62–66): `UNZIP`, `UNZIPOPT`, `ZIPINFO`,
-///   `ZIPINFOOPT`.
-/// - GNU coreutils v9.7 `df` (`src/df.c` lines 1722–1725): `DF_BLOCK_SIZE`,
-///   `POSIXLY_CORRECT`, plus gnulib `BLOCK_SIZE` and `BLOCKSIZE`.
-///
-/// [`apply_fixed_env`] removes every inherited variable and explicitly removes
-/// these names as well, leaving only `PATH` and `LC_ALL=C`.
-pub const CLEARED_TOOL_ENV_VARS: &[&str] = &[
-    "TAR_OPTIONS",
-    "TAPE",
-    "SIMPLE_BACKUP_SUFFIX",
-    "POSIXLY_CORRECT",
-    "SHELL",
-    "TMPDIR",
-    "COLUMNS",
-    "COPYFILE_DISABLE",
-    "GZIP",
-    "GZIP_BINDIR",
-    "SOURCE_DATE_EPOCH",
-    "DFLTCC",
-    "DFLTCC_RIBM",
-    "DFLTCC_LEVEL_MASK",
-    "DFLTCC_BLOCK_SIZE",
-    "DFLTCC_FIRST_FHT_BLOCK_SIZE",
-    "BZIP",
-    "BZIP2",
-    "XZ_OPT",
-    "XZ_DEFAULTS",
-    "UNZIP",
-    "UNZIPOPT",
-    "ZIPINFO",
-    "ZIPINFOOPT",
-    "DF_BLOCK_SIZE",
-    "BLOCK_SIZE",
-    "BLOCKSIZE",
-];
 
 /// A system tool invoked by `unpack` or `pack`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,6 +83,16 @@ impl SystemTool {
     }
 }
 
+/// Accepted `tar` implementations identified by running `tar --version` in the
+/// fixed child environment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TarFlavor {
+    /// GNU tar (`tar (GNU tar) <version>`).
+    Gnu,
+    /// libarchive bsdtar (`bsdtar <version> - libarchive <details>`).
+    Bsd,
+}
+
 /// A verified system executable ready to build a `std::process::Command`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedTool {
@@ -136,10 +102,20 @@ pub struct ResolvedTool {
     /// multicall symlinks (`/bin/gzip -> /bin/busybox`) receive the applet
     /// name in `argv[0]`.
     pub path: PathBuf,
-    /// Canonical target path when resolvable, used to detect BusyBox applets.
+    /// Canonical target path when resolvable, used to detect BusyBox `unzip`
+    /// symlinks.
     pub canonical: Option<PathBuf>,
-    /// True when the resolved executable is a BusyBox multicall binary.
+    /// True when the canonical path basename names a BusyBox multicall binary.
+    ///
+    /// BusyBox installed via hardlinks (`applets/install.sh` `--hardlinks`,
+    /// lines 29 and 109–134 in tag `1_36_1`) keeps the applet's own path as
+    /// its canonical path, so `tar` is validated by an allowlist via
+    /// `--version` rather than relying on this flag.
     pub is_busybox: bool,
+    /// Identified `tar` implementation once checked by [`check_compatibility`]
+    /// or [`resolve`]; `None` for non-`tar` tools or unchecked `resolve_in_dirs`
+    /// results.
+    pub tar_flavor: Option<TarFlavor>,
 }
 
 impl ResolvedTool {
@@ -152,28 +128,34 @@ impl ResolvedTool {
     }
 }
 
-/// Replace a child command's environment with a fixed allowlist: `PATH` set to
-/// [`TRUSTED_PATH`] and `LC_ALL=C`.
+/// Replace a child command's environment with a fixed allowlist: `env_clear()`,
+/// then `PATH` set to [`TRUSTED_PATH`] and `LC_ALL=C`.
 ///
-/// Clearing every inherited variable prevents option injection (`TAR_OPTIONS`,
-/// `GZIP`, `BZIP`, `BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`,
-/// `ZIPINFO`, `ZIPINFOOPT`, etc.), untrusted helper lookup via `$PATH`, and
-/// leaking caller variables such as `ETUDE_JOURNAL_KEY` to external tools.
+/// Clearing the child environment guarantees that only `PATH` and `LC_ALL` are
+/// passed, preventing option injection, untrusted helper lookup via `$PATH`,
+/// and leaking caller variables such as `ETUDE_JOURNAL_KEY` to external tools.
+/// Primary-source option/helper variables eliminated by `env_clear()`:
+/// - GNU tar 1.35 (`src/tar.c`, `src/system.c`, `src/xheader.c`,
+///   `src/checkpoint.c`): `TAR_OPTIONS`, `TAPE`, `SIMPLE_BACKUP_SUFFIX`,
+///   `POSIXLY_CORRECT`, `SHELL`, `TMPDIR`, `COLUMNS`.
+/// - bsdtar / libarchive v3.7.7 (`tar/bsdtar.c`): `TAPE`, `COPYFILE_DISABLE`.
+/// - GNU gzip 1.13 (`gzip.c`, `gunzip.in`, `dfltcc.c`): `GZIP`, `GZIP_BINDIR`,
+///   `SOURCE_DATE_EPOCH`, `DFLTCC`, `DFLTCC_RIBM`, `DFLTCC_LEVEL_MASK`,
+///   `DFLTCC_BLOCK_SIZE`, `DFLTCC_FIRST_FHT_BLOCK_SIZE`.
+/// - bzip2 1.0.8 (`bzip2.c` lines 1828–1829): `BZIP2`, `BZIP`.
+/// - xz v5.6.3 (`src/xz/args.c` lines 790–791): `XZ_DEFAULTS`, `XZ_OPT`.
+/// - Info-ZIP UnZip 6.0 (`unzpriv.h` lines 1867–1871, `unzip.c` lines
+///   112–115, `envargs.c` lines 62–66): `UNZIP`, `UNZIPOPT`, `ZIPINFO`,
+///   `ZIPINFOOPT`.
+/// - GNU coreutils v9.7 `df` (`src/df.c` lines 1722–1725): `DF_BLOCK_SIZE`,
+///   `POSIXLY_CORRECT`, plus gnulib `BLOCK_SIZE` and `BLOCKSIZE`.
 ///
 /// `LC_ALL=C` is kept because `unpack` parses ASCII 3-letter month names from
-/// bsdtar (`Jan  1  2024`), English `strerror(ENOSPC)` / disk-full /
-/// unsupported-option diagnostics, and POSIX `df -Pk` numeric columns.
-///
-/// Each variable is removed by name rather than via `env_clear()` because the
-/// repository's test-key check (`scripts/check-test-keys.py`) reserves
-/// `env_clear()` for keychain-fenced runs of this project's own tools.
+/// bsdtar (`Jan  1  2024`), decodes C-locale tar listing escapes, matches
+/// English `strerror(ENOSPC)` / disk-full / unsupported-option diagnostics,
+/// and parses POSIX `df -Pk` numeric columns.
 pub fn apply_fixed_env(command: &mut Command) {
-    for (name, _) in std::env::vars_os() {
-        command.env_remove(name);
-    }
-    for name in CLEARED_TOOL_ENV_VARS {
-        command.env_remove(name);
-    }
+    command.env_clear();
     command.env("PATH", TRUSTED_PATH);
     command.env("LC_ALL", "C");
 }
@@ -272,7 +254,7 @@ impl fmt::Display for ToolError {
 impl std::error::Error for ToolError {}
 
 /// Resolve `tool` from [`TRUSTED_DIRS`], verify it is a regular executable
-/// file, and reject incompatible BusyBox applets.
+/// file, and check tool compatibility (including the `tar --version` allowlist).
 pub fn resolve(tool: SystemTool) -> Result<ResolvedTool, ToolError> {
     resolve_named(tool, tool.binary_name())
 }
@@ -280,8 +262,8 @@ pub fn resolve(tool: SystemTool) -> Result<ResolvedTool, ToolError> {
 /// Like [`resolve`], using an explicit executable basename in [`TRUSTED_DIRS`].
 pub fn resolve_named(tool: SystemTool, name: &str) -> Result<ResolvedTool, ToolError> {
     let dirs: Vec<&Path> = TRUSTED_DIRS.iter().map(Path::new).collect();
-    let resolved = resolve_in_dirs(tool, name, &dirs)?;
-    check_compatibility(tool, &resolved)?;
+    let mut resolved = resolve_in_dirs(tool, name, &dirs)?;
+    check_compatibility(tool, &mut resolved)?;
     Ok(resolved)
 }
 
@@ -293,8 +275,8 @@ pub fn resolve_named(tool: SystemTool, name: &str) -> Result<ResolvedTool, ToolE
 /// owner UID and write-bit checks are intentionally omitted.
 ///
 /// Exposed for tests so synthetic directories can exercise lookup order,
-/// regular-executable checks, symlinks, and BusyBox refusals without touching
-/// `/usr/bin`.
+/// regular-executable checks, symlinks, hardlinks, and compatibility checks
+/// without touching `/usr/bin`.
 pub fn resolve_in_dirs(
     tool: SystemTool,
     name: &str,
@@ -339,6 +321,7 @@ pub fn resolve_in_dirs(
             path: candidate,
             canonical,
             is_busybox,
+            tar_flavor: None,
         });
     }
 
@@ -348,40 +331,176 @@ pub fn resolve_in_dirs(
     })
 }
 
-/// Check known BusyBox compatibility against primary upstream source
+/// Identify a `tar` implementation from the first stdout line of `tar --version`.
+///
+/// Only GNU tar and libarchive bsdtar are accepted, matching the exact version
+/// line formats in their primary tagged sources:
+/// - **GNU tar 1.35** (<https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz>):
+///   `configure.ac` line 20 defines `AC_INIT([GNU tar], [1.35], ...)`,
+///   `src/tar.c` line 2286 calls `argp_version_setup ("tar", tar_authors)`,
+///   `gnu/argp-version-etc.c` line 28 passes `("tar", PACKAGE_NAME, VERSION)`
+///   to `version_etc_ar`, and `gnu/version-etc.c` lines 66–67 format the first
+///   line as `fprintf (stream, "%s (%s) %s\n", command_name, package, version)`
+///   -> `tar (GNU tar) <version>`.
+/// - **bsdtar / libarchive v3.7.7**
+///   (<https://github.com/libarchive/libarchive/tree/v3.7.7>):
+///   `tar/bsdtar.c` lines 1044–1051 print
+///   `printf("bsdtar %s - %s \n", BSDTAR_VERSION_STRING, archive_version_details())`
+///   and `libarchive/archive_version_details.c` lines 55–69 prepend
+///   `ARCHIVE_VERSION_STRING` (`"libarchive "` + version in
+///   `libarchive/archive.h` line 159) -> `bsdtar <ver> - libarchive <ver>...`.
+pub fn identify_tar_version_line(first_line: &str) -> Option<TarFlavor> {
+    let line = first_line.trim();
+    if let Some(version) = line.strip_prefix("tar (GNU tar) ")
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return Some(TarFlavor::Gnu);
+    }
+    if let Some(rest) = line.strip_prefix("bsdtar ")
+        && let Some((bsdtar_ver, libarchive_rest)) = rest.split_once(" - libarchive ")
+        && bsdtar_ver
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+        && !bsdtar_ver.contains(char::is_whitespace)
+        && libarchive_rest
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit)
+    {
+        return Some(TarFlavor::Bsd);
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct TarProbeKey {
+    path: PathBuf,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl TarProbeKey {
+    fn for_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let meta = fs::metadata(path).ok()?;
+            Some(Self {
+                path: path.to_path_buf(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self {
+                path: path.to_path_buf(),
+            })
+        }
+    }
+}
+
+fn tar_flavor_cache() -> &'static Mutex<HashMap<TarProbeKey, Result<TarFlavor, &'static str>>> {
+    static CACHE: OnceLock<Mutex<HashMap<TarProbeKey, Result<TarFlavor, &'static str>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn probe_tar_flavor(resolved: &ResolvedTool) -> Result<TarFlavor, ToolError> {
+    let key = TarProbeKey::for_path(&resolved.path);
+    if let Some(ref k) = key
+        && let Ok(guard) = tar_flavor_cache().lock()
+        && let Some(&cached) = guard.get(k)
+    {
+        return cached.map_err(|reason| ToolError::Incompatible {
+            tool: SystemTool::Tar,
+            path: resolved.path.clone(),
+            reason,
+        });
+    }
+
+    let output = resolved
+        .command()
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output();
+    let verdict: Result<TarFlavor, &'static str> = match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let first_line = stdout.lines().next().unwrap_or("");
+            identify_tar_version_line(first_line).ok_or("is not GNU tar or bsdtar")
+        }
+        Ok(_) => Err("is not GNU tar or bsdtar"),
+        Err(_) => {
+            // Do not cache transient spawn failures.
+            return Err(ToolError::Incompatible {
+                tool: SystemTool::Tar,
+                path: resolved.path.clone(),
+                reason: "could not be identified as GNU tar or bsdtar",
+            });
+        }
+    };
+
+    if let Some(k) = key
+        && let Ok(mut guard) = tar_flavor_cache().lock()
+    {
+        guard.insert(k, verdict);
+    }
+
+    verdict.map_err(|reason| ToolError::Incompatible {
+        tool: SystemTool::Tar,
+        path: resolved.path.clone(),
+        reason,
+    })
+}
+
+/// Verify tool compatibility against primary upstream sources
 /// (BusyBox tag `1_36_1`, <https://github.com/mirror/busybox/tree/1_36_1>):
 ///
+/// - `tar`: verified via an allowlist by running `<tar> --version` in the
+///   fixed child environment and accepting only GNU tar or bsdtar (cached per
+///   process). BusyBox `tar` cannot be rejected by canonical path basename
+///   alone because BusyBox installs applets as hardlinks under `--hardlinks`
+///   (`applets/install.sh`, lines 29 and 109–134). BusyBox `tar` accepts
+///   `--numeric-owner` for extraction (`archival/tar.c`, lines 1090–1091,
+///   setting `ARCHIVE_NUMERIC_OWNER` in `tar_handle->ah_flags`), but
+///   `header_verbose_list` (`archival/libarchive/header_verbose_list.c`, lines
+///   22–43) never consults `ARCHIVE_NUMERIC_OWNER` and `get_header_tar.c`
+///   (lines 317–320) always populates `tar__uname`/`tar__gname`, so `-tv`
+///   still prints archive `uname`/`gname` (and member names/link targets) raw,
+///   allowing newline injection to forge a regular-file row and hide a
+///   symlink, hardlink, or setgid member. In addition, `get_header_tar.c`
+///   lines 457–458 do not strip leading `/` or `..` from hardlink targets
+///   (`//TODO: do the same for file_header->link_target?`). `pack` writes its
+///   own deterministic ustar/PAX stream in Rust and never invokes external
+///   `tar`.
 /// - `unzip` (`archival/unzip.c`, line 564: `getopt(argc, argv, "-d:lnotpqxjvK")`):
 ///   lacks Info-ZIP's `-Z` / `-Z1` zipinfo listing modes that `unpack` requires
 ///   to inspect member paths, types, permissions, and encryption before
 ///   extracting. Refuse immediately.
-/// - `tar` (`archival/libarchive/header_verbose_list.c`, lines 32–43;
-///   `archival/libarchive/get_header_tar.c`, lines 457–458): prints archive
-///   `uname`/`gname` raw in `-tv` (allowing newline injection to forge a
-///   regular-file listing row and hide a symlink, hardlink, or setgid member)
-///   with no `--numeric-owner` support, and does not strip leading `/` or `..`
-///   from hardlink targets during extraction (`//TODO: do the same for
-///   file_header->link_target?`). Refuse BusyBox `tar`; `pack` writes its own
-///   deterministic ustar/PAX stream in Rust and never invokes external `tar`.
 /// - `gzip` (`archival/gzip.c`, lines 2075, 2142–2158, 2223;
 ///   `archival/bbunzip.c`): supports `-n -6 -c` (writing `mtime = 0` with no
 ///   filename) for `pack`, supports `-d -c` for `unpack` `.gz`, and calls no
 ///   `getenv`. Safe to keep.
-pub fn check_compatibility(tool: SystemTool, resolved: &ResolvedTool) -> Result<(), ToolError> {
-    if !resolved.is_busybox {
-        return Ok(());
-    }
+pub fn check_compatibility(tool: SystemTool, resolved: &mut ResolvedTool) -> Result<(), ToolError> {
     match tool {
-        SystemTool::Unzip => Err(ToolError::Incompatible {
-            tool,
-            path: resolved.path.clone(),
-            reason: "is BusyBox unzip, which lacks the -Z and -Z1 flags unpack requires to inspect archives before extraction",
-        }),
-        SystemTool::Tar => Err(ToolError::Incompatible {
-            tool,
-            path: resolved.path.clone(),
-            reason: "is BusyBox tar, whose -tv listing prints owner names raw and cannot safely inspect tar archives",
-        }),
+        SystemTool::Tar => {
+            let flavor = probe_tar_flavor(resolved)?;
+            resolved.tar_flavor = Some(flavor);
+            Ok(())
+        }
+        SystemTool::Unzip => {
+            if resolved.is_busybox {
+                return Err(ToolError::Incompatible {
+                    tool,
+                    path: resolved.path.clone(),
+                    reason: "is BusyBox unzip, which lacks the -Z and -Z1 flags unpack requires to inspect archives before extraction",
+                });
+            }
+            Ok(())
+        }
         SystemTool::Gzip | SystemTool::Df => Ok(()),
     }
 }
@@ -417,6 +536,11 @@ mod tests {
     fn make_exec(path: &Path, mode: u32) {
         fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    fn make_script(path: &Path, body: &str) {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
@@ -474,18 +598,65 @@ mod tests {
     }
 
     #[test]
-    fn busybox_refuses_unzip_and_tar_and_allows_gzip() {
-        let root = fresh_dir("busybox");
-        let busybox = root.join("busybox");
-        make_exec(&busybox, 0o755);
-        symlink(&busybox, root.join("tar")).unwrap();
-        symlink(&busybox, root.join("unzip")).unwrap();
-        symlink(&busybox, root.join("gzip")).unwrap();
+    fn tar_version_allowlist_recognizes_gnu_and_bsdtar_only() {
+        assert_eq!(
+            identify_tar_version_line("tar (GNU tar) 1.35"),
+            Some(TarFlavor::Gnu)
+        );
+        assert_eq!(
+            identify_tar_version_line("tar (GNU tar) 1.34"),
+            Some(TarFlavor::Gnu)
+        );
+        assert_eq!(
+            identify_tar_version_line(
+                "bsdtar 3.5.3 - libarchive 3.7.4 zlib/1.2.12 liblzma/5.4.3 bz2lib/1.0.8 "
+            ),
+            Some(TarFlavor::Bsd)
+        );
+        assert_eq!(
+            identify_tar_version_line("bsdtar 3.7.7 - libarchive 3.7.7 zlib/1.3.1"),
+            Some(TarFlavor::Bsd)
+        );
 
-        let tar = resolve_in_dirs(SystemTool::Tar, "tar", &[&root]).unwrap();
-        assert_eq!(tar.path, root.join("tar"));
+        for rejected in [
+            "",
+            "BusyBox v1.36.1 (2024-06-10 07:11:47 UTC) multi-call binary.",
+            "tar: unrecognized option: version",
+            "star 1.6 (x86_64-unknown-linux-gnu)",
+            "tar (GNU tar) ",
+            "bsdtar - libarchive 3.7.7",
+            "bsdtar 3.7.7 - something-else 1.0",
+        ] {
+            assert_eq!(
+                identify_tar_version_line(rejected),
+                None,
+                "should reject: {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn busybox_symlink_and_hardlink_tar_are_refused_by_allowlist_while_gzip_allowed() {
+        let root = fresh_dir("busybox-links");
+        let busybox = root.join("busybox");
+        // Simulate BusyBox `tar --version`: exits 1 with an unrecognized-option
+        // message on stderr and nothing on stdout.
+        make_script(
+            &busybox,
+            "#!/bin/sh\necho 'tar: unrecognized option: version' >&2\nexit 1\n",
+        );
+
+        // Symlink case (standard Alpine / BusyBox `--symlinks`).
+        let sym_dir = root.join("sym");
+        fs::create_dir(&sym_dir).unwrap();
+        symlink(&busybox, sym_dir.join("tar")).unwrap();
+        symlink(&busybox, sym_dir.join("unzip")).unwrap();
+        symlink(&busybox, sym_dir.join("gzip")).unwrap();
+
+        let mut tar = resolve_in_dirs(SystemTool::Tar, "tar", &[&sym_dir]).unwrap();
+        assert_eq!(tar.path, sym_dir.join("tar"));
         assert!(tar.is_busybox);
-        let tar_err = check_compatibility(SystemTool::Tar, &tar).unwrap_err();
+        let tar_err = check_compatibility(SystemTool::Tar, &mut tar).unwrap_err();
         let tar_msg = tar_err.to_string();
         assert!(
             tar_msg.contains("unpack needs GNU tar or bsdtar: install it with `apk add tar`"),
@@ -494,17 +665,79 @@ mod tests {
         assert!(tar_msg.contains("apt install tar"), "{tar_msg}");
         assert!(tar_msg.contains("dnf install tar"), "{tar_msg}");
 
-        let gzip = resolve_in_dirs(SystemTool::Gzip, "gzip", &[&root]).unwrap();
-        assert!(gzip.is_busybox);
-        assert!(check_compatibility(SystemTool::Gzip, &gzip).is_ok());
+        // Hardlink case (BusyBox `applets/install.sh --hardlinks`): canonical
+        // path ends in `tar`, NOT `busybox`, so basename detection is false.
+        let hard_dir = root.join("hard");
+        fs::create_dir(&hard_dir).unwrap();
+        fs::hard_link(&busybox, hard_dir.join("tar")).unwrap();
 
-        let unzip = resolve_in_dirs(SystemTool::Unzip, "unzip", &[&root]).unwrap();
+        let mut hard_tar = resolve_in_dirs(SystemTool::Tar, "tar", &[&hard_dir]).unwrap();
+        assert_eq!(hard_tar.path, hard_dir.join("tar"));
+        assert!(
+            !hard_tar.is_busybox,
+            "hardlinked BusyBox has canonical basename `tar`, not `busybox`"
+        );
+        let hard_err = check_compatibility(SystemTool::Tar, &mut hard_tar).unwrap_err();
+        let hard_msg = hard_err.to_string();
+        assert!(
+            hard_msg.contains("unpack needs GNU tar or bsdtar: install it with `apk add tar`"),
+            "{hard_msg}"
+        );
+
+        let mut gzip = resolve_in_dirs(SystemTool::Gzip, "gzip", &[&sym_dir]).unwrap();
+        assert!(gzip.is_busybox);
+        assert!(check_compatibility(SystemTool::Gzip, &mut gzip).is_ok());
+
+        let mut unzip = resolve_in_dirs(SystemTool::Unzip, "unzip", &[&sym_dir]).unwrap();
         assert!(unzip.is_busybox);
-        let err = check_compatibility(SystemTool::Unzip, &unzip).unwrap_err();
+        let err = check_compatibility(SystemTool::Unzip, &mut unzip).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("BusyBox unzip"), "{msg}");
         assert!(msg.contains("-Z"), "{msg}");
         assert!(msg.contains("unzip"), "{msg}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tar_version_probe_accepts_gnu_and_bsdtar_and_caches_per_process() {
+        let root = fresh_dir("tar-cache");
+        let gnu_dir = root.join("gnu");
+        let bsd_dir = root.join("bsd");
+        fs::create_dir(&gnu_dir).unwrap();
+        fs::create_dir(&bsd_dir).unwrap();
+        let hits = root.join("gnu-hits");
+
+        make_script(
+            &gnu_dir.join("tar"),
+            &format!(
+                "#!/bin/sh\necho x >> '{}'\necho 'tar (GNU tar) 1.35'\n",
+                hits.display()
+            ),
+        );
+        make_script(
+            &bsd_dir.join("tar"),
+            "#!/bin/sh\necho 'bsdtar 3.7.7 - libarchive 3.7.7 zlib/1.3.1 '\n",
+        );
+
+        let mut gnu1 = resolve_in_dirs(SystemTool::Tar, "tar", &[&gnu_dir]).unwrap();
+        check_compatibility(SystemTool::Tar, &mut gnu1).unwrap();
+        assert_eq!(gnu1.tar_flavor, Some(TarFlavor::Gnu));
+
+        let mut gnu2 = resolve_in_dirs(SystemTool::Tar, "tar", &[&gnu_dir]).unwrap();
+        check_compatibility(SystemTool::Tar, &mut gnu2).unwrap();
+        assert_eq!(gnu2.tar_flavor, Some(TarFlavor::Gnu));
+
+        let recorded = fs::read_to_string(&hits).unwrap();
+        assert_eq!(
+            recorded.lines().count(),
+            1,
+            "tar --version probe should be cached per process, got {recorded:?}"
+        );
+
+        let mut bsd = resolve_in_dirs(SystemTool::Tar, "tar", &[&bsd_dir]).unwrap();
+        check_compatibility(SystemTool::Tar, &mut bsd).unwrap();
+        assert_eq!(bsd.tar_flavor, Some(TarFlavor::Bsd));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -525,33 +758,27 @@ mod tests {
     }
 
     #[test]
-    fn fixed_env_sets_trusted_path_lc_all_and_clears_tool_options() {
-        let root = fresh_dir("env");
-        let bin = root.join("tar");
-        make_exec(&bin, 0o755);
-        let resolved = resolve_in_dirs(SystemTool::Tar, "tar", &[&root]).unwrap();
-        let cmd = resolved.command();
+    fn fixed_env_passes_only_trusted_path_and_lc_all() {
+        let dirs: Vec<&Path> = TRUSTED_DIRS.iter().map(Path::new).collect();
+        let env_bin = resolve_in_dirs(SystemTool::Df, "env", &dirs)
+            .expect("trusted env utility should exist in /usr/bin, /bin, or NixOS sw/bin");
+        let mut cmd = env_bin.command();
         let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+        assert_eq!(envs.len(), 2, "unexpected command envs: {envs:?}");
         assert!(envs.contains(&(OsStr::new("PATH"), Some(OsStr::new(TRUSTED_PATH)))));
         assert!(envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))));
-        for var in [
-            "TAR_OPTIONS",
-            "GZIP",
-            "GZIP_BINDIR",
-            "BZIP",
-            "BZIP2",
-            "XZ_OPT",
-            "XZ_DEFAULTS",
-            "UNZIP",
-            "UNZIPOPT",
-            "ZIPINFO",
-            "ZIPINFOOPT",
-        ] {
-            assert!(
-                envs.contains(&(OsStr::new(var), None)),
-                "expected {var} to be explicitly cleared"
-            );
-        }
-        let _ = fs::remove_dir_all(&root);
+
+        // Spawn the real `env` binary to prove `env_clear()` actually stripped
+        // every inherited parent variable (not merely a snapshot of names).
+        let out = cmd.output().expect("run trusted env");
+        assert!(out.status.success());
+        let stdout = String::from_utf8(out.stdout).expect("UTF-8 env output");
+        let mut lines: Vec<&str> = stdout.lines().collect();
+        lines.sort_unstable();
+        assert_eq!(
+            lines,
+            vec!["LC_ALL=C", &format!("PATH={TRUSTED_PATH}")],
+            "child inherited unexpected variables: {lines:?}"
+        );
     }
 }

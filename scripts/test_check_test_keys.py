@@ -255,6 +255,22 @@ fn scan() {
                     f'fn run() {{ let _ = Command::new("{program}").output(); }}\n', extra=extra)
                 self.assertTrue(problems, program)
 
+    def test_system_tool_apply_fixed_env_may_clear_external_child_env(self):
+        # Production code in system_tool.rs::apply_fixed_env clears the
+        # environment for external system tools (tar, unzip, gzip, df) so
+        # ETUDE_JOURNAL_KEY never leaks to them. Any other function in the
+        # same file (including its unit tests) is still checked.
+        self.assertEqual([], self.problems("", extra={
+            "crates/etude-cli-support/src/system_tool.rs":
+                'pub fn apply_fixed_env(c: &mut Command) { c.env_clear(); }\n',
+        }))
+        problems = self.problems("", extra={
+            "crates/etude-cli-support/src/system_tool.rs":
+                'fn other(c: &mut Command) { c.env_clear(); }\n',
+        })
+        self.assertEqual(1, len(problems), problems)
+        self.assertIn("outside a function marked", problems[0])
+
     def test_the_repository_passes(self):
         root = Path(__file__).resolve().parent.parent
         self.assertEqual([], check_test_keys.check(root))

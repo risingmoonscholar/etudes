@@ -212,7 +212,7 @@
         "XDG_STATE_HOME",
         "ETUDE_JOURNAL_KEY"
       ],
-      "subprocess_environment": "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_(macos_only)"
+      "subprocess_environment": "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
     },
     "mutation_scope": {
       "operations": [

@@ -1,5 +1,6 @@
 #![cfg(unix)]
 
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -71,6 +72,23 @@ fn write_tar(path: &Path, blocks: &[[u8; 512]]) {
     let mut bytes = Vec::with_capacity((blocks.len() + 2) * 512);
     for blk in blocks {
         bytes.extend_from_slice(blk);
+    }
+    bytes.extend_from_slice(&[0u8; 1024]);
+    std::fs::write(path, bytes).unwrap();
+}
+
+/// Write a POSIX ustar archive containing regular 0644 files with custom
+/// `(name, content, uname)` triples.
+fn write_ustar_files(path: &Path, files: &[(&[u8], &[u8], &[u8])]) {
+    let mut bytes = Vec::new();
+    for &(name, content, uname) in files {
+        let header = ustar_block(name, b'0', 0o644, content.len() as u64, b"", uname);
+        bytes.extend_from_slice(&header);
+        bytes.extend_from_slice(content);
+        let rem = content.len() % 512;
+        if rem != 0 {
+            bytes.extend(std::iter::repeat_n(0u8, 512 - rem));
+        }
     }
     bytes.extend_from_slice(&[0u8; 1024]);
     std::fs::write(path, bytes).unwrap();
@@ -161,6 +179,202 @@ fn crafted_ustar_uname_newline_injection_is_refused() {
             "{filename}: refused archive created destination"
         );
     }
+
+    // Positive control: a regular 0644 member carrying the same newline-laden
+    // `uname` must extract cleanly with exactly one row and the right name.
+    // Because typed tar listings pass `--numeric-owner`, neither GNU tar 1.35
+    // (`src/list.c` lines 1236–1242) nor bsdtar / libarchive v3.7.7
+    // (`tar/bsdtar.c` lines 590–594, `tar/read.c` lines 271–274, `tar/util.c`
+    // lines 691–697) prints `uname` at all—both emit the numeric `uid`
+    // instead, making the header's `uname` bytes irrelevant to `-tv` parsing.
+    let regular_archive = dir.0.join("regular-newline-uname.tar");
+    write_ustar_files(
+        &regular_archive,
+        &[(
+            b"good.txt",
+            b"ordinary payload\n",
+            b"u\n-rw-r--r-- 0 00:00 evil\nx",
+        )],
+    );
+    let listed = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&regular_archive)
+        .args(["--list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        listed.status.code(),
+        Some(0),
+        "regular newline-uname --list failed: {}",
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let list_json = String::from_utf8_lossy(&listed.stdout);
+    assert!(
+        list_json.contains("\"safe\":true"),
+        "regular newline-uname member should be safe: {list_json}"
+    );
+    assert!(
+        list_json.contains("\"entries\":1"),
+        "regular newline-uname member should produce exactly one row: {list_json}"
+    );
+    assert!(
+        list_json.contains("\"paths\":[\"good.txt\"]"),
+        "regular newline-uname member should preserve its exact name: {list_json}"
+    );
+
+    let regular_dest = dir.0.join("out-regular-newline-uname");
+    let extracted = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&regular_archive)
+        .arg("--into")
+        .arg(&regular_dest)
+        .output()
+        .unwrap();
+    assert_eq!(
+        extracted.status.code(),
+        Some(0),
+        "regular newline-uname extract failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&extracted.stdout),
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+    assert_eq!(
+        std::fs::read(regular_dest.join("good.txt")).unwrap(),
+        b"ordinary payload\n"
+    );
+    let mut extracted_names: Vec<Vec<u8>> = std::fs::read_dir(&regular_dest)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().as_bytes().to_vec())
+        .collect();
+    extracted_names.sort();
+    assert_eq!(extracted_names, vec![b"good.txt".to_vec()]);
+}
+
+/// Regression test: under `LC_ALL=C`, both bsdtar (`safe_fprintf`) and GNU tar
+/// (`escape_quoting_style`) escape non-ASCII bytes, backslashes, and newlines
+/// in `-tf` and `-tvf`. Verify that `unpack` decodes those escapes before
+/// glob matching, depth checking, and row comparison, and that extracted
+/// filenames on disk match the archive member names byte-for-byte.
+#[test]
+fn tar_escaped_non_ascii_backslash_and_newline_names_roundtrip() {
+    let dir = TestDir::new("tar-escapes");
+    let archive = dir.0.join("names.tar");
+
+    let cafe = "café";
+    let sixteen_e = format!("a{}", "é".repeat(16));
+    assert_eq!(sixteen_e.len(), 33, "a + 16 * 2-byte UTF-8 é = 33 bytes");
+    let literal_backslash = r"foo\bar";
+    let with_newline = "line1\nline2";
+
+    let members: [(&[u8], &[u8], &[u8]); 4] = [
+        (cafe.as_bytes(), b"cafe-bytes\n", b"root"),
+        (sixteen_e.as_bytes(), b"sixteen-e-bytes\n", b"root"),
+        (literal_backslash.as_bytes(), b"backslash-bytes\n", b"root"),
+        (with_newline.as_bytes(), b"newline-bytes\n", b"root"),
+    ];
+    write_ustar_files(&archive, &members);
+
+    // 1. Full `--list --json` must report all four decoded names as safe.
+    let listed = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&archive)
+        .args(["--list", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        listed.status.code(),
+        Some(0),
+        "--list failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&listed.stdout),
+        String::from_utf8_lossy(&listed.stderr)
+    );
+    let list_json = String::from_utf8_lossy(&listed.stdout);
+    assert!(list_json.contains("\"safe\":true"), "{list_json}");
+    assert!(list_json.contains("\"entries\":4"), "{list_json}");
+    assert!(list_json.contains("\"café\""), "{list_json}");
+    assert!(
+        list_json.contains(&format!("\"{sixteen_e}\"")),
+        "{list_json}"
+    );
+    assert!(list_json.contains("\"foo\\\\bar\""), "{list_json}");
+    assert!(list_json.contains("\"line1\\nline2\""), "{list_json}");
+
+    // 2. `--list --glob café` must match the decoded name.
+    let glob_cafe = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&archive)
+        .args(["--list", "--glob", cafe, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        glob_cafe.status.code(),
+        Some(0),
+        "--list --glob café failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&glob_cafe.stdout),
+        String::from_utf8_lossy(&glob_cafe.stderr)
+    );
+    let glob_cafe_json = String::from_utf8_lossy(&glob_cafe.stdout);
+    assert!(glob_cafe_json.contains("\"matched\":1"), "{glob_cafe_json}");
+    assert!(
+        glob_cafe_json.contains("\"paths\":[\"café\"]"),
+        "{glob_cafe_json}"
+    );
+
+    // 3. `--list --glob 'foo\\bar'` (escaped backslash in glob syntax) must
+    // match the literal-backslash member.
+    let glob_bs = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&archive)
+        .args(["--list", "--glob", r"foo\\bar", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        glob_bs.status.code(),
+        Some(0),
+        "--list --glob foo\\\\bar failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&glob_bs.stdout),
+        String::from_utf8_lossy(&glob_bs.stderr)
+    );
+    let glob_bs_json = String::from_utf8_lossy(&glob_bs.stdout);
+    assert!(glob_bs_json.contains("\"matched\":1"), "{glob_bs_json}");
+    assert!(
+        glob_bs_json.contains("\"paths\":[\"foo\\\\bar\"]"),
+        "{glob_bs_json}"
+    );
+
+    // 4. Full extraction must succeed (in particular, the 33-byte `a` + 16 `é`
+    // name must not trip MAX_DEPTH from escaped backslashes), and extracted
+    // filenames on disk must match the archive member names byte-for-byte.
+    let dest = dir.0.join("extracted");
+    let extracted = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&archive)
+        .arg("--into")
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert_eq!(
+        extracted.status.code(),
+        Some(0),
+        "extraction failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&extracted.stdout),
+        String::from_utf8_lossy(&extracted.stderr)
+    );
+
+    let mut actual: Vec<(Vec<u8>, Vec<u8>)> = std::fs::read_dir(&dest)
+        .unwrap()
+        .map(|entry| {
+            let entry = entry.unwrap();
+            let name = entry.file_name().as_bytes().to_vec();
+            let body = std::fs::read(entry.path()).unwrap();
+            (name, body)
+        })
+        .collect();
+    actual.sort();
+
+    let mut expected: Vec<(Vec<u8>, Vec<u8>)> = members
+        .iter()
+        .map(|&(name, body, _)| (name.to_vec(), body.to_vec()))
+        .collect();
+    expected.sort();
+
+    assert_eq!(
+        actual, expected,
+        "extracted filenames/contents did not match archive byte-for-byte"
+    );
 }
 
 fn find_in_trusted(name: &str) -> Option<PathBuf> {

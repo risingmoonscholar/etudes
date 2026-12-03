@@ -68,14 +68,24 @@ administrator-controlled directories (`/usr/bin`, `/bin`, and NixOS
 `/run/current-system/sw/bin`, in that order), never from `$PATH`, and checks
 that each resolved path is a regular executable file. Bare `.gz` files are
 decompressed by invoking the resolved `gzip` directly with `-d -c` rather than
-the `gunzip` wrapper script. Every system tool child runs with a fixed
-environment (`PATH` set to those trusted directories and `LC_ALL=C`), clearing
-inherited variables such as `TAR_OPTIONS`, `GZIP`, `GZIP_BINDIR`, `BZIP`,
-`BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`, `ZIPINFO`, and
-`ZIPINFOOPT`. BusyBox `unzip` and BusyBox `tar` are refused with per-distro
-install hints (for example `apk add tar` / `apk add unzip`); BusyBox `gzip`
-remains supported. Typed `tar` listings pass `--numeric-owner` and cross-check
-their row count against plain `-tf` output.
+the `gunzip` wrapper script. Every archive and `df` child runs with a cleared,
+fixed environment (`env_clear()`, then `PATH` set to those trusted directories
+and `LC_ALL=C`), eliminating inherited variables such as `TAR_OPTIONS`, `GZIP`,
+`GZIP_BINDIR`, `BZIP`, `BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`,
+`ZIPINFO`, and `ZIPINFOOPT` and preventing `ETUDE_JOURNAL_KEY` from leaking to
+external tools. On macOS, `/usr/bin/security` (invoked for the login keychain
+unless `--no-journal`, `ETUDE_JOURNAL_KEY`, or `journal.key` supplies the key)
+is the sole child exception and inherits the caller's environment.
+
+Unpack identifies `tar` by an allowlist: it runs the resolved `tar --version`
+in that fixed environment (cached per process) and accepts only GNU `tar` or
+`bsdtar`. BusyBox `tar` (whether symlinked or hardlinked) and any other `tar`
+implementation are refused with per-distro install hints (`apk add tar`,
+`apt install tar`, or `dnf install tar`). BusyBox `unzip` is refused with
+install hints; BusyBox `gzip` remains supported. Typed `tar` listings pass
+`--numeric-owner` (and `--quoting-style=escape` for GNU `tar`), verify raw line
+counts against plain `-tf` output before decoding, and decode C/octal `LC_ALL=C`
+escape sequences before glob matching, depth checking, or row comparison.
 
 ## Download quarantine on extracted archives (macOS only)
 
