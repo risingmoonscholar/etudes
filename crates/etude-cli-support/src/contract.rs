@@ -217,6 +217,7 @@ pub fn declaration(
                             "XDG_STATE_HOME",
                             "XDG_DATA_HOME",
                             "ETUDE_JOURNAL_KEY",
+                            "ETUDE_ALLOW_ROOT",
                             "SWEEP_GRACE_SECS",
                         ],
                         Tool::Stash => &[
@@ -226,6 +227,7 @@ pub fn declaration(
                             "XDG_STATE_HOME",
                             "XDG_DATA_HOME",
                             "ETUDE_JOURNAL_KEY",
+                            "ETUDE_ALLOW_ROOT",
                         ],
                         Tool::Unpack | Tool::Pack => &[
                             "HOME",
@@ -260,10 +262,14 @@ pub fn declaration(
                     strings(if matches!(tool, Tool::Sweep) {
                         &[
                             "/usr/bin/security_(macos_only)",
+                            "/usr/bin/mdls_package_fallback_(macos_only;_never_path)",
                             "caller_named_proposer_if_--proposer",
                         ]
                     } else if custody {
-                        &["/usr/bin/security_(macos_only)"]
+                        &[
+                            "/usr/bin/security_(macos_only)",
+                            "/usr/bin/mdls_package_fallback_(macos_only;_never_path)",
+                        ]
                     } else {
                         &[
                             "/usr/bin_or_/bin_or_/run/current-system/sw/bin/unzip_(info-zip;_never_path)",
@@ -1108,7 +1114,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "publish",
                     j::str(
-                        "renamex_np_RENAME_EXCL;_link_then_unlink_where_unsupported;_never_replaces",
+                        "macos:renamex_np_RENAME_EXCL;_linux:renameat2_RENAME_NOREPLACE;_link_then_unlink_where_unsupported;_never_replaces",
                     ),
                 ),
                 (

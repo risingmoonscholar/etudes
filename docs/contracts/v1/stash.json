@@ -328,7 +328,8 @@
         "ETUDE_STATE_DIR",
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
-        "ETUDE_JOURNAL_KEY"
+        "ETUDE_JOURNAL_KEY",
+        "ETUDE_ALLOW_ROOT"
       ],
       "subprocess_environment": "inherited"
     },
@@ -469,7 +470,8 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin/security_(macos_only)"
+        "/usr/bin/security_(macos_only)",
+        "/usr/bin/mdls_package_fallback_(macos_only;_never_path)"
       ],
       "subprocess_network_verified": false
     },

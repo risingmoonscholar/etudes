@@ -201,6 +201,10 @@ pub fn write(items: &[Item], format: Format, file: &mut File) -> Result<Written,
 }
 
 fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
+    gzip_into(items, file)
+}
+
+fn gzip_into<W: Write + Send>(items: &[Item], out_writer: W) -> Result<Written, WriteError> {
     let gzip_tool = system_tool::resolve(SystemTool::Gzip)
         .map_err(|error| WriteError::Compressor(error.to_string()))?;
     let gzip_label = etude_cli_support::shown(&gzip_tool.path);
@@ -221,7 +225,7 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
     let mut stdout = child.stdout.take().expect("stdout was piped");
     std::thread::scope(|scope| {
         let copier = scope.spawn(move || {
-            let mut out = Hashing::new(std::io::BufWriter::with_capacity(256 * 1024, file));
+            let mut out = Hashing::new(std::io::BufWriter::with_capacity(256 * 1024, out_writer));
             std::io::copy(&mut stdout, &mut out)?;
             out.flush()?;
             Ok::<_, std::io::Error>(out.finish())
@@ -239,10 +243,21 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
             .join()
             .unwrap_or_else(|_| Err(std::io::Error::other("the copy thread stopped")));
         let status = child.wait();
+        // If reading an input file failed or a file changed mid-pack, report
+        // that input error first (we killed gzip because of it).
+        if matches!(tarred, Err(WriteError::Changed(_) | WriteError::Read(_, _))) {
+            return Err(tarred.unwrap_err());
+        }
+        // Check the output copier's error BEFORE gzip's exit status and before
+        // `tarred`'s broken-pipe write error: when the destination volume fills
+        // (`ENOSPC` / `StorageFull`), the copier fails and closes gzip's stdout
+        // pipe, causing gzip to stop with SIGPIPE/non-zero and `write_tar` to
+        // hit EPIPE. Reporting `copied` first preserves `insufficient_space`.
+        let (sha256, bytes) = copied.map_err(WriteError::Output)?;
         let files = match tarred {
             Ok(files) => files,
-            // A write error on gzip's input usually means gzip stopped; its
-            // own failure says more than the broken pipe.
+            // The copier saw no write error, so a write error on gzip's input
+            // means gzip itself stopped early.
             Err(WriteError::Output(_)) if !matches!(&status, Ok(s) if s.success()) => {
                 return Err(WriteError::Compressor(format!(
                     "{gzip_label} stopped early"
@@ -250,7 +265,6 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
             }
             Err(error) => return Err(error),
         };
-        let (sha256, bytes) = copied.map_err(WriteError::Output)?;
         match status {
             Ok(status) if status.success() => Ok(Written {
                 files,
@@ -290,5 +304,78 @@ mod tests {
         let (sha, bytes) = out.finish();
         assert_eq!(bytes, 3);
         assert_eq!(sha, etude_core::sha256::hex_digest(b"abc"));
+    }
+
+    #[test]
+    fn gzip_enospc_in_output_copier_reports_storage_full_instead_of_compressor_error() {
+        // Large incompressible payload so gzip flushes compressed output while
+        // `write_tar` is still feeding stdin, reproducing the ENOSPC -> SIGPIPE
+        // -> EPIPE race deterministically without a full filesystem.
+        struct FullAfter {
+            remaining: usize,
+        }
+        impl Write for FullAfter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    // ENOSPC is errno 28 on both Linux and macOS.
+                    return Err(std::io::Error::from_raw_os_error(28));
+                }
+                let n = buf.len().min(self.remaining);
+                self.remaining -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::from_raw_os_error(28));
+                }
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "pack-enospc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("blob.bin");
+        // Deterministic pseudo-random bytes (xorshift64) so gzip cannot compress
+        // them to a single buffer.
+        let mut payload = vec![0u8; 2 * 1024 * 1024];
+        let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+        for chunk in payload.chunks_mut(8) {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            chunk.copy_from_slice(&bytes[..chunk.len()]);
+        }
+        std::fs::write(&file_path, &payload).unwrap();
+        let meta = std::fs::metadata(&file_path).unwrap();
+        let item = Item {
+            path: "blob.bin".into(),
+            absolute: file_path.clone(),
+            kind: Kind::File,
+            size: meta.len(),
+            executable: false,
+            device: meta.dev(),
+            inode: meta.ino(),
+        };
+
+        let err = gzip_into(&[item], FullAfter { remaining: 64 }).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        match err {
+            WriteError::Output(io_err) => {
+                assert_eq!(
+                    io_err.kind(),
+                    std::io::ErrorKind::StorageFull,
+                    "expected StorageFull (ENOSPC), got {io_err:?}"
+                );
+            }
+            other => panic!("expected WriteError::Output(StorageFull), got {other:?}"),
+        }
     }
 }

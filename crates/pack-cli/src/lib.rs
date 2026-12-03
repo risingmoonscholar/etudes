@@ -220,7 +220,12 @@ fn parse(args: &[String]) -> Result<Request, (Code, String)> {
             "--json" => request.json = true,
             other => {
                 if let Some(output) = other.strip_prefix("--output=") {
-                    request.output = Some(output.to_owned());
+                    if output.is_empty() {
+                        return Err(invalid("--output needs a value, and it is empty.".into()));
+                    }
+                    if request.output.replace(output.to_owned()).is_some() {
+                        return Err(invalid("--output is given twice.".into()));
+                    }
                     continue;
                 }
                 return Err((
@@ -427,7 +432,7 @@ fn run(request: &Request) -> ExitCode {
             counted(walked.not_text.len(), "name is", "names are")
         );
         for path in walked.not_text.iter().take(MAX_NAMED) {
-            eprintln!("  {path}");
+            eprintln!("  {}", shown_text(path));
         }
         eprintln!("Rename them, or leave them out with --exclude. Nothing was written.");
         etude_cli_support::envelope::detail(j::obj(&[
@@ -615,10 +620,10 @@ fn run(request: &Request) -> ExitCode {
                 // The archive is there, so it is still recorded.
                 let undo = record_undo(&root, &dest, &written.sha256, None, key.as_ref());
                 etude_cli_support::envelope::detail_field("undo", undo.json());
-                return match problem {
-                    ManifestProblem::Exists => refusal(Code::DestinationExists, destination(path)),
-                    ManifestProblem::Io(error) => io_failure(&error, path),
-                };
+                // The archive was already published, so this incomplete outcome
+                // exits 3 (matching every other `status: "incomplete"` result),
+                // never 2 (which is reserved for pre-publication refusals).
+                return manifest_failure_exit(problem, path);
             }
         }
     }
@@ -968,6 +973,13 @@ enum ManifestProblem {
     Io(std::io::Error),
 }
 
+fn manifest_failure_exit(problem: ManifestProblem, path: &Path) -> ExitCode {
+    match problem {
+        ManifestProblem::Exists => failure(Code::DestinationExists, destination(path)),
+        ManifestProblem::Io(error) => io_failure(&error, path),
+    }
+}
+
 impl std::fmt::Display for ManifestProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -1023,9 +1035,22 @@ mod tests {
         assert_eq!(code("a b"), Code::InvalidArguments);
         assert_eq!(code("src -o"), Code::InvalidArguments);
         assert_eq!(code("src -o a.tar -o b.tar"), Code::InvalidArguments);
+        assert_eq!(code("src --output="), Code::InvalidArguments);
+        assert_eq!(code("src -o a.tar --output=b.tar"), Code::InvalidArguments);
+        assert_eq!(
+            code("src --output=a.tar --output=b.tar"),
+            Code::InvalidArguments
+        );
+        assert_eq!(code("src --output=a.tar -o b.tar"), Code::InvalidArguments);
         assert_eq!(
             code("src --dry-run --manifest m.json"),
             Code::InvalidArguments
         );
+    }
+
+    #[test]
+    fn manifest_destination_exists_after_archive_publish_exits_3_for_incomplete() {
+        let code = manifest_failure_exit(ManifestProblem::Exists, Path::new("/tmp/m.json"));
+        assert_eq!(code, ExitCode::from(3));
     }
 }

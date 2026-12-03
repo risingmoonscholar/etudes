@@ -291,13 +291,33 @@ fn an_unknown_protocol_version_gets_the_fallback_and_eof_ends_the_session() {
     let base = Base::new("mcp-version");
     let (stdout, _, code) = session(
         &base,
-        &[r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#.to_string()],
+        &[
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":2,"method":"ping","params":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/list","params":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":null}"#.to_string(),
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":null}"#.to_string(),
+        ],
     );
     assert_eq!(code, Some(0));
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let by_id = |id: u32, expr: &str| {
+        query(
+            &all,
+            &format!("[r for r in value if r.get('id') == {id}][0]{expr}"),
+        )
+    };
+    assert_eq!(by_id(1, "['result']['protocolVersion']"), "2025-06-18");
+    assert_eq!(by_id(2, "['result']"), "{}");
     assert_eq!(
-        query(&stdout, "value['result']['protocolVersion']"),
-        "2024-11-05"
+        query(
+            &all,
+            "len([r for r in value if r.get('id') == 3][0]['result']['tools']) > 0"
+        ),
+        "True"
     );
+    assert_eq!(by_id(4, "['error']['code']"), "-32602");
+    assert_eq!(by_id(5, "['error']['code']"), "-32602");
     let (stdout, _, code) = session(&base, &[]);
     assert_eq!(code, Some(0));
     assert!(stdout.is_empty());
@@ -568,6 +588,14 @@ fn an_mcp_session_saves_a_plan_and_applies_it_by_id_with_remember() {
         query(&applied, "value['scope']['operation']"),
         "apply_saved_plan"
     );
+    assert_eq!(
+        query(&applied, "value['recovery']['mode']"),
+        "conditional_journal_restore"
+    );
+    assert_eq!(
+        query(&applied, "value['recovery']['conditions']"),
+        "['readable_journal_and_same_key', 'unchanged_items_and_vacant_original_paths', 'journal_not_expired_and_progress_writable']"
+    );
     assert_eq!(query(&applied, "value['details']['moved']"), "3");
     assert_eq!(
         query(&applied, "value['details']['preferences_saved']['state']"),
@@ -706,4 +734,215 @@ fn etudes_pack_packs_dry_runs_and_refuses_secrets_over_mcp() {
     assert!(!refused.exists());
 
     assert_eq!(result(5, "['error']['code']"), "-32602");
+}
+
+#[test]
+fn reserved_words_in_mcp_paths_target_local_entries_and_never_run_subcommands() {
+    let base = Base::new("mcp-reserved-words");
+    // Apply one real sweep first so an injected `sweep undo` would actually
+    // move files back if subcommand injection occurred.
+    let prior = base.sweepable("prior");
+    let applied = base.run(
+        Some(KEY_A),
+        &[
+            "sweep",
+            "apply",
+            prior.to_str().unwrap(),
+            "--since",
+            "0",
+            "--yes",
+            "--json",
+        ],
+    );
+    assert_eq!(applied.status.code(), Some(0), "{}", text(&applied.stderr));
+    assert!(prior.join("Documents/secretname_1.pdf").is_file());
+
+    let work = base.dir.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let words = ["undo", "gc", "pop", "help", "version", "contract"];
+    for word in words {
+        let dir = work.join(word);
+        std::fs::create_dir_all(&dir).unwrap();
+        for i in 1..=3 {
+            std::fs::write(dir.join(format!("note_{i}.pdf")), format!("data {i}")).unwrap();
+        }
+    }
+
+    // Also create a real stash with an expired TTL so an injected `stash gc`
+    // or `stash pop` would mutate state if subcommand injection occurred.
+    let expired_dir = base.dir.join("expired_target");
+    std::fs::create_dir_all(&expired_dir).unwrap();
+    std::fs::write(expired_dir.join("keep.txt"), "still held").unwrap();
+    let stashed = base.run(
+        Some(KEY_A),
+        &[
+            "stash",
+            expired_dir.to_str().unwrap(),
+            "--ttl",
+            "0m",
+            "--no-gc",
+            "--json",
+        ],
+    );
+    assert_eq!(stashed.status.code(), Some(0), "{}", text(&stashed.stderr));
+
+    // Run MCP with current_dir set to `work`.
+    let mut lines = Vec::new();
+    let mut next_id = 1_u32;
+    let mut sweep_ids = Vec::new();
+    let mut pack_ids = Vec::new();
+    let mut unpack_ids = Vec::new();
+    let mut stash_ids = Vec::new();
+    for word in words {
+        sweep_ids.push((word, next_id));
+        lines.push(call(
+            next_id,
+            "etudes_sweep",
+            &format!(r#"{{"action":"plan","path":"{word}","since":"0"}}"#),
+        ));
+        next_id += 1;
+
+        pack_ids.push((word, next_id));
+        lines.push(call(
+            next_id,
+            "etudes_pack",
+            &format!(r#"{{"source":"{word}","dry_run":true}}"#),
+        ));
+        next_id += 1;
+
+        // `word` is a directory, not an archive, so unpack must report
+        // missing_input ("not a file"), never run help/version/contract!
+        unpack_ids.push((word, next_id));
+        lines.push(call(
+            next_id,
+            "etudes_unpack",
+            &format!(r#"{{"archive":"{word}"}}"#),
+        ));
+        next_id += 1;
+
+        // Stash list on `word` checks that folder, never runs gc/pop/help/version/contract.
+        stash_ids.push((word, next_id));
+        lines.push(call(
+            next_id,
+            "etudes_stash",
+            &format!(r#"{{"action":"list","path":"{word}"}}"#),
+        ));
+        next_id += 1;
+    }
+    // Also test stash action=stash on a reserved word folder ("gc"), with no_gc=true,
+    // verifying it stashes ./gc rather than running `stash gc`!
+    let stash_gc_id = next_id;
+    lines.push(call(
+        stash_gc_id,
+        "etudes_stash",
+        r#"{"action":"stash","path":"gc","no_gc":true}"#,
+    ));
+
+    let mut child = base
+        .command(Some(KEY_A))
+        .current_dir(&work)
+        .arg("mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for line in &lines {
+            writeln!(stdin, "{line}").unwrap();
+        }
+    }
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let all = format!("[{}]", stdout.lines().collect::<Vec<_>>().join(","));
+    let envelope = |id: u32| {
+        query(
+            &all,
+            &format!(
+                "[r for r in value if r.get('id') == {id}][0]['result']['content'][0]['text']"
+            ),
+        )
+    };
+
+    // Every `etudes_sweep plan path=<word>` planned ./<word> and moved nothing.
+    for (word, id) in sweep_ids {
+        let env = envelope(id);
+        assert_eq!(
+            query(&env, "(value['status'], value['scope']['operation'])"),
+            "('done', 'scan')",
+            "sweep plan {word}: {env}"
+        );
+        assert!(
+            work.join(word).join("note_1.pdf").is_file() || word == "gc",
+            "sweep plan {word} moved a file"
+        );
+    }
+    // Prior sweep was NOT undone!
+    assert!(
+        prior.join("Documents/secretname_1.pdf").is_file(),
+        "etudes_sweep plan path=undo must not undo the prior sweep"
+    );
+    // ./undo itself still has all 3 PDFs unmoved!
+    for i in 1..=3 {
+        assert!(
+            work.join("undo").join(format!("note_{i}.pdf")).is_file(),
+            "etudes_sweep plan path=undo moved ./undo/note_{i}.pdf"
+        );
+    }
+
+    // Every `etudes_pack source=<word> dry_run=true` ran dry_run on ./<word>.
+    for (word, id) in pack_ids {
+        let env = envelope(id);
+        assert_eq!(
+            query(
+                &env,
+                "(value['status'], value['scope']['operation'], value['details']['dry_run'])"
+            ),
+            "('done', 'dry_run', True)",
+            "pack {word}: {env}"
+        );
+    }
+
+    // Every `etudes_unpack archive=<word>` saw the directory ./<word> as missing_input,
+    // never executed contract/help/version.
+    for (word, id) in unpack_ids {
+        let env = envelope(id);
+        assert_eq!(
+            query(
+                &env,
+                "(value['scope']['operation'], value['reason']['code'])"
+            ),
+            "('list', 'missing_input')",
+            "unpack {word}: {env}"
+        );
+    }
+
+    // Every `etudes_stash list path=<word>` checked ./<word> (nothing stashed there).
+    for (word, id) in stash_ids {
+        let env = envelope(id);
+        assert_eq!(
+            query(&env, "(value['status'], value['scope']['operation'])"),
+            "('nothing_to_do', 'status')",
+            "stash list {word}: {env}"
+        );
+    }
+
+    // `etudes_stash stash path="gc"` stashed ./gc instead of running `stash gc`,
+    // and the previously stashed expired batch was NOT purged!
+    let stash_gc_env = envelope(stash_gc_id);
+    assert_eq!(
+        query(
+            &stash_gc_env,
+            "(value['status'], value['scope']['operation'])"
+        ),
+        "('done', 'stash')",
+        "stash path=gc: {stash_gc_env}"
+    );
+    assert!(!work.join("gc/note_1.pdf").exists());
+    // Verify the earlier expired stash was untouched (not purged by an injected gc).
+    let list_all = base.run(Some(KEY_A), &["stash", "status", "--all", "--json"]);
+    let count = query(&text(&list_all.stdout), "len(value['details']['stashes'])");
+    assert_eq!(count, "2", "both stashes must still exist (gc did not run)");
 }

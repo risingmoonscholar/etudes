@@ -417,7 +417,7 @@
     },
     "publication": {
       "temporary": "mode_0600_O_CREAT_O_EXCL_.NAME.pack-NONCE.partial_beside_the_destination;_fsync_before_publication;_removed_on_any_failure",
-      "publish": "renamex_np_RENAME_EXCL;_link_then_unlink_where_unsupported;_never_replaces",
+      "publish": "macos:renamex_np_RENAME_EXCL;_linux:renameat2_RENAME_NOREPLACE;_link_then_unlink_where_unsupported;_never_replaces",
       "existing_destination": "destination_exists_exit_2_before_the_walk_and_again_at_publication",
       "dry_run": "walk_and_judge_everything;_create_nothing"
     },

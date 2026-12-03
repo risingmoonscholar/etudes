@@ -12,7 +12,8 @@ pub fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
     no_replace_at(AT_FDCWD, from.as_os_str(), AT_FDCWD, to.as_os_str())
 }
 
-/// Only unambiguous failures establish that exclusive rename is unavailable.
+/// Only unambiguous failures establish that exclusive rename is unavailable
+/// regardless of path arguments.
 /// EINVAL can also describe an invalid directory move or an invalid filename.
 /// https://man7.org/linux/man-pages/man2/rename.2.html
 /// https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_vfat.c
@@ -20,6 +21,59 @@ pub fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
 pub fn unavailable(error: &io::Error) -> bool {
     // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h
     error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(38)
+}
+
+/// True when `error` from `no_replace(from, to)` indicates that the filesystem
+/// cannot perform `renameat2(RENAME_NOREPLACE)`.
+///
+/// In Linux v6.14, filesystems without `RENAME_NOREPLACE` return `EINVAL` (22):
+/// - 9p (including WSL2 `/mnt/c`): `v9fs_vfs_rename` in
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/9p/vfs_inode.c> lines
+///   867–881 (`if (flags) return -EINVAL;`, also wired as `.rename` in
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/9p/vfs_inode_dotl.c>
+///   line 930).
+/// - FUSE without `FUSE_RENAME2` (`fc->no_rename2`, `fc->minor < 23`, or
+///   daemon replying `-ENOSYS`): `fuse_rename2` in
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/fuse/dir.c> lines
+///   1083–1107.
+/// - NFS: `nfs_rename` in
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/nfs/dir.c> lines
+///   2705–2717 (`if (flags) return -EINVAL;`).
+///
+/// In `do_renameat2` (<https://github.com/torvalds/linux/blob/v6.14/fs/namei.c>
+/// lines 5122–5206), the VFS-level causes of `EINVAL` are invalid `flags`
+/// (impossible here: `flags` is hardcoded to `RENAME_NOREPLACE`) and moving a
+/// directory into its own subtree (`old_dentry == trap`, lines 5204–5206).
+/// Requiring `from` and `to` to share the same parent directory by `(dev, ino)`
+/// rules out the self-subtree case, and `CString::new` NUL errors carry no OS
+/// errno. A filesystem-specific `EINVAL` for an invalid filename character in
+/// `to` returns the same errno 22 and cannot be distinguished from unsupported
+/// `RENAME_NOREPLACE` without an extra filesystem mutation.
+pub fn unavailable_for_publish(from: &Path, to: &Path, error: &io::Error) -> bool {
+    if unavailable(error) {
+        return true;
+    }
+    if error.raw_os_error() != Some(22) {
+        return false;
+    }
+    same_parent_dir(from, to)
+}
+
+fn same_parent_dir(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    fn parent_of(p: &Path) -> &Path {
+        match p.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent,
+            _ => Path::new("."),
+        }
+    }
+    let (Ok(a), Ok(b)) = (
+        std::fs::metadata(parent_of(from)),
+        std::fs::metadata(parent_of(to)),
+    ) else {
+        return false;
+    };
+    a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
 }
 
 /// Some filesystems return EINVAL for the flag. A regular file can still
@@ -105,4 +159,36 @@ pub(crate) fn no_replace_at(
 )))]
 pub(crate) fn no_replace_at(_: RawFd, _: &OsStr, _: RawFd, _: &OsStr) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unavailable_for_publish_maps_sibling_einval_but_not_cross_parent_or_nul() {
+        let dir =
+            std::env::temp_dir().join(format!("etude-linux-rename-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let staging = dir.join("stage");
+        std::fs::create_dir_all(&staging).unwrap();
+        let dest = dir.join("out");
+        let child = staging.join("child");
+
+        let einval = io::Error::from_raw_os_error(22);
+        let enosys = io::Error::from_raw_os_error(38);
+        let nul_err = io::Error::new(io::ErrorKind::InvalidInput, "nul byte");
+
+        // Siblings in same parent: EINVAL means filesystem lacks RENAME_NOREPLACE.
+        assert!(unavailable_for_publish(&staging, &dest, &einval));
+        assert!(unavailable_for_publish(&staging, &dest, &enosys));
+        // NUL error has no OS errno and is never misclassified.
+        assert!(!unavailable_for_publish(&staging, &dest, &nul_err));
+        // Different parent (moving dir into its own subtree): EINVAL is a bad argument.
+        assert!(!unavailable_for_publish(&staging, &child, &einval));
+        // Unambiguous ENOSYS still counts regardless of parent.
+        assert!(unavailable_for_publish(&staging, &child, &enosys));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

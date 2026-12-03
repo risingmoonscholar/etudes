@@ -58,6 +58,8 @@ pub enum SystemTool {
     Unzip,
     Tar,
     Gzip,
+    Bzip2,
+    Xz,
     Df,
 }
 
@@ -67,6 +69,8 @@ impl SystemTool {
             Self::Unzip => "unzip",
             Self::Tar => "tar",
             Self::Gzip => "gzip",
+            Self::Bzip2 => "bzip2",
+            Self::Xz => "xz",
             Self::Df => "df",
         }
     }
@@ -78,7 +82,21 @@ impl SystemTool {
             Self::Unzip => "unzip",
             Self::Tar => "tar",
             Self::Gzip => "gzip",
+            Self::Bzip2 => "bzip2",
+            Self::Xz => "xz",
             Self::Df => "coreutils",
+        }
+    }
+
+    /// Distro-specific Linux install hint for this tool.
+    pub const fn linux_install_hint(self) -> &'static str {
+        match self {
+            Self::Unzip => "apk add unzip, apt install unzip, or dnf install unzip",
+            Self::Tar => "apk add tar, apt install tar, or dnf install tar",
+            Self::Gzip => "apk add gzip, apt install gzip, or dnf install gzip",
+            Self::Bzip2 => "apk add bzip2, apt install bzip2, or dnf install bzip2",
+            Self::Xz => "apk add xz, apt install xz-utils, or dnf install xz",
+            Self::Df => "apk add coreutils, apt install coreutils, or dnf install coreutils",
         }
     }
 }
@@ -102,15 +120,15 @@ pub struct ResolvedTool {
     /// multicall symlinks (`/bin/gzip -> /bin/busybox`) receive the applet
     /// name in `argv[0]`.
     pub path: PathBuf,
-    /// Canonical target path when resolvable, used to detect BusyBox `unzip`
-    /// symlinks.
+    /// Canonical target path when resolvable.
     pub canonical: Option<PathBuf>,
     /// True when the canonical path basename names a BusyBox multicall binary.
     ///
     /// BusyBox installed via hardlinks (`applets/install.sh` `--hardlinks`,
     /// lines 29 and 109–134 in tag `1_36_1`) keeps the applet's own path as
-    /// its canonical path, so `tar` is validated by an allowlist via
-    /// `--version` rather than relying on this flag.
+    /// its canonical path, so both `tar` and `unzip` are validated by version
+    /// output allowlists (`tar --version` and `unzip -v`) rather than relying
+    /// on this flag.
     pub is_busybox: bool,
     /// Identified `tar` implementation once checked by [`check_compatibility`]
     /// or [`resolve`]; `None` for non-`tar` tools or unchecked `resolve_in_dirs`
@@ -190,18 +208,18 @@ impl fmt::Display for ToolError {
             }
             Self::Missing { tool, name } => {
                 let pkg = tool.linux_package();
+                let hint = tool.linux_install_hint();
                 #[cfg(target_os = "linux")]
                 {
                     write!(
                         f,
                         "{name} was not found in /usr/bin, /bin, or /run/current-system/sw/bin. \
-                         Install the {pkg} package (for example: apk add {pkg}, apt install {pkg}, \
-                         or dnf install {pkg})"
+                         Install the {pkg} package (for example: {hint})"
                     )
                 }
                 #[cfg(target_os = "macos")]
                 {
-                    let _ = pkg;
+                    let _ = (pkg, hint);
                     write!(
                         f,
                         "{name} was not found in /usr/bin, /bin, or /run/current-system/sw/bin \
@@ -210,6 +228,7 @@ impl fmt::Display for ToolError {
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
+                    let _ = hint;
                     write!(
                         f,
                         "{name} was not found in /usr/bin, /bin, or /run/current-system/sw/bin. \
@@ -373,8 +392,35 @@ pub fn identify_tar_version_line(first_line: &str) -> Option<TarFlavor> {
     None
 }
 
+/// Identify Info-ZIP `unzip` from the first stdout line of `unzip -v`.
+///
+/// Only Info-ZIP UnZip is accepted, matching the banner format in its primary
+/// source and downstream distro patches:
+/// - **Info-ZIP UnZip 6.0** (`unzip.c` lines 572–582 `UnzipUsageLine1` /
+///   `UnzipUsageLine1v`, lines 1894–1897 handling `unzip -v` with no zipfile
+///   and returning `PK_OK`, lines 2336–2350 `show_version_info`): formats the
+///   first line as `"UnZip %d.%d%d%s of %s, by Info-ZIP..."` (upstream:
+///   `UnZip 6.00 of 20 April 2009, by Info-ZIP.  Maintained by C. Spieler.`;
+///   Debian/Ubuntu: `UnZip 6.00 of 20 April 2009, by Debian. Original by Info-ZIP.`;
+///   macOS: `UnZip 6.00 of 20 April 2009, by Info-ZIP, with modifications by Apple Inc.`).
+/// - **BusyBox 1.36.1** (<https://github.com/mirror/busybox/tree/1_36_1>,
+///   `archival/unzip.c` lines 564, 594–597, 639–650): treats `-v` as verbose
+///   archive listing and exits non-zero with usage when given no zipfile
+///   argument. Checking `-v` output rejects BusyBox `unzip` whether installed
+///   as a symlink or via `--hardlinks` (`applets/install.sh` lines 29,
+///   109–134).
+pub fn identify_unzip_version_line(first_line: &str) -> bool {
+    let line = first_line.trim();
+    let Some(rest) = line.strip_prefix("UnZip ") else {
+        return false;
+    };
+    rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && rest.contains(" of ")
+        && rest.contains("by Info-ZIP")
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct TarProbeKey {
+struct ToolProbeKey {
     path: PathBuf,
     #[cfg(unix)]
     dev: u64,
@@ -382,7 +428,7 @@ struct TarProbeKey {
     ino: u64,
 }
 
-impl TarProbeKey {
+impl ToolProbeKey {
     fn for_path(path: &Path) -> Option<Self> {
         #[cfg(unix)]
         {
@@ -402,14 +448,20 @@ impl TarProbeKey {
     }
 }
 
-fn tar_flavor_cache() -> &'static Mutex<HashMap<TarProbeKey, Result<TarFlavor, &'static str>>> {
-    static CACHE: OnceLock<Mutex<HashMap<TarProbeKey, Result<TarFlavor, &'static str>>>> =
+fn tar_flavor_cache() -> &'static Mutex<HashMap<ToolProbeKey, Result<TarFlavor, &'static str>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ToolProbeKey, Result<TarFlavor, &'static str>>>> =
+        OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn unzip_compat_cache() -> &'static Mutex<HashMap<ToolProbeKey, Result<(), &'static str>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ToolProbeKey, Result<(), &'static str>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn probe_tar_flavor(resolved: &ResolvedTool) -> Result<TarFlavor, ToolError> {
-    let key = TarProbeKey::for_path(&resolved.path);
+    let key = ToolProbeKey::for_path(&resolved.path);
     if let Some(ref k) = key
         && let Ok(guard) = tar_flavor_cache().lock()
         && let Some(&cached) = guard.get(k)
@@ -456,6 +508,55 @@ fn probe_tar_flavor(resolved: &ResolvedTool) -> Result<TarFlavor, ToolError> {
     })
 }
 
+fn probe_unzip_compat(resolved: &ResolvedTool) -> Result<(), ToolError> {
+    const NOT_INFO_ZIP: &str = "is not Info-ZIP unzip (unpack needs Info-ZIP's -Z and -Z1 flags to inspect archives before extraction)";
+    let key = ToolProbeKey::for_path(&resolved.path);
+    if let Some(ref k) = key
+        && let Ok(guard) = unzip_compat_cache().lock()
+        && let Some(&cached) = guard.get(k)
+    {
+        return cached.map_err(|reason| ToolError::Incompatible {
+            tool: SystemTool::Unzip,
+            path: resolved.path.clone(),
+            reason,
+        });
+    }
+
+    let output = resolved.command().arg("-v").stdin(Stdio::null()).output();
+    let verdict: Result<(), &'static str> = match output {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let first_line = stdout.lines().next().unwrap_or("");
+            if identify_unzip_version_line(first_line) {
+                Ok(())
+            } else {
+                Err(NOT_INFO_ZIP)
+            }
+        }
+        Ok(_) => Err(NOT_INFO_ZIP),
+        Err(_) => {
+            // Do not cache transient spawn failures.
+            return Err(ToolError::Incompatible {
+                tool: SystemTool::Unzip,
+                path: resolved.path.clone(),
+                reason: "could not be identified as Info-ZIP unzip",
+            });
+        }
+    };
+
+    if let Some(k) = key
+        && let Ok(mut guard) = unzip_compat_cache().lock()
+    {
+        guard.insert(k, verdict);
+    }
+
+    verdict.map_err(|reason| ToolError::Incompatible {
+        tool: SystemTool::Unzip,
+        path: resolved.path.clone(),
+        reason,
+    })
+}
+
 /// Verify tool compatibility against primary upstream sources
 /// (BusyBox tag `1_36_1`, <https://github.com/mirror/busybox/tree/1_36_1>):
 ///
@@ -476,10 +577,14 @@ fn probe_tar_flavor(resolved: &ResolvedTool) -> Result<TarFlavor, ToolError> {
 ///   (`//TODO: do the same for file_header->link_target?`). `pack` writes its
 ///   own deterministic ustar/PAX stream in Rust and never invokes external
 ///   `tar`.
-/// - `unzip` (`archival/unzip.c`, line 564: `getopt(argc, argv, "-d:lnotpqxjvK")`):
-///   lacks Info-ZIP's `-Z` / `-Z1` zipinfo listing modes that `unpack` requires
-///   to inspect member paths, types, permissions, and encryption before
-///   extracting. Refuse immediately.
+/// - `unzip`: verified via an allowlist by running `<unzip> -v` in the fixed
+///   child environment and accepting only Info-ZIP UnZip (cached per process).
+///   BusyBox `unzip` (`archival/unzip.c`, line 564:
+///   `getopt(argc, argv, "-d:lnotpqxjvK")`, lines 594–597, 639–650) lacks
+///   Info-ZIP's `-Z` / `-Z1` zipinfo listing modes that `unpack` requires to
+///   inspect member paths, types, permissions, and encryption before
+///   extracting, and cannot be rejected by canonical path basename alone when
+///   installed via `--hardlinks` (`applets/install.sh`, lines 29 and 109–134).
 /// - `gzip` (`archival/gzip.c`, lines 2075, 2142–2158, 2223;
 ///   `archival/bbunzip.c`): supports `-n -6 -c` (writing `mtime = 0` with no
 ///   filename) for `pack`, supports `-d -c` for `unpack` `.gz`, and calls no
@@ -491,17 +596,8 @@ pub fn check_compatibility(tool: SystemTool, resolved: &mut ResolvedTool) -> Res
             resolved.tar_flavor = Some(flavor);
             Ok(())
         }
-        SystemTool::Unzip => {
-            if resolved.is_busybox {
-                return Err(ToolError::Incompatible {
-                    tool,
-                    path: resolved.path.clone(),
-                    reason: "is BusyBox unzip, which lacks the -Z and -Z1 flags unpack requires to inspect archives before extraction",
-                });
-            }
-            Ok(())
-        }
-        SystemTool::Gzip | SystemTool::Df => Ok(()),
+        SystemTool::Unzip => probe_unzip_compat(resolved),
+        SystemTool::Gzip | SystemTool::Bzip2 | SystemTool::Xz | SystemTool::Df => Ok(()),
     }
 }
 
@@ -692,10 +788,72 @@ mod tests {
         assert!(unzip.is_busybox);
         let err = check_compatibility(SystemTool::Unzip, &mut unzip).unwrap_err();
         let msg = err.to_string();
-        assert!(msg.contains("BusyBox unzip"), "{msg}");
+        assert!(msg.contains("not Info-ZIP unzip"), "{msg}");
         assert!(msg.contains("-Z"), "{msg}");
         assert!(msg.contains("unzip"), "{msg}");
 
+        // Hardlinked BusyBox unzip: canonical basename is `unzip`, NOT `busybox`,
+        // yet the `-v` allowlist still refuses it.
+        fs::hard_link(&busybox, hard_dir.join("unzip")).unwrap();
+        let mut hard_unzip = resolve_in_dirs(SystemTool::Unzip, "unzip", &[&hard_dir]).unwrap();
+        assert!(
+            !hard_unzip.is_busybox,
+            "hardlinked BusyBox has canonical basename `unzip`, not `busybox`"
+        );
+        let hard_unzip_err = check_compatibility(SystemTool::Unzip, &mut hard_unzip).unwrap_err();
+        let hard_unzip_msg = hard_unzip_err.to_string();
+        assert!(
+            hard_unzip_msg.contains("not Info-ZIP unzip"),
+            "{hard_unzip_msg}"
+        );
+        assert!(hard_unzip_msg.contains("apk add unzip"), "{hard_unzip_msg}");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unzip_version_allowlist_accepts_info_zip_and_caches_per_process() {
+        assert!(identify_unzip_version_line(
+            "UnZip 6.00 of 20 April 2009, by Info-ZIP.  Maintained by C. Spieler.  Send"
+        ));
+        assert!(identify_unzip_version_line(
+            "UnZip 6.00 of 20 April 2009, by Debian. Original by Info-ZIP."
+        ));
+        assert!(identify_unzip_version_line(
+            "UnZip 6.00 of 20 April 2009, by Info-ZIP, with modifications by Apple Inc."
+        ));
+        for rejected in [
+            "",
+            "BusyBox v1.36.1 (2024-06-10 07:11:47 UTC) multi-call binary.",
+            "Usage: unzip [-lnojpqbo] FILE[.zip] [FILE]... [-x FILE]... [-d DIR]",
+            "bsdunzip 3.7.7 - libarchive 3.7.7",
+            "UnZip of 20 April 2009, by Info-ZIP.",
+        ] {
+            assert!(
+                !identify_unzip_version_line(rejected),
+                "should reject: {rejected:?}"
+            );
+        }
+
+        let root = fresh_dir("unzip-cache");
+        let hits = root.join("unzip-hits");
+        make_script(
+            &root.join("unzip"),
+            &format!(
+                "#!/bin/sh\necho x >> '{}'\necho 'UnZip 6.00 of 20 April 2009, by Info-ZIP.  Maintained by C. Spieler.'\n",
+                hits.display()
+            ),
+        );
+        let mut u1 = resolve_in_dirs(SystemTool::Unzip, "unzip", &[&root]).unwrap();
+        check_compatibility(SystemTool::Unzip, &mut u1).unwrap();
+        let mut u2 = resolve_in_dirs(SystemTool::Unzip, "unzip", &[&root]).unwrap();
+        check_compatibility(SystemTool::Unzip, &mut u2).unwrap();
+        let recorded = fs::read_to_string(&hits).unwrap();
+        assert_eq!(
+            recorded.lines().count(),
+            1,
+            "unzip -v probe should be cached per process, got {recorded:?}"
+        );
         let _ = fs::remove_dir_all(&root);
     }
 

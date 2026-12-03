@@ -20,8 +20,16 @@ use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Supported MCP protocol versions, newest first.
+///
+/// Per MCP Specification 2025-06-18, Lifecycle — Version Negotiation
+/// (<https://modelcontextprotocol.io/specification/2025-06-18/basic/lifecycle#version-negotiation>,
+/// `docs/specification/2025-06-18/basic/lifecycle.mdx` lines 130–132):
+/// when the server does not support the client's requested protocol version,
+/// it MUST respond with another version it supports, and this SHOULD be the
+/// latest version supported by the server.
 const SUPPORTED_PROTOCOLS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
-const FALLBACK_PROTOCOL: &str = "2024-11-05";
+const FALLBACK_PROTOCOL: &str = SUPPORTED_PROTOCOLS[0];
 
 const PARSE_ERROR: i32 = -32700;
 const INVALID_REQUEST: i32 = -32600;
@@ -593,10 +601,32 @@ fn typed<'a>(tool: &Tool, arguments: Option<&'a Value>) -> Result<Args<'a>, Stri
     Ok(Args(out))
 }
 
+/// Ensure a user-supplied positional path cannot be parsed by a child CLI as
+/// a subcommand word (`undo`, `gc`, `pop`, `help`, `version`, `contract`, etc.)
+/// or an option.
+///
+/// Absolute paths (`/...`), explicit relative paths (`./...`, `../...`, `.`,
+/// `..`), and tilde paths (`~/...`, `~`) never match any subcommand word or
+/// option. Any other relative path is prefixed with `./`, naming the exact
+/// same filesystem entry structurally.
+fn positional_path(path: &str) -> String {
+    if path.starts_with('/')
+        || path.starts_with("./")
+        || path.starts_with("../")
+        || path.starts_with("~/")
+        || matches!(path, "." | ".." | "~")
+    {
+        path.to_owned()
+    } else {
+        format!("./{path}")
+    }
+}
+
 /// The argument vector for this binary that does what `tool` was asked.
 fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
     let s = |v: &str| v.to_owned();
     let mut argv: Vec<String> = Vec::new();
+    let mut trailing_positionals: Vec<String> = Vec::new();
     match tool.name {
         "etudes_sweep" => {
             let action = a.str("action").unwrap_or("plan");
@@ -664,7 +694,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                         }
                         argv.push(s("apply"));
                     }
-                    argv.push(s(a.need("path", action)?));
+                    argv.push(positional_path(a.need("path", action)?));
                     for name in shaping {
                         for value in a.strings(name) {
                             argv.push(format!("--{name}"));
@@ -702,7 +732,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                             return Err(format!("action \"{action}\" takes path or id, not both"));
                         }
                         (None, Some(id)) => argv.extend([s("--id"), s(id)]),
-                        (Some(path), None) => argv.push(s(path)),
+                        (Some(path), None) => argv.push(positional_path(path)),
                         (None, None) if action == "status" => {
                             return Err("action \"status\" requires path or id".into());
                         }
@@ -727,7 +757,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                             "no_gc",
                         ],
                     )?;
-                    argv.push(s(a.need("path", action)?));
+                    argv.push(positional_path(a.need("path", action)?));
                     if let Some(d) = a.str("for_duration") {
                         argv.extend([s("--for"), s(d)]);
                     }
@@ -769,13 +799,13 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                     if paths.is_empty() {
                         return Err("action \"select\" requires paths".into());
                     }
-                    argv.extend(paths.into_iter().map(s));
+                    trailing_positionals.extend(paths.into_iter().map(positional_path));
                 }
                 "list" => {
                     a.only(action, &["path", "show_origins"])?;
                     argv.push(s("status"));
                     match a.str("path") {
-                        Some(path) => argv.push(s(path)),
+                        Some(path) => argv.push(positional_path(path)),
                         None => argv.push(s("--all")),
                     }
                     if a.flag("show_origins") {
@@ -814,7 +844,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
                             return Err("item and file require id".into());
                         }
                         if let Some(path) = a.str("path") {
-                            argv.push(s(path));
+                            argv.push(positional_path(path));
                         }
                         if a.flag("latest") {
                             argv.push(s("--latest"));
@@ -829,7 +859,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
         "etudes_unpack" => {
             let action = a.str("action").unwrap_or("list");
             argv.push(s("unpack"));
-            argv.push(s(a.need("archive", action)?));
+            trailing_positionals.push(positional_path(a.need("archive", action)?));
             if action == "list" {
                 a.only(action, &["archive", "glob"])?;
                 argv.push(s("--list"));
@@ -857,7 +887,7 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
         }
         "etudes_pack" => {
             argv.push(s("pack"));
-            argv.push(s(a.need("source", "pack")?));
+            trailing_positionals.push(positional_path(a.need("source", "pack")?));
             if let Some(output) = a.str("output") {
                 argv.extend([s("--output"), s(output)]);
             }
@@ -891,6 +921,10 @@ fn command_line(tool: &Tool, a: &Args) -> Result<Vec<String>, String> {
         }
     }
     argv.push(s("--json"));
+    if !trailing_positionals.is_empty() {
+        argv.push(s("--"));
+        argv.extend(trailing_positionals);
+    }
     Ok(argv)
 }
 
@@ -1022,14 +1056,27 @@ fn handle(message: &str, exe: &std::path::Path) -> Option<String> {
     };
     // A notification gets no response, whatever it names.
     let id = id?;
+    // Per MCP Specification 2025-06-18 (`schema/2025-06-18/schema.json`):
+    // `PingRequest` and `ListToolsRequest` mark `params` optional
+    // (`required: ["method"]`), whereas `InitializeRequest` and
+    // `CallToolRequest` mark `params` required (`required: ["method", "params"]`,
+    // type `object`). Accept `"params": null` as omitted where `params` is
+    // optional, and preserve `METHOD_NOT_FOUND` for unknown methods.
     let params = request.get("params");
     if let Some(params) = params
-        && !matches!(params, Value::Obj(_) | Value::Arr(_))
+        && !matches!(params, Value::Obj(_) | Value::Arr(_) | Value::Null)
     {
         return Some(error(id, INVALID_PARAMS, "params must be an object"));
     }
     Some(match method {
         "initialize" => {
+            let Some(Value::Obj(_)) = params else {
+                return Some(error(
+                    id,
+                    INVALID_PARAMS,
+                    "initialize requires params object",
+                ));
+            };
             let asked = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str);
@@ -1048,8 +1095,18 @@ fn handle(message: &str, exe: &std::path::Path) -> Option<String> {
                 ]),
             )
         }
-        "ping" => response(id, "{}"),
-        "tools/list" => response(id, &j::obj(&[("tools", schema())])),
+        "ping" => {
+            if matches!(params, Some(Value::Arr(_))) {
+                return Some(error(id, INVALID_PARAMS, "params must be an object"));
+            }
+            response(id, "{}")
+        }
+        "tools/list" => {
+            if matches!(params, Some(Value::Arr(_))) {
+                return Some(error(id, INVALID_PARAMS, "params must be an object"));
+            }
+            response(id, &j::obj(&[("tools", schema())]))
+        }
         "tools/call" => {
             let Some(name) = params.and_then(|p| p.get("name")).and_then(Value::as_str) else {
                 return Some(error(id, INVALID_PARAMS, "tools/call needs params.name"));
@@ -1241,7 +1298,9 @@ mod tests {
                 r#"{"action":"select","paths":["/a","/b"],"into":"/h"}"#
             )
             .unwrap(),
-            ["stash", "select", "--into", "/h", "/a", "/b", "--json"]
+            [
+                "stash", "select", "--into", "/h", "--json", "--", "/a", "/b"
+            ]
         );
         assert!(line("etudes_stash", r#"{"action":"select","paths":["-rf"]}"#).is_err());
         assert!(line("etudes_stash", r#"{"action":"select","paths":[]}"#).is_err());
@@ -1252,7 +1311,7 @@ mod tests {
         );
         assert_eq!(
             line("etudes_unpack", r#"{"archive":"/a.zip"}"#).unwrap(),
-            ["unpack", "/a.zip", "--list", "--json"]
+            ["unpack", "--list", "--json", "--", "/a.zip"]
         );
         assert!(line("etudes_unpack", r#"{"archive":"/a.zip","into":"/d"}"#).is_err());
         assert_eq!(
@@ -1317,12 +1376,12 @@ mod tests {
                 r#"{"archive":"/a.zip","action":"extract","no_journal":true}"#
             )
             .unwrap(),
-            ["unpack", "/a.zip", "--no-journal", "--json"]
+            ["unpack", "--no-journal", "--json", "--", "/a.zip"]
         );
         assert!(line("etudes_unpack", r#"{"archive":"/a.zip","no_journal":true}"#).is_err());
         assert_eq!(
             line("etudes_pack", r#"{"source":"/s","no_journal":true}"#).unwrap(),
-            ["pack", "/s", "--no-journal", "--json"]
+            ["pack", "--no-journal", "--json", "--", "/s"]
         );
     }
 
@@ -1351,7 +1410,7 @@ mod tests {
             )
             .unwrap(),
             [
-                "stash", "select", "--reason", "r", "--ttl", "1h", "/a", "--json"
+                "stash", "select", "--reason", "r", "--ttl", "1h", "--json", "--", "/a"
             ]
         );
         assert_eq!(
@@ -1414,7 +1473,8 @@ mod tests {
             )
             .unwrap(),
             [
-                "unpack", "/a.zip", "--list", "--glob", "**/*.md", "--glob", "docs/*", "--json"
+                "unpack", "--list", "--glob", "**/*.md", "--glob", "docs/*", "--json", "--",
+                "/a.zip"
             ]
         );
         assert_eq!(
@@ -1424,7 +1484,7 @@ mod tests {
             )
             .unwrap(),
             [
-                "unpack", "/a.zip", "--into", "/o", "--only", "src", "--json"
+                "unpack", "--into", "/o", "--only", "src", "--json", "--", "/a.zip"
             ]
         );
         assert!(line("etudes_unpack", r#"{"archive":"/a.zip","only":"src"}"#).is_err());
@@ -1442,7 +1502,7 @@ mod tests {
     fn pack_arguments_become_flags_after_the_source() {
         assert_eq!(
             line("etudes_pack", r#"{"source":"/s"}"#).unwrap(),
-            ["pack", "/s", "--json"]
+            ["pack", "--json", "--", "/s"]
         );
         assert_eq!(
             line(
@@ -1451,14 +1511,184 @@ mod tests {
             )
             .unwrap(),
             [
-                "pack", "/s", "--output", "/o.tar", "--dry-run", "--no-gitignore", "--exclude",
-                "*.log", "--exclude", "build", "--json"
+                "pack", "--output", "/o.tar", "--dry-run", "--no-gitignore", "--exclude", "*.log",
+                "--exclude", "build", "--json", "--", "/s"
             ]
         );
         assert!(line("etudes_pack", r#"{"output":"/o.tar"}"#).is_err());
         assert!(line("etudes_pack", r#"{"source":"--yes"}"#).is_err());
         assert!(line("etudes_pack", r#"{"source":"/s","exclude":"-x"}"#).is_err());
         assert!(line("etudes_pack", r#"{"source":"/s","into":"/d"}"#).is_err());
+    }
+
+    #[test]
+    fn reserved_subcommand_words_in_paths_never_reach_argv_as_subcommands() {
+        let words = [
+            "undo", "gc", "pop", "help", "version", "contract", "apply", "status", "forget",
+            "verify", "lesson", "review", "propose", "select", "restore", "list", "inspect",
+        ];
+        for word in words {
+            let expected = format!("./{word}");
+            // etudes_sweep: plan, apply, status, undo
+            assert_eq!(
+                line("etudes_sweep", &format!(r#"{{"path":"{word}"}}"#)).unwrap(),
+                ["sweep", &expected, "--json"]
+            );
+            assert_eq!(
+                line(
+                    "etudes_sweep",
+                    &format!(r#"{{"action":"apply","path":"{word}","yes":true}}"#)
+                )
+                .unwrap(),
+                ["sweep", "apply", &expected, "--yes", "--json"]
+            );
+            assert_eq!(
+                line(
+                    "etudes_sweep",
+                    &format!(r#"{{"action":"status","path":"{word}"}}"#)
+                )
+                .unwrap(),
+                ["sweep", "status", &expected, "--json"]
+            );
+            assert_eq!(
+                line(
+                    "etudes_sweep",
+                    &format!(r#"{{"action":"undo","path":"{word}"}}"#)
+                )
+                .unwrap(),
+                ["sweep", "undo", &expected, "--json"]
+            );
+            // etudes_stash: stash, select, list, pop
+            assert_eq!(
+                line(
+                    "etudes_stash",
+                    &format!(r#"{{"action":"stash","path":"{word}"}}"#)
+                )
+                .unwrap(),
+                ["stash", &expected, "--json"]
+            );
+            assert_eq!(
+                line(
+                    "etudes_stash",
+                    &format!(r#"{{"action":"select","paths":["{word}"]}}"#)
+                )
+                .unwrap(),
+                ["stash", "select", "--json", "--", &expected]
+            );
+            assert_eq!(
+                line(
+                    "etudes_stash",
+                    &format!(r#"{{"action":"list","path":"{word}"}}"#)
+                )
+                .unwrap(),
+                ["stash", "status", &expected, "--json"]
+            );
+            assert_eq!(
+                line(
+                    "etudes_stash",
+                    &format!(r#"{{"action":"pop","path":"{word}"}}"#)
+                )
+                .unwrap(),
+                ["stash", "pop", &expected, "--json"]
+            );
+            // etudes_unpack: list and extract
+            assert_eq!(
+                line("etudes_unpack", &format!(r#"{{"archive":"{word}"}}"#)).unwrap(),
+                ["unpack", "--list", "--json", "--", &expected]
+            );
+            assert_eq!(
+                line(
+                    "etudes_unpack",
+                    &format!(r#"{{"archive":"{word}","action":"extract"}}"#)
+                )
+                .unwrap(),
+                ["unpack", "--json", "--", &expected]
+            );
+            // etudes_pack
+            assert_eq!(
+                line("etudes_pack", &format!(r#"{{"source":"{word}"}}"#)).unwrap(),
+                ["pack", "--json", "--", &expected]
+            );
+        }
+        // Explicit relative, parent, home, and dot paths stay unchanged.
+        for kept in [".", "..", "~", "~/desk", "./undo", "../undo", "/undo"] {
+            assert_eq!(positional_path(kept), kept);
+        }
+    }
+
+    #[test]
+    fn params_null_is_accepted_where_optional_and_fallback_uses_newest_protocol() {
+        let exe = std::path::Path::new("/nonexistent/etudes-test-binary");
+        // Optional params: null is accepted on ping and tools/list.
+        let ping = jsonv::parse(
+            &handle(
+                r#"{"jsonrpc":"2.0","id":1,"method":"ping","params":null}"#,
+                exe,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(ping.get("error").is_none(), "{ping:?}");
+        assert!(ping.get("result").is_some(), "{ping:?}");
+
+        let list = jsonv::parse(
+            &handle(
+                r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":null}"#,
+                exe,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(list.get("error").is_none(), "{list:?}");
+        assert!(
+            list.get("result").and_then(|r| r.get("tools")).is_some(),
+            "{list:?}"
+        );
+
+        // Unknown method with params: null still reports METHOD_NOT_FOUND (-32601).
+        let unknown = jsonv::parse(
+            &handle(
+                r#"{"jsonrpc":"2.0","id":3,"method":"resources/list","params":null}"#,
+                exe,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(matches!(
+            unknown.get("error").and_then(|e| e.get("code")),
+            Some(Value::Num(n)) if n == "-32601"
+        ));
+
+        // Required params: null is rejected on initialize and tools/call (-32602).
+        for req in [
+            r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":null}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":null}"#,
+        ] {
+            let reply = jsonv::parse(&handle(req, exe).unwrap()).unwrap();
+            assert!(
+                matches!(
+                    reply.get("error").and_then(|e| e.get("code")),
+                    Some(Value::Num(n)) if n == "-32602"
+                ),
+                "{req} -> {reply:?}"
+            );
+        }
+
+        // Unknown protocolVersion falls back to newest supported version (2025-06-18).
+        let init = jsonv::parse(
+            &handle(
+                r#"{"jsonrpc":"2.0","id":6,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
+                exe,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            init.get("result")
+                .and_then(|r| r.get("protocolVersion"))
+                .and_then(Value::as_str),
+            Some("2025-06-18")
+        );
     }
 
     #[test]
