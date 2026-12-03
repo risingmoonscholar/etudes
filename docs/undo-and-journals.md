@@ -21,31 +21,107 @@ folder that unpack extracted, or the archive (and the `--manifest` file) that
 pack wrote. The archive you unpacked and the folder you packed are never
 touched.
 
-On Linux, moving a regular file between filesystems copies its logical bytes.
-A sparse file can therefore need space for its full length at the destination.
-Sweep and stash check the owner, group, permissions and SELinux context of the
-copy. They refuse an extended POSIX access ACL on either file, a destination
-with a different SELinux context, and files that expose an NFSv4 ACL, Smack
-label or other access attribute they cannot preserve. User extended attributes
-and source file capabilities are omitted from the copy.
+### Linux moves between filesystems
 
-If creating the destination normally gives it the source owner and group,
-the tools copy directly to the exclusively created file. When ownership must
-change, the tools release the empty destination name and stage the data using
-`O_TMPFILE`, which requires filesystem support. An interruption during the
-initial ownership check can leave an empty name alongside the intact source.
-The tools finish the anonymous file and publish it with `linkat`. Since Linux
-6.10, a process with the same credentials it used to open the file can publish
-it directly.
-Where direct publication is unavailable, the fallback needs `/proc/self/fd`.
-Files with set-ID bits also require readable mount information under
-`/proc/self` so the tools can check for the `nosuid` mount option.
+Sweep and stash protect files from loss or exposure caused by their own moves.
+Processes running under the same user ID, administrators, and processes that
+already have permission to write the destination file fall outside this threat
+model. A writer with that permission can change the file as soon as the move
+finishes.
 
-Before removing the source, the tools sync the copied file and its destination
-directory and recheck both files for changes. A same-filesystem move that falls
-back from exclusive rename to hard link and unlink also syncs the destination
-directory first. Both fallbacks require a readable destination directory for that
-sync. An exclusive rename can still succeed in a write-and-search-only directory.
+A cross-filesystem move copies the file's logical bytes. A sparse file may
+need space for its full length. The tools stage the copy, check its ownership
+and permissions, sync its contents, and publish it under the final name in one
+operation. A sync client or indexer opening the final name sees a complete
+file. The destination directory is synced before the source is removed.
+Cross-filesystem moves require readable mount information under `/proc/self`
+to identify the mounted drivers and their `nosuid` flags.
+
+The first choice is an unnamed file opened with `O_TMPFILE`. Closing the
+last descriptor discards an unpublished copy, including after a process kill.
+The tools can adjust the ownership while it is unnamed. They publish from
+the pinned descriptor with `linkat(AT_EMPTY_PATH)`. Linux 6.10 allows this
+for matching credentials. An `ENOENT` triggers a second attempt through
+`/proc/self/fd`, which also supports older kernels. [Linux v6.14 file creation](https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3859-L3897)
+and [v6.10 descriptor lookup](https://github.com/torvalds/linux/blob/v6.10/fs/namei.c#L2425-L2431).
+
+Only an `EOPNOTSUPP` from the unnamed open allows a named stage. In the
+destination directory the tools reserve `.etude-stage-<operation-id>-<number>`
+using exclusive creation. An occupied staging name belongs to whoever put it
+there. The tools try a different number. They check the actual empty stage's
+owner, group and initial permissions before writing any source data. Setgid
+directories, `grpid` mounts and synthetic ownership can assign a group that
+differs from the caller's. Checking this same inode also works when a filesystem
+omits its on-disk default from the mount options. A named stage with mismatched
+ownership is refused. After the copy is ready, `renameat2(RENAME_NOREPLACE)`
+publishes it only if the final name is free. [ext4 group inheritance](https://man7.org/linux/man-pages/man5/ext4.5.html),
+[XFS group inheritance](https://man7.org/linux/man-pages/man5/xfs.5.html)
+and [exclusive rename](https://man7.org/linux/man-pages/man2/rename.2.html).
+
+**After an interruption.** Throughout named staging the source stays in place.
+A kill before publication can leave an empty, partial or complete hidden file.
+A kill after publication and before source removal can leave two complete files
+at their normal names. Once source removal succeeds, the move has landed and
+ordinary journal recovery applies. On an ordinary error the running tool
+checks the open inode against the name and rolls back while another copy
+remains and the directory permits safe removal.
+
+Later apply and undo runs report possible staging files in the operation root
+and, on undo, in recorded restore directories outside it. Protected directories,
+packages and directory items being moved stay opaque. The notice
+includes the path and an exact, shell-quoted `rm --` command. Check that the
+original is intact, the previous operation has stopped, and the reported file
+is its stage before running that command. A matching name can be a user's
+own file. The journal records no identity for an unpublished stage, so
+recovery leaves every such name in place.
+
+**Access checks.** The copy must preserve the Linux owner, group, mode and
+SELinux context. An extended POSIX access ACL on either inode, a Smack label,
+an NFSv4 ACL or another unhandled access attribute stops the move. The same
+applies if attribute listing is unsupported. Direct probes can detect known
+labels and ACLs, but cannot inventory filesystem-specific access attributes.
+User extended attributes and source file capabilities are omitted.
+
+On ntfs3 the kernel uses Linux mode and optional POSIX ACLs for regular-file
+access. Its Windows security descriptor is available separately and is
+omitted. The driver's `$LXUID`, `$LXGID` and `$LXMOD` attributes represent
+the ownership and mode the tools already check. CIFS and SMB3 shares enforce
+server-side access rules. `cifsacl` projects an ACL into mode bits and
+`modefromsid` can obtain mode from a special SID. Neither reproduces the
+server's complete ACL on another filesystem. Cross-filesystem moves involving
+these shares are refused, including when the client cannot read the descriptor.
+[ntfs3 documentation](https://github.com/torvalds/linux/blob/v6.14/Documentation/filesystems/ntfs3.rst),
+[ntfs3 inode operations](https://github.com/torvalds/linux/blob/v6.14/fs/ntfs3/file.c#L1385-L1394),
+[CIFS permissions](https://man7.org/linux/man-pages/man8/mount.cifs.8.html)
+and [SMB mode mapping](https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/inode.c#L1372-L1394).
+
+**Name and timestamp checks.** The same-filesystem fallback links the pinned
+source and syncs the destination directory. Both link-and-unlink and
+copy-and-unlink require a readable destination directory. They recheck device
+and inode immediately before removing a name. Linux `unlinkat` resolves the
+name again, leaving a short interval in which a same-UID process can swap it.
+The tools refuse these fallbacks in directories writable by other users,
+including through the POSIX ACL mask. A shared sticky directory is usable
+when its directory and entry owners are the caller or root. The sticky rule
+also exempts the directory owner, so a third-party owner cannot safely be
+assumed harmless. Rollback repeats the protection check. Ordinary exclusive
+rename remains available in shared and search-only directories.
+[Linux v6.14 deletion checks](https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3079-L3140),
+[sticky directories](https://man7.org/linux/man-pages/man7/inode.7.html)
+and [POSIX ACL masks](https://man7.org/linux/man-pages/man5/acl.5.html).
+
+Before source removal, the copy must still have one link, the expected
+metadata and the same nanosecond ctime sampled just after publication.
+Linux v6.10, v6.11 and v6.12 obtained that timestamp from a coarse clock, so
+two changes during one tick can have the same ctime. Linux v6.13 supports
+multigrain timestamps on participating filesystems. This check detects
+changes at the available resolution, within the writer threat model above.
+[Linux v6.10](https://github.com/torvalds/linux/blob/v6.10/fs/inode.c#L2495-L2516),
+[v6.11](https://github.com/torvalds/linux/blob/v6.11/fs/inode.c#L2606-L2628),
+[v6.12](https://github.com/torvalds/linux/blob/v6.12/fs/inode.c#L2644-L2666)
+and [v6.13](https://github.com/torvalds/linux/blob/v6.13/fs/inode.c#L2755-L2805).
+
+### Undo of published archives and folders
 
 Undo deletes only what it can show is unchanged. When unpack or pack
 publishes, it records each file it made: the device, the inode, the size, the
