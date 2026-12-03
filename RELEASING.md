@@ -99,6 +99,15 @@ tag shows “Tagged” without a date and fails the release checks for a current
    entry's `film.mov` and `film.still` name. It needs `swiftc` and `ffmpeg`,
    runs locally only, and opens no window. Render it again after the entries
    change.
+
+   The film has a sound track made by etudes-audio, which is private: set
+   `ETUDES_AUDIO` to a folder holding its `kit` and `room` binaries, such as
+   a checkout's `target/release`. Every sound marks a moment in the picture
+   (a scene, a typed key, an output line, a finished run), timed from the
+   same render, so picture and sound cannot drift. The patches are in
+   `scripts/film-sound/`, the score in `scripts/release-film-sound.py`, and
+   the MP4's comment names the etudes-audio commit that made the sound.
+   Without etudes-audio, `SILENT=1` renders the picture alone.
 8. Render the entry image for sharing.
 
    ```sh

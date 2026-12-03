@@ -139,6 +139,11 @@ html, body { margin: 0; width: 1600px; height: 900px; overflow: hidden; backgrou
 .scene { position: absolute; inset: 0; opacity: 0; display: flex; flex-direction: column;
   justify-content: center; align-items: center; }
 .slate .big { font-family: "Geist Serif", serif; font-size: 112px; line-height: 1.05; letter-spacing: -0.02em; }
+/* The byline under the opening title sits flush with its right edge, like the
+   composer's credit on a score; a tool's card centers its line. The closing
+   card keeps its own left-aligned block. */
+.slate { text-align: right; }
+.slate.part { text-align: center; }
 .slate .small { font-size: 30px; color: var(--muted); margin-top: 28px; }
 .headline { font-family: "Geist Serif", serif; font-size: 72px; line-height: 1.12; letter-spacing: -0.015em;
   text-align: center; max-width: 1300px; }
@@ -189,6 +194,22 @@ const LINE = 0.07;        // seconds between output lines
 const stage = document.getElementById("stage");
 const scenes = [];
 let at = 0;
+// What happens when, for the sound track: scene starts, each typed key, each
+// output line, each finished run. Built from the same times the frames are
+// drawn from, so sound and picture cannot drift apart.
+const cues = [];
+function cue(t, kind, more) { cues.push(Object.assign({ t: Math.round(t * 1e4) / 1e4, kind }, more || {})); }
+function runCues(base, runs, times, more) {
+  runs.forEach((r, i) => {
+    const k = times[i];
+    for (let j = 0; j < r.command.length; j++) cue(base + k.start + j / TYPE, "key", more);
+    const first = base + k.typed + 0.3;
+    r.output.forEach((l, j) => cue(first + j * LINE, "line", Object.assign({ held: / stash .* completed /.test(l) }, more)));
+    r.notes.forEach((l, j) => cue(first + (r.output.length + j) * LINE, "line", more));
+    cue(first + Math.max(r.output.length - 1, 0) * LINE, "done",
+        Object.assign({ exit: r.exit, undo: /^etudes undo\b/.test(r.command) }, more));
+  });
+}
 
 function scene(length, html, draw) {
   const el = document.createElement("div");
@@ -201,11 +222,14 @@ function scene(length, html, draw) {
 }
 
 // 1. The slate.
+cue(at, "slate");
 scene(2.8, `<div class="slate"><div class="big">${esc(D.slate[0])}</div>` +
   D.slate.slice(1).map(l => `<div class="small">${esc(l)}</div>`).join("") + `</div>`);
 
 // 2. The headline, and the tools that are now one binary.
 const parts = D.parts.map(p => p.tool);
+cue(at, "headline");
+parts.forEach((n, i) => cue(at + 0.9 + i * 0.28, "tool"));
 scene(4.0, `<div class="headline">${esc(D.headline)}</div><div class="tools">` +
   parts.map(n => `<span>${esc(n)}</span>`).join("") + `</div>`,
   (el, t) => el.querySelectorAll(".tools span").forEach((s, i) => s.style.opacity = ease((t - 0.9 - i * 0.28) / 0.35)));
@@ -249,6 +273,8 @@ function terminal(runs, times, t, last) {
 }
 const times = steps(D.runs);
 const termLength = times[times.length - 1].end + 0.4;
+cue(at, "terminal");
+runCues(at, D.runs, times);
 scene(termLength, `<div class="window"><div class="bar"><i></i><i></i><i></i><b>${esc(D.tool)} ${esc(D.version)}</b></div>` +
   `<div class="screen term"></div></div><div class="caption"></div>`,
   (el, t) => {
@@ -269,12 +295,14 @@ function panel(name, build, color) {
     `${esc(name)}</span><span>${esc(build)}</span></div><div class="body term"></div></div>`;
 }
 for (const p of D.parts) {
-  scene(2.0, `<div class="slate"><div class="big" style="font-size:88px">${esc(p.slate[0])}</div>` +
+  cue(at, "part", { tool: p.tool });
+  scene(2.0, `<div class="slate part"><div class="big" style="font-size:88px">${esc(p.slate[0])}</div>` +
     p.slate.slice(1).map(l => `<div class="small">${esc(l)}</div>`).join("") + `</div>`);
   const sides = p.before ? [["Before", p.before, "var(--before)"], ["After", p.after, "var(--after)"]]
                          : [["First release", p.after, "var(--after)"]];
   const sideTimes = sides.map(([, s]) => steps(s.runs));
   const length = Math.max(...sideTimes.map(ts => ts[ts.length - 1].shown)) + 2.4;
+  sides.forEach(([n, s], i) => runCues(at, s.runs, sideTimes[i], { side: n === "Before" ? "before" : "after" }));
   scene(length,
     `<div class="parthead"><div class="meta">${esc(p.tool)} ${esc(p.version)} · ${esc(p.label)}</div>` +
     `<div class="title">${esc(p.headline)}</div></div>` +
@@ -285,11 +313,13 @@ for (const p of D.parts) {
 }
 
 // 5. The closing card.
+cue(at, "end");
 scene(3.4, `<div class="end"><div class="big">${esc(D.tool)} ${esc(D.version)}</div>` +
   `<div class="small">${esc(D.parts.map(p => p.tool).concat([D.tool]).join(" · "))}</div>` +
   `<div class="url">github.com/risingmoonscholar/etudes</div></div>`);
 
 window.filmDuration = at;
+window.filmCues = cues.sort((x, y) => x.t - y.t);
 window.seek = t => {
   for (const s of scenes) {
     const on = t >= s.a - 0.01 && t <= s.b + 0.01;

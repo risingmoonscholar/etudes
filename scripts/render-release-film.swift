@@ -65,8 +65,19 @@ final class Renderer: NSObject, WKNavigationDelegate {
                 fail("the page has no window.filmDuration")
             }
             self.frames = Int((duration * fps).rounded(.up))
+            self.writeCues(duration)
             print("..   \(self.frames) frames, \(String(format: "%.1f", duration)) s at \(Int(fps)) fps")
             self.next()
+        }
+    }
+
+    // OUT_DIR/cues.json: the film's length and window.filmCues, for the sound track.
+    func writeCues(_ duration: Double) {
+        view.evaluateJavaScript("JSON.stringify({duration: window.filmDuration, cues: window.filmCues || []})") { result, error in
+            guard let text = result as? String, let data = text.data(using: .utf8) else {
+                fail("the page has no window.filmCues: \(String(describing: error))")
+            }
+            do { try data.write(to: out.appendingPathComponent("cues.json")) } catch { fail("cannot write cues.json: \(error)") }
         }
     }
 

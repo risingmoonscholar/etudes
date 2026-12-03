@@ -11,6 +11,12 @@
 # site/films/RELEASE.jpg (a frame from the headline) and nothing else; the
 # temp folder is removed on exit. FPS=30 by default.
 #
+# The sound track comes from the same render: the page records when every
+# scene, key, output line and run happens, and scripts/release-film-sound.py
+# plays those moments with etudes-audio (kit and room, from ETUDES_AUDIO or
+# PATH). The MP4's comment names the etudes-audio commit that made it.
+# SILENT=1 renders the picture alone.
+#
 # Local only, macOS with the Xcode command line tools (swiftc) and ffmpeg;
 # not run in CI. It opens no window and drives no app.
 set -euo pipefail
@@ -32,9 +38,17 @@ swiftc -O -module-cache-path "$work/module-cache" -o "$work/render" "$root/scrip
 "$work/render" "$work/page/film.html" "$work/page" "$fps" "$work/frames"
 
 mkdir -p "$root/site/films"
-ffmpeg -loglevel error -y -framerate "$fps" -i "$work/frames/%05d.png" \
-  -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart \
-  "$root/site/films/$slug.mp4"
+if [ "${SILENT:-}" = 1 ]; then
+  ffmpeg -loglevel error -y -framerate "$fps" -i "$work/frames/%05d.png" \
+    -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart \
+    "$root/site/films/$slug.mp4"
+else
+  python3 "$root/scripts/release-film-sound.py" "$work/frames/cues.json" "$work/sound.wav"
+  ffmpeg -loglevel error -y -framerate "$fps" -i "$work/frames/%05d.png" -i "$work/sound.wav" \
+    -map 0:v -map 1:a -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p \
+    -c:a aac -b:a 160k -shortest -metadata comment="sound: $(cat "$work/sound.wav.source")" \
+    -movflags +faststart "$root/site/films/$slug.mp4"
+fi
 # The poster: a frame from the headline, four seconds in.
 poster=$(printf '%05d.png' $((fps * 4)))
 ffmpeg -loglevel error -y -i "$work/frames/$poster" -q:v 3 "$root/site/films/$slug.jpg"

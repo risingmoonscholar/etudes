@@ -1,0 +1,16 @@
+# The bed under the film: a slow, dark chord pad. A patch in the etudes-audio
+# format (kit), rendered by scripts/release-film-sound.py.
+
+name  film pad
+role  pad
+
+osc1  saw     unison=5   detune=14c   level=-9dB
+osc2  sine    level=-12dB
+
+filt1 lp24    cutoff=1100Hz  res=0.3   keytrack=0.3
+
+amp   adsr    a=1400ms  d=1s  s=0.85  r=2200ms
+lfo1  tri     rate=0.15Hz
+
+mod   lfo1 -> cutoff  180Hz
+mod   vel  -> level   6dB

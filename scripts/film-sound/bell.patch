@@ -1,0 +1,15 @@
+# Soft bell for scene changes and finished runs. A patch in the etudes-audio
+# format (kit), rendered by scripts/release-film-sound.py.
+
+name  film bell
+role  lead
+
+osc1  sine    level=-3dB
+osc2  sine    octave=1   level=-15dB
+osc3  triangle  octave=2   level=-24dB
+
+filt1 lp24    cutoff=5200Hz  res=0.1
+
+amp   adsr    a=3ms   d=900ms  s=0.0  r=900ms
+
+mod   vel  -> level   9dB
