@@ -1429,15 +1429,49 @@ fn os_says_package(path: &Path) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+fn mdls_command(path: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/mdls");
+    command.env_clear();
+    command.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+    command.env("LC_ALL", "C");
+    command
+        .args(["-name", "kMDItemContentTypeTree", "-raw", "--"])
+        .arg(path);
+    command
+}
+
+#[cfg(target_os = "macos")]
 fn mdls_says_package(path: &Path) -> bool {
-    use std::process::Command;
-    Command::new("mdls")
-        .args(["-name", "kMDItemContentTypeTree", "-raw"])
-        .arg(path)
+    mdls_command(path)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.package"))
         .unwrap_or(false)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mdls_fallback_uses_fixed_path_and_fixed_environment() {
+    use std::ffi::OsStr;
+    let cmd = mdls_command(Path::new("/tmp/-weird.pages"));
+    assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/mdls"));
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        vec![
+            OsStr::new("-name"),
+            OsStr::new("kMDItemContentTypeTree"),
+            OsStr::new("-raw"),
+            OsStr::new("--"),
+            OsStr::new("/tmp/-weird.pages"),
+        ]
+    );
+    let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+    assert_eq!(envs.len(), 2, "unexpected mdls envs: {envs:?}");
+    assert!(envs.contains(&(
+        OsStr::new("PATH"),
+        Some(OsStr::new("/usr/bin:/bin:/run/current-system/sw/bin"))
+    )));
+    assert!(envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))));
 }
 
 #[cfg(target_os = "macos")]

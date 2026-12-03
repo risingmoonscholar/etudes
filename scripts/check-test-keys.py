@@ -28,11 +28,12 @@ For every Rust file under crates/*/tests, crates/*/src and crates/*/test-support
      binary, where the helper is not available) may instead set
      ETUDE_JOURNAL_KEY itself in the same statement.
   4. env_remove("ETUDE_JOURNAL_KEY") and env_clear() fail outside a function
-     marked fenced. Exception: `apply_fixed_env` in
-     `crates/etude-cli-support/src/system_tool.rs` calls `env_clear()` to give
-     external system tools (`unzip`, `tar`, `gzip`, `df`) a fixed environment
-     and prevent caller secrets such as `ETUDE_JOURNAL_KEY` from leaking to
-     them; it never spawns a workspace binary.
+     marked fenced. Exceptions: `apply_fixed_env` in
+     `crates/etude-cli-support/src/system_tool.rs` and `mdls_command` in
+     `crates/etude-core/src/scan.rs` call `env_clear()` to give external
+     system tools (`unzip`, `tar`, `gzip`, `df`, `/usr/bin/mdls`) a fixed
+     environment and prevent caller secrets such as `ETUDE_JOURNAL_KEY` from
+     leaking to them; neither ever spawns a workspace binary.
   5. A function marked with a `// keychain-fenced:` comment directly above it
      is accepted, but it must actually fence: call fenced_tool, or spawn
      sandbox-exec.
@@ -50,7 +51,10 @@ import re
 import sys
 
 HELPER = "crates/etude-cli-support/test-support/test_tool.rs"
-SYSTEM_TOOL_ENV_CLEAR = ("crates/etude-cli-support/src/system_tool.rs", "apply_fixed_env")
+SYSTEM_TOOL_ENV_CLEAR = {
+    ("crates/etude-cli-support/src/system_tool.rs", "apply_fixed_env"),
+    ("crates/etude-core/src/scan.rs", "mdls_command"),
+}
 HELPER_CALL = re.compile(r"\b(?:keyed_tool|with_test_key|fenced_tool)\s*\(")
 FENCE_SPAWN = re.compile(r'\bfenced_tool\s*\(|Command::new\(\s*"(?:/usr/bin/)?sandbox-exec"')
 MARKER = "keychain-fenced:"
@@ -335,7 +339,7 @@ def check(root):
             if (
                 m.group(0).startswith("env_clear")
                 and fn is not None
-                and (rel.as_posix(), fn.name) == SYSTEM_TOOL_ENV_CLEAR
+                and (rel.as_posix(), fn.name) in SYSTEM_TOOL_ENV_CLEAR
             ):
                 continue
             if fn is None or not marked(text, fn.start):

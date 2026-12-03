@@ -399,6 +399,7 @@
         "XDG_STATE_HOME",
         "XDG_DATA_HOME",
         "ETUDE_JOURNAL_KEY",
+        "ETUDE_ALLOW_ROOT",
         "SWEEP_GRACE_SECS"
       ],
       "subprocess_environment": "inherited"
@@ -636,6 +637,7 @@
       "runtime_enforcement": "none",
       "subprocesses": [
         "/usr/bin/security_(macos_only)",
+        "/usr/bin/mdls_package_fallback_(macos_only;_never_path)",
         "caller_named_proposer_if_--proposer"
       ],
       "subprocess_network_verified": false

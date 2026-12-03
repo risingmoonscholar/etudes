@@ -33,11 +33,11 @@ keys or environment values. Zero counts do not prove absence of access. See [the
 ## Exit codes
 
 **Exit codes.** Exit 0 means the request finished. Exit 1 means there was
-nothing to do. Exit 2 reports a refusal. If another writer takes the manifest
-name after pack publishes the archive, exit 2 carries status `incomplete`.
+nothing to do. Exit 2 reports a refusal.
 Exit 3 can mean an error, a refusal or an incomplete operation. For example, an unwritable state folder stops
-pack or unpack before publication. If the undo record fails after publication,
-the output stays. Both cases exit 3 with `journal_write_failed`. Check
+pack or unpack before publication, and if another writer takes the manifest
+name or the undo record fails after pack publishes the archive, the archive
+stays and pack exits 3 with status `incomplete`. Check
 `status` for `refused` or `incomplete` and inspect `details.undo` when present.
 
 ### Whether to try again: `reason`

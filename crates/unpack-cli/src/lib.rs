@@ -931,6 +931,79 @@ fn run_main(args: Vec<String>) -> ExitCode {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
+    if let Some(dd) = dash_dash_index(&args) {
+        let before = archive_first(args[..dd].to_vec());
+        if let Err(problem) = validate_args(&before) {
+            return problem.refuse();
+        }
+        let after = &args[dd + 1..];
+        match before.first().map(String::as_str) {
+            Some("help" | "--help" | "-h") => {
+                println!("{USAGE}");
+                return ExitCode::SUCCESS;
+            }
+            Some("version" | "--version" | "-V") => {
+                if let Some(extra) = after.first() {
+                    return BadArgument::Invalid(format!(
+                        "unexpected word \"{}\". Give one archive and any options. \
+                         Run `unpack help`.",
+                        shown_text(extra)
+                    ))
+                    .refuse();
+                }
+                println!("unpack {}", env!("CARGO_PKG_VERSION"));
+                return ExitCode::SUCCESS;
+            }
+            Some(p) if !p.starts_with('-') => {
+                if let Some(extra) = after.first() {
+                    return BadArgument::Invalid(format!(
+                        "unexpected word \"{}\". Give one archive and any options. \
+                         Run `unpack help`.",
+                        shown_text(extra)
+                    ))
+                    .refuse();
+                }
+                if p.is_empty() {
+                    eprintln!(
+                        "unpack: the archive name is empty. Give the archive: unpack ARCHIVE."
+                    );
+                    return refusal(ReasonCode::InvalidArguments, None);
+                }
+                return run(&PathBuf::from(expand_tilde(p)), &before[1..]);
+            }
+            _ => {
+                let Some(archive) = after.first() else {
+                    if let Some(p) = before.first() {
+                        let shown_p = shown_text(p);
+                        eprintln!(
+                            "unpack: {shown_p} describes what to do with an archive, so it needs one.\n     \
+                             unpack ARCHIVE {shown_p}"
+                        );
+                    } else {
+                        eprintln!(
+                            "unpack: the archive name is missing. Give the archive: unpack ARCHIVE."
+                        );
+                    }
+                    return refusal(ReasonCode::InvalidArguments, None);
+                };
+                if let Some(extra) = after.get(1) {
+                    return BadArgument::Invalid(format!(
+                        "unexpected word \"{}\". Give one archive and any options. \
+                         Run `unpack help`.",
+                        shown_text(extra)
+                    ))
+                    .refuse();
+                }
+                if archive.is_empty() {
+                    eprintln!(
+                        "unpack: the archive name is empty. Give the archive: unpack ARCHIVE."
+                    );
+                    return refusal(ReasonCode::InvalidArguments, None);
+                }
+                return run(&PathBuf::from(expand_tilde(archive)), &before);
+            }
+        }
+    }
     let args = archive_first(args);
     if let Err(problem) = validate_args(&args) {
         return problem.refuse();
@@ -947,9 +1020,10 @@ fn run_main(args: Vec<String>) -> ExitCode {
         // Every option was recognized above and no archive was found among the
         // words, so the archive is the one thing missing.
         Some(p) if p.starts_with('-') => {
+            let shown_p = shown_text(p);
             eprintln!(
-                "unpack: {p} describes what to do with an archive, so it needs one.\n     \
-                 unpack ARCHIVE {p}"
+                "unpack: {shown_p} describes what to do with an archive, so it needs one.\n     \
+                 unpack ARCHIVE {shown_p}"
             );
             refusal(ReasonCode::InvalidArguments, None)
         }
@@ -957,8 +1031,26 @@ fn run_main(args: Vec<String>) -> ExitCode {
             eprintln!("unpack: the archive name is empty. Give the archive: unpack ARCHIVE.");
             refusal(ReasonCode::InvalidArguments, None)
         }
-        Some(p) => run(&PathBuf::from(expand_tilde(p)), &args),
+        Some(p) => run(&PathBuf::from(expand_tilde(p)), &args[1..]),
     }
+}
+
+/// Index of `--` at an option boundary, skipping values belonging to options
+/// that take one.
+fn dash_dash_index(args: &[String]) -> Option<usize> {
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--" => return Some(i),
+            "--into" | "--max-size" | "--glob" | "--only"
+                if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) =>
+            {
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Move the archive to the front when options came first, so the checks below
@@ -1450,7 +1542,7 @@ fn unpack_checked(
             "\n{} of {} in {} {} {}",
             shown_entries.len(),
             counted(entries.len(), "entry", "entries"),
-            stem(archive),
+            shown_text(&stem(archive)),
             if shown_entries.len() == 1 {
                 "matches"
             } else {
@@ -1493,10 +1585,10 @@ fn unpack_checked(
         println!(
             "\n{} in {}",
             counted(entries.len(), "entry", "entries"),
-            stem(archive)
+            shown_text(&stem(archive))
         );
         for p in entries.iter().take(40) {
-            println!("  {p}");
+            println!("  {}", shown_text(p));
         }
         if entries.len() > 40 {
             println!("  … {} more", entries.len() - 40);
@@ -2325,6 +2417,21 @@ fn list_members(
     Ok(TypedListing { members, encrypted })
 }
 
+/// External decompressor helper required by GNU tar for compressed tar formats.
+///
+/// GNU tar 1.35 (`src/system.c`, `run_decompress_program`) executes `gzip`,
+/// `bzip2`, or `xz` via `execvp(3)` inside `TRUSTED_PATH`. `bsdtar` /
+/// libarchive links `zlib`, `libbz2`, and `liblzma` in-process when built with
+/// them, so this pre-check runs only for GNU tar.
+fn tar_decompressor(fmt: Format) -> Option<SystemTool> {
+    match fmt {
+        Format::TarGz => Some(SystemTool::Gzip),
+        Format::TarBz2 => Some(SystemTool::Bzip2),
+        Format::TarXz => Some(SystemTool::Xz),
+        _ => None,
+    }
+}
+
 /// Construct either of the two archive listing commands.
 ///
 /// These are deliberately distinct from `extractor_command`: their output is
@@ -2366,6 +2473,12 @@ fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, 
         (Format::Dmg, _) => return Err("dmg unsupported".into()),
     };
     let resolved = resolve_extractor(tool)?;
+    if tool == SystemTool::Tar
+        && resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu)
+        && let Some(helper) = tar_decompressor(fmt)
+    {
+        resolve_extractor(helper)?;
+    }
     let mut command = resolved.command();
     // Pin GNU tar's quoting style explicitly so even a build compiled with a
     // non-default `DEFAULT_QUOTING_STYLE` matches `decode_tar_escape`.
@@ -2389,12 +2502,18 @@ fn member_from_typed_line(line: &str) -> Option<Member> {
         return None;
     }
     let first = t.split_whitespace().next().unwrap_or("");
-    // A mode string is 10 chars and starts with a type character. Lines that
-    // are not member rows (headers, totals) simply have no mode and no path
-    // we can trust, so they are skipped rather than guessed at.
-    let is_mode = first.len() == 10
+    // A mode string is 10 chars (type + 9 permission bits), optionally followed
+    // by `+` (ACLs) or `@` (extended attributes). libarchive v3.7.7
+    // `tar/util.c` lines 687–689 (`list_item_verbose`) prints
+    // `archive_entry_strmode(entry)` (`libarchive/archive_entry_strmode.c`
+    // lines 48 and 82–83), which sets `bp[10] = '+'` when
+    // `archive_entry_acl_types(entry) != 0`. Lines that are not member rows
+    // (headers, totals) simply have no mode and no path we can trust, so they
+    // are skipped rather than guessed at.
+    let bytes = first.as_bytes();
+    let is_mode = (bytes.len() == 10 || (bytes.len() == 11 && matches!(bytes[10], b'+' | b'@')))
         && matches!(
-            first.as_bytes()[0],
+            bytes[0],
             b'-' | b'd' | b'l' | b'h' | b'c' | b'b' | b'p' | b's'
         );
     if !is_mode {
@@ -2508,6 +2627,8 @@ fn listing_output(
                      Install GNU tar (for example: apk add tar, apt install tar, or dnf install tar)",
                     format_name(fmt)
                 )))
+            } else if let Some(missing) = tar_missing_helper(&out.stderr, fmt) {
+                Err(ListError::Tool(missing))
             } else {
                 Err(ListError::Unreadable)
             }
@@ -2886,7 +3007,7 @@ fn written(dir: &Path) -> Result<u64, String> {
 fn tree_error(path: &Path, error: std::io::Error) -> String {
     format!(
         "cannot inspect {}: {}",
-        etude_core::redact::path(path),
+        shown_text(&etude_core::redact::path(path)),
         plain_io_error(&error)
     )
 }
@@ -2933,13 +3054,16 @@ fn audit_staging(staging: &Path) -> Result<usize, String> {
                 }
             };
             if let Some(reason) = reason {
-                return Err(format!("{reason} at {}", etude_core::redact::path(&path)));
+                return Err(format!(
+                    "{reason} at {}",
+                    shown_text(&etude_core::redact::path(&path))
+                ));
             }
             let resolved = path.canonicalize().map_err(|e| tree_error(&path, e))?;
             if !resolved.starts_with(root) {
                 return Err(format!(
                     "a path left the working folder: {}",
-                    etude_core::redact::path(&path)
+                    shown_text(&etude_core::redact::path(&path))
                 ));
             }
             count += 1;
@@ -2956,7 +3080,8 @@ fn audit_staging(staging: &Path) -> Result<usize, String> {
 
 fn audit_refusal(staged: &staging::Staging, dest: &Path, archive: &Path, error: &str) -> ExitCode {
     eprintln!(
-        "unpack: the extracted files failed a safety check ({error}). Nothing was placed at {}. {}",
+        "unpack: the extracted files failed a safety check ({}). Nothing was placed at {}. {}",
+        shown_text(error),
         shown(dest),
         cleanup_staging(staged).message()
     );
@@ -3282,7 +3407,7 @@ fn publish_linux(
     rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
 ) -> Result<(), String> {
     rename(staging, dest).map_err(|error| {
-        let reason = if etude_core::linux_rename::unavailable(&error) {
+        let reason = if etude_core::linux_rename::unavailable_for_publish(staging, dest, &error) {
             "this filesystem cannot publish a folder exclusively".to_owned()
         } else {
             plain_io_error(&error)
@@ -3442,8 +3567,26 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
                 _ => unreachable!("dmg and zip handled above"),
             };
             let resolved = resolve_extractor(SystemTool::Tar)?;
+            if resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu)
+                && let Some(helper) = tar_decompressor(fmt)
+            {
+                resolve_extractor(helper)?;
+            }
             let mut command = resolved.command();
-            command.arg(flag).arg(archive).arg("-C").arg(dest);
+            // Both GNU tar 1.35 (`tar(1)`, GNU tar manual §4.4.4 "Option
+            // Summary": `--same-owner` is the default for the superuser;
+            // `--no-same-owner` extracts files as the current user) and bsdtar
+            // / libarchive v3.7.7 (`tar/bsdtar.1` lines 476–483, 862–869:
+            // `--same-owner` is the default when run as root; `--no-same-owner`
+            // does not extract owner and group IDs) accept `--no-same-owner`.
+            // Pass it unconditionally so running as root never assigns archive
+            // UIDs/GIDs to extracted files.
+            command
+                .arg("--no-same-owner")
+                .arg(flag)
+                .arg(archive)
+                .arg("-C")
+                .arg(dest);
             Ok(command)
         }
     }
@@ -3452,6 +3595,31 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
 fn tar_lacks_flag(stderr: &[u8]) -> bool {
     let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
     text.contains("unrecognized option") || text.contains("invalid option")
+}
+
+/// Detect when tar failed because an external decompression helper (`gzip`,
+/// `bzip2`, `xz`) could not be executed, rather than because the archive is
+/// damaged:
+/// - GNU tar 1.35 (`src/system.c` `run_decompress_program` -> `exec_fatal`):
+///   `tar (child): <prog>: Cannot exec: No such file or directory`.
+/// - bsdtar / libarchive v3.7.7 (`libarchive/archive_read_support_filter_program.c`
+///   lines 429–431): `Can't initialize filter; unable to run program "<prog>"`.
+fn tar_missing_helper(stderr: &[u8], fmt: Format) -> Option<String> {
+    let helper = tar_decompressor(fmt)?;
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    if text.contains("cannot exec")
+        || text.contains("can't initialize filter; unable to run program")
+    {
+        Some(
+            system_tool::ToolError::Missing {
+                tool: helper,
+                name: helper.binary_name().to_owned(),
+            }
+            .to_string(),
+        )
+    } else {
+        None
+    }
 }
 
 fn remove_junk(dest: &Path) -> usize {
@@ -3854,22 +4022,46 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
             (
                 Format::Tar,
                 SystemTool::Tar,
-                vec!["-xf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
+                vec![
+                    "--no-same-owner",
+                    "-xf",
+                    "/tmp/archive.tar.gz",
+                    "-C",
+                    "/tmp/dest",
+                ],
             ),
             (
                 Format::TarGz,
                 SystemTool::Tar,
-                vec!["-xzf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
+                vec![
+                    "--no-same-owner",
+                    "-xzf",
+                    "/tmp/archive.tar.gz",
+                    "-C",
+                    "/tmp/dest",
+                ],
             ),
             (
                 Format::TarBz2,
                 SystemTool::Tar,
-                vec!["-xjf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
+                vec![
+                    "--no-same-owner",
+                    "-xjf",
+                    "/tmp/archive.tar.gz",
+                    "-C",
+                    "/tmp/dest",
+                ],
             ),
             (
                 Format::TarXz,
                 SystemTool::Tar,
-                vec!["-xJf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
+                vec![
+                    "--no-same-owner",
+                    "-xJf",
+                    "/tmp/archive.tar.gz",
+                    "-C",
+                    "/tmp/dest",
+                ],
             ),
             (
                 Format::Gz,
@@ -3879,6 +4071,17 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         ] {
             match resolve_extractor(tool) {
                 Ok(expected_bin) => {
+                    if tool == SystemTool::Tar
+                        && expected_bin.tar_flavor == Some(system_tool::TarFlavor::Gnu)
+                        && let Some(helper) = tar_decompressor(format)
+                        && let Err(reason) = resolve_extractor(helper)
+                    {
+                        assert_eq!(
+                            extractor_command(format, archive, dest).unwrap_err(),
+                            reason
+                        );
+                        continue;
+                    }
                     let command = extractor_command(format, archive, dest).unwrap();
                     assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                     assert_eq!(
@@ -3933,6 +4136,17 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
             for (typed_row, flags) in [(false, plain), (true, typed)] {
                 match resolve_extractor(tool) {
                     Ok(expected_bin) => {
+                        if tool == SystemTool::Tar
+                            && expected_bin.tar_flavor == Some(system_tool::TarFlavor::Gnu)
+                            && let Some(helper) = tar_decompressor(format)
+                            && let Err(reason) = resolve_extractor(helper)
+                        {
+                            assert_eq!(
+                                listing_command(format, archive, typed_row).unwrap_err(),
+                                reason
+                            );
+                            continue;
+                        }
                         let command = listing_command(format, archive, typed_row).unwrap();
                         assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                         let mut expected_args: Vec<&OsStr> = Vec::new();
@@ -3955,6 +4169,68 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
                 }
             }
         }
+    }
+
+    #[test]
+    fn bsdtar_mode_strings_with_acl_plus_or_xattr_at_are_accepted() {
+        let acl_row =
+            member_from_typed_line("-rw-r--r--+ 0 501    20          3 Dec  3 06:00 a.txt")
+                .expect("bsdtar ACL '+' mode string must be accepted");
+        assert_eq!(acl_row.mode.as_deref(), Some("-rw-r--r--+"));
+        assert_eq!(acl_row.path, "a.txt");
+        assert!(safety::judge_mode("-rw-r--r--+", "a.txt").is_none());
+
+        let xattr_row =
+            member_from_typed_line("-rw-r--r--@ 0 501    20          3 Dec  3 06:00 b.txt")
+                .expect("bsdtar xattr '@' mode string must be accepted");
+        assert_eq!(xattr_row.mode.as_deref(), Some("-rw-r--r--@"));
+        assert_eq!(xattr_row.path, "b.txt");
+        assert!(safety::judge_mode("-rw-r--r--@", "b.txt").is_none());
+
+        // Setuid and symlink members carrying '+' or '@' are still refused by kind/mode.
+        let suid_acl =
+            member_from_typed_line("-rwsr-xr-x+ 0 0      0          10 Dec  3 06:00 suid")
+                .expect("suid with '+'");
+        assert!(matches!(
+            safety::judge_mode(suid_acl.mode.as_deref().unwrap(), &suid_acl.path),
+            Some(Unsafe::SetuidBit(_))
+        ));
+        let link_at = member_from_typed_line(
+            "lrwxr-xr-x@ 0 0      0           5 Dec  3 06:00 link -> /etc/passwd",
+        )
+        .expect("symlink with '@'");
+        assert!(matches!(
+            safety::judge_mode(link_at.mode.as_deref().unwrap(), &link_at.path),
+            Some(Unsafe::Symlink(_))
+        ));
+
+        // Unrecognised 11th characters or 12-char tokens are still rejected.
+        assert!(
+            member_from_typed_line("-rw-r--r--x 0 501    20          3 Dec  3 06:00 bad.txt")
+                .is_none()
+        );
+        assert!(
+            member_from_typed_line("-rw-r--r--++ 0 501   20          3 Dec  3 06:00 bad.txt")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tar_missing_helper_maps_exec_failures_to_missing_tool_message() {
+        let gnu_bz2 = b"tar (child): bzip2: Cannot exec: No such file or directory\n";
+        let msg = tar_missing_helper(gnu_bz2, Format::TarBz2).expect("missing bzip2");
+        assert!(msg.contains("bzip2 was not found"), "{msg}");
+
+        let gnu_xz = b"tar (child): xz: Cannot exec: No such file or directory\n";
+        let msg = tar_missing_helper(gnu_xz, Format::TarXz).expect("missing xz");
+        assert!(msg.contains("xz was not found"), "{msg}");
+
+        let bsd_xz = b"tar: Can't initialize filter; unable to run program \"xz\"\n";
+        let msg = tar_missing_helper(bsd_xz, Format::TarXz).expect("missing xz in bsdtar");
+        assert!(msg.contains("xz was not found"), "{msg}");
+
+        assert!(tar_missing_helper(b"tar: Damaged archive\n", Format::TarBz2).is_none());
+        assert!(tar_missing_helper(gnu_bz2, Format::Tar).is_none());
     }
 
     #[test]
@@ -4323,8 +4599,22 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         assert!(error.starts_with("this filesystem cannot publish a folder exclusively"));
         assert!(!dest.exists());
         assert!(staging.exists());
-        // Moving a directory into itself gives EINVAL. The old mkdir-claim
-        // fallback creates the child first and returns a different diagnostic.
+        // Sibling EINVAL (9p / WSL2 /mnt/c, FUSE without FUSE_RENAME2, NFS)
+        // maps to the same "cannot publish exclusively" message.
+        // https://github.com/torvalds/linux/blob/v6.14/fs/9p/vfs_inode.c
+        // https://github.com/torvalds/linux/blob/v6.14/fs/fuse/dir.c
+        let error = publish_linux(&staging, &dest, |_, _| {
+            Err(std::io::Error::from_raw_os_error(22))
+        })
+        .unwrap_err();
+        assert!(
+            error.starts_with("this filesystem cannot publish a folder exclusively"),
+            "{error}"
+        );
+        assert!(!dest.exists());
+        assert!(staging.exists());
+        // Moving a directory into itself gives EINVAL across different parents
+        // and must NOT be misreported as unsupported RENAME_NOREPLACE.
         // https://man7.org/linux/man-pages/man2/rename.2.html
         let child = staging.join("child");
         let error = publish_staging(&staging, &child).unwrap_err();
@@ -4332,6 +4622,7 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
             error.starts_with(&plain_io_error(&std::io::Error::from_raw_os_error(22))),
             "{error}"
         );
+        assert!(!error.contains("cannot publish a folder exclusively"));
         assert!(!child.exists());
         let error = publish_staging(&staging, &fixture.0.join("bad\0name")).unwrap_err();
         assert!(!error.contains("cannot publish a folder exclusively"));

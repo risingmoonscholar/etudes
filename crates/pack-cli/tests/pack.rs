@@ -851,6 +851,31 @@ fn fake_gzip_in_path_and_gzip_env_vars_never_affect_pack() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn non_utf8_filename_with_control_bytes_is_sanitized_in_stderr() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+
+    let base = Base::new("non-utf8-ctrl");
+    let src = base.path("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let bad = OsString::from_vec(b"bad\x1b[31m\xff.txt".to_vec());
+    std::fs::write(src.join(bad), b"x").unwrap();
+
+    let out = base.pack(&["src", "-o", "out.tar"]);
+    assert_eq!(out.status.code(), Some(2));
+    let stderr = text(&out.stderr);
+    assert!(
+        !stderr.contains('\x1b'),
+        "pack stderr emitted raw ESC byte: {stderr:?}"
+    );
+    assert!(
+        stderr.contains("bad?[31m"),
+        "expected sanitized path: {stderr:?}"
+    );
+}
+
 /// The binary, with its undo records kept in a throwaway state folder and
 /// sealed with a throwaway key, never the developer's own.
 fn pack_command() -> Command {

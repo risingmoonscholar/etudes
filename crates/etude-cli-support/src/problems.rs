@@ -726,6 +726,22 @@ pub fn scan_problem(tool: &str, typed: &Path, error: &ScanError) -> String {
             Some(RefusedLocation::SystemRoot(root)) => format!(
                 "{tool}: refused: {folder} is inside {root}, a system folder. These tools never organise it."
             ),
+            Some(RefusedLocation::NamedFolder(name)) if name == "Trash" => {
+                // `NamedFolder("Trash")` is returned only for the Freedesktop
+                // home Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`),
+                // never for an ordinary folder named `Trash`.
+                let place = if found
+                    .file_name()
+                    .is_some_and(|last| last.to_string_lossy() == "Trash")
+                {
+                    "is the desktop Trash"
+                } else {
+                    "is inside the desktop Trash"
+                };
+                format!(
+                    "{tool}: refused: {folder} {place}, which these tools never organise. Move the files elsewhere to tidy them."
+                )
+            }
             Some(RefusedLocation::NamedFolder(name)) => {
                 let name = shown_text(&name);
                 let place = if found
@@ -1401,8 +1417,10 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         {
-            assert!(line("/a/.local/share/Trash/files").contains("is inside a folder named Trash"));
-            assert!(line("/a/.local/share/Trash").contains("is a folder named Trash"));
+            assert!(line("/a/.local/share/Trash/files").contains("is inside the desktop Trash"));
+            assert!(line("/a/.local/share/Trash").contains("is the desktop Trash"));
+            assert!(!line("/a/.local/share/Trash").contains("a folder named Trash"));
+            assert!(!line("/a/.local/share/Trash/files").contains("a folder named Trash"));
             assert!(
                 line("/mnt/usb/.Trash-1000/files").contains("is inside a folder named .Trash-1000")
             );
