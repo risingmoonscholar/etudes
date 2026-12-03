@@ -276,6 +276,18 @@ fn run_main(args: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if !args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "version" | "--version" | "-V" | "help" | "verify" | "lesson"
+        )
+    }) && !args.iter().any(|arg| arg == "--no-journal")
+        && let Err(error) = etude_core::journal::try_state_dir()
+    {
+        eprintln!("sweep: {error}");
+        return refusal(etude_cli_support::reason::Code::MissingInput, None);
+    }
+
     // Status is a strictly read-only journal query. It must run before legacy
     // migration and expiry pruning, both of which can modify journal state.
     if args.first().is_some_and(|arg| arg == "status") {
@@ -685,71 +697,6 @@ fn flock_record(file: &std::fs::File, operation: i32) -> std::io::Result<()> {
         let error = std::io::Error::last_os_error();
         if error.kind() != std::io::ErrorKind::Interrupted {
             return Err(error);
-        }
-    }
-}
-
-/// An apply's hold on its own record, taken at its first recorded move and
-/// let go when the apply returns, so that `sweep status` reads the record as
-/// in progress rather than interrupted. The record's id holds this process's
-/// id and the time it was made, which is how the apply finds its own.
-struct ApplyHold {
-    started: u128,
-    tried: bool,
-    _file: Option<std::fs::File>,
-}
-
-impl ApplyHold {
-    fn new() -> Self {
-        Self {
-            started: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            tried: false,
-            _file: None,
-        }
-    }
-
-    fn update(&mut self, event: &etude_core::apply::StructuredProgress) {
-        if self.tried || event.phase != etude_core::apply::ProgressPhase::Advancing {
-            return;
-        }
-        self.tried = true;
-        let pid = std::process::id().to_string();
-        let Ok(entries) = std::fs::read_dir(etude_core::journal::state_dir()) else {
-            return;
-        };
-        let own = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter_map(|name| {
-                let id = name.strip_prefix("sweep-")?.strip_suffix(".journal")?;
-                let created = etude_core::journal::creation_time(id)?;
-                (id.split('-').nth(1) == Some(pid.as_str()) && created >= self.started)
-                    .then(|| (created, id.to_owned()))
-            })
-            .max();
-        let Some((_, id)) = own else {
-            return;
-        };
-        let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
-        let Some(file) = open_record_for_lock(&path) else {
-            return;
-        };
-        // flock(2): LOCK_EX | LOCK_NB. A status test holds its shared lock
-        // only for an instant, so try a few times; the apply never waits on
-        // anything longer.
-        for _ in 0..50 {
-            match flock_record(&file, 2 | 4) {
-                Ok(()) => {
-                    self._file = Some(file);
-                    return;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(std::time::Duration::from_millis(1));
-                }
-                Err(_) => return,
-            }
         }
     }
 }
@@ -4458,16 +4405,12 @@ fn run_apply_with_routes(
     let sealer = sl.as_ref().map(|s| s as &dyn etude_core::journal::Sealer);
     let mut progress =
         etude_cli_support::progress::Reporter::for_operation("sweep apply", operation);
-    let mut hold = ApplyHold::new();
     let result = etude_core::apply::apply_bound_with_structured_progress_outcome(
         p,
         context,
         sealer,
         None,
-        |event| {
-            hold.update(&event);
-            progress.update(event)
-        },
+        |event| progress.update(event),
     );
     progress.settle();
     etude_cli_support::envelope::apply_notices(&result);
@@ -6133,8 +6076,6 @@ fn waited_on(id: &str) -> bool {
 /// Saving the record replaces the file, so a hold on a file that is no longer
 /// the record is let go and taken again on the current one.
 ///
-/// No hold (a volume without advisory locks, or a record that cannot be
-/// opened) leaves undo as it was; the record is read again either way.
 fn hold_for_undo(id: &str, doing: &str) -> Option<std::fs::File> {
     if !etude_core::journal::valid_journal_id(id) {
         return None;
@@ -6159,23 +6100,10 @@ const WRITING_A_RECORD: &str = "is writing an undo record that this undo reads";
 
 /// The hold of [`hold_for_undo`] on the record file at `path`.
 fn hold_record(path: &Path, id: &str, doing: &str) -> Option<std::fs::File> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::MetadataExt;
-    unsafe extern "C" {
-        fn flock(fd: i32, operation: i32) -> i32;
-    }
-    // flock(2): LOCK_EX, with LOCK_NB unless waiting.
-    let lock = |file: &std::fs::File, wait: bool| loop {
-        if unsafe { flock(file.as_raw_fd(), if wait { 2 } else { 2 | 4 }) } == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() != std::io::ErrorKind::Interrupted {
-            return Err(error);
-        }
-    };
+    let lock = |file: &std::fs::File, wait: bool| flock_record(file, if wait { 2 } else { 2 | 4 });
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(true);
     // Do not follow a replacement symlink or block on a replacement FIFO.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -6348,7 +6276,10 @@ fn finish_undo(
     // Held until undo returns. Read the record again under the hold: another
     // undo may have restored files since it was first read. Every caller
     // passes a record with work left.
-    let hold = hold_for_undo(&j.id, WORKING_ON_THESE_FILES);
+    let Some(hold) = hold_for_undo(&j.id, WORKING_ON_THESE_FILES) else {
+        eprintln!("sweep: could not lock the undo record. Nothing was restored.");
+        return failure(etude_cli_support::reason::Code::JournalUnreadable, None);
+    };
     // Not through choose_waiting: this run holds the record, and a second
     // hold on it from this run would wait for itself.
     *j = match etude_core::Journal::load_sealed_exact("sweep", &j.id, sl) {

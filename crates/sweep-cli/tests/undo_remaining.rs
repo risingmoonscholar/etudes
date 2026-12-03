@@ -547,3 +547,17 @@ fn more_than_one_unopenable_record_is_counted() {
         "the folder undo stops at those records: {json}"
     );
 }
+
+#[test]
+fn undo_requires_a_writable_journal_lock_before_moving_any_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new("lock");
+    case.add("photo", "png");
+    let id = case.apply();
+    let record = case.state.0.join(format!("sweep-{id}.journal"));
+    std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let out = case.run(&["undo", "--id", &id]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("could not lock"));
+    assert!(case.root.0.join("photo_1.png").symlink_metadata().is_err());
+}

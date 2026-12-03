@@ -20,7 +20,9 @@
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
+#[cfg(any(test, not(unix)))]
+use std::time::UNIX_EPOCH;
 
 /// How a file got to its destination. Undo reverses each differently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,6 +213,8 @@ pub struct Metadata {
     /// one as it was made, and the device it is on. Empty for every other
     /// kind of record.
     pub created: Vec<CreatedDigest>,
+    /// Original permissions by move index, before a mount can mask them.
+    pub original_modes: std::collections::BTreeMap<usize, u32>,
 }
 
 /// The whole-content identity of one created entry, by its index.
@@ -365,26 +369,85 @@ impl std::fmt::Display for JournalError {
 ///   command to move it.
 /// - On every platform, `ETUDE_STATE_DIR` overrides everything.
 pub fn state_dir() -> PathBuf {
-    if let Ok(x) = std::env::var("ETUDE_STATE_DIR") {
-        return PathBuf::from(x);
+    try_state_dir().unwrap_or_else(|error| {
+        eprintln!("etudes: {error}");
+        std::process::exit(2)
+    })
+}
+
+/// Resolve the undo store without substituting a shared temporary directory.
+pub fn try_state_dir() -> io::Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("ETUDE_STATE_DIR").filter(|dir| !dir.is_empty()) {
+        return Ok(PathBuf::from(dir));
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let missing = || {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no state folder is configured. Set ETUDE_STATE_DIR to a folder for your undo records.",
+        )
+    };
     #[cfg(target_os = "linux")]
     {
-        let xdg_env = std::env::var("XDG_STATE_HOME").ok();
-        let (chosen, legacy) = resolve_linux_state_dir(&home, xdg_env.as_deref());
+        let xdg = std::env::var_os("XDG_STATE_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let Some(home) = home else {
+            return xdg.map(|path| path.join("etudes")).ok_or_else(missing);
+        };
+        let (chosen, legacy) = resolve_linux_state_dir(&home, xdg.as_deref());
         if let Some((old, new)) = legacy {
             static NOTICED: std::sync::Once = std::sync::Once::new();
             NOTICED.call_once(|| {
                 eprintln!("{}", legacy_linux_state_notice(&old, &new));
             });
         }
-        chosen
+        Ok(chosen)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        PathBuf::from(home).join("Library/Application Support/etudes")
+        home.map(|p| p.join("Library/Application Support/etudes"))
+            .ok_or_else(missing)
     }
+}
+
+/// Serialize state-folder updates. Local writers retain the released directory
+/// lock. Linux NFS requires a writable regular file for the exclusive lock.
+pub fn lock_state_folder(_path: &Path, folder: &fs::File) -> io::Result<fs::File> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h
+        if crate::linux_iflags::fstatfs_type(folder.as_raw_fd())? == 0x6969 {
+            return lock_state_file(_path);
+        }
+    }
+    let lock = folder.try_clone()?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn lock_state_file(directory: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    // Leave the name in place so every waiter locks the same inode.
+    // https://man7.org/linux/man-pages/man2/flock.2.html
+    // https://man7.org/linux/man-pages/man5/nfs.5.html
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
+        .open(directory.join(".sweep-state.lock"))?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::other("the state lock must be a regular file"));
+    }
+    file.lock()?;
+    Ok(file)
 }
 
 /// Resolve the Linux state directory per the XDG Base Directory Specification
@@ -399,15 +462,15 @@ pub fn state_dir() -> PathBuf {
 ///   `Some((old, new))` so the caller can tell the user once how to move it.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn resolve_linux_state_dir(
-    home: &str,
-    xdg_state_home: Option<&str>,
+    home: &Path,
+    xdg_state_home: Option<&Path>,
 ) -> (PathBuf, Option<(PathBuf, PathBuf)>) {
     let base = xdg_state_home
-        .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+        .filter(|v| v.is_absolute())
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
+        .unwrap_or_else(|| home.join(".local/state"));
     let xdg = base.join("etudes");
-    let legacy = PathBuf::from(home).join("Library/Application Support/etudes");
+    let legacy = home.join("Library/Application Support/etudes");
     if legacy != xdg && !xdg.exists() && legacy.exists() {
         (legacy.clone(), Some((legacy, xdg)))
     } else {
@@ -438,9 +501,11 @@ fn legacy_linux_state_notice(old: &Path, new: &Path) -> String {
 /// Where journals lived on macOS before issue #23. Only ever read by
 /// `migrate_legacy_state_dir`, and only to move what is there forward once.
 #[cfg(not(target_os = "linux"))]
-fn legacy_state_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join(".local/state/etudes")
+fn legacy_state_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join(".local/state/etudes"))
 }
 
 /// One-time macOS migration from the old XDG-style location to Application
@@ -454,11 +519,13 @@ fn legacy_state_dir() -> PathBuf {
 pub fn migrate_legacy_state_dir() {
     #[cfg(not(target_os = "linux"))]
     {
-        if std::env::var("ETUDE_STATE_DIR").is_ok() {
+        if std::env::var_os("ETUDE_STATE_DIR").is_some() {
             return;
         }
-        let new = state_dir();
-        let old = legacy_state_dir();
+        let Some(old) = legacy_state_dir() else {
+            return;
+        };
+        let Ok(new) = try_state_dir() else { return };
         if new.exists() || !old.exists() {
             return;
         }
@@ -690,7 +757,15 @@ fn append_progress(
 
 impl Journal {
     pub fn path(&self) -> PathBuf {
-        state_dir().join(format!("{}-{}.journal", self.tool, self.id))
+        self.path_in(&state_dir())
+    }
+
+    fn path_in(&self, store: &Path) -> PathBuf {
+        store.join(format!("{}-{}.journal", self.tool, self.id))
+    }
+
+    fn try_path(&self) -> Result<PathBuf, JournalError> {
+        Ok(self.path_in(&try_state_dir().map_err(JournalError::Io)?))
     }
 
     /// Serialise. Line-oriented so a truncated write loses at most one entry.
@@ -717,6 +792,9 @@ impl Journal {
         }
         if let Some(expires_at) = self.metadata.expires_at {
             s.push_str(&format!("expires\t{expires_at}\n"));
+        }
+        for (index, mode) in &self.metadata.original_modes {
+            s.push_str(&format!("mode\t{index}\t{mode:o}\n"));
         }
         for digest in &self.metadata.created {
             s.push_str(&format!(
@@ -825,6 +903,21 @@ impl Journal {
                             .map_err(|_| JournalError::Malformed("expiry"))?,
                     );
                 }
+                Some("mode") => {
+                    let ["mode", index, mode] = f.as_slice() else {
+                        return Err(JournalError::Malformed("original mode"));
+                    };
+                    let index = index
+                        .parse()
+                        .map_err(|_| JournalError::Malformed("mode index"))?;
+                    let mode = u32::from_str_radix(mode, 8)
+                        .ok()
+                        .filter(|m| *m <= 0o7777)
+                        .ok_or(JournalError::Malformed("original mode"))?;
+                    if j.metadata.original_modes.insert(index, mode).is_some() {
+                        return Err(JournalError::Malformed("duplicate mode"));
+                    }
+                }
                 Some("digest") if f.len() == 4 => {
                     let sha256: [u8; 32] = unhex(f[2])
                         .and_then(|bytes| bytes.try_into().ok())
@@ -917,10 +1010,7 @@ impl Journal {
     /// so [`Self::record_done`] can append progress frames to the same file.
     /// Rewriting the whole journal after every move was O(n²).
     pub fn save_sealed(&self, sealer: &dyn Sealer) -> Result<(), JournalError> {
-        let bytes = sealer
-            .seal(self.encode().as_bytes())
-            .map_err(JournalError::Seal)?;
-        self.write_bytes(&bytes)
+        self.save_base(sealer, false).map(drop)
     }
 
     /// Append one sealed "entry i finished via method" frame to the journal
@@ -938,17 +1028,24 @@ impl Journal {
     /// Open only an existing base journal; never create a missing journal.
     /// The caller must drop this handle before replacing the journal by save.
     pub(crate) fn progress_writer(&self) -> Result<ProgressWriter, JournalError> {
+        use std::os::unix::fs::OpenOptionsExt;
         let file = fs::OpenOptions::new()
             .append(true)
-            .open(self.path())
+            .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
+            .open(self.try_path()?)
             .map_err(JournalError::Io)?;
+        if !file.metadata().map_err(JournalError::Io)?.is_file() {
+            return Err(JournalError::Malformed("journal must be a regular file"));
+        }
         Ok(ProgressWriter { file })
     }
 
-    /// The progress writer for one apply run; see [`RunWriter`].
-    pub(crate) fn run_writer(&self) -> Result<RunWriter, JournalError> {
+    /// Publish the base already locked, and keep that same append descriptor
+    /// for the run. A visible record can never be claimed before its writer.
+    pub(crate) fn save_for_apply(&self, sealer: &dyn Sealer) -> Result<RunWriter, JournalError> {
+        let file = self.save_base(sealer, true)?;
         Ok(RunWriter {
-            writer: self.progress_writer()?,
+            writer: ProgressWriter { file },
             finished: false,
         })
     }
@@ -1075,7 +1172,9 @@ impl Journal {
         if !valid_component(tool, 64) {
             return Err(JournalError::Malformed("invalid journal tool"));
         }
-        let path = state_dir().join(format!("{tool}-{id}.journal"));
+        let path = try_state_dir()
+            .map_err(JournalError::Io)?
+            .join(format!("{tool}-{id}.journal"));
         let metadata =
             crate::scan::observe_read("metadata", fs::symlink_metadata(&path)).map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
@@ -1330,13 +1429,17 @@ impl Journal {
             .load(tool, sealer)
     }
 
-    fn write_bytes(&self, bytes: &[u8]) -> Result<(), JournalError> {
-        let dir = state_dir();
+    fn save_base(&self, sealer: &dyn Sealer, lock: bool) -> Result<fs::File, JournalError> {
+        use std::os::unix::fs::OpenOptionsExt;
+        let bytes = sealer
+            .seal(self.encode().as_bytes())
+            .map_err(JournalError::Seal)?;
+        let dir = try_state_dir().map_err(JournalError::Io)?;
         fs::create_dir_all(&dir).map_err(JournalError::Io)?;
         // 0700, not 0600: a directory needs the execute bit to be entered, so
         // 0600 makes it impossible to create the journal inside it.
         restrict_dir(&dir);
-        let p = self.path();
+        let p = self.path_in(&dir);
         // Write to a temp file in the same directory, then rename: a crash
         // mid-write cannot leave a half-parsed journal. The rename also
         // atomically discards any previously-appended progress frames. There
@@ -1345,18 +1448,34 @@ impl Journal {
         let tmp = p.with_extension("journal.tmp");
         let len =
             u32::try_from(bytes.len()).map_err(|_| JournalError::Malformed("journal too large"))?;
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
+            .open(&tmp)
+            .map_err(JournalError::Io)?;
+        if !file.metadata().map_err(JournalError::Io)?.is_file() {
+            return Err(JournalError::Malformed(
+                "temporary journal must be a regular file",
+            ));
+        }
         let written = (|| {
-            let mut f = fs::File::create(&tmp)?;
+            // NFS emulates flock with a whole-file record lock. LOCK_EX
+            // requires a writable descriptor. Lock before publishing the name.
+            // https://man7.org/linux/man-pages/man2/flock.2.html
+            // https://man7.org/linux/man-pages/man5/nfs.5.html
+            if lock {
+                file.lock()?;
+            }
+            file.set_len(0)?;
             restrict(&tmp);
-            f.write_all(&len.to_le_bytes())?;
-            f.write_all(bytes)?;
-            f.sync_all()?;
-            drop(f);
+            file.write_all(&len.to_le_bytes())?;
+            file.write_all(&bytes)?;
+            file.sync_all()?;
             fs::rename(&tmp, &p)
         })();
         if let Err(error) = written {
-            // A save that failed (a full disk) must not leave its partial
-            // temporary file behind as if it were a record.
             let _ = fs::remove_file(&tmp);
             return Err(JournalError::Io(error));
         }
@@ -1366,11 +1485,11 @@ impl Journal {
         // leave the entry pointing at the old file (or nothing) even though
         // the new bytes are safely on disk.
         sync_dir(p.parent().unwrap_or(&dir))?;
-        Ok(())
+        Ok(file)
     }
 
     pub fn forget(&self) -> Result<(), JournalError> {
-        fs::remove_file(self.path()).map_err(JournalError::Io)
+        fs::remove_file(self.try_path()?).map_err(JournalError::Io)
     }
 }
 
@@ -1382,7 +1501,7 @@ impl Journal {
 /// asked before the work, so a store that cannot be written refuses with
 /// nothing done. It cannot promise the later save: the disk can still fill.
 pub fn store_writable() -> Result<(), JournalError> {
-    let dir = state_dir();
+    let dir = try_state_dir().map_err(JournalError::Io)?;
     fs::create_dir_all(&dir).map_err(JournalError::Io)?;
     restrict_dir(&dir);
     let nanos = SystemTime::now()
@@ -1438,8 +1557,10 @@ fn expired_candidates() -> Vec<(String, JournalCandidate)> {
     let Some(cutoff) = ttl_cutoff() else {
         return Vec::new();
     };
-    let Ok(rd) = crate::scan::observe_read("directory_enumeration", fs::read_dir(state_dir()))
-    else {
+    let Ok(rd) = crate::scan::observe_read(
+        "directory_enumeration",
+        try_state_dir().and_then(fs::read_dir),
+    ) else {
         return Vec::new();
     };
     let mut found = Vec::new();
@@ -1703,8 +1824,9 @@ pub fn candidates_unordered(tool: &str) -> Result<Vec<JournalCandidate>, Journal
 
 /// Inventory journals across tool namespaces without relying on recency.
 pub fn all_candidates_unordered() -> Result<Vec<(String, JournalCandidate)>, JournalError> {
-    let entries = crate::scan::observe_read("directory_enumeration", fs::read_dir(state_dir()))
-        .map_err(|error| {
+    let dir = try_state_dir().map_err(JournalError::Io)?;
+    let entries =
+        crate::scan::observe_read("directory_enumeration", fs::read_dir(dir)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 JournalError::NotFound
             } else {
@@ -1756,7 +1878,7 @@ fn candidates_with_times_as(
     category: &'static str,
 ) -> Result<Vec<(SystemTime, JournalCandidate)>, JournalError> {
     let prefix = format!("{tool}-");
-    let dir = state_dir();
+    let dir = try_state_dir().map_err(JournalError::Io)?;
     let mut journals = Vec::new();
     let entries = crate::scan::observe_read(category, fs::read_dir(&dir)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -1831,6 +1953,31 @@ fn sync_dir(_dir: &Path) -> Result<(), JournalError> {
     Ok(())
 }
 
+pub fn mtime_seconds(md: &fs::Metadata) -> i64 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        md.mtime()
+    }
+    #[cfg(not(unix))]
+    {
+        md.modified()
+            .ok()
+            .map_or(0, |time| match time.duration_since(UNIX_EPOCH) {
+                Ok(d) => d.as_secs() as i64,
+                Err(e) => {
+                    -(e.duration().as_secs() as i64) - i64::from(e.duration().subsec_nanos() != 0)
+                }
+            })
+    }
+}
+
+// Older fingerprints mapped every pre-epoch time to zero. Inode, size
+// and content checks still apply when recovering those entries.
+pub fn mtime_matches(recorded: i64, actual: i64) -> bool {
+    recorded == actual || (recorded == 0 && actual < 0)
+}
+
 /// Facts about a file, captured at apply time and re-checked at undo time.
 ///
 /// Package directories (`.app`, `.photoslibrary`) are moved as single units, so
@@ -1840,21 +1987,23 @@ fn sync_dir(_dir: &Path) -> Result<(), JournalError> {
 /// stash, which moves everything including packages; sweep would have hit the
 /// same panic the first time a `.app` landed in a group.
 pub fn fingerprint(p: &Path) -> io::Result<(u64, i64, u64, u64)> {
+    let md = crate::scan::observe_read("metadata", fs::symlink_metadata(p))?;
+    fingerprint_metadata(p, &md)
+}
+
+pub(crate) fn fingerprint_metadata(
+    p: &Path,
+    md: &fs::Metadata,
+) -> io::Result<(u64, i64, u64, u64)> {
     // symlink_metadata, not metadata: a symlink must be identified by the LINK,
     // never by its target. Following it makes the link's fingerprint change
     // whenever the target does. stash found this with a link pointing at the
     // folder being emptied. It reported the link as modified and refused to
     // restore it.
-    let md = crate::scan::observe_read("metadata", fs::symlink_metadata(p))?;
     let size = md.len();
     // Neither a directory nor a symlink can be opened for hashing.
     let opaque = md.is_dir() || md.file_type().is_symlink();
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
+    let mtime = mtime_seconds(md);
     #[cfg(unix)]
     let inode = {
         use std::os::unix::fs::MetadataExt;
@@ -3607,6 +3756,67 @@ mod tests {
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
     }
 
+    #[test]
+    fn state_file_lock_stays_on_one_writable_regular_file() {
+        let dir = std::env::temp_dir().join(format!("etude-state-lock-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let first = lock_state_file(&dir).unwrap();
+        let name = dir.join(".sweep-state.lock");
+        let second = fs::File::options().write(true).open(&name).unwrap();
+        assert!(matches!(
+            second.try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+        drop(first);
+        second.try_lock().unwrap();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn state_paths_preserve_non_unicode_and_require_a_configured_location() {
+        use std::os::unix::ffi::OsStringExt;
+        const CHILD: &str = "ETUDE_STATE_PATH_TEST_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let test = "journal::tests::state_paths_preserve_non_unicode_and_require_a_configured_location";
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env("ETUDE_JOURNAL_KEY", "34".repeat(32))
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                child.status.success(),
+                "{}",
+                String::from_utf8_lossy(&child.stderr)
+            );
+            assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+            return;
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap();
+        let raw = PathBuf::from(std::ffi::OsString::from_vec(b"/state-\xff".to_vec()));
+        let _home = RestoreEnvVar::unset("HOME");
+        let _xdg = RestoreEnvVar::unset("XDG_STATE_HOME");
+        let _state = RestoreEnvVar::unset("ETUDE_STATE_DIR");
+        assert!(
+            try_state_dir()
+                .unwrap_err()
+                .to_string()
+                .contains("ETUDE_STATE_DIR")
+        );
+        {
+            let _override = RestoreEnvVar::set("ETUDE_STATE_DIR", &raw);
+            assert_eq!(try_state_dir().unwrap(), raw);
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _xdg = RestoreEnvVar::set("XDG_STATE_HOME", &raw);
+            assert_eq!(try_state_dir().unwrap(), raw.join("etudes"));
+        }
+        let _home = RestoreEnvVar::set("HOME", &raw);
+        assert!(try_state_dir().unwrap().starts_with(raw));
+    }
+
     /// Issue #23's contract: the un-overridden default is the macOS
     /// convention, not the old XDG path. Testing HOME directly rather than
     /// spawning the real binary -- an earlier attempt at this hung a live
@@ -3692,20 +3902,18 @@ mod tests {
             std::env::temp_dir().join(format!("etudes_linux_xdg_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
         fs::create_dir_all(&fake_home).unwrap();
-        let home_str = fake_home.to_string_lossy().into_owned();
 
         // Unset, empty, or relative XDG_STATE_HOME falls back to $HOME/.local/state/etudes.
         let default_expected = fake_home.join(".local/state/etudes");
         for value in [None, Some(""), Some("relative/state"), Some("./state")] {
-            let (chosen, notice) = resolve_linux_state_dir(&home_str, value);
+            let (chosen, notice) = resolve_linux_state_dir(&fake_home, value.map(Path::new));
             assert_eq!(chosen, default_expected, "value={value:?}");
             assert!(notice.is_none(), "value={value:?}");
         }
 
         // Absolute XDG_STATE_HOME is honored.
         let custom_xdg = fake_home.join("custom-state");
-        let custom_str = custom_xdg.to_string_lossy().into_owned();
-        let (chosen, notice) = resolve_linux_state_dir(&home_str, Some(&custom_str));
+        let (chosen, notice) = resolve_linux_state_dir(&fake_home, Some(&custom_xdg));
         assert_eq!(chosen, custom_xdg.join("etudes"));
         assert!(notice.is_none());
 
@@ -3713,7 +3921,7 @@ mod tests {
         let legacy = fake_home.join("Library/Application Support/etudes");
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("sweep-old.journal"), b"legacy").unwrap();
-        let (chosen, notice) = resolve_linux_state_dir(&home_str, None);
+        let (chosen, notice) = resolve_linux_state_dir(&fake_home, None);
         assert_eq!(chosen, legacy);
         let (old, new) = notice.expect("fallback must produce a move notice");
         assert_eq!(old, legacy);
@@ -3725,7 +3933,7 @@ mod tests {
 
         // Once the new XDG directory exists, the XDG path wins with no notice.
         fs::create_dir_all(&default_expected).unwrap();
-        let (chosen, notice) = resolve_linux_state_dir(&home_str, None);
+        let (chosen, notice) = resolve_linux_state_dir(&fake_home, None);
         assert_eq!(chosen, default_expected);
         assert!(notice.is_none());
 
@@ -3874,7 +4082,7 @@ mod metadata_tests {
         let metadata = Metadata {
             reason: Some("demo at 3pm \\ with a backslash".into()),
             expires_at: Some(1_900_000_000),
-            created: Vec::new(),
+            ..Metadata::default()
         };
         let text = stash_journal(metadata.clone()).encode();
         assert!(text.contains("\nreason\t"), "{text}");
@@ -3882,6 +4090,43 @@ mod metadata_tests {
         let back = Journal::decode(&text).unwrap();
         assert_eq!(back.metadata, metadata);
         assert_eq!(back.entries.len(), 1);
+    }
+
+    #[test]
+    fn original_mode_is_a_base_line_skipped_by_the_released_reader() {
+        let mut j = stash_journal(Default::default());
+        let released = j.encode();
+        j.metadata.original_modes.insert(0, 0o600);
+        let encoded = j.encode();
+        assert_eq!(
+            Journal::decode(&encoded).unwrap().metadata.original_modes[&0],
+            0o600
+        );
+        // stash-v0.5.5 Journal::decode dispatches on the first field and its
+        // wildcard arm ignores the entire unknown line. All known lines,
+        // including the header and the move's field count, must be identical.
+        let mut known = String::new();
+        assert!(encoded.lines().any(|line| line == "mode\t0\t600"));
+        for line in encoded.lines() {
+            if matches!(
+                line.split('\t').next(),
+                Some(
+                    "sweep-journal 2"
+                        | "identity"
+                        | "root"
+                        | "mv"
+                        | "dir"
+                        | "guard"
+                        | "reason"
+                        | "expires"
+                        | "digest"
+                )
+            ) {
+                known.push_str(line);
+                known.push('\n');
+            }
+        }
+        assert_eq!(known, released);
     }
 
     #[test]
@@ -3902,7 +4147,7 @@ mod metadata_tests {
         let good = stash_journal(Metadata {
             reason: None,
             expires_at: Some(5),
-            created: Vec::new(),
+            ..Metadata::default()
         })
         .encode();
         let bad = good.replace("expires\t5", "expires\tsoon");

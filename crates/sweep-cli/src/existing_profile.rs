@@ -384,7 +384,7 @@ pub(crate) fn remove_stale_pending_named(dir: &std::path::Path, prefix: &str, su
             continue;
         }
         let mut options = std::fs::OpenOptions::new();
-        options.read(true);
+        options.read(true).write(true);
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
         let Ok(file) = options.open(&path) else {
@@ -621,7 +621,8 @@ impl PendingRoutes {
         // + flock(2), so no other writer can ever see our new pending file
         // unlocked between open(2) and flock(2).
         let folder = std::fs::File::open(&parent).map_err(|e| prepare_io(what(), &parent, &e))?;
-        folder.lock().map_err(|e| prepare_io(what(), &parent, &e))?;
+        let lock = etude_core::journal::lock_state_folder(&parent, &folder)
+            .map_err(|e| prepare_io(what(), &parent, &e))?;
         remove_stale_pending(&parent);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -642,6 +643,7 @@ impl PendingRoutes {
             let _ = std::fs::remove_file(&temp);
             return Err(prepare_io(what(), &parent, &e));
         }
+        drop(lock);
         drop(folder);
         pending.temp = Some((temp, file));
         let (_, file) = pending.temp.as_mut().expect("just set");
@@ -670,7 +672,7 @@ impl PendingRoutes {
         // Hold the folder for the compare and the rename, so two sweeps saving
         // at once cannot both pass the check and lose one's routes.
         let folder = std::fs::File::open(&parent).map_err(io)?;
-        folder.lock().map_err(io)?;
+        let _lock = etude_core::journal::lock_state_folder(&parent, &folder).map_err(io)?;
         let current = match std::fs::read(&self.path) {
             Ok(bytes) => Some(bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,

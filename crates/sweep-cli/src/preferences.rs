@@ -428,7 +428,7 @@ pub(crate) fn save_at(path: &Path, new: &[MemoryRule]) -> Result<Saved, String> 
     // Hold the folder for the read, the merge and the rename, so two sweeps
     // saving at once cannot both read the old file and lose one's rules.
     let folder = std::fs::File::open(&parent).map_err(io)?;
-    folder.lock().map_err(io)?;
+    let _lock = etude_core::journal::lock_state_folder(&parent, &folder).map_err(io)?;
     crate::existing_profile::remove_stale_pending_named(&parent, PENDING_PREFIX, PENDING_SUFFIX);
     let original = match read_bounded(path) {
         Ok(bytes) => Some(

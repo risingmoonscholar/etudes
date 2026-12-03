@@ -905,14 +905,23 @@ fn apply_plan_with_structured_progress(
                     continue;
                 };
                 let dst = dest_dir.join(name);
-                if dst.exists() {
+                if dst.symlink_metadata().is_ok() {
                     return Err(ApplyError::DestinationExists(dst));
                 }
                 if !planned_destinations.insert(dedupe_key(&dst, folds)?) {
                     return Err(ApplyError::DestinationCollision(dst));
                 }
                 let (size, mtime_secs, inode, edge_hash) = if sealer.is_some() {
-                    fingerprint(src).map_err(ApplyError::Io)?
+                    let md = crate::scan::observe_read("metadata", src.symlink_metadata())
+                        .map_err(ApplyError::Io)?;
+                    #[cfg(target_os = "linux")]
+                    if md.is_file() {
+                        use std::os::unix::fs::MetadataExt;
+                        j.metadata
+                            .original_modes
+                            .insert(j.entries.len(), md.mode() & 0o7777);
+                    }
+                    crate::journal::fingerprint_metadata(src, &md).map_err(ApplyError::Io)?
                 } else {
                     // Without a journal there is nowhere to retain this content
                     // fingerprint, so do not open the user's file just to discard it.
@@ -963,20 +972,16 @@ fn apply_plan_with_structured_progress(
             });
         }
 
-        // Journal first. Nothing has moved yet.
-        if let Some(sl) = sealer {
-            j.save_sealed(sl).map_err(ApplyError::Journal)?;
+        let mut progress_writer = if let Some(sl) = sealer {
+            let writer = j.save_for_apply(sl).map_err(ApplyError::Journal)?;
             durable_journal_id = Some(id.clone());
-        }
+            Some(writer)
+        } else {
+            None
+        };
         if let Some(hook) = faults.after_journal.as_mut() {
             hook(0, &plan.root);
         }
-
-        // Flushes once when this run ends, an error return included.
-        let mut progress_writer = sealer
-            .map(|_| j.run_writer())
-            .transpose()
-            .map_err(ApplyError::Journal)?;
 
         let mut moved = 0usize;
         let mut held_tagged = 0usize;
@@ -1084,6 +1089,10 @@ fn apply_plan_with_structured_progress(
             let source = SourceCheck {
                 #[cfg(target_os = "linux")]
                 operation: &id,
+                #[cfg(target_os = "linux")]
+                permissions: linux::CopyPermissions::Forward(
+                    j.metadata.original_modes.get(&i).copied(),
+                ),
                 path: &from,
                 folder: from
                     .parent()
@@ -1193,6 +1202,10 @@ fn apply_plan_with_structured_progress(
                 let back = SourceCheck {
                     #[cfg(target_os = "linux")]
                     operation: &id,
+                    #[cfg(target_os = "linux")]
+                    permissions: linux::CopyPermissions::Restore(
+                        j.metadata.original_modes.get(&i).copied(),
+                    ),
                     path: &to,
                     folder: checked_folder,
                     item: file_identity(&to),
@@ -1496,10 +1509,8 @@ fn apply_tags(
         return Ok(report);
     }
     // Journal first. Nothing has been written yet.
-    j.save_sealed(sl).map_err(ApplyError::Journal)?;
+    let mut progress_writer = j.save_for_apply(sl).map_err(ApplyError::Journal)?;
     *durable_journal_id = Some(id);
-    // Flushes once when this run ends, an error return included.
-    let mut progress_writer = j.run_writer().map_err(ApplyError::Journal)?;
     for i in 0..j.entries.len() {
         if fail_at == Some(i) {
             return Err(ApplyError::Injected(i));
@@ -2244,6 +2255,8 @@ fn source_change(error: &io::Error) -> Option<SourceChanged> {
 struct SourceCheck<'a> {
     #[cfg(target_os = "linux")]
     operation: &'a str,
+    #[cfg(target_os = "linux")]
+    permissions: linux::CopyPermissions,
     path: &'a Path,
     folder: Option<(u64, u64)>,
     item: Option<(u64, u64)>,
@@ -2256,6 +2269,8 @@ impl<'a> SourceCheck<'a> {
         Self {
             #[cfg(target_os = "linux")]
             operation: "standalone",
+            #[cfg(target_os = "linux")]
+            permissions: linux::CopyPermissions::Forward(None),
             path,
             folder: None,
             item: None,
@@ -2385,6 +2400,7 @@ mod at {
     pub const O_RDONLY: core::ffi::c_int = 0x0000;
     pub const S_IFMT: u16 = 0o170000;
     pub const S_IFREG: u16 = 0o100000;
+    pub const EEXIST: i32 = 17;
     pub const ENOENT: i32 = 2;
     pub const EXDEV: i32 = 18;
     pub const ENOTDIR: i32 = 20;
@@ -2699,9 +2715,8 @@ pub fn move_one_for_tests(from: &Path, to: &Path) -> io::Result<Method> {
 /// (1<<17)`, which fails if the destination already exists. That last flag is
 /// essential on APFS when two different Unicode spellings resolve to one
 /// directory entry. The copy is made with `fcopyfile` into a file this move
-/// creates itself with `openat(folder, name, O_CREAT | O_EXCL | ...)`, so the
-/// exclusive create, not the flag, is what refuses an existing destination
-/// now; the flag stays in the request so the two cannot disagree.
+/// creates with exclusive openat at a temporary name. renameatx_np(RENAME_EXCL)
+/// then publishes the synced file and refuses any existing destination.
 // Module-level, not local to copy_data_and_stat, so a unit test can bind to
 // the actual production value instead of redeclaring its own copy that
 // could silently drift from what the real call site requests. A review
@@ -2754,42 +2769,94 @@ fn copy_data_and_stat(
     }
     // SAFETY: openat returned a new descriptor that nothing else owns.
     let source = unsafe { fs::File::from_raw_fd(source_fd) };
-    let name = c_path(leaf)?;
-    // SAFETY: a valid NUL-terminated string and an open descriptor. The mode
-    // is passed as the variadic argument, promoted to an unsigned int as C
-    // does; COPYFILE_STAT then sets the source's own mode.
-    let fd = unsafe {
-        at::openat(
-            folder.as_raw_fd(),
-            name.as_ptr(),
-            at::O_CREAT | at::O_EXCL | at::O_WRONLY | at::O_NOFOLLOW | at::O_CLOEXEC,
-            0o600 as core::ffi::c_uint,
-        )
-    };
-    if fd < 0 {
-        return crate::scan::observe_read("cross_device_bytes", Err(io::Error::last_os_error()));
-    }
-    // SAFETY: openat returned a new descriptor that nothing else owns.
-    let copy = unsafe { fs::File::from_raw_fd(fd) };
-    // SAFETY: two open descriptors, and a null state pointer is documented
-    // as valid -- "less control... but [it] will work normally".
-    let rc = unsafe {
-        at::fcopyfile(
-            source.as_raw_fd(),
-            copy.as_raw_fd(),
-            std::ptr::null_mut(),
-            COPY_DATA_AND_STAT_FLAGS,
-        )
-    };
-    let outcome = if rc == 0 {
-        Ok((source, copy))
-    } else {
-        let error = io::Error::last_os_error();
-        drop(copy);
-        let _ = unlink_at(folder, leaf);
-        Err(error)
+    let (stage, copy) = reserve_copy_stage(folder, leaf)?;
+    use std::os::unix::fs::MetadataExt;
+    let made = copy.metadata().map(|m| (m.dev(), m.ino()))?;
+    let outcome = (|| {
+        // Short-name aliases and filesystem collation can identify two
+        // spellings as one entry. Check before writing any source bytes.
+        match identity_at(folder, leaf) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::from_raw_os_error(at::EEXIST)),
+        }
+        #[cfg(test)]
+        let state = MAC_COPY_STATE.get();
+        #[cfg(not(test))]
+        let state = std::ptr::null_mut();
+        // Apple's copyfile(3) copies between the two open descriptors.
+        // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.3
+        let rc = unsafe {
+            at::fcopyfile(
+                source.as_raw_fd(),
+                copy.as_raw_fd(),
+                state,
+                COPY_DATA_AND_STAT_FLAGS,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if source.metadata()?.len() != copy.metadata()?.len() {
+            return Err(io::Error::other(COPY_MISMATCH));
+        }
+        copy.sync_all()?;
+        if identity_at(folder, &stage)? != made {
+            return Err(io::Error::other("the staging name changed during the move"));
+        }
+        // renameatx_np(RENAME_EXCL) atomically publishes the complete copy.
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/rename.2
+        rename_excl_at(folder, &stage, folder, leaf)
+    })();
+    let outcome = match outcome {
+        Ok(()) => Ok((source, copy)),
+        Err(e) => Err(undo_copy(
+            e,
+            source.metadata().is_ok_and(|m| m.nlink() > 0),
+            folder,
+            &stage,
+            made,
+        )),
     };
     crate::scan::observe_read("cross_device_bytes", outcome)
+}
+
+#[cfg(target_os = "macos")]
+fn reserve_copy_stage(
+    folder: &fs::File,
+    final_name: &std::ffi::OsStr,
+) -> io::Result<(std::ffi::OsString, fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stage = std::ffi::OsString::from(format!(".etude-stage-{}-{n}", std::process::id()));
+        if stage.as_bytes().eq_ignore_ascii_case(final_name.as_bytes()) {
+            continue;
+        }
+        let name = c_path(&stage)?;
+        // openat(O_EXCL) reserves a fresh private inode inside the pinned folder.
+        let fd = unsafe {
+            at::openat(
+                folder.as_raw_fd(),
+                name.as_ptr(),
+                at::O_CREAT | at::O_EXCL | at::O_WRONLY | at::O_NOFOLLOW | at::O_CLOEXEC,
+                0o600 as core::ffi::c_uint,
+            )
+        };
+        if fd >= 0 {
+            return Ok((stage, unsafe { fs::File::from_raw_fd(fd) }));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    Err(io::Error::other(
+        "could not reserve a copy staging name after 128 attempts",
+    ))
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -2989,6 +3056,8 @@ fn copy_unlink(
     // failure removes the copy, so a failed move leaves nothing behind.
     let checked = (|| {
         use std::os::unix::fs::MetadataExt;
+        // Persist the published name before removing the source.
+        folder.sync_all()?;
         #[cfg(test)]
         COPY_MADE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -3023,9 +3092,10 @@ fn copy_unlink(
         }
         unlink_at(from_folder, from_leaf)
     })();
-    drop(copy);
     match checked {
-        Ok(()) => Ok(Method::CopyUnlink),
+        // A failed post-unlink sync must keep the published name for recovery.
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fsync.2
+        Ok(()) => from_folder.sync_all().map(|()| Method::CopyUnlink),
         Err(error) => {
             // The source still exists while its file has a name anywhere,
             // even if it was moved aside. A source deleted outright leaves
@@ -3045,6 +3115,7 @@ fn copy_unlink(
 type CopyHook = Box<dyn FnOnce(&Path)>;
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
+    static MAC_COPY_STATE: std::cell::Cell<*mut core::ffi::c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static AFTER_COPY: std::cell::RefCell<Option<CopyHook>> =
         const { std::cell::RefCell::new(None) };
     /// Runs once the copy exists, before the source is read again.
@@ -3212,7 +3283,7 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
 }
 
 fn recovery_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
-    if recorded == actual {
+    if crate::journal::mtime_matches(recorded, actual) {
         return true;
     }
     #[cfg(target_os = "linux")]
@@ -3295,13 +3366,11 @@ pub fn items_not_as_left(j: &Journal) -> usize {
             Ok(metadata) => {
                 e.from.symlink_metadata().is_ok()
                     || metadata.len() != e.size
-                    || metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_none_or(|time| {
-                            !recovery_mtime_matches(&e.to, e.mtime_secs, time.as_secs() as i64)
-                        })
+                    || !recovery_mtime_matches(
+                        &e.to,
+                        e.mtime_secs,
+                        crate::journal::mtime_seconds(&metadata),
+                    )
             }
         })
         .count()
@@ -3680,7 +3749,7 @@ fn undo_selected_with_progress(
             }
             if let Some(parent) = e.from.parent()
                 && !validated_directory_matches(j, parent)
-                && (e.to.exists() || !e.from.exists())
+                && (e.to.symlink_metadata().is_ok() || e.from.symlink_metadata().is_err())
             {
                 r.error = Some(ApplyError::DestinationDirectoryChanged(
                     parent.to_path_buf(),
@@ -3692,8 +3761,8 @@ fn undo_selected_with_progress(
                 continue;
             }
             if !cfg!(target_os = "linux")
-                && e.to.exists()
-                && e.from.exists()
+                && e.to.symlink_metadata().is_ok()
+                && e.from.symlink_metadata().is_ok()
                 && same_file(&e.to, &e.from)
             {
                 match fs::remove_file(&e.to) {
@@ -3703,7 +3772,7 @@ fn undo_selected_with_progress(
                         break;
                     }
                 }
-            } else if e.to.exists() && !e.from.exists() {
+            } else if e.to.symlink_metadata().is_ok() && e.from.symlink_metadata().is_err() {
                 // Issue #14's shape: the move landed and the crash beat the
                 // done record. The fingerprint must still match what apply
                 // recorded, or this is not the file sweep moved.
@@ -3742,7 +3811,7 @@ fn undo_selected_with_progress(
                     if let Some(hook) = before_move.as_mut() {
                         hook(i, &e.from);
                     }
-                    match move_back(j, &e, source) {
+                    match move_back(j, i, &e, source) {
                         Ok(outcome) => {
                             outcome.report_notices(&mut r.move_notices, i, &e.from);
                             r.restored += 1;
@@ -3760,14 +3829,14 @@ fn undo_selected_with_progress(
         }
         if let Some(parent) = e.from.parent()
             && !validated_directory_matches(j, parent)
-            && (e.to.exists() || !e.from.exists())
+            && (e.to.symlink_metadata().is_ok() || e.from.symlink_metadata().is_err())
         {
             r.error = Some(ApplyError::DestinationDirectoryChanged(
                 parent.to_path_buf(),
             ));
             break;
         }
-        if !e.to.exists() {
+        if e.to.symlink_metadata().is_err() {
             // The destination is gone and the entry still says Moved. That is
             // consistent with a killed undo having moved the file home in the
             // gap between the move and its record — but consistent is not
@@ -3783,7 +3852,7 @@ fn undo_selected_with_progress(
             // Inode is deliberately not compared. A cross-device undo copies
             // rather than renames, so it legitimately changes; size, mtime and
             // the edge hash survive either path.
-            let is_the_file = e.from.exists()
+            let is_the_file = e.from.symlink_metadata().is_ok()
                 && match fingerprint(&e.from) {
                     Ok((size, mtime, _inode, hash)) => {
                         size == e.size
@@ -3831,7 +3900,7 @@ fn undo_selected_with_progress(
             advance!();
             continue;
         }
-        if e.from.exists() {
+        if e.from.symlink_metadata().is_ok() {
             // Something is at the origin. A review talked me out of treating a
             // same-inode pair here as a half-move to collapse: at this point
             // the entry says the move COMPLETED, so both names existing is far
@@ -3874,7 +3943,7 @@ fn undo_selected_with_progress(
         if let Some(hook) = before_move.as_mut() {
             hook(i, &e.from);
         }
-        match move_back(j, &e, source) {
+        match move_back(j, i, &e, source) {
             Ok(outcome) => {
                 outcome.report_notices(&mut r.move_notices, i, &e.from);
                 j.entries[i].state = EntryState::Reversed;
@@ -3948,11 +4017,7 @@ fn tag_file_identity(path: &Path) -> io::Result<(u64, i64, u64)> {
     if !metadata.is_file() {
         return Err(io::Error::other("tag target is not a regular file"));
     }
-    let mtime = metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs() as i64;
+    let mtime = crate::journal::mtime_seconds(&metadata);
     #[cfg(unix)]
     let inode = {
         use std::os::unix::fs::MetadataExt;
@@ -4111,6 +4176,8 @@ fn moved_source<'a>(
     Ok(SourceCheck {
         #[cfg(target_os = "linux")]
         operation: &journal.id,
+        #[cfg(target_os = "linux")]
+        permissions: linux::CopyPermissions::Restore(None),
         path: moved,
         folder: Some(folder),
         item,
@@ -4124,6 +4191,7 @@ fn moved_source<'a>(
 /// side, is the named folder-changed refusal.
 fn move_back(
     journal: &Journal,
+    _index: usize,
     entry: &Entry,
     source: SourceCheck<'_>,
 ) -> Result<MoveOutcome, ApplyError> {
@@ -4131,6 +4199,13 @@ fn move_back(
         .from
         .parent()
         .and_then(|parent| validated_identity(journal, parent));
+    #[cfg(target_os = "linux")]
+    let source = SourceCheck {
+        permissions: linux::CopyPermissions::Restore(
+            journal.metadata.original_modes.get(&_index).copied(),
+        ),
+        ..source
+    };
     move_into_validated(source, &entry.from, origin).map_err(|error| {
         if is_folder_changed(&error) {
             ApplyError::DestinationDirectoryChanged(
@@ -4343,6 +4418,92 @@ mod tests {
         assert!(matches!(method, Ok(Method::Rename)), "{method:?}");
         assert!(!source.exists());
         assert_eq!(fs::read(dropbox.join("a.txt")).expect("moved"), b"payload");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn killed_cross_volume_copy_leaves_only_a_partial_stage() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(root) = std::env::var_os("ETUDE_PARTIAL_MAC_COPY") {
+            use core::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn copyfile_state_alloc() -> *mut c_void;
+                fn copyfile_state_set(state: *mut c_void, flag: u32, value: *const c_void)
+                -> c_int;
+                fn raise(signal: c_int) -> c_int;
+            }
+            // Apple's copyfile(3) invokes COPYFILE_COPY_DATA / COPYFILE_PROGRESS
+            // after a successful write. The parent checks the real partial bytes.
+            // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.3
+            extern "C" fn on_write(
+                what: c_int,
+                stage: c_int,
+                _: *mut c_void,
+                _: *const c_char,
+                _: *const c_char,
+                _: *mut c_void,
+            ) -> c_int {
+                if (what, stage) == (4, 4) {
+                    unsafe { raise(9) };
+                }
+                0
+            }
+            let state = unsafe { copyfile_state_alloc() };
+            assert!(!state.is_null());
+            let block_size = 4096_u32;
+            // COPYFILE_STATE_STATUS_CB takes the callback itself. COPYFILE_STATE_BSIZE
+            // takes a uint32_t pointer. Both outlive fcopyfile in this child.
+            // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.c#L4029-L4049
+            assert_eq!(
+                unsafe { copyfile_state_set(state, 6, on_write as *const c_void) },
+                0
+            );
+            assert_eq!(
+                unsafe { copyfile_state_set(state, 13, (&raw const block_size).cast()) },
+                0
+            );
+            MAC_COPY_STATE.set(state);
+            let root = PathBuf::from(root);
+            move_one_macos_with(
+                &root.join("from/item.dat"),
+                &root.join("to/item.dat"),
+                exdev,
+            )
+            .unwrap();
+            panic!("copy was not interrupted");
+        }
+        let m = FailedMove::new("killed-copy");
+        let data = vec![0x5a; 1024 * 1024];
+        fs::write(&m.source, &data).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "apply::tests::killed_cross_volume_copy_leaves_only_a_partial_stage",
+            ])
+            .env("ETUDE_JOURNAL_KEY", "34".repeat(32))
+            .env("ETUDE_PARTIAL_MAC_COPY", &m.dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9));
+        assert_eq!(fs::read(&m.source).unwrap(), data);
+        assert_eq!(
+            m.destination.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let stages: Vec<_> = fs::read_dir(m.dir.join("to"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stages.len(), 1);
+        assert!(
+            stages[0]
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".etude-stage-")
+        );
+        let partial = fs::read(stages[0].path()).unwrap();
+        assert!(partial.starts_with(&data[..4096]));
+        assert_ne!(partial, data);
     }
 
     /// A real process dies at the fallback seam, leaving the successor of a
@@ -4654,7 +4815,7 @@ mod tests {
         );
 
         // The device error is injected at the rename boundary. Everything
-        // after it, including copyfile's exclusive create, is production code.
+        // after it, including exclusive publication, is production code.
         let error = move_one_macos_with(&source, &destination, |_, _, _, _| {
             Err(io::Error::from_raw_os_error(18))
         })

@@ -748,6 +748,13 @@ fn group_folder_made_after_the_journal_is_a_recorded_conflict() {
     }
     let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
     let mut hook = |_: usize, root: &std::path::Path| {
+        let records = etude_core::journal::candidates_unordered(&Fixture::context().tool).unwrap();
+        let journal = records[0].load(&Fixture::context().tool, &TagSeal).unwrap();
+        let record = std::fs::File::open(journal.path()).unwrap();
+        assert!(matches!(
+            record.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
         std::fs::create_dir(root.join(&bound.groups[0].name)).unwrap();
     };
     let failure = apply::apply_bound_with_faults_for_tests(
