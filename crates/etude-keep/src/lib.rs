@@ -906,6 +906,10 @@ mod key_file_tests {
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// Serializes the tests that read or change `ETUDE_STATE_DIR`, which is
+    /// process-wide; without it one test can see another's value mid-run.
+    static STATE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     const HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
 
     /// A fresh, empty, private directory removed on drop.
@@ -1189,6 +1193,7 @@ mod key_file_tests {
 
     #[test]
     fn the_key_file_lives_beside_the_journals() {
+        let _env = STATE_ENV.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(state_dir(), etude_core::journal::state_dir());
     }
 
@@ -1213,6 +1218,7 @@ mod key_file_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_key_lifecycle_mints_reads_and_destroys_without_keychain() {
+        let _env = STATE_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let dir = Dir::new("linux-lifecycle");
         let prior_state = std::env::var_os("ETUDE_STATE_DIR");
         let prior_key = std::env::var_os("ETUDE_JOURNAL_KEY");
