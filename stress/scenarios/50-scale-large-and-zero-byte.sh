@@ -28,7 +28,7 @@ else
   # been alone in its family and no group would have formed.
   for i in 1 2 3 4; do : > "$D/small_${i}_clip.mp4"; done
 
-  APPARENT_SIZE=$(stat -f%z "$BIGFILE")
+  APPARENT_SIZE=$(file_size "$BIGFILE")
   assert_eq "$((SIZE_MB * 1024 * 1024))" "$APPARENT_SIZE" "the sparse file reports the full $SIZE_MB MB apparent size"
 
   DISK_BLOCKS_BEFORE=$(du -k "$BIGFILE" | cut -f1)
@@ -39,7 +39,7 @@ else
     unproven "fixture sparseness" "truncate did not produce a sparse file on this filesystem (disk usage ≈ apparent size); the move-not-copy checks still run, but a real copy is harder to distinguish from a move by disk usage alone"
   fi
 
-  INODE_BEFORE=$(stat -f%i "$BIGFILE")
+  INODE_BEFORE=$(file_inode "$BIGFILE")
 
   BEFORE=$(find "$D" -type f | wc -l | tr -d ' ')
   assert_eq 10 "$BEFORE" "fixture has 5 zero-byte files + 1 large file + 4 small siblings = 10 files"
@@ -59,14 +59,14 @@ else
   elif [ "$NEWPATH" = "$BIGFILE" ]; then
     fail "the large file is still at its original path. No group formed, so the move this scenario measures never happened and the inode and size checks below would prove nothing"
   else
-    INODE_AFTER=$(stat -f%i "$NEWPATH")
+    INODE_AFTER=$(file_inode "$NEWPATH")
     if [ "$INODE_BEFORE" = "$INODE_AFTER" ]; then
       pass "the $SIZE_MB MB file kept its inode across the move ($INODE_BEFORE). Proof it was moved (hard-link+unlink), not copied"
     else
       fail "the $SIZE_MB MB file's inode changed across apply (before=$INODE_BEFORE after=$INODE_AFTER). This means it was actually COPIED, not moved. For a file this size that is a real performance and disk-space regression, not just a style issue."
     fi
 
-    SIZE_AFTER=$(stat -f%z "$NEWPATH")
+    SIZE_AFTER=$(file_size "$NEWPATH")
     assert_eq "$APPARENT_SIZE" "$SIZE_AFTER" "the moved file's apparent size is unchanged"
 
     DISK_BLOCKS_AFTER=$(du -k "$NEWPATH" | cut -f1)
@@ -83,7 +83,7 @@ else
   AFTER_UNDO=$(find "$D" -maxdepth 1 -type f | wc -l | tr -d ' ')
   assert_eq "$BEFORE" "$AFTER_UNDO" "undo restored all 10 files to the top level"
   if [ -f "$BIGFILE" ]; then
-    INODE_RESTORED=$(stat -f%i "$BIGFILE")
+    INODE_RESTORED=$(file_inode "$BIGFILE")
     assert_eq "$INODE_BEFORE" "$INODE_RESTORED" "undo moved the large file back via the same inode (moved, not re-copied, in reverse too)"
   else
     fail "the large file did not come back to its original path after undo"

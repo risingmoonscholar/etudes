@@ -26,10 +26,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 W=$(workdir) || exit 1
 cleanup() {
   [ -n "${W:-}" ] && [ -e "$W" ] || return 0
-  t0=$(date +%s.%N)
+  t0=$(monotonic_ns)
   rm -rf "$W"
-  t1=$(date +%s.%N)
-  printf '    cleanup: %ss\n' "$(echo "$t1 - $t0" | bc)" >&2
+  t1=$(monotonic_ns)
+  printf '    cleanup: %ss\n' "$(elapsed_seconds "$t0" "$t1")" >&2
 }
 trap cleanup EXIT
 D="$W/flat"; mkdir -p "$D"
@@ -45,13 +45,13 @@ if [ "$N" -lt 1 ] || [ "$N" -gt 9999 ]; then
 fi
 printf -v LAST_DCF '%04d' "$N"
 echo "    building $N DCF-conforming files (IMG_0001..IMG_${LAST_DCF})..." >&2
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 for i in $(seq 1 $N); do
   printf -v padded '%04d' "$i"
   : > "$D/IMG_${padded}.jpg"
 done
-t1=$(date +%s.%N)
-BUILD_S=$(echo "$t1 - $t0" | bc)
+t1=$(monotonic_ns)
+BUILD_S=$(elapsed_seconds "$t0" "$t1")
 printf '    (fixture build: %ss for %d files)\n' "$BUILD_S" "$N" >&2
 
 BEFORE_COUNT=$(find "$D" -type f | wc -l | tr -d ' ')
@@ -62,11 +62,11 @@ snapshot_tree "$D" "$BEFORE_MANIFEST"
 assert_eq "$N" "$BEFORE_COUNT" "fixture tree has exactly $N files before anything runs"
 
 # --- plan --------------------------------------------------------------
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 PLAN_JSON=$("$SWEEP" "$D" --json 2>"$W/plan.err")
 PLAN_EC=$?
-t1=$(date +%s.%N)
-PLAN_S=$(echo "$t1 - $t0" | bc)
+t1=$(monotonic_ns)
+PLAN_S=$(elapsed_seconds "$t0" "$t1")
 rm -f "$W/plan.err"
 
 assert_eq 0 "$PLAN_EC" "plan exits 0 on the $N-file flat directory"
@@ -103,13 +103,13 @@ else
 fi
 
 # --- apply (real journal, real fsync-per-move) --------------------------
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 APPLY_STDOUT="$W/apply.stdout"
 APPLY_STDERR="$W/apply.stderr"
 "$SWEEP" apply "$D" --yes >"$APPLY_STDOUT" 2>"$APPLY_STDERR"
 APPLY_EC=$?
-t1=$(date +%s.%N)
-APPLY_S=$(echo "$t1 - $t0" | bc)
+t1=$(monotonic_ns)
+APPLY_S=$(elapsed_seconds "$t0" "$t1")
 assert_eq 0 "$APPLY_EC" "apply exits 0 on the $N-file plan"
 if ! grep -q '^sweep apply:' "$APPLY_STDOUT"; then
   pass "apply progress stays off stdout"
@@ -130,7 +130,7 @@ fi
 
 : "${GROUP_COUNT:=0}"
 if [ "$GROUP_COUNT" -gt 0 ]; then
-  MS_PER_FILE=$(echo "$APPLY_S * 1000 / $GROUP_COUNT" | bc -l)
+  MS_PER_FILE=$(python3 -c 'import sys; print(float(sys.argv[1]) * 1000 / int(sys.argv[2]))' "$APPLY_S" "$GROUP_COUNT")
 else
   MS_PER_FILE="n/a"
 fi
@@ -138,13 +138,13 @@ printf '    apply: %ss for ~%s moves (%sms/file)  journal: yes\n' \
   "$APPLY_S" "$GROUP_COUNT" "$MS_PER_FILE" >&2
 
 # --- undo -----------------------------------------------------------
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 UNDO_STDOUT="$W/undo.stdout"
 UNDO_STDERR="$W/undo.stderr"
 "$SWEEP" undo >"$UNDO_STDOUT" 2>"$UNDO_STDERR"
 UNDO_EC=$?
-t1=$(date +%s.%N)
-UNDO_S=$(echo "$t1 - $t0" | bc)
+t1=$(monotonic_ns)
+UNDO_S=$(elapsed_seconds "$t0" "$t1")
 assert_eq 0 "$UNDO_EC" "undo exits 0"
 if ! grep -q '^sweep undo:' "$UNDO_STDOUT"; then
   pass "undo progress stays off stdout"
@@ -161,13 +161,13 @@ fi
 
 snapshot_tree "$D" "$AFTER_UNDO_MANIFEST"
 assert_snapshot_eq "$BEFORE_MANIFEST" "$AFTER_UNDO_MANIFEST" "undo restored every original $N-file path and byte"
-v0=$(date +%s.%N)
+v0=$(monotonic_ns)
 snapshot_tree "$D" "$W/verification.json"
 cmp -s "$AFTER_UNDO_MANIFEST" "$W/verification.json" \
   && pass "verification snapshot is stable when repeated" \
   || fail "verification snapshot changed without a filesystem operation"
-v1=$(date +%s.%N)
-VERIFY_S=$(echo "$v1 - $v0" | bc)
+v1=$(monotonic_ns)
+VERIFY_S=$(elapsed_seconds "$v0" "$v1")
 
 printf '    undo:  %ss\n' "$UNDO_S" >&2
 printf '    verify: %ss\n' "$VERIFY_S" >&2

@@ -13,6 +13,38 @@ TAG='opaque-tag-bytes-Work'
 TAGATTR=com.apple.metadata:_kMDItemUserTags
 COMMENTATTR=com.apple.metadata:kMDItemFinderComment
 
+if [ "$(uname -s)" = Linux ]; then
+  unproven "holding, including and rechecking Finder tags" "Finder tags require macOS"
+  F="$W/folder"; mkdir "$F"
+  for i in 1 2 3; do printf 'report %s' "$i" > "$F/report-$i.pdf"; done
+  python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user." + sys.argv[2], sys.argv[3].encode())' "$F/report-1.pdf" "$TAGATTR" "$TAG" || { fail "could not set the user attribute"; exit 1; }
+  "$SWEEP" "$F" --json > "$W/plan.json"
+  assert_eq 0 "$?" "metadata-only sweep plans the three reports"
+  if python3 - "$W/plan.json" "$TAG" <<'PY_PLAN'
+import json, sys
+plan = json.load(open(sys.argv[1]))
+details = plan["details"]
+assert details["skipped"]["tagged_skipped"] == 0
+assert [(g["name"], g["count"]) for g in details["groups"]] == [("Documents", 3)]
+assert "finder_tag_presence" not in [c["category"] for c in plan["observations"]["categories"]]
+assert sys.argv[2] not in str(plan)
+PY_PLAN
+  then pass "the plan groups every report without observing or disclosing tag metadata"
+  else fail "Linux metadata-only plan differed: $(cat "$W/plan.json")"; fi
+  snapshot_tree "$F" "$W/before.json"
+  out=$("$SWEEP" apply "$F" --include-tagged --yes 2>&1); code=$?
+  assert_eq 2 "$code" "--include-tagged is refused on Linux"
+  [[ "$out" == *'Finder tags exist only on macOS'* ]] && pass "the refusal explains Finder tags" || fail "unexpected refusal: $out"
+  snapshot_tree "$F" "$W/refused.json"
+  assert_snapshot_eq "$W/before.json" "$W/refused.json" "the unsupported option changes nothing"
+  assert_exit 0 "apply moves files bearing user attributes" -- "$SWEEP" apply "$F" --yes
+  assert_eq "$TAG" "$(python3 -c 'import os, sys; print(os.getxattr(sys.argv[1], "user." + sys.argv[2]).decode())' "$F/Documents/report-1.pdf" "$TAGATTR")" "the moved report retains its user attribute"
+  assert_exit 0 "undo restores the reports" -- "$SWEEP" undo "$F"
+  snapshot_tree "$F" "$W/after.json"
+  assert_snapshot_eq "$W/before.json" "$W/after.json" "undo restores the reports and their bytes"
+  exit 0
+fi
+
 fresh() {  # fresh DIR: six reports plus one tagged invoice
   mkdir -p "$1"
   for i in 1 2 3 4 5 6; do printf 'synthetic report %s\n' "$i" > "$1/report-$i.pdf"; done

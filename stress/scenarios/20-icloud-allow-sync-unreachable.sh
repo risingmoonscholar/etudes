@@ -83,21 +83,27 @@ mkdir -p "$WRONG_HOME"
 mkdir -p "$W/Library/Preferences"
 for i in 1 2 3; do : > "$W/Library/Preferences/Screenshot 2026-01-0$i at 9.0$i.11 AM.png"; done
 
+library_exit=2
+library_result=refused
+if [ "$(uname -s)" = Linux ]; then
+  library_exit=0
+  library_result=accepted
+fi
 for h in "$WRONG_HOME" "" "../.." ; do
   label=${h:-"<empty>"}
   out=$(HOME="$h" "$SWEEP" "$W/Library/Preferences" --quiet 2>&1); code=$?
-  if [ "$code" = "2" ]; then
-    pass "a Library is refused with HOME=$label"
+  if [ "$code" = "$library_exit" ]; then
+    pass "a Library is $library_result with HOME=$label"
   else
-    fail "HOME=$label let $W/Library/Preferences through (exit $code): ${out%%$'\n'*}"
+    fail "HOME=$label gave exit $code for $W/Library/Preferences, expected $library_exit: ${out%%$'\n'*}"
   fi
 done
 
 out=$(env -u HOME "$SWEEP" "$W/Library/Preferences" --quiet 2>&1); code=$?
-if [ "$code" = "2" ]; then
-  pass "a Library is refused with HOME unset"
+if [ "$code" = "$library_exit" ]; then
+  pass "a Library is $library_result with HOME unset"
 else
-  fail "HOME unset let a Library through (exit $code)"
+  fail "HOME unset gave exit $code for a Library, expected $library_exit"
 fi
 
 # And the carve-out must not depend on HOME either, or it is the same bug wearing

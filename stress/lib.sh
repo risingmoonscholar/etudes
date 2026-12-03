@@ -182,6 +182,51 @@ run_bounded() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/bounded.py" --timeout-ms "$timeout_ms" --evidence "$evidence" "$@"
 }
 
+# Linux chattr(1) requires CAP_LINUX_IMMUTABLE and filesystem support.
+# Probe on the fixture device. A job that requires the capability must fail
+# if its setup cannot exercise it.
+set_immutable() {
+  if [ "$(uname -s)" = Linux ]; then chattr +i "$1"; else chflags uchg "$1"; fi
+}
+clear_immutable() {
+  if [ "$(uname -s)" = Linux ]; then chattr -i "$1"; else chflags nouchg "$1"; fi
+}
+clear_immutable_tree() {
+  if [ "$(uname -s)" = Linux ]; then
+    if command -v chattr >/dev/null; then chattr -R -i "$1"; fi
+  else
+    chflags -R nouchg "$1"
+  fi
+}
+require_immutable() {
+  [ "$(uname -s)" = Linux ] || return 0
+  local probe
+  probe=$(mktemp "$1/lock-probe-XXXXXX") || { fail "could not create lock probe"; return 1; }
+  if command -v chattr >/dev/null && chattr +i "$probe" 2>/dev/null; then
+    chattr -i "$probe" && rm "$probe" && return 0
+    fail "could not clear the probe's immutable flag"
+  elif [ "${ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS:-0}" = 1 ]; then
+    fail "$2 requires chattr +i on this filesystem with CAP_LINUX_IMMUTABLE"
+  else
+    unproven "$2" "chattr +i unavailable on this filesystem or CAP_LINUX_IMMUTABLE missing"
+  fi
+  rm -f "$probe"
+  return 1
+}
+
+file_size() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_size)' "$1"; }
+file_inode() { python3 -c 'import os, sys; print(os.stat(sys.argv[1]).st_ino)' "$1"; }
+file_modes() {
+  python3 -c 'import os, stat, sys
+for path in sys.argv[1:]:
+    print(format(stat.S_IMODE(os.stat(path).st_mode), "o"))' "$@"
+}
+
+monotonic_ns() { python3 -c 'import time; print(time.monotonic_ns())'; }
+elapsed_seconds() {
+  python3 -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.9f}")' "$1" "$2"
+}
+
 # set_mtime_relative SECONDS PATH...: use the current clock rather than a
 # calendar date in a fixture. Positive seconds mean the past; negative values
 # mean the future. Python avoids platform-specific touch date syntax.
@@ -197,6 +242,29 @@ when = time.time() - int(sys.argv[1])
 for path in sys.argv[2:]:
     os.utime(path, (when, when))
 PY
+}
+
+# The fixture contains two distinct source spellings. The caller checks
+# lookup in the source directory on the same filesystem before selecting
+# this branch. Compare the names and bytes at their expected destinations.
+assert_distinct_moves() {
+  local dir="$1" work="$2"
+  snapshot_tree "$dir" "$work/before-distinct.json"
+  assert_exit 0 "apply accepts distinct destination names" -- "$SWEEP" apply "$dir" --depth 2 --yes
+  if python3 - "$dir" "$work/before-distinct.json" <<'PY_NAMES'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+entries = json.load(open(sys.argv[2]))["entries"]
+expected = {pathlib.Path(e["path"]).name: e["sha256"] for e in entries if e["kind"] == "file"}
+actual = {p.relative_to(root).as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
+          for p in root.rglob("*") if p.is_file()}
+assert len(expected) == 5 and actual == {"Documents/" + k: v for k, v in expected.items()}, actual
+PY_NAMES
+  then pass "every distinct name and its exact bytes reached Documents"
+  else fail "apply changed a distinct name, path or payload"; fi
+  assert_exit 0 "undo restores distinct names" -- "$SWEEP" undo "$dir"
+  snapshot_tree "$dir" "$work/after-distinct.json"
+  assert_snapshot_eq "$work/before-distinct.json" "$work/after-distinct.json" "undo restored every original path and byte"
 }
 
 # assert_snapshot_eq BEFORE AFTER LABEL

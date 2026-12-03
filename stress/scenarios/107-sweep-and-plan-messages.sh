@@ -8,7 +8,7 @@ W=$(workdir) || exit 1
 MOUNTS=()
 cleanup() {
   for m in ${MOUNTS[@]+"${MOUNTS[@]}"}; do hdiutil detach "$m" -force >/dev/null 2>&1; done
-  chflags -R nouchg "$W" 2>/dev/null; chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"
+  clear_immutable_tree "$W" 2>/dev/null; chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"
 }
 trap cleanup EXIT
 W=$(cd "${W:?}" && pwd -P) && [ -n "$W" ] || exit 1
@@ -109,7 +109,12 @@ for tool in sweep stash; do
   say "$tool: path through a file" 3 missing_input "no folder at $T/f.txt/x." -- "$BIN_T" "$T/f.txt/x"
   say "$tool: path is a file" 3 missing_input "$T/f.txt is a file. Give the folder that holds it." -- "$BIN_T" "$T/f.txt"
   L="$W/mine-$tool/Library/sub"; shots "$L"
-  say "$tool: inside a folder named Library" 2 unsafe_input "$L is inside a folder named Library, which these tools never organise" -- "$BIN_T" "$L"
+  if [ "$(uname -s)" = Linux ]; then
+    assert_exit 0 "$tool: a Library inside a user folder can be planned" -- "$BIN_T" "$L" --export-plan "$T/library.plan"
+    [ -s "$T/library.plan" ] && pass "$tool: Library plan written" || fail "$tool: Library plan missing"
+  else
+    say "$tool: inside a folder named Library" 2 unsafe_input "$L is inside a folder named Library, which these tools never organise" -- "$BIN_T" "$L"
+  fi
   N="$W/mine-$tool/node_modules"; shots "$N"
   say "$tool: a folder named node_modules" 2 unsafe_input "$N is a folder named node_modules" -- "$BIN_T" "$N"
   P="$W/proj-$tool"; shots "$P"; printf x > "$P/Cargo.toml"
@@ -117,7 +122,9 @@ for tool in sweep stash; do
   hasnt "$tool: project folder shows the name" "$LAST" "<name"
 done
 hasnt "stash: project words fit stash" "$LAST" "sorting them"
-say "sweep: /System itself" 2 unsafe_input "/System is a system folder" -- "$SWEEP" /System
+system_root=/System
+[ "$(uname -s)" != Linux ] || system_root=/etc
+say "sweep: $system_root itself" 2 unsafe_input "$system_root is a system folder" -- "$SWEEP" "$system_root"
 
 # --- a plan from the other tool (row 26) ------------------------------------
 D="$W/cross"; shots "$D"
@@ -451,12 +458,13 @@ if require hdiutil "disk images are needed for read-only and full disks"; then
 fi
 
 # --- an undo whose record cannot be saved says the files are back (row 123) --
+require_immutable "$W" "undo with locked state folder" || exit 0
 damaged_state saved
 D="$W/saved"; shots "$D"
 assert_exit 0 "unsaved record: apply" -- "$SWEEP" apply "$D" --yes
-chflags uchg "$ETUDE_STATE_DIR"
+set_immutable "$ETUDE_STATE_DIR"
 OUT=$("$SWEEP" undo "$D" 2>&1 </dev/null); RC=$?
-chflags nouchg "$ETUDE_STATE_DIR"
+clear_immutable "$ETUDE_STATE_DIR"
 clean "unsaved record" "$OUT"
 case "$OUT" in
   *"could not be updated"*)

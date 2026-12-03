@@ -157,6 +157,19 @@ BAD="$W/bad$(printf '\377')name"
 if mkdir "$BAD" 2>/dev/null; then
   fixture "$BAD"
   snapshot_tree "$BAD" "$W/bad-original.json"
+  if [ "$(uname -s)" = Linux ]; then
+    for op in apply undo; do
+      args=("$op" "$BAD" --json)
+      [ "$op" != apply ] || args+=(--yes --since 0)
+      "$SWEEP" "${args[@]}" >"$W/bad.json" 2>"$W/bad.err"
+      assert_eq 2 "$?" "$op refuses a non-UTF-8 argument"
+      assert_eq invalid_arguments "$(field reason.code "$W/bad.json")" "$op reports invalid_arguments"
+      has "$op identifies the invalid path safely" "$(cat "$W/bad.err")" "bad?name) has bytes that are not valid text"
+    done
+    snapshot_tree "$BAD" "$W/bad-after.json"
+    assert_snapshot_eq "$W/bad-original.json" "$W/bad-after.json" "refusing the invalid argument preserves the tree"
+    exit 0
+  fi
   hold_back "$BAD"
   apply "$BAD" "not UTF-8: first apply"
   bring_back "$BAD"

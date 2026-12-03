@@ -236,7 +236,7 @@ with tarfile.open(sys.argv[1], "w") as t:
         info.size, info.mode = 12, mode
         t.addfile(info, io.BytesIO(b"synthetic a\n"))
 PY
-  modes() { stat -f '%Lp' "$1/a.txt" "$1/locked.txt" "$1/write-only.txt" 2>/dev/null | tr '\n' ' '; }
+  modes() { file_modes "$1/a.txt" "$1/locked.txt" "$1/write-only.txt" 2>/dev/null | tr '\n' ' '; }
   "$UNPACK" "$A/locked.tar" --into "$A/out-locked" --json >"$W/u-locked.json" 2>"$W/u-locked.err"; code=$?
   assert_eq 0 "$code" "unpack of an archive with unreadable files exits 0"
   assert_eq True "$(field "$W/u-locked.json" 'r["details"]["undo"]["recorded"] and r["recovery"]["operation"] == r["details"]["undo"]["id"]')" \
@@ -258,7 +258,7 @@ PY
 
   (umask 777; exec "$PACK" "$A/proj" -o "$A/sealed.tar.gz" --json) >"$W/p-sealed.json" 2>"$W/p-sealed.err"; code=$?
   assert_eq 0 "$code" "pack under umask 777 exits 0"
-  assert_eq 0 "$(stat -f '%Lp' "$A/sealed.tar.gz" 2>/dev/null)" "the archive keeps the mode the umask gave it"
+  assert_eq 0 "$(file_modes "$A/sealed.tar.gz" 2>/dev/null)" "the archive keeps the mode the umask gave it"
   "$ETUDES" undo "$(field "$W/p-sealed.json" 'r["details"]["undo"]["id"]')" --json >"$W/undo-sealed.json" 2>"$W/undo-sealed.err"; code=$?
   assert_eq 0 "$code" "etudes undo of that archive exits 0"
   [ ! -e "$A/sealed.tar.gz" ] && pass "undo removed the unreadable archive" || fail "undo left the unreadable archive"

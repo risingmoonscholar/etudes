@@ -20,6 +20,8 @@
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 W=$(workdir) || exit 1; trap 'rm -rf "$W"' EXIT
+# Pin the creation mask for the expected 0755 Documents directory.
+umask 022
 D="$W/tree"; mkdir -p "$D"
 
 TOK="_pathotoken.txt"

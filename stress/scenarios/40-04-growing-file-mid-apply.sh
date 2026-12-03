@@ -191,7 +191,7 @@ if [ -z "$FOUND" ]; then
   exit 0
 fi
 
-ACTUAL_SIZE=$(stat -f '%z' "$FOUND")
+ACTUAL_SIZE=$(file_size "$FOUND")
 ACTUAL_HASH=$(shasum -a 256 "$FOUND" | awk '{print $1}')
 
 assert_eq "$EXPECT_SIZE" "$ACTUAL_SIZE" "final file size matches every byte the writer actually wrote (no truncation)"

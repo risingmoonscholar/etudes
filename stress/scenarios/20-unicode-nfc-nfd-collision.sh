@@ -56,6 +56,10 @@ assert_eq 5 "$group_count" "both NFC and NFD entries were scanned and grouped (n
 # accepted group whose destination basenames collide is a clean pre-flight
 # refusal: DestinationCollision, exit 2, nothing moved. That is exactly
 # what happens for a pure ASCII-case collision (see the sibling scenario).
+nfd_name=$(basename "$D"/ClientB/*.pdf)
+if [ "$(uname -s)" = Linux ] && [ ! -e "$D/ClientA/$nfd_name" ]; then
+  assert_distinct_moves "$D" "$W"
+else
 snapshot_tree "$D" "$W/before-refusal.json"
 apply_out=$("$SWEEP" apply "$D" --depth 2 --yes 2>&1)
 apply_code=$?
@@ -101,6 +105,8 @@ UNDO_EC=$?
 assert_eq 1 "$UNDO_EC" "undo has no journal to reverse after the preflight refusal"
 AFTER=$(find "$D" -type f | wc -l | tr -d ' ')
 assert_eq "$BEFORE" "$AFTER" "the refusal left the entire original file count in place"
+
+fi
 
 # The former cargo-only witness did not exercise the release binary. Put
 # source files on a second device and introduce an NFD destination alias

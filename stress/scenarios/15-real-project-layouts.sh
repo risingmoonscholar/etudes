@@ -372,7 +372,13 @@ BP="$W/BundleParent"; mkdir -p "$BP/Song.band"
 for n in 1 2 3; do : > "$BP/Song.band/track_$n.wav"; done
 for n in 1 2 3; do : > "$BP/loose_$n.pdf"; done
 BP_OUT=$("$SWEEP" "$BP" --depth 2 2>&1 || true)
-if grep -q "single item" <<<"$BP_OUT"; then
+package_words="single item"
+package_line="1 folder was left alone because macOS treats it as a single item"
+if [ "$(uname -s)" = Linux ]; then
+  package_words="single-item package"
+  package_line="1 folder was left alone because it is a single-item package"
+fi
+if grep -q "$package_words" <<<"$BP_OUT"; then
   pass "a nested bundle is disclosed as being a package, not as holding a project file"
 else
   fail "Song.band was reported as a folder that holds a project file: $BP_OUT"
@@ -468,7 +474,7 @@ PG_OUT=$("$SWEEP" "$PG" --depth 2 2>&1); PG_CODE=$?
 assert_eq 0 "$PG_CODE" "scan succeeds beside a generic Pages package"
 if grep -q "project bundle" <<<"$PG_OUT"; then
   fail "a Pages document was called a project bundle: $PG_OUT"
-elif grep -qF '1 folder was left alone because macOS treats it as a single item' <<<"$PG_OUT" && \
+elif grep -qF "$package_line" <<<"$PG_OUT" && \
      grep -qE '^  Documents +3 files' <<<"$PG_OUT"; then
   pass "a generic OS package is disclosed as a single item beside three grouped documents"
 else
