@@ -537,8 +537,8 @@ fn an_item_whose_tag_cannot_be_read_is_held_by_default() {
 
 /// Finder comments are never read. The behavioural half: a comment changes
 /// nothing about how an item is treated. The structural half: no production
-/// source in the workspace names the comment attribute or lists attributes,
-/// so a read whose result was thrown away would also turn this red.
+/// source names the comment attribute, and code reachable on macOS cannot
+/// enumerate attribute names to discover it.
 #[test]
 fn finder_comments_are_never_read() {
     let _g = lock();
@@ -560,12 +560,26 @@ fn finder_comments_are_never_read() {
         collect_sources(&entry.path().join("src"), &mut sources);
     }
     assert!(sources.len() > 20, "the walk found the workspace sources");
+    // Linux moves enumerate access-control attribute names. Check the module
+    // gate as well as the path before allowing that one enumeration on Linux.
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        fs::read_to_string(core.join("apply.rs"))
+            .unwrap()
+            .contains("#[cfg(target_os = \"linux\")]\nmod linux;")
+    );
+    let linux_move = core.join("apply/linux.rs");
     for (path, text) in sources {
         let production = production(&text);
-        for forbidden in ["kMDItemFinderComment", "listxattr", "flistxattr"] {
+        assert!(
+            !production.contains("kMDItemFinderComment"),
+            "{} names the Finder comment attribute",
+            path.display()
+        );
+        if path != linux_move {
             assert!(
-                !production.contains(forbidden),
-                "{} mentions {forbidden}: Finder comments must never be read",
+                !production.contains("listxattr"),
+                "{} lists attribute names",
                 path.display()
             );
         }

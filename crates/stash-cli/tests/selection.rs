@@ -61,15 +61,19 @@ impl Fixture {
         Self::in_dir(&std::env::temp_dir())
     }
     fn in_dir(parent: &Path) -> Self {
+        Self::try_in_dir(parent).unwrap()
+    }
+    fn try_in_dir(parent: &Path) -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let root = parent.join(format!(
             "etudes-exact-selection-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(root.join("holding")).unwrap();
-        Self { root }
+        std::fs::create_dir(&root)?;
+        let fixture = Self { root };
+        std::fs::create_dir(fixture.root.join("holding"))?;
+        Ok(fixture)
     }
     fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
         let path = self.root.join(relative);
@@ -554,11 +558,43 @@ fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
 
     let local = Fixture::new();
     let device = fs::metadata(&local.root).unwrap().dev();
-    let other = [Path::new("/mnt/other"), Path::new("/dev/shm")]
-        .into_iter()
-        .find(|p| fs::metadata(p).is_ok_and(|md| md.is_dir() && md.dev() != device))
-        .expect("this test needs a writable second filesystem; mount a tmpfs at /mnt/other");
-    let remote = Fixture::in_dir(other);
+    let configured = std::env::var_os("ETUDE_TEST_SECOND_FS");
+    let parent = configured
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(Path::new("/mnt/other"));
+    let remote = (|| -> std::io::Result<Fixture> {
+        let path = parent.canonicalize()?;
+        if etude_core::scan::refused_location(&path).is_some() {
+            return Err(std::io::Error::other(
+                "the mount is under a refused system root",
+            ));
+        }
+        if fs::metadata(&path)?.dev() == device {
+            return Err(std::io::Error::other(
+                "the mount is on the fixture's filesystem",
+            ));
+        }
+        Fixture::try_in_dir(&path)
+    })();
+    let remote = match remote {
+        Ok(fixture) => fixture,
+        Err(err) => {
+            let message = format!(
+                "cross-device selection needs a writable second filesystem outside system roots. Set ETUDE_TEST_SECOND_FS to its directory (tried {}: {err})",
+                parent.display()
+            );
+            assert!(
+                configured.is_none()
+                    && std::env::var_os("ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS").as_deref()
+                        != Some(std::ffi::OsStr::new("1")),
+                "{message}"
+            );
+            // Write directly so libtest's normal output capture cannot hide a skip.
+            writeln!(std::io::stderr().lock(), "SKIP: {message}").unwrap();
+            return;
+        }
+    };
     let source = remote.file("original.txt", b"bytes on another disk");
     let mtime = UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789);
     let atime = mtime - Duration::from_secs(300);

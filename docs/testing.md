@@ -31,6 +31,18 @@ anything is worse than no witness.
 The `etude-core` library declares **zero dependencies** for its classification
 and planning code. The tests use the workspace fixture generator.
 
+### Linux cross-filesystem selection
+
+For Linux CI, provision a writable second filesystem outside the refused system
+roots. For example, mount a tmpfs at `/mnt/other` with mode `1777` (in Docker,
+`--tmpfs /mnt/other:rw,size=32m,mode=1777`) and run the suite as an ordinary
+user with `ETUDE_TEST_SECOND_FS=/mnt/other` and
+`ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1`. The selection test checks that its
+source and holding directory are on different devices and runs both stash and
+pop. Without a configured mount it tries `/mnt/other` and prints a skip reason
+if unusable. An explicit mount or the requirement flag makes setup failure a
+test failure.
+
 ## Tests never use your keychain
 
 Without a journal key, the tools read the key from the login keychain, and can

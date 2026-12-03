@@ -23,11 +23,29 @@ touched.
 
 On Linux, moving a regular file between filesystems copies its logical bytes.
 A sparse file can therefore need space for its full length at the destination.
-Sweep and stash refuse the move if the source has an extended access ACL, the
-copy inherits one, or the copy would have a different SELinux label. They also
-check ownership and sync the destination file and its directory before
-removing the source. A destination directory that permits writing and searching
-but denies reading cannot be used for this kind of move.
+Sweep and stash check the owner, group, permissions and SELinux context of the
+copy. They refuse an extended POSIX access ACL on either file, a destination
+with a different SELinux context, and files that expose an NFSv4 ACL, Smack
+label or other access attribute they cannot preserve. User extended attributes
+and source file capabilities are omitted from the copy.
+
+If creating the destination normally gives it the source owner and group,
+the tools copy directly to the exclusively created file. When ownership must
+change, the tools release the empty destination name and stage the data using
+`O_TMPFILE`, which requires filesystem support. An interruption during the
+initial ownership check can leave an empty name alongside the intact source.
+The tools finish the anonymous file and publish it with `linkat`. Since Linux
+6.10, a process with the same credentials it used to open the file can publish
+it directly.
+Where direct publication is unavailable, the fallback needs `/proc/self/fd`.
+Files with set-ID bits also require readable mount information under
+`/proc/self` so the tools can check for the `nosuid` mount option.
+
+Before removing the source, the tools sync the copied file and its destination
+directory and recheck both files for changes. A same-filesystem move that falls
+back from exclusive rename to hard link and unlink also syncs the destination
+directory first. Both fallbacks require a readable destination directory for that
+sync. An exclusive rename can still succeed in a write-and-search-only directory.
 
 Undo deletes only what it can show is unchanged. When unpack or pack
 publishes, it records each file it made: the device, the inode, the size, the
