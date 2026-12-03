@@ -21,6 +21,26 @@ folder that unpack extracted, or the archive (and the `--manifest` file) that
 pack wrote. The archive you unpacked and the folder you packed are never
 touched.
 
+### macOS moves between volumes
+
+Sweep and stash copy into an exclusively created stage named for the operation.
+Before publication and during rollback they compare the stage name with the
+current identity of the open file. Apple's FAT driver uses the first cluster
+as the file ID and assigns a temporary ID to empty files. SQLite handles
+this transition on both msdos and exFAT. [Apple FATVolume](https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdos_appex/FATVolume.m#L94-L119),
+[SQLite file IDs](https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L1438-L1455)
+and [filesystem selection](https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L6455-L6460).
+
+The synced copy is published with exclusive rename. On a volume that returns
+`ENOTSUP`, the tool first checks that the final name is absent, including
+dangling symlinks, then calls `renameat` inside the same open directory.
+This fallback relies on the selected destination's writers being trusted.
+An interrupted stage can be found by its operation ID during undo or pop.
+Rust requests `F_FULLFSYNC` on macOS. Where the volume declines that request,
+the copy retries with `fsync`. [Rust file sync implementation](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/fs/unix.rs#L1266-L1275),
+[Apple rename(2)](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/rename.2)
+and [fcntl(2)](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fcntl.2).
+
 ### Linux moves between filesystems
 
 Sweep and stash protect files from loss or exposure caused by their own moves.
@@ -42,7 +62,7 @@ A cross-filesystem move copies the file's logical bytes. A sparse file may
 need space for its full length. The tools stage the copy, check its ownership
 and permissions, sync its contents, and publish it under the final name in one
 operation. A sync client or indexer opening the final name sees a complete
-file. The destination directory is synced before the source is removed. The source directory is then synced before the move is journalled. [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html).
+file. The destination directory is synced before the source is removed. The tools then sync the source directory where supported. An unsupported directory sync (`EINVAL` or `ENOTSUP`) is skipped. Any other source sync failure after unlink adds a durability notice to the completed move. [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html).
 Cross-filesystem moves require readable mount information under `/proc/self`
 to identify the mounted drivers and their `nosuid` flags.
 
@@ -103,8 +123,8 @@ of them) and who gained it (`everyone on this computer`, `the file's group`
 or `other users` at the destination). After copying, syncing and publishing,
 the tools check the completed inode's ownership, effective mode, link count,
 size and timestamps (without rereading source or copy bytes) before removing
-the original. The sealed base records the original mode. Undo and pop cap the restored permissions at that mode and report access this cap prevented. An older record without a mode requires manual restoration from a mount that masks permissions. The sealed `done` journal frame stays at its released three
-fields; recovery accounts for FAT and exFAT timestamp rounding, range limits
+the original. The sealed base records the original mode. Undo and pop restore the recorded mode, subject to the set-ID rule below, and check it after applying permissions. Without a recorded mode they use the held mode, capped at owner read/write when the holding volume masks permissions. They report the effective mode when it differs from the held copy. The sealed `done` journal frame stays at its released three
+fields. The legacy move line stores zero for pre-1970 times. A separate line stores the signed timestamp for readers that support it. Recovery accounts for FAT and exFAT timestamp rounding, range limits
 and mount timezone offsets against the original recorded modification time.
 [Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),
 [FAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/fat/file.c#L421-L455),

@@ -2108,6 +2108,9 @@ fn undo_key(args: &[String]) -> Result<Option<[u8; 32]>, ExitCode> {
     if flag(args, "--no-journal") || cfg!(test) {
         return Ok(None);
     }
+    if let Err(error) = etude_core::journal::state_dir() {
+        return Err(etude_cli_support::missing_state_folder("unpack", error));
+    }
     let key = match etude_keep::key_noting(etude_cli_support::envelope::key_file_created) {
         Ok(key) => key,
         Err(error) => {

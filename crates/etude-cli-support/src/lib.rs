@@ -94,7 +94,10 @@ pub fn journal_key_problem(
     };
     #[cfg(not(target_os = "macos"))]
     let fix = {
-        let key_file = shown(&etude_core::journal::state_dir().join("journal.key"));
+        let Ok(dir) = etude_core::journal::state_dir() else {
+            return format!("{tool}: {}", etude_core::journal::MissingStateFolder);
+        };
+        let key_file = shown(&dir.join("journal.key"));
         if supplied {
             format!(
                 "Fix ETUDE_JOURNAL_KEY, or unset it to use the key file at {key_file} (mode 0600, readable only by you)."
@@ -113,11 +116,25 @@ pub fn journal_key_problem(
     text
 }
 
+/// Report an unconfigured undo store through the active tool's envelope.
+pub fn missing_state_folder(
+    tool: &str,
+    error: etude_core::journal::MissingStateFolder,
+) -> std::process::ExitCode {
+    eprintln!("{tool}: {error}");
+    envelope::reason(reason::Reason::of(reason::Code::MissingInput));
+    envelope::status("refused");
+    std::process::ExitCode::from(2)
+}
+
 /// Text for a journal that could not be written while acting.
 pub fn journal_write_problem(error: &etude_core::journal::JournalError) -> String {
+    let Ok(dir) = etude_core::journal::state_dir() else {
+        return etude_core::journal::MissingStateFolder.to_string();
+    };
     format!(
         "cannot save the undo record in {}: {}",
-        shown(&etude_core::journal::state_dir()),
+        shown(&dir),
         plain_journal_error(error)
     )
 }

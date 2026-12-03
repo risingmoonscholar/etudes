@@ -78,6 +78,15 @@ keychain_fenced() {
   sandbox-exec -p "$KEYCHAIN_FENCE" env -u ETUDE_JOURNAL_KEY "$@"
 }
 
+# Journal tools in an empty environment. Fence the platform with a login keychain.
+empty_environment() {
+  if [ "$(uname -s)" = Darwin ]; then
+    keychain_fenced env -i "$@"
+  else
+    env -i "$@"
+  fi
+}
+
 _stress_record() {
   # FD 199 is opened and immediately unlinked by the direct-run wrapper.
   # A scenario sees only the descriptor, never a replaceable record pathname.

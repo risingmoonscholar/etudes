@@ -159,6 +159,24 @@ else
     "Linux unpack reports quarantine as not_applicable"
 fi
 
+# Each standalone binary must finish its JSON response even with an empty
+# environment. Use real, valid inputs so pack and unpack reach their undo store.
+missing_state() {
+  local tool=$1 result="$W/missing-state.json" code
+  shift
+  empty_environment "$tool" "$@" --json >"$result" 2>"$W/missing-state.err"; code=$?
+  assert_eq 2 "$code" "${tool##*/} refuses an unconfigured undo store"
+  assert_eq missing_input "$(field "$result" 'r["reason"]["code"] if isinstance(r["reason"],dict) else r["reason"]')" \
+    "${tool##*/} reports the missing state folder as JSON"
+}
+missing_state "$SWEEP" status
+missing_state "$STASH" status
+missing_state "$PACK" "$P" -o "$W/no-state.tar"
+missing_state "$UNPACK" "$W/parity.tar.gz" --into "$W/no-state-out"
+missing_state "$ETUDES" history
+missing_state "$ETUDES" undo
+[ ! -e "$W/no-state.tar" ] && [ ! -e "$W/no-state-out" ] || fail "missing undo store published output"
+
 "$ETUDES" history --json >"$W/history.json" 2>"$W/history.err"; code=$?
 assert_eq 0 "$code" "etudes history --json exits 0"
 assert_eq True "$(field "$W/history.json" "any(row['id'] == '$PACK_ID' for row in r['operations']) and any(row['id'] == '$UNPACK_ID' for row in r['operations'])")" \

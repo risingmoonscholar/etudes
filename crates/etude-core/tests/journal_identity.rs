@@ -106,7 +106,7 @@ fn sealed_stash_identity_survives_decode_and_resave() {
         "batch-a"
     );
     assert!(
-        !fs::read(journal.path())
+        !fs::read(journal.path().unwrap())
             .unwrap()
             .windows(7)
             .any(|window| window == b"batch-a")
@@ -123,7 +123,7 @@ fn copied_base_is_rejected_before_any_progress_replay() {
     a.save_sealed(&seal).unwrap();
     a.record_done(0, Method::Rename, &seal).unwrap();
     b.save_sealed(&seal).unwrap();
-    fs::copy(a.path(), b.path()).unwrap();
+    fs::copy(a.path().unwrap(), b.path().unwrap()).unwrap();
     seal.opens.set(0);
     let error = Journal::load_sealed_exact("stash", "batch-b", &seal).unwrap_err();
     assert!(matches!(
@@ -140,7 +140,11 @@ fn copied_stash_under_another_tool_is_refused() {
     let seal = TestSeal::default();
     let journal = fixture.journal("batch-a");
     journal.save_sealed(&seal).unwrap();
-    fs::copy(journal.path(), fixture.0.join("sweep-batch-a.journal")).unwrap();
+    fs::copy(
+        journal.path().unwrap(),
+        fixture.0.join("sweep-batch-a.journal"),
+    )
+    .unwrap();
     assert!(matches!(
         Journal::load_sealed_exact("sweep", "batch-a", &seal),
         Err(JournalError::Malformed(
@@ -187,7 +191,7 @@ fn legacy_stash_loads_and_upgrades_identity_when_resaved() {
         "sweep-journal 1\n",
     );
     let sealed = seal.seal(legacy.as_bytes()).unwrap();
-    fs::write(journal.path(), sealed).unwrap();
+    fs::write(journal.path().unwrap(), sealed).unwrap();
     let loaded = Journal::load_sealed_exact("stash", "legacy-a", &seal).unwrap();
     assert_eq!(loaded.id, "legacy-a");
     assert_eq!(loaded.root, journal.root);
@@ -210,7 +214,7 @@ fn exact_loading_ignores_unrelated_ties_and_damaged_journals() {
     a.save_sealed(&seal).unwrap();
     b.save_sealed(&seal).unwrap();
     let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(123);
-    for path in [a.path(), b.path()] {
+    for path in [a.path().unwrap(), b.path().unwrap()] {
         fs::File::open(path)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(time))
@@ -244,7 +248,7 @@ fn unordered_inventory_keeps_the_symlink_barrier() {
     let seal = TestSeal::default();
     let a = fixture.journal("batch-a");
     a.save_sealed(&seal).unwrap();
-    std::os::unix::fs::symlink(a.path(), fixture.0.join("stash-link.journal")).unwrap();
+    std::os::unix::fs::symlink(a.path().unwrap(), fixture.0.join("stash-link.journal")).unwrap();
     assert!(journal::candidates_unordered("stash").is_err());
     assert!(Journal::load_sealed_exact("stash", "link", &seal).is_err());
     Journal::load_sealed_exact("stash", "batch-a", &seal).unwrap();

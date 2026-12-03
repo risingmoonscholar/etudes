@@ -98,7 +98,7 @@ def check_access(result, before, after, context=False):
                    "the file's group" if group_gain else "other users")
             expected.append((word, who))
     actual = []
-    notices = json.loads(result.stdout)["details"]["move_notices"]
+    notices = json.loads(result.stdout)["details"].get("move_notices", [])
     context_message = "The copy uses the destination SELinux context."
     assert sum(n["message"] == context_message for n in notices) == int(context), notices
     for notice in notices:
@@ -129,7 +129,7 @@ def main():
                 data = b"0123456789abcdef" * 4096
                 with src.open("xb") as f:
                     f.write(data)
-                src.chmod(0o644 if phase == "complete" else 0o600)
+                src.chmod(0o755 if phase == "complete" else 0o600)
                 before = src.stat().st_mode
                 stamp = {"epoch": 0, "upper": 4_400_000_000_000_000_000}.get(phase, 1600000001123456789)
                 os.utime(src, ns=(stamp,) * 2)
@@ -190,10 +190,30 @@ def main():
                 else:
                     assert restored.returncode == 0 and not landed[0].exists(), restored
                 assert src.read_bytes() == data
+                assert src.stat().st_mode & 0o7777 == before & 0o7777
                 src.unlink()
                 for path in sorted(mount.rglob("*"), reverse=True):
                     path.rmdir()
                 print(f"{tool} {phase} -> {reverse} passed", flush=True)
+
+        # A read-only file on FAT must be restored after chmod on the stage.
+        # Its initial writable mode is an implementation detail of the driver.
+        with tempfile.TemporaryDirectory(dir=root) as local:
+            item = mount / "read-only.txt"
+            item.write_bytes(b"read only")
+            writable = item.stat().st_mode & 0o7777
+            item.chmod(writable & ~0o222)
+            mode = item.stat().st_mode & 0o7777
+            assert mode & 0o222 == 0
+            env = dict(os.environ, ETUDE_STATE_DIR=str(tmp / "readonly-state"),
+                       ETUDE_JOURNAL_KEY=secrets.token_hex(32))
+            for args in (["select", item, "--into", local], ["pop", "--latest"]):
+                result = subprocess.run([binaries / "stash", *args, "--json"], env=env, capture_output=True)
+                assert result.returncode == 0, result
+            assert item.read_bytes() == b"read only" and item.stat().st_mode & 0o7777 == mode
+            item.chmod(writable)
+            item.unlink()
+            print("stash pop restored the read-only FAT mode", flush=True)
 
         # Restore a Unix-private copy onto the mount. Widening is reported on pop too.
         with tempfile.TemporaryDirectory(dir=root) as local:

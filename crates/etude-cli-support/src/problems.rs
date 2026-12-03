@@ -77,8 +77,8 @@ pub fn copy_left_text(copy: &Path, moved_any: bool) -> String {
         "No file was moved, but the failed move left a copy at"
     };
     format!(
-        "{first} {}, and undo cannot see it.\n\
-         If the original is still where it was, delete the copy: rm {}\n\
+        "{first} {}. Undo leaves this copy in place.\n\
+         If the original is still where it was, delete the copy: rm -- {}\n\
          If the original is gone, this copy is the only one, so keep it.",
         shown(copy),
         quoted_path(copy)
@@ -907,7 +907,10 @@ pub fn same_time_details(tool: &str, ids: &[String]) -> String {
 /// The undo records folder itself cannot be used, or the records in it cannot
 /// be put in order. Each cause gets its own words and a step that works.
 pub fn record_folder_problem(tool: &str, error: &JournalError) -> String {
-    let folder = etude_core::journal::state_dir();
+    let folder = match etude_core::journal::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return format!("{tool}: {e}"),
+    };
     let nothing = "Nothing was moved.";
     match error {
         JournalError::SameTime(ids) => same_time_problem(tool, ids, false),
@@ -946,7 +949,10 @@ pub fn record_folder_problem(tool: &str, error: &JournalError) -> String {
 /// A saved undo record cannot be opened. Where it lives is a path the tool
 /// chose, and the person needs it to act.
 pub fn record_open_problem(tool: &str, id: &str, error: &JournalError) -> String {
-    let path = etude_core::journal::state_dir().join(format!("{tool}-{id}.journal"));
+    let path = match etude_core::journal::state_dir() {
+        Ok(dir) => dir.join(format!("{tool}-{id}.journal")),
+        Err(e) => return format!("{tool}: {e}"),
+    };
     let fix = match error {
         JournalError::Seal(_) => "Use the key it was made with.",
         JournalError::Io(source) if source.kind() == std::io::ErrorKind::PermissionDenied => {
@@ -1060,8 +1066,8 @@ mod tests {
             let text = super::copy_left_text(Path::new("/no where/it's.txt"), moved_any);
             assert!(!text.contains("Nothing was moved"), "{text}");
             assert!(text.contains("left a copy at"), "{text}");
-            assert!(text.contains("undo cannot see it"), "{text}");
-            assert!(text.contains("rm '/no where/it'\\''s.txt'"), "{text}");
+            assert!(text.contains("Undo leaves this copy in place"), "{text}");
+            assert!(text.contains("rm -- '/no where/it'\\''s.txt'"), "{text}");
             assert!(text.contains("this copy is the only one"), "{text}");
             assert_eq!(text.starts_with("No file was moved"), !moved_any, "{text}");
         }

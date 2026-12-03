@@ -750,7 +750,7 @@ fn group_folder_made_after_the_journal_is_a_recorded_conflict() {
     let mut hook = |_: usize, root: &std::path::Path| {
         let records = etude_core::journal::candidates_unordered(&Fixture::context().tool).unwrap();
         let journal = records[0].load(&Fixture::context().tool, &TagSeal).unwrap();
-        let record = std::fs::File::open(journal.path()).unwrap();
+        let record = std::fs::File::open(journal.path().unwrap()).unwrap();
         assert!(matches!(
             record.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)

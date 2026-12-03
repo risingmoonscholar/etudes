@@ -18,19 +18,18 @@ pub enum ProfileError {
 }
 
 /// Where the routes profile lives, honoring ETUDE_STATE_DIR.
-pub fn profile_location() -> PathBuf {
-    profile_path()
-}
-
-fn profile_path() -> PathBuf {
-    etude_core::journal::state_dir().join(FILE_NAME)
+pub fn profile_location() -> Result<PathBuf, etude_core::journal::MissingStateFolder> {
+    Ok(etude_core::journal::state_dir()?.join(FILE_NAME))
 }
 
 /// A route the plan rejected, in terms of the profile rather than of `--map`,
 /// which the person did not type.
 pub fn route_problem(why: &etude_core::plan::ExistingRouteError) -> String {
     use etude_core::plan::ExistingRouteError;
-    let profile = etude_cli_support::shown(&profile_path());
+    let profile = match profile_location() {
+        Ok(p) => etude_cli_support::shown(&p),
+        Err(e) => return e.to_string(),
+    };
     match why {
         ExistingRouteError::Invalid(why) => {
             let why = why.strip_prefix("--map: ").unwrap_or(why);
@@ -50,7 +49,7 @@ impl ExistingProfile {
     /// never writes configuration as a side effect, and an absent profile is
     /// refused: the person asked for folders they have, and none are named.
     pub fn load() -> Result<Self, ProfileError> {
-        let path = profile_path();
+        let path = profile_location().map_err(|e| ProfileError::Missing(e.to_string()))?;
         let shown = etude_cli_support::shown(&path);
         let source = match std::fs::read_to_string(&path) {
             Ok(source) => source,
@@ -411,7 +410,14 @@ impl PendingRoutes {
         root: &std::path::Path,
         maps: &[etude_core::plan::MapSpec],
     ) -> Result<Self, PrepareError> {
-        Self::prepare_at(root, maps, profile_path())
+        let path = profile_location().map_err(|e| {
+            PrepareError::new(
+                PrepareKind::WriteFailed,
+                e.to_string(),
+                "Set ETUDE_STATE_DIR".into(),
+            )
+        })?;
+        Self::prepare_at(root, maps, path)
     }
 
     pub fn profile(&self) -> &std::path::Path {

@@ -86,7 +86,9 @@ struct Row {
 }
 
 fn modified_nanos(tool: &str, id: &str) -> Result<u128, String> {
-    let path = journal::state_dir().join(format!("{tool}-{id}.journal"));
+    let path = journal::state_dir()
+        .map_err(|e| e.to_string())?
+        .join(format!("{tool}-{id}.journal"));
     let meta = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
     let modified = meta.modified().map_err(|e| e.to_string())?;
     modified
@@ -279,6 +281,27 @@ pub fn history(args: &[OsString]) -> ExitCode {
             }
             None => return usage_error("an argument is not UTF-8", HISTORY_USAGE),
         }
+    }
+    if let Err(error) = journal::state_dir() {
+        eprintln!("etudes: {error}");
+        if json {
+            println!(
+                "{}",
+                j::obj(&[
+                    ("schema", j::str("etudes.history/1")),
+                    ("status", j::str("refused")),
+                    ("reason", j::str("missing_input")),
+                    ("message", j::str(&error.to_string())),
+                    ("operations", j::arr([] as [String; 0])),
+                    ("total", j::num(0)),
+                    (
+                        "unreadable",
+                        j::obj(&[("count", j::num(0)), ("records", j::arr([] as [String; 0]))])
+                    )
+                ])
+            );
+        }
+        return ExitCode::from(2);
     }
     let tools: Vec<&'static str> = match only {
         Some(tool) => vec![tool],
@@ -627,7 +650,10 @@ fn undo_id(id: &str, json: bool) -> ExitCode {
             "that is not an operation id. Nothing was changed.",
         );
     }
-    let dir = journal::state_dir();
+    let dir = match journal::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return undo_refuse(json, 2, "missing_input", &e.to_string()),
+    };
     let owners: Vec<&str> = TOOLS
         .iter()
         .copied()
@@ -651,6 +677,9 @@ fn undo_id(id: &str, json: bool) -> ExitCode {
 }
 
 fn undo_newest(json: bool) -> ExitCode {
+    if let Err(error) = journal::state_dir() {
+        return undo_refuse(json, 2, "missing_input", &error.to_string());
+    }
     let (found, unreadable) = discover(&TOOLS);
     if let Some(u) = unreadable.first() {
         return undo_refuse(

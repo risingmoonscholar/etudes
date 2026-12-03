@@ -23,6 +23,8 @@ os.close(channel)
 started = time.monotonic()
 previous = started
 intervals = []
+directory = Path(destination).parent
+stage = None
 first_nonempty = None
 observed_size = 0
 stop_requested = None
@@ -35,15 +37,23 @@ while time.monotonic() - started < 5:
     previous = now
     try:
         os.kill(pid, 0)
-        observed_size = os.stat(destination).st_size
+        if stage is None:
+            stage = next(directory.glob(".etude-stage-*"), None)
+            if stage is None:
+                if os.path.lexists(destination):
+                    break
+                time.sleep(0.0001)
+                continue
+        observed_size = stage.stat().st_size
     except ProcessLookupError:
         break
     except FileNotFoundError:
+        stage = None
         time.sleep(0.0001)
         continue
     if observed_size > 0 and first_nonempty is None:
         first_nonempty = now
-    if 0 < observed_size < expected_size:
+    if 4096 <= observed_size < expected_size:
         try:
             os.kill(pid, signal.SIGSTOP)
         except ProcessLookupError:
@@ -73,7 +83,7 @@ while time.monotonic() - started < 5:
 
 finished = time.monotonic()
 # First line is shell-readable; remaining lines are diagnostic, not assertions.
-print(int(confirmed), state or "unknown")
+print(int(confirmed), state or "unknown", stage.name if stage else "-")
 mean_poll_ms = 1000 * sum(intervals[1:]) / max(1, len(intervals) - 1)
 max_poll_ms = 1000 * max(intervals)
 stop_ms = "n/a" if stop_requested is None else f"{1000 * (finished - stop_requested):.3f}"

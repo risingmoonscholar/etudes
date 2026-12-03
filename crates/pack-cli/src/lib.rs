@@ -704,6 +704,9 @@ fn undo_key(no_journal: bool) -> Result<Option<[u8; 32]>, ExitCode> {
     if no_journal {
         return Ok(None);
     }
+    if let Err(error) = etude_core::journal::state_dir() {
+        return Err(etude_cli_support::missing_state_folder("pack", error));
+    }
     let key = match etude_keep::key_noting(etude_cli_support::envelope::key_file_created) {
         Ok(key) => key,
         Err(error) => {

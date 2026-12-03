@@ -120,15 +120,15 @@ pub fn changed_while_read(error: &JournalError) -> bool {
     )
 }
 /// The file of the stash record `id`.
-pub fn record_path(id: &str) -> PathBuf {
-    journal::state_dir().join(format!("stash-{id}.journal"))
+pub fn record_path(id: &str) -> Result<PathBuf, etude_core::journal::MissingStateFolder> {
+    Ok(journal::state_dir()?.join(format!("stash-{id}.journal")))
 }
 /// Whether a record could not be read because it is being written now: the
 /// read found it changing, and it is a regular file. etude-core gives the same
 /// error for something else named like a record, which no wait will fix.
 pub fn being_written(id: &str, error: &JournalError) -> bool {
     changed_while_read(error)
-        && std::fs::symlink_metadata(record_path(id)).is_ok_and(|metadata| metadata.is_file())
+        && record_path(id).is_ok_and(|p| p.symlink_metadata().is_ok_and(|m| m.is_file()))
 }
 /// [`survey`], read again for up to `patience` while a record is being
 /// written. A stash or a pop writes its record as it goes, so a read made

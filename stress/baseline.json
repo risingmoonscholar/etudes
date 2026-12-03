@@ -38,7 +38,7 @@
   "50-scale-path-length-and-visibility": 7,
   "50-scale-pathological-names": 15,
   "60-case-sensitive-collision": 7,
-  "60-cross-device-copy-and-mtime": 15,
+  "60-cross-device-copy-and-mtime": 33,
   "60-cross-volume-exdev": 22,
   "60-exfat-same-device-rename-fallback": 4,
   "60-full-volume": 11,
@@ -100,5 +100,6 @@
   "141-sweep-plan-id-proposer-memory": 57,
   "142-pack-repro-secrets-and-atomic": 49,
   "143-real-agent-downloads-and-desktop": 86,
-  "144-unpack-pack-exit-zero-means-undoable": 69
+  "144-unpack-pack-exit-zero-means-undoable": 69,
+  "145-platform-parity-state-key-and-bundles": 67
 }

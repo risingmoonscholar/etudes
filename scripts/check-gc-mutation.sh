@@ -7,6 +7,7 @@
 #   1. A batch stashed without --ttl (expires_at == None) counts as expired.
 #   2. gc_plan no longer refuses a holding folder that is a symlink.
 #   3. gc --dry-run deletes what it was only meant to report.
+#   4. gc deletes a replacement inside the genuine holding folder.
 #
 # A pattern that no longer matches stops the script. The sources are restored
 # on any exit. Zero external tools: bash, python3, cargo.
@@ -23,13 +24,18 @@ expect_caught "an untagged batch counts as expired" "$batches" \
   gc_purges_only_expired_ttl_batches_and_dry_run_touches_nothing -- -p stash-cli --test ergonomics
 
 expect_caught "a holding folder that is a link is followed" "$lib" \
-  'if !metadata.is_dir() || metadata.file_type().is_symlink() {' \
-  'if false && (!metadata.is_dir() || metadata.file_type().is_symlink()) {' \
+  'dir_identity(path) == Some((made.device, made.inode))' \
+  'path.canonicalize().ok().and_then(|p| dir_identity(&p)) == Some((made.device, made.inode))' \
   gc_never_follows_a_holding_folder_link_to_a_stash_shaped_folder -- -p stash-cli --test ergonomics
 
 expect_caught "gc --dry-run deletes" "$lib" \
-  $'        if dry_run {\n            deleted = plan.items.len();' \
-  $'        if false {\n            deleted = plan.items.len();' \
+  'if dry_run { Ok(()) } else { purge_item(item) }' \
+  'if false { Ok(()) } else { purge_item(item) }' \
   gc_purges_only_expired_ttl_batches_and_dry_run_touches_nothing -- -p stash-cli --test ergonomics
+
+expect_caught "gc deletes a changed item" "$lib" \
+  'if !etude_core::apply::held_item_matches(entry).unwrap_or(false) {' \
+  'if false {' \
+  gc_keeps_replaced_items_inside_the_original_holding_folder -- -p stash-cli --test ergonomics
 
 mutation_verdict "gc mutation"
