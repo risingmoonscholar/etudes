@@ -790,6 +790,10 @@ fn member_document_scope(root: &Path, dir: &Path) -> DocumentScope {
         {
             let child = entry.path();
             if !matches!(check_lock_at(&child), Ok(LockState::Unlocked)) {
+                // Keep the locked/unknown directory unopened, and mark this
+                // document scope unreadable so potentially-referenced sibling
+                // assets are held rather than freed.
+                scope.unreadable = true;
                 continue;
             }
             scope.merge(document_scope(root, &child));
@@ -1830,9 +1834,13 @@ fn walk(
                 .any(|s| name.to_ascii_lowercase().ends_with(s))
         {
             // Never enter a locked folder (or one whose lock state cannot be
-            // verified) even for document-marker enumeration.
+            // verified) even for document-marker enumeration. Because its
+            // contents are uninspected, it might hold a project document
+            // referencing sibling assets, so mark this scope unreadable to
+            // hold potentially-referenced siblings.
             let child_path = item.path();
             if !matches!(check_lock_at(&child_path), Ok(LockState::Unlocked)) {
+                scope.unreadable = true;
                 continue;
             }
             #[cfg(test)]
@@ -2033,7 +2041,11 @@ fn walk(
     // Filtering after traversal also retracts assets visited before a holder.
     scope.merge(document_scope(root, dir));
     for child in children {
-        scope.merge(document_scope(root, &child));
+        if !matches!(check_lock_at(&child), Ok(LockState::Unlocked)) {
+            scope.unreadable = true;
+        } else {
+            scope.merge(document_scope(root, &child));
+        }
     }
     hold_scope(out, start, dir, &scope);
     Ok(())

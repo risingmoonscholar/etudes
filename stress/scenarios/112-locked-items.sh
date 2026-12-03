@@ -202,6 +202,22 @@ for f in "$W"/*.txt "$W"/*.json; do
 done
 pass "no panic and no internal word in any output"
 
+# --- sweep: a locked project folder still holds sibling assets -----------
+P="$W/LockedProject"
+mkdir -p "$P/scenes"
+printf 'blend' >"$P/scenes/drawing.blend"
+for i in 1 2 3 4 5; do printf 'png %s' "$i" >"$P/photo-$i.png"; done
+"$SWEEP" "$P" --since 0 --json >"$W/proj-unlocked.json"
+assert_eq 1 "$?" "unlocked project folder holds sibling PNGs"
+chflags uchg "$P/scenes"
+snapshot_tree "$P" "$W/proj-before.json"
+"$SWEEP" apply "$P" --since 0 --yes --json >"$W/proj-locked.json"
+assert_eq 1 "$?" "locking the project folder still holds sibling PNGs"
+[ ! -e "$P/Images" ] && pass "no Images folder created beside locked project folder" || fail "Images folder created beside locked project folder"
+snapshot_tree "$P" "$W/proj-after.json"
+assert_snapshot_eq "$W/proj-before.json" "$W/proj-after.json" "sibling PNGs stayed in place"
+chflags nouchg "$P/scenes"
+
 # --- unpack: extracts beside a locked file without touching it -----------
 python3 -c 'import stat,sys,zipfile; info=zipfile.ZipInfo("note.txt"); info.create_system=3; info.external_attr=(stat.S_IFREG | 0o600) << 16; z=zipfile.ZipFile(sys.argv[1], "w"); z.writestr(info, b"note"); z.close()' "$W/notes.zip"
 U="$W/Unpack"
@@ -211,6 +227,15 @@ chflags uchg "$U/locked.txt"
 assert_exit 0 "unpack extracts next to a locked file" -- "$UNPACK" "$W/notes.zip" --into "$U/out"
 [ "$(cat "$U/out/note.txt")" = "note" ] && pass "extracted bytes are exact" || fail "extracted bytes differ"
 [ "$(cat "$U/locked.txt")" = "keep" ] && pass "the locked neighbour is untouched" || fail "the locked neighbour changed"
+
+# --- pack and etudes: pack reads beside a locked file; etudes dispatches -
+assert_exit 0 "pack archives a folder holding a locked file" -- "$PACK" "$U" --output "$W/locked-dir.tar.gz"
+[ "$(cat "$U/locked.txt")" = "keep" ] && pass "pack leaves the locked file untouched" || fail "pack changed the locked file"
+chflags uchg "$D/locked-report.pdf"
+"$ETUDES" sweep "$D" --since 0 --json >"$W/etudes-sweep.json"
+assert_eq 0 "$?" "etudes sweep scans beside a locked file"
+assert_eq 1 "$(json_get "$W/etudes-sweep.json" 'd["details"]["skipped"]["locked_skipped"]')" "etudes sweep counts the locked file"
+chflags nouchg "$D/locked-report.pdf"
 
 # A tags apply must hold locked items as well as a move apply.
 # Tags are read through libc getxattr (macOS Python has no os.getxattr), as

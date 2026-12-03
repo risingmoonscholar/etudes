@@ -154,7 +154,7 @@ pub fn declaration(
         (
             "schema_version",
             j::num(match tool {
-                Tool::Sweep => SCHEMA_VERSION + 15,
+                Tool::Sweep => SCHEMA_VERSION + 16,
                 Tool::Stash => 16,
                 Tool::Unpack => SCHEMA_VERSION + 8,
                 // Pack's own declaration states PACK_SCHEMA_VERSION.
@@ -584,9 +584,9 @@ pub fn declaration(
             ("platform", j::str("macos_only")),
         ])));
         fields.push(("locked_items", j::obj(&[
-            ("flag", j::str("macos:st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE;_linux:STATX_ATTR_IMMUTABLE_or_STATX_ATTR_APPEND_(FS_IMMUTABLE_FL_or_FS_APPEND_FL)")),
-            ("read_scope", j::str("selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd_with_O_PATH_fstat_and_FS_IOC_GETFLAGS_fallback_when_statx_cannot_answer;_never_opens_device_nodes;_unknown_state_held_unreadable")),
-            ("scan", j::str("hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable")),
+            ("flag", j::str("macos:st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE;_linux:STATX_ATTR_IMMUTABLE_or_STATX_ATTR_APPEND_(FS_IMMUTABLE_FL,_FS_APPEND_FL,_or_FAT_ATTR_SYS_with_sys_immutable)")),
+            ("read_scope", j::str("selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd;_when_statx_cannot_answer,_O_PATH_fstat_skips_non_regular_non_dir_targets_before_PROC_SUPER_MAGIC_and_(st_dev,st_ino)_verified_/proc/self/fd_reopen_for_FS_IOC_GETFLAGS_(and_FAT_IOCTL_GET_ATTRIBUTES_plus_mountinfo_on_vfat/msdos);_unknown_state_held_unreadable")),
+            ("scan", j::str("hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered_and_marks_sibling_document_scope_unreadable;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable")),
             ("apply", j::str("checks_each_item_before_its_move_and_holds_a_newly_locked_item;_a_locked_root,_destination_folder,_or_source_parent_refuses_plan_stale_before_any_move_because_the_plan_cannot_run_as_made;_clear_the_lock_then_plan_again;_never_tagged")),
             ("counters", j::str("plan.skipped.locked_skipped;_plan.skipped.locked_system;_apply.held_locked")),
             ("platform", j::str("macos_and_linux;_never_locked_elsewhere")),

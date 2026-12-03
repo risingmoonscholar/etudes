@@ -41,6 +41,11 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Mount second filesystem for cross-device tests
+        run: |
+          sudo mkdir -p /mnt/etude-second-fs
+          sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
+          echo "ETUDE_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
       - run: cargo test --all
       # GitHub-hosted Ubuntu runners provide passwordless sudo
       # (https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
@@ -53,6 +58,7 @@ jobs:
           set -euo pipefail
           cargo test --no-run -p etude-core --lib
           cargo test --no-run -p etude-core --test immutable_flag
+          cargo test --no-run -p etude-cli-support --lib
           cargo test --no-run -p sweep-cli --test locked_items
           cargo test --no-run -p stash-cli --test locked_items
           CARGO_BIN="$(command -v cargo)"
@@ -72,6 +78,7 @@ jobs:
           }
           run_locked -p etude-core --lib linux_iflags
           run_locked -p etude-core --test immutable_flag
+          run_locked -p etude-cli-support --lib problems::tests::parent_lock_advice
           run_locked -p sweep-cli --test locked_items
           run_locked -p stash-cli --test locked_items
 
@@ -91,12 +98,18 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - name: Mount second filesystem for cross-device tests
+        run: |
+          sudo mkdir -p /mnt/etude-second-fs
+          sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
+          echo "ETUDE_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
       - run: cargo test --all
       - name: Run Linux locked-item tests with CAP_LINUX_IMMUTABLE
         run: |
           set -euo pipefail
           cargo test --no-run -p etude-core --lib
           cargo test --no-run -p etude-core --test immutable_flag
+          cargo test --no-run -p etude-cli-support --lib
           cargo test --no-run -p sweep-cli --test locked_items
           cargo test --no-run -p stash-cli --test locked_items
           CARGO_BIN="$(command -v cargo)"
@@ -116,6 +129,7 @@ jobs:
           }
           run_locked -p etude-core --lib linux_iflags
           run_locked -p etude-core --test immutable_flag
+          run_locked -p etude-cli-support --lib problems::tests::parent_lock_advice
           run_locked -p sweep-cli --test locked_items
           run_locked -p stash-cli --test locked_items
 

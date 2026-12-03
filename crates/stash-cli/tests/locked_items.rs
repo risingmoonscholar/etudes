@@ -14,51 +14,46 @@ use test_tool::{keyed_tool, with_test_key};
 const KEY: &str = "0404040404040404040404040404040404040404040404040404040404040404";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
 struct LockedInode {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
+    fd: fs::File,
 }
 
 #[cfg(target_os = "macos")]
 mod platform_lock {
     use super::LockedInode;
-    use std::fs;
-    use std::os::unix::fs::MetadataExt;
+    use etude_core::open_flags::NOFOLLOW_NONBLOCK;
+    use std::ffi::c_int;
+    use std::fs::OpenOptions;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
-    use std::process::Command;
+
+    unsafe extern "C" {
+        fn fchflags(fd: c_int, flags: u32) -> c_int;
+    }
+
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
 
     pub fn try_lock(path: &Path) -> Option<LockedInode> {
-        let meta = fs::symlink_metadata(path).unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW_NONBLOCK)
+            .open(path)
+            .unwrap();
+        let meta = file.metadata().unwrap();
         assert!(meta.is_file() || meta.is_dir());
-        assert!(
-            Command::new("chflags")
-                .arg("uchg")
-                .arg(path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        // SAFETY: `file` is a live open descriptor to the verified regular file or directory.
+        assert_eq!(unsafe { fchflags(file.as_raw_fd(), UF_IMMUTABLE) }, 0);
         Some(LockedInode {
             path: path.to_path_buf(),
-            dev: meta.dev(),
-            ino: meta.ino(),
+            fd: file,
         })
     }
 
     pub fn unlock_inode(entry: &LockedInode) -> bool {
-        let Ok(meta) = fs::symlink_metadata(&entry.path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || (meta.dev(), meta.ino()) != (entry.dev, entry.ino) {
-            return false;
-        }
-        Command::new("chflags")
-            .arg("nouchg")
-            .arg(&entry.path)
-            .status()
-            .is_ok_and(|s| s.success())
+        // SAFETY: `entry.fd` is the pinned fixture descriptor.
+        unsafe { fchflags(entry.fd.as_raw_fd(), 0) == 0 }
     }
 }
 
@@ -73,7 +68,7 @@ mod platform_lock {
     use std::fs::OpenOptions;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::fs::OpenOptionsExt;
     use std::path::Path;
 
     #[cfg(not(any(target_env = "musl", target_os = "android")))]
@@ -85,7 +80,7 @@ mod platform_lock {
         fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
     }
 
-    fn open_safe(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    fn open_safe(path: &Path) -> io::Result<std::fs::File> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(NOFOLLOW_NONBLOCK)
@@ -97,7 +92,7 @@ mod platform_lock {
                 "refusing to change flags on non-regular/non-dir inode",
             ));
         }
-        Ok((file, meta))
+        Ok(file)
     }
 
     fn set_flag_bits_fd(file: &std::fs::File, add: u32, clear: u32) -> io::Result<()> {
@@ -129,12 +124,11 @@ mod platform_lock {
     }
 
     pub fn try_lock_with(path: &Path, flag: u32) -> Option<LockedInode> {
-        let res = open_safe(path).and_then(|(file, meta)| {
+        let res = open_safe(path).and_then(|file| {
             set_flag_bits_fd(&file, flag, 0)?;
             Ok(LockedInode {
                 path: path.to_path_buf(),
-                dev: meta.dev(),
-                ino: meta.ino(),
+                fd: file,
             })
         });
         match res {
@@ -163,13 +157,7 @@ mod platform_lock {
     }
 
     pub fn unlock_inode(entry: &LockedInode) -> bool {
-        let Ok((file, meta)) = open_safe(&entry.path) else {
-            return false;
-        };
-        if (meta.dev(), meta.ino()) != (entry.dev, entry.ino) {
-            return false;
-        }
-        set_flag_bits_fd(&file, 0, LOCK_FLAGS).is_ok()
+        set_flag_bits_fd(&entry.fd, 0, LOCK_FLAGS).is_ok()
     }
 }
 
@@ -220,6 +208,7 @@ impl Drop for Scene {
         for inode in self.locked.iter().rev() {
             platform_lock::unlock_inode(inode);
         }
+        self.locked.clear();
         let _ = fs::remove_dir_all(&self.base);
     }
 }

@@ -4,7 +4,6 @@
 #![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,55 +17,68 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 struct LockedInode {
     path: PathBuf,
-    dev: u64,
-    ino: u64,
-    #[cfg(target_os = "linux")]
-    kept_fd: Option<fs::File>,
+    fd: fs::File,
+    restore_mode: Option<u32>,
 }
 
 #[cfg(target_os = "macos")]
 mod platform_lock {
     use super::LockedInode;
-    use std::fs;
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use etude_core::open_flags::NOFOLLOW_NONBLOCK;
+    use std::ffi::c_int;
+    use std::fs::{self, OpenOptions};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
-    use std::process::Command;
+
+    unsafe extern "C" {
+        fn fchflags(fd: c_int, flags: u32) -> c_int;
+    }
+
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
+
+    fn open_pinned(path: &Path) -> fs::File {
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(NOFOLLOW_NONBLOCK)
+            .open(path)
+            .unwrap();
+        let meta = file.metadata().unwrap();
+        assert!(meta.is_file() || meta.is_dir());
+        file
+    }
 
     pub fn try_lock(path: &Path) -> Option<LockedInode> {
-        let meta = fs::symlink_metadata(path).unwrap();
-        assert!(meta.is_file() || meta.is_dir());
-        assert!(
-            Command::new("chflags")
-                .arg("uchg")
-                .arg(path)
-                .status()
-                .unwrap()
-                .success()
-        );
+        let file = open_pinned(path);
+        // SAFETY: `file` is a live open descriptor to the verified regular file or directory.
+        assert_eq!(unsafe { fchflags(file.as_raw_fd(), UF_IMMUTABLE) }, 0);
         Some(LockedInode {
             path: path.to_path_buf(),
-            dev: meta.dev(),
-            ino: meta.ino(),
+            fd: file,
+            restore_mode: None,
         })
     }
 
     pub fn try_lock_mode_000(path: &Path) -> Option<LockedInode> {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
-        try_lock(path)
+        let file = open_pinned(path);
+        file.set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
+        // SAFETY: `file` is a live open descriptor to the verified regular file or directory.
+        assert_eq!(unsafe { fchflags(file.as_raw_fd(), UF_IMMUTABLE) }, 0);
+        Some(LockedInode {
+            path: path.to_path_buf(),
+            fd: file,
+            restore_mode: Some(0o644),
+        })
     }
 
     pub fn unlock_inode(entry: &LockedInode) -> bool {
-        let Ok(meta) = fs::symlink_metadata(&entry.path) else {
-            return false;
-        };
-        if meta.file_type().is_symlink() || (meta.dev(), meta.ino()) != (entry.dev, entry.ino) {
-            return false;
+        // SAFETY: `entry.fd` is the pinned fixture descriptor.
+        let ok = unsafe { fchflags(entry.fd.as_raw_fd(), 0) } == 0;
+        if let Some(mode) = entry.restore_mode {
+            let _ = entry.fd.set_permissions(fs::Permissions::from_mode(mode));
         }
-        Command::new("chflags")
-            .arg("nouchg")
-            .arg(&entry.path)
-            .status()
-            .is_ok_and(|s| s.success())
+        ok
     }
 }
 
@@ -78,10 +90,10 @@ mod platform_lock {
     };
     use etude_core::open_flags::NOFOLLOW_NONBLOCK;
     use std::ffi::c_int;
-    use std::fs::OpenOptions;
+    use std::fs::{self, OpenOptions};
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::path::Path;
 
     #[cfg(not(any(target_env = "musl", target_os = "android")))]
@@ -93,7 +105,7 @@ mod platform_lock {
         fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
     }
 
-    fn open_safe(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    fn open_safe(path: &Path) -> io::Result<std::fs::File> {
         let file = OpenOptions::new()
             .read(true)
             .custom_flags(NOFOLLOW_NONBLOCK)
@@ -105,7 +117,7 @@ mod platform_lock {
                 "refusing to change flags on non-regular/non-dir inode",
             ));
         }
-        Ok((file, meta))
+        Ok(file)
     }
 
     fn set_flag_bits_fd(file: &std::fs::File, add: u32, clear: u32) -> io::Result<()> {
@@ -137,13 +149,12 @@ mod platform_lock {
     }
 
     pub fn try_lock_with(path: &Path, flag: u32) -> Option<LockedInode> {
-        let res = open_safe(path).and_then(|(file, meta)| {
+        let res = open_safe(path).and_then(|file| {
             set_flag_bits_fd(&file, flag, 0)?;
             Ok(LockedInode {
                 path: path.to_path_buf(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-                kept_fd: None,
+                fd: file,
+                restore_mode: None,
             })
         });
         match res {
@@ -164,17 +175,17 @@ mod platform_lock {
     }
 
     pub fn try_lock_mode_000(path: &Path) -> Option<LockedInode> {
-        let (file, meta) = open_safe(path).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let file = open_safe(path).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o000))
+            .unwrap();
         match set_flag_bits_fd(&file, FS_IMMUTABLE_FL, 0) {
             Ok(()) => Some(LockedInode {
                 path: path.to_path_buf(),
-                dev: meta.dev(),
-                ino: meta.ino(),
-                kept_fd: Some(file),
+                fd: file,
+                restore_mode: Some(0o644),
             }),
             Err(err) => {
-                let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644));
+                let _ = file.set_permissions(fs::Permissions::from_mode(0o644));
                 if std::env::var_os("ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS").is_some() {
                     panic!(
                         "ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS is set, but FS_IOC_SETFLAGS failed on {}: {err}",
@@ -198,16 +209,11 @@ mod platform_lock {
     }
 
     pub fn unlock_inode(entry: &LockedInode) -> bool {
-        if let Some(ref file) = entry.kept_fd {
-            return set_flag_bits_fd(file, 0, LOCK_FLAGS).is_ok();
+        let ok = set_flag_bits_fd(&entry.fd, 0, LOCK_FLAGS).is_ok();
+        if let Some(mode) = entry.restore_mode {
+            let _ = entry.fd.set_permissions(fs::Permissions::from_mode(mode));
         }
-        let Ok((file, meta)) = open_safe(&entry.path) else {
-            return false;
-        };
-        if (meta.dev(), meta.ino()) != (entry.dev, entry.ino) {
-            return false;
-        }
-        set_flag_bits_fd(&file, 0, LOCK_FLAGS).is_ok()
+        ok
     }
 }
 
@@ -215,7 +221,6 @@ struct Scene {
     root: PathBuf,
     state: PathBuf,
     locked: Vec<LockedInode>,
-    chmod_restore: Vec<(PathBuf, u32)>,
 }
 
 impl Scene {
@@ -255,7 +260,6 @@ impl Scene {
     fn try_lock_mode_000(&mut self, path: &Path) -> bool {
         if let Some(inode) = platform_lock::try_lock_mode_000(path) {
             self.locked.push(inode);
-            self.chmod_restore.push((path.to_path_buf(), 0o644));
             true
         } else {
             false
@@ -269,9 +273,6 @@ impl Drop for Scene {
             platform_lock::unlock_inode(inode);
         }
         self.locked.clear();
-        for (path, mode) in self.chmod_restore.iter().rev() {
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(*mode));
-        }
         let _ = fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
@@ -297,7 +298,6 @@ fn scene(label: &str) -> Scene {
         root: root.canonicalize().unwrap(),
         state,
         locked: Vec::new(),
-        chmod_restore: Vec::new(),
     }
 }
 
@@ -543,6 +543,41 @@ fn no_journal_apply_over_mode_000_immutable_file_holds_it_cleanly() {
         assert!(
             s.root.join(format!("Documents/document-{n}.pdf")).exists(),
             "document-{n}.pdf should have moved"
+        );
+    }
+}
+
+#[test]
+fn locking_a_project_folder_keeps_its_sibling_assets_held() {
+    let mut s = scene("locked-project");
+    let proj = s.root.join("project");
+    let scenes = proj.join("scenes");
+    fs::create_dir_all(&scenes).unwrap();
+    fs::write(scenes.join("drawing.blend"), b"blend").unwrap();
+    for n in 1..=5 {
+        fs::write(proj.join(format!("asset-{n}.png")), b"png").unwrap();
+    }
+    let proj_str = proj.to_str().unwrap();
+
+    let before = sweep(&s, &[proj_str, "--since", "0", "--json"]);
+    assert_eq!(before.status.code(), Some(1), "{}", both(&before));
+    assert!(out(&before).contains("\"code\":\"nothing_to_do\""));
+
+    if !s.try_lock(&scenes) {
+        return;
+    }
+
+    let applied = sweep(&s, &["apply", proj_str, "--since", "0", "--yes", "--json"]);
+    assert_eq!(applied.status.code(), Some(1), "{}", both(&applied));
+    assert!(out(&applied).contains("\"code\":\"nothing_to_do\""));
+    assert!(
+        !proj.join("Images").exists(),
+        "locking scenes/ must not free sibling PNGs into Images/"
+    );
+    for n in 1..=5 {
+        assert!(
+            proj.join(format!("asset-{n}.png")).exists(),
+            "asset-{n}.png must stay in place"
         );
     }
 }
