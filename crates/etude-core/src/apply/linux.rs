@@ -248,7 +248,10 @@ fn attribute(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
     let length = unsafe { fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
     if length < 0 {
         let err = io::Error::last_os_error();
-        return if err.raw_os_error() == Some(61) || err.kind() == io::ErrorKind::Unsupported {
+        // ENODATA (61) and EOPNOTSUPP (95) only. Rust maps ENOSYS (38) to
+        // ErrorKind::Unsupported too, and a seccomp filter that blocks
+        // fgetxattr with ENOSYS must not read as "no ACL": that fails open.
+        return if matches!(err.raw_os_error(), Some(61 | 95)) {
             Ok(None)
         } else {
             Err(err)
