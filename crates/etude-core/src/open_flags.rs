@@ -66,8 +66,13 @@ pub const O_NOFOLLOW: i32 = 1 << 15;
 ))]
 pub const O_NOFOLLOW: i32 = 1 << 17;
 
-// O_DIRECTORY is also architecture-specific. ARM and PowerPC override the
-// generic definition, while inheriting O_NOATIME and __O_TMPFILE.
+/// Require the opened path to be a directory (fails with `ENOTDIR` otherwise).
+// Darwin SDK sys/fcntl.h: `#define O_DIRECTORY 0x00100000`
+#[cfg(target_os = "macos")]
+pub(crate) const O_DIRECTORY: i32 = 0x0010_0000;
+
+// O_DIRECTORY is also architecture-specific on Linux. ARM and PowerPC override
+// the generic definition, while inheriting O_NOATIME and __O_TMPFILE.
 // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
 // https://github.com/torvalds/linux/blob/v6.14/arch/arm64/include/uapi/asm/fcntl.h
 // https://github.com/torvalds/linux/blob/v6.14/arch/arm/include/uapi/asm/fcntl.h
@@ -104,7 +109,10 @@ pub(crate) const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
 pub(crate) const O_PATH: i32 = 0o10000000;
 
 /// Set close-on-exec atomically on open.
-/// Same value (`0o02000000`) across asm-generic and arch/{arm64,arm,powerpc}.
+// Darwin SDK sys/fcntl.h: `#define O_CLOEXEC 0x01000000`
+#[cfg(target_os = "macos")]
+pub(crate) const O_CLOEXEC: i32 = 0x0100_0000;
+/// Same value (`0o02000000`) across Linux asm-generic and arch/{arm64,arm,powerpc}.
 // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
 #[cfg(target_os = "linux")]
 pub(crate) const O_CLOEXEC: i32 = 0o02000000;

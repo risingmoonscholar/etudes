@@ -331,7 +331,7 @@ impl TreeSnapshot {
                 || is_refused_system_location(&absolute)
                 || !matches!(
                     check_lock_entry(&absolute, metadata),
-                    Ok(LockState::Unlocked)
+                    Ok(LockState::Unlocked | LockState::NotInspectable)
                 )
             {
                 continue;
@@ -686,11 +686,13 @@ fn project_marker_in(dir: &Path) -> Result<Option<String>, Unreadable> {
 struct DocumentScope {
     marker: Option<String>,
     unreadable: bool,
+    locked_sibling: bool,
 }
 
 impl DocumentScope {
     fn merge(&mut self, other: Self) {
         self.unreadable |= other.unreadable;
+        self.locked_sibling |= other.locked_sibling;
         if let Some(marker) = other.marker
             && self.marker.as_ref().is_none_or(|old| marker < *old)
         {
@@ -759,10 +761,12 @@ fn document_scope(root: &Path, dir: &Path) -> DocumentScope {
         Ok(marker) => DocumentScope {
             marker,
             unreadable: false,
+            locked_sibling: false,
         },
         Err(Unreadable) => DocumentScope {
             marker: None,
             unreadable: true,
+            locked_sibling: false,
         },
     }
 }
@@ -789,14 +793,19 @@ fn member_document_scope(root: &Path, dir: &Path) -> DocumentScope {
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
         {
             let child = entry.path();
-            if !matches!(check_lock_at(&child), Ok(LockState::Unlocked)) {
-                // Keep the locked/unknown directory unopened, and mark this
-                // document scope unreadable so potentially-referenced sibling
-                // assets are held rather than freed.
-                scope.unreadable = true;
-                continue;
+            match check_lock_at(&child) {
+                Ok(LockState::Unlocked | LockState::NotInspectable) => {
+                    scope.merge(document_scope(root, &child));
+                }
+                Ok(LockState::Locked(_)) => {
+                    // Never enter a locked folder; hold only direct sibling
+                    // reference-family assets in this parent scope.
+                    scope.locked_sibling = true;
+                }
+                Ok(LockState::Unknown) | Err(_) => {
+                    scope.unreadable = true;
+                }
             }
-            scope.merge(document_scope(root, &child));
         }
     }
     scope
@@ -809,7 +818,7 @@ fn reference_file(e: &Entry) -> bool {
 }
 
 fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentScope) {
-    if scope.marker.is_none() && !scope.unreadable {
+    if scope.marker.is_none() && !scope.unreadable && !scope.locked_sibling {
         return;
     }
     let candidates = out.entries.split_off(start);
@@ -819,7 +828,9 @@ fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentS
         let link = observe_read("metadata", fs::symlink_metadata(&e.path))
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(true);
-        if document || nested || e.is_dir || link || reference_file(&e) {
+        if (scope.marker.is_some() || scope.unreadable)
+            && (document || nested || e.is_dir || link || reference_file(&e))
+        {
             if scope.unreadable {
                 out.skipped_unreadable += 1;
             } else {
@@ -830,6 +841,17 @@ fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentS
                 };
                 out.project_holds.push((e.path, reason));
             }
+        } else if scope.locked_sibling && !nested && (document || reference_file(&e)) {
+            // Narrow hold for a locked sibling folder: hold only direct
+            // document-referenceable assets in the locked folder's parent
+            // scope, with their own reason (never marking unrelated nested
+            // candidates like PDFs in ordinary sibling directories unreadable).
+            let reason = if document {
+                crate::Untouched::ProjectDocument
+            } else {
+                crate::Untouched::NearLockedFolder
+            };
+            out.project_holds.push((e.path, reason));
         } else {
             out.entries.push(e);
         }
@@ -948,18 +970,41 @@ pub enum ScanError {
     Io(io::Error),
 }
 
-/// Outcome of querying whether an entry carries an OS-level lock flag
-/// (`UF_IMMUTABLE` / `SF_IMMUTABLE` on macOS; `STATX_ATTR_IMMUTABLE` /
-/// `STATX_ATTR_APPEND` or `FS_IMMUTABLE_FL` / `FS_APPEND_FL` on Linux).
+/// Mechanism enforcing an OS-level immutable or append-only lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// Generic macOS flags (`UF_IMMUTABLE` / `SF_IMMUTABLE`, cleared via
+    /// Finder / `chflags`) or Linux inode flags (`FS_IMMUTABLE_FL` /
+    /// `FS_APPEND_FL`, cleared via `sudo chattr`).
+    Standard,
+    /// Linux `vfat`/`msdos` DOS system attribute (`ATTR_SYS`) enforced as
+    /// `S_IMMUTABLE` by the `-o sys_immutable` mount option (inspected/cleared
+    /// via `fatattr` / `sudo fatattr -s`, or by remounting without
+    /// `sys_immutable`).
+    FatSysImmutable,
+}
+
+/// Outcome of querying whether an entry carries an OS-level lock flag.
+///
+/// Guiding rule: return [`LockState::Unknown`] **only** when the filesystem
+/// CAN enforce an immutable or append-only lock that we cannot read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockState {
-    /// Confirmed locked by flag.
-    Locked,
-    /// Confirmed not locked (or not a regular file/directory, or filesystem
-    /// does not support lock flags).
+    /// Confirmed locked by flag, carrying the mechanism so advice names the
+    /// right tool (`chflags` / `chattr` vs `fatattr`).
+    Locked(LockKind),
+    /// Confirmed not locked (attributes clear, FAT `ATTR_SYS` clear or mount
+    /// lacks `sys_immutable`, kernel source has no path setting `S_IMMUTABLE`/
+    /// `S_APPEND`, or entry is not a regular file/directory).
     Unlocked,
-    /// Flag state could not be determined (e.g. a denied or blocked read on
-    /// Linux). Callers must not treat this as provably unlocked.
+    /// Network, FUSE (without `FS_IOC_GETFLAGS`), or host-shared volume where
+    /// the server or daemon enforces locks we cannot locally inspect. Callers
+    /// let items proceed and rely on move-time errors plus journal rollback.
+    NotInspectable,
+    /// Flag state could not be determined on a filesystem that CAN enforce an
+    /// immutable or append-only lock (e.g. a denied or blocked read on Linux,
+    /// unverified FAT mountinfo, or unknown filesystem). Callers must not
+    /// treat this as provably unlocked.
     Unknown,
 }
 
@@ -968,7 +1013,7 @@ pub enum LockState {
 /// or descend must use [`check_lock_at`] so unknown states are never assumed
 /// unlocked.
 pub fn is_locked(path: &Path) -> bool {
-    matches!(check_lock_at(path), Ok(LockState::Locked))
+    matches!(check_lock_at(path), Ok(LockState::Locked(_)))
 }
 
 /// How many entries the count below reads before it stops. It only decides a
@@ -1144,6 +1189,9 @@ pub struct ScanOutcome {
     /// How many of those carry the system flag (`schg`), which only an
     /// administrator can clear. They need a different step.
     pub locked_system: usize,
+    /// How many of those are Linux FAT `ATTR_SYS` + `sys_immutable` locks,
+    /// which need `fatattr` / remount advice instead of `lsattr`/`chattr`.
+    pub locked_fat: usize,
     /// Entries refused by POLICY: a credential/noise directory by name
     /// (`.ssh`, `node_modules`, ...) or an absolute system location
     /// (`/System`, `~/Library`, ...). sweep could have looked and chose not
@@ -1277,14 +1325,21 @@ impl MemberEligibility {
                 .scopes
                 .entry(dir.to_path_buf())
                 .or_insert_with(|| member_document_scope(boundary, dir));
-            if (scope.marker.is_some() || scope.unreadable)
+            let held_by_doc = (scope.marker.is_some() || scope.unreadable)
                 && (path.parent() != Some(dir)
                     || e.is_dir
                     || reference_file(&e)
-                    || is_document_marker(&e.name))
-            {
+                    || is_document_marker(&e.name));
+            let held_by_locked_sibling = scope.locked_sibling
+                && path.parent() == Some(dir)
+                && (reference_file(&e) || is_document_marker(&e.name));
+            if held_by_doc || held_by_locked_sibling {
                 return Err(io::Error::other(
-                    "plan member is held by a project document; replan required",
+                    if held_by_locked_sibling && !held_by_doc {
+                        "plan member is beside a locked folder whose documents may reference it; replan required"
+                    } else {
+                        "plan member is held by a project document; replan required"
+                    },
                 ));
             }
             if dir == boundary {
@@ -1744,6 +1799,7 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
         aliases_skipped: 0,
         locked_skipped: 0,
         locked_system: 0,
+        locked_fat: 0,
         skipped_system: 0,
         skipped_project: 0,
         skipped_in_flight: 0,
@@ -1834,14 +1890,22 @@ fn walk(
                 .any(|s| name.to_ascii_lowercase().ends_with(s))
         {
             // Never enter a locked folder (or one whose lock state cannot be
-            // verified) even for document-marker enumeration. Because its
-            // contents are uninspected, it might hold a project document
-            // referencing sibling assets, so mark this scope unreadable to
-            // hold potentially-referenced siblings.
+            // verified) even for document-marker enumeration. A locked folder
+            // narrows protection to direct reference-family siblings in this
+            // parent scope (rather than marking unrelated nested files
+            // unreadable); an unknown/errored lock state marks the scope
+            // unreadable.
             let child_path = item.path();
-            if !matches!(check_lock_at(&child_path), Ok(LockState::Unlocked)) {
-                scope.unreadable = true;
-                continue;
+            match check_lock_at(&child_path) {
+                Ok(LockState::Unlocked | LockState::NotInspectable) => {}
+                Ok(LockState::Locked(_)) => {
+                    scope.locked_sibling = true;
+                    continue;
+                }
+                Ok(LockState::Unknown) | Err(_) => {
+                    scope.unreadable = true;
+                    continue;
+                }
             }
             #[cfg(test)]
             BEFORE_CHILD_DOCUMENT_PROBE.with(|hook| {
@@ -1904,14 +1968,17 @@ fn walk(
         // fallback). An unknown or errored flag read is held as unreadable
         // rather than assumed unlocked.
         match check_lock_entry(&path, &meta) {
-            Ok(LockState::Locked) => {
+            Ok(LockState::Locked(kind)) => {
                 out.locked_skipped += 1;
                 if has_system_flag(&meta) {
                     out.locked_system += 1;
                 }
+                if kind == LockKind::FatSysImmutable {
+                    out.locked_fat += 1;
+                }
                 continue;
             }
-            Ok(LockState::Unlocked) => {}
+            Ok(LockState::Unlocked | LockState::NotInspectable) => {}
             Ok(LockState::Unknown) | Err(_) => {
                 out.skipped_unreadable += 1;
                 continue;
@@ -2041,10 +2108,16 @@ fn walk(
     // Filtering after traversal also retracts assets visited before a holder.
     scope.merge(document_scope(root, dir));
     for child in children {
-        if !matches!(check_lock_at(&child), Ok(LockState::Unlocked)) {
-            scope.unreadable = true;
-        } else {
-            scope.merge(document_scope(root, &child));
+        match check_lock_at(&child) {
+            Ok(LockState::Unlocked | LockState::NotInspectable) => {
+                scope.merge(document_scope(root, &child));
+            }
+            Ok(LockState::Locked(_)) => {
+                scope.locked_sibling = true;
+            }
+            Ok(LockState::Unknown) | Err(_) => {
+                scope.unreadable = true;
+            }
         }
     }
     hold_scope(out, start, dir, &scope);
@@ -2107,13 +2180,28 @@ pub fn has_lock_flag(_: &fs::Metadata) -> bool {
     false
 }
 
+#[cfg(target_os = "linux")]
+fn from_linux_lock_state(state: crate::linux_iflags::LockState) -> LockState {
+    match state {
+        crate::linux_iflags::LockState::Locked(crate::linux_iflags::LockKind::Standard) => {
+            LockState::Locked(LockKind::Standard)
+        }
+        crate::linux_iflags::LockState::Locked(crate::linux_iflags::LockKind::FatSysImmutable) => {
+            LockState::Locked(LockKind::FatSysImmutable)
+        }
+        crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
+        crate::linux_iflags::LockState::NotInspectable => LockState::NotInspectable,
+        crate::linux_iflags::LockState::Unknown => LockState::Unknown,
+    }
+}
+
 /// Query lock state for `path` using already-fetched `meta` where possible.
 fn check_lock_entry(path: &Path, meta: &fs::Metadata) -> io::Result<LockState> {
     #[cfg(target_os = "macos")]
     {
         let _ = path;
         Ok(if has_lock_flag(meta) {
-            LockState::Locked
+            LockState::Locked(LockKind::Standard)
         } else {
             LockState::Unlocked
         })
@@ -2121,11 +2209,7 @@ fn check_lock_entry(path: &Path, meta: &fs::Metadata) -> io::Result<LockState> {
     #[cfg(target_os = "linux")]
     {
         let _ = meta;
-        crate::linux_iflags::check_lock_at(path).map(|state| match state {
-            crate::linux_iflags::LockState::Locked => LockState::Locked,
-            crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
-            crate::linux_iflags::LockState::Unknown => LockState::Unknown,
-        })
+        crate::linux_iflags::check_lock_at(path).map(from_linux_lock_state)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -2154,26 +2238,24 @@ fn has_system_flag(_: &fs::Metadata) -> bool {
 /// Query whether the entry at `path` is locked by flag, without following links.
 /// On macOS this is one `lstat`; on Linux it uses `statx(2)` relative to a
 /// pinned parent directory descriptor (falling back safely to `O_PATH` +
-/// `fstat` + `/proc/self/fd` + `FS_IOC_GETFLAGS` only when `statx` cannot
-/// answer). Returns [`LockState::Unknown`] rather than `Unlocked` if reading
-/// the attributes was denied or blocked.
+/// `fstatfs` + verified `/proc/self/fd` reopen + `FS_IOC_GETFLAGS` /
+/// `FAT_IOCTL_GET_ATTRIBUTES` only when `statx` cannot answer).
+///
+/// Guiding rule: returns [`LockState::Unknown`] only when the filesystem CAN
+/// enforce an immutable or append-only lock that we cannot read.
 pub fn check_lock_at(path: &Path) -> io::Result<LockState> {
     #[cfg(target_os = "macos")]
     {
         let meta = fs::symlink_metadata(path)?;
         Ok(if has_lock_flag(&meta) {
-            LockState::Locked
+            LockState::Locked(LockKind::Standard)
         } else {
             LockState::Unlocked
         })
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux_iflags::check_lock_at(path).map(|state| match state {
-            crate::linux_iflags::LockState::Locked => LockState::Locked,
-            crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
-            crate::linux_iflags::LockState::Unknown => LockState::Unknown,
-        })
+        crate::linux_iflags::check_lock_at(path).map(from_linux_lock_state)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
@@ -2182,12 +2264,40 @@ pub fn check_lock_at(path: &Path) -> io::Result<LockState> {
     }
 }
 
+/// Query whether the pinned descriptor `fd` is locked by flag without any
+/// pathname re-lookup.
+#[cfg(unix)]
+pub(crate) fn check_lock_fd(fd: std::os::fd::RawFd) -> io::Result<LockState> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::BorrowedFd;
+        // SAFETY: caller guarantees `fd` is open for the duration of this call.
+        let dup = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let file = fs::File::from(dup);
+        let meta = observe_read("metadata", file.metadata())?;
+        Ok(if has_lock_flag(&meta) {
+            LockState::Locked(LockKind::Standard)
+        } else {
+            LockState::Unlocked
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_iflags::check_lock_fd(fd).map(from_linux_lock_state)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        Ok(LockState::Unlocked)
+    }
+}
+
 /// Boolean helper over [`check_lock_at`]: `Locked` -> `Ok(true)`,
-/// `Unlocked` -> `Ok(false)`, `Unknown` -> `Err(PermissionDenied)`.
+/// `Unlocked | NotInspectable` -> `Ok(false)`, `Unknown` -> `Err(PermissionDenied)`.
 pub fn is_locked_at(path: &Path) -> io::Result<bool> {
     match check_lock_at(path)? {
-        LockState::Locked => Ok(true),
-        LockState::Unlocked => Ok(false),
+        LockState::Locked(_) => Ok(true),
+        LockState::Unlocked | LockState::NotInspectable => Ok(false),
         LockState::Unknown => Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "could not verify lock attributes",

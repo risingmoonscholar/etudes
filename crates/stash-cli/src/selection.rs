@@ -387,19 +387,30 @@ pub fn prepare(options: &Options) -> Result<Prepared, Problem> {
     // `.stash-selection-*` directory inside it: on Linux an append-only (`+a`)
     // parent allows creating the directory but refuses removing it later.
     match scan::check_lock_at(&parent) {
-        Ok(scan::LockState::Locked) => {
-            #[cfg(target_os = "linux")]
-            let check = format!(
-                " Check with: lsattr -d {}.",
-                etude_cli_support::quoted_path(&parent)
-            );
-            #[cfg(not(target_os = "linux"))]
-            let check = "";
+        Ok(scan::LockState::Locked(kind)) => {
+            let check = if kind == scan::LockKind::FatSysImmutable {
+                format!(
+                    " Check with: fatattr {}.",
+                    etude_cli_support::quoted_path(&parent)
+                )
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    format!(
+                        " Check with: lsattr -d {}.",
+                        etude_cli_support::quoted_path(&parent)
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    String::new()
+                }
+            };
             return Err(Problem::refused(
                 format!(
                     "stash: {} is locked, so nothing can move into or out of it. Nothing was moved.\n       {}{check}",
                     shown(&parent),
-                    problems::UNLOCK_FOLDER,
+                    problems::unlock_folder_for(kind),
                 ),
                 Code::PlanStale,
             ));
@@ -413,7 +424,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, Problem> {
                 Code::PermissionDenied,
             ));
         }
-        Ok(scan::LockState::Unlocked) => {}
+        Ok(scan::LockState::Unlocked | scan::LockState::NotInspectable) => {}
         Err(error) => return Err(parent_problem(&typed, named, &error)),
     }
     for (source, source_metadata) in &entries {

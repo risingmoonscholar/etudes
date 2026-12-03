@@ -312,15 +312,18 @@ pub fn denied_advice(
     if error.raw_os_error() != Some(1) {
         return scan::permission_advice(error).map(str::to_owned);
     }
-    let mut locked: Vec<&Path> = paths
+    let mut locked: Vec<(&Path, scan::LockKind)> = paths
         .iter()
         .flat_map(|path| [Some(path.as_path()), path.parent()])
         .flatten()
-        .filter(|path| scan::is_locked(path))
+        .filter_map(|path| match scan::check_lock_at(path) {
+            Ok(scan::LockState::Locked(kind)) => Some((path, kind)),
+            _ => None,
+        })
         .collect();
-    locked.sort();
-    locked.dedup();
-    let Some(first) = locked.first() else {
+    locked.sort_by_key(|(path, _)| *path);
+    locked.dedup_by_key(|(path, _)| *path);
+    let Some((first, _)) = locked.first().copied() else {
         #[cfg(target_os = "linux")]
         return Some(format!(
             "A file may be locked. {UNLOCK}\n       See which with: lsattr -d {0} && lsattr -R {0}\n       If none is locked, check file ownership, mount options, or security policy.",
@@ -339,19 +342,42 @@ pub fn denied_advice(
     } else {
         first.parent().unwrap_or(first)
     };
-    let system = locked.iter().any(|path| scan::has_system_lock_flag(path));
-    let parent_only = locked.iter().all(|path| {
+    let system = locked
+        .iter()
+        .any(|(path, _)| scan::has_system_lock_flag(path));
+    let kind = if locked
+        .iter()
+        .any(|(_, kind)| *kind == scan::LockKind::FatSysImmutable)
+    {
+        scan::LockKind::FatSysImmutable
+    } else {
+        scan::LockKind::Standard
+    };
+    let locked_paths: Vec<&Path> = locked.iter().map(|(path, _)| *path).collect();
+    let parent_only = locked_paths.iter().all(|path| {
         path.is_dir() && (*path == within || paths.iter().any(|p| p.parent() == Some(*path)))
     });
     if parent_only {
-        return Some(locked_parent_advice(locked.len(), &locked, system, work));
+        return Some(locked_parent_advice(
+            locked_paths.len(),
+            &locked_paths,
+            system,
+            kind,
+            work,
+        ));
     }
-    Some(locked_advice_for(locked.len(), folder, system, work))
+    Some(locked_advice_for(
+        locked_paths.len(),
+        folder,
+        system,
+        kind,
+        work,
+    ))
 }
 
 #[cfg(test)]
 fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) -> String {
-    locked_advice_for(count, folder, system, work)
+    locked_advice_for(count, folder, system, scan::LockKind::Standard, work)
 }
 
 fn locked_work_words(count: usize, work: LockedWork) -> (String, &'static str) {
@@ -371,8 +397,20 @@ fn locked_work_words(count: usize, work: LockedWork) -> (String, &'static str) {
     }
 }
 
-fn locked_parent_advice(count: usize, parents: &[&Path], system: bool, work: LockedWork) -> String {
+fn locked_parent_advice(
+    count: usize,
+    parents: &[&Path],
+    system: bool,
+    kind: scan::LockKind,
+    work: LockedWork,
+) -> String {
     let (items, why) = locked_work_words(count, work);
+    if kind == scan::LockKind::FatSysImmutable {
+        return format!(
+            "{items} locked by the FAT system attribute, and {why}. {}",
+            fat_unlock_parent_steps(parents)
+        );
+    }
     let step = if system {
         system_unlock_parent_steps(parents)
     } else {
@@ -384,8 +422,20 @@ fn locked_parent_advice(count: usize, parents: &[&Path], system: bool, work: Loc
     format!("{items} locked, and {why}. {step}")
 }
 
-fn locked_advice_for(count: usize, folder: &Path, system: bool, work: LockedWork) -> String {
+fn locked_advice_for(
+    count: usize,
+    folder: &Path,
+    system: bool,
+    kind: scan::LockKind,
+    work: LockedWork,
+) -> String {
     let (items, why) = locked_work_words(count, work);
+    if kind == scan::LockKind::FatSysImmutable {
+        return format!(
+            "{items} locked by the FAT system attribute, and {why}. {}",
+            fat_unlock_step_in(std::slice::from_ref(&folder.to_path_buf()))
+        );
+    }
     if system {
         return format!(
             "{items} locked by a system flag, and {why}. {}",
@@ -407,6 +457,41 @@ pub const UNLOCK_FOLDER: &str =
 #[cfg(target_os = "linux")]
 pub const UNLOCK_FOLDER: &str =
     "Run sudo chattr -i on the folder (or sudo chattr -a if it is append-only).";
+
+/// FAT (`vfat`/`msdos`) mounted with `-o sys_immutable`: `ATTR_SYS` is enforced
+/// as `S_IMMUTABLE` (`fs/fat/inode.c` v6.14 L554-557; `Documentation/filesystems/vfat.rst`
+/// L167-169) and requires `CAP_LINUX_IMMUTABLE` to clear (`fs/fat/file.c` L78-84)
+/// via `fatattr(1)` (<https://manpages.debian.org/bookworm/fatattr/fatattr.1.en.html>)
+/// or remounting without `sys_immutable`.
+pub const UNLOCK_FAT: &str =
+    "Run sudo fatattr -s on the item, or remount the FAT volume without sys_immutable.";
+
+pub const UNLOCK_FAT_FOLDER: &str =
+    "Run sudo fatattr -s on the folder, or remount the FAT volume without sys_immutable.";
+
+/// Unlock instruction for a folder given its [`scan::LockKind`].
+pub fn unlock_folder_for(kind: scan::LockKind) -> &'static str {
+    match kind {
+        scan::LockKind::Standard => UNLOCK_FOLDER,
+        scan::LockKind::FatSysImmutable => UNLOCK_FAT_FOLDER,
+    }
+}
+
+fn fat_unlock_parent_steps(folders: &[&Path]) -> String {
+    let quoted: Vec<String> = folders.iter().map(|f| crate::quoted_path(f)).collect();
+    format!(
+        "{UNLOCK_FAT_FOLDER}\n       See which with: fatattr {}",
+        quoted.join(" ")
+    )
+}
+
+fn fat_unlock_step_in(folders: &[std::path::PathBuf]) -> String {
+    let quoted: Vec<String> = folders.iter().map(|f| crate::quoted_path(f)).collect();
+    format!(
+        "{UNLOCK_FAT}\n       See which with: find {} -exec fatattr {{}} +",
+        quoted.join(" ")
+    )
+}
 
 /// How to inspect and clear a lock on a parent folder itself.
 /// On Linux, `lsattr -d` inspects the directory itself whereas `lsattr -R`
@@ -493,22 +578,43 @@ fn system_unlock_step(folder: &Path) -> String {
 /// The steps for what a scan held: `system` of the `count` items carry the
 /// system flag. Only the steps that apply are printed.
 pub fn locked_steps(folder: &Path, count: usize, system: usize) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        let _ = (count, system);
-        unlock_step(folder)
+    locked_steps_for(folder, count, system, 0)
+}
+
+/// Like [`locked_steps`], also carrying how many locked items are FAT
+/// `ATTR_SYS` + `sys_immutable` locks so FAT volumes get `fatattr`/remount
+/// advice instead of `lsattr`/`chattr`.
+pub fn locked_steps_for(folder: &Path, count: usize, system: usize, fat: usize) -> String {
+    let standard_count = count.saturating_sub(fat);
+    if fat > 0 && standard_count == 0 {
+        return fat_unlock_step_in(std::slice::from_ref(&folder.to_path_buf()));
     }
-    #[cfg(not(target_os = "linux"))]
-    if system == 0 {
-        unlock_step(folder)
-    } else if system >= count {
-        system_unlock_step(folder)
-    } else {
-        format!(
-            "{}\n       {}",
-            unlock_step(folder),
+    let standard = {
+        #[cfg(target_os = "linux")]
+        {
+            let _ = (standard_count, system);
+            unlock_step(folder)
+        }
+        #[cfg(not(target_os = "linux"))]
+        if system == 0 {
+            unlock_step(folder)
+        } else if system >= standard_count {
             system_unlock_step(folder)
+        } else {
+            format!(
+                "{}\n       {}",
+                unlock_step(folder),
+                system_unlock_step(folder)
+            )
+        }
+    };
+    if fat > 0 {
+        format!(
+            "{standard}\n       {}",
+            fat_unlock_step_in(std::slice::from_ref(&folder.to_path_buf()))
         )
+    } else {
+        standard
     }
 }
 
@@ -527,6 +633,25 @@ pub fn locked_note(count: usize) -> String {
 /// line after this one says what became of the files. `again` is the command
 /// that makes a new plan.
 pub fn locked_folder_message(tool: &str, folder: &Path, again: &str) -> String {
+    locked_folder_message_for(tool, folder, scan::LockKind::Standard, again)
+}
+
+/// Like [`locked_folder_message`], tailored to the folder's [`scan::LockKind`]
+/// so FAT `ATTR_SYS` + `sys_immutable` locks direct the user to `fatattr` or
+/// remounting without `sys_immutable`.
+pub fn locked_folder_message_for(
+    tool: &str,
+    folder: &Path,
+    kind: scan::LockKind,
+    again: &str,
+) -> String {
+    if kind == scan::LockKind::FatSysImmutable {
+        return format!(
+            "{tool}: {} is locked by the FAT system attribute, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FAT_FOLDER} Check with: fatattr {}. Then plan again with: {again}",
+            crate::shown(folder),
+            crate::quoted_path(folder),
+        );
+    }
     #[cfg(target_os = "linux")]
     {
         format!(
@@ -1016,6 +1141,54 @@ mod tests {
         assert!(!tag.contains("moved"), "{tag}");
 
         let folder = Path::new("/nowhere");
+        let fat_item = locked_advice_for(
+            2,
+            folder,
+            false,
+            scan::LockKind::FatSysImmutable,
+            LockedWork::Move,
+        );
+        assert!(fat_item.contains("sudo fatattr -s"), "{fat_item}");
+        assert!(fat_item.contains("sys_immutable"), "{fat_item}");
+        assert!(fat_item.contains("fatattr"), "{fat_item}");
+        assert!(!fat_item.contains("chattr"), "{fat_item}");
+        assert!(!fat_item.contains("lsattr"), "{fat_item}");
+
+        let fat_parent = locked_parent_advice(
+            1,
+            &[folder],
+            false,
+            scan::LockKind::FatSysImmutable,
+            LockedWork::Move,
+        );
+        assert!(fat_parent.contains("sudo fatattr -s"), "{fat_parent}");
+        assert!(fat_parent.contains("fatattr '/nowhere'"), "{fat_parent}");
+        assert!(fat_parent.contains("sys_immutable"), "{fat_parent}");
+        assert!(!fat_parent.contains("lsattr"), "{fat_parent}");
+
+        let fat_steps = locked_steps_for(folder, 2, 0, 2);
+        assert!(fat_steps.contains("sudo fatattr -s"), "{fat_steps}");
+        assert!(fat_steps.contains("sys_immutable"), "{fat_steps}");
+        assert!(!fat_steps.contains("chattr"), "{fat_steps}");
+
+        let fat_folder_msg = locked_folder_message_for(
+            "sweep",
+            folder,
+            scan::LockKind::FatSysImmutable,
+            "sweep '/nowhere'",
+        );
+        assert!(
+            fat_folder_msg.contains("sudo fatattr -s"),
+            "{fat_folder_msg}"
+        );
+        assert!(
+            fat_folder_msg.contains("fatattr '/nowhere'"),
+            "{fat_folder_msg}"
+        );
+        assert!(fat_folder_msg.contains("sys_immutable"), "{fat_folder_msg}");
+        assert!(!fat_folder_msg.contains("lsattr"), "{fat_folder_msg}");
+        assert!(!fat_folder_msg.contains("chattr"), "{fat_folder_msg}");
+
         let parent_step = unlock_parent_step(folder);
         #[cfg(target_os = "linux")]
         {

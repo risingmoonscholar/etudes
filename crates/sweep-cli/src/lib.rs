@@ -2985,7 +2985,9 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
     let packages = p.skipped_package;
     let tagged = p.skipped_tagged;
 
-    let doc_held = p.project_documents() + p.near_document().map(|(n, _)| n).unwrap_or(0);
+    let doc_held = p.project_documents()
+        + p.near_document().map(|(n, _)| n).unwrap_or(0)
+        + p.near_locked_folder();
     if personal
         + recent
         + downloading
@@ -3034,6 +3036,14 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
         } else {
             println!("  {n} files stay because {marker} may reference them");
         }
+    }
+    let near_locked = p.near_locked_folder();
+    if near_locked == 1 {
+        println!("  1 file kept: beside a locked folder whose documents may reference it");
+    } else if near_locked > 1 {
+        println!(
+            "  {near_locked} files kept: beside a locked folder whose documents may reference them"
+        );
     }
     if unclear == 1 {
         println!("  1 file matched no group and was left where it is");
@@ -3114,7 +3124,12 @@ fn print_locked_skipped(p: &plan::Plan) {
         println!(
             "  {}. {}",
             etude_cli_support::problems::locked_note(p.locked_skipped),
-            etude_cli_support::problems::locked_steps(&p.root, p.locked_skipped, p.locked_system)
+            etude_cli_support::problems::locked_steps_for(
+                &p.root,
+                p.locked_skipped,
+                p.locked_system,
+                p.locked_fat
+            )
         );
     }
 }
@@ -3486,8 +3501,18 @@ pub(crate) const IN_USE_NOTE: &str =
     "sweep cannot tell if a file is still in use by a program. Check the plan before you apply it.";
 
 /// Apply refuses a moving plan in a locked folder. A tag plan moves nothing.
+fn root_lock_kind(p: &plan::Plan) -> Option<etude_core::scan::LockKind> {
+    if p.adds_tags || p.groups.is_empty() {
+        return None;
+    }
+    match etude_core::scan::check_lock_at(&p.root) {
+        Ok(etude_core::scan::LockState::Locked(kind)) => Some(kind),
+        _ => None,
+    }
+}
+
 fn root_is_locked(p: &plan::Plan) -> bool {
-    !p.adds_tags && !p.groups.is_empty() && etude_core::scan::is_locked(&p.root)
+    root_lock_kind(p).is_some()
 }
 
 /// Groups whose folder cannot be made, because something that is not a folder
@@ -3584,11 +3609,11 @@ fn render(p: &plan::Plan, quiet: bool, explain: bool, read_contents: bool, next:
         println!("Note: this listing is in your terminal scrollback.");
     }
     // A scan must not offer an apply it already knows will refuse.
-    if root_is_locked(p) {
+    if let Some(kind) = root_lock_kind(p) {
         println!(
             "\nNot ready to apply: {} is locked, so nothing can move into or out of it.\n{} Then scan again.",
             etude_cli_support::shown(&p.root),
-            etude_cli_support::problems::UNLOCK_FOLDER
+            etude_cli_support::problems::unlock_folder_for(kind)
         );
         return;
     }
@@ -3900,11 +3925,12 @@ fn refuse_apply(
             shown(path),
             etude_core::scan::sync_marker(path).unwrap_or("a sync folder's name"),
         ),
-        E::DestinationLocked(path) => eprintln!(
+        E::DestinationLocked(locked) => eprintln!(
             "{}",
-            etude_cli_support::problems::locked_folder_message(
+            etude_cli_support::problems::locked_folder_message_for(
                 "sweep",
-                path,
+                &locked.0,
+                locked.1,
                 &format!("sweep {}", etude_cli_support::quoted_path(root))
             )
         ),

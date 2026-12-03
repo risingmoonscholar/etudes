@@ -125,7 +125,7 @@ pub enum ApplyError {
     SourceItemChanged(PathBuf),
     /// The root or a destination folder carries the immutable flag, so no
     /// entry can be renamed into or out of it. Refused before any move.
-    DestinationLocked(PathBuf),
+    DestinationLocked(Box<(PathBuf, crate::scan::LockKind)>),
     /// The OS could not tell us a filename's normalized form, so whether two
     /// destinations collide is unknown. Refusing is the only honest answer:
     /// guessing "they don't" is the guess that moves files.
@@ -264,10 +264,10 @@ impl std::fmt::Display for ApplyError {
                 "refused: destination {} is inside a cloud-synced folder",
                 crate::redact::path(p)
             ),
-            ApplyError::DestinationLocked(p) => write!(
+            ApplyError::DestinationLocked(locked) => write!(
                 f,
                 "refused: folder {} is locked; nothing moved",
-                crate::redact::path(p)
+                crate::redact::path(&locked.0)
             ),
             ApplyError::Injected(n) => write!(f, "injected failure at move {n}"),
         }
@@ -347,6 +347,11 @@ pub type FailAt = Option<usize>;
 #[doc(hidden)]
 pub type FaultHook<'a> = &'a mut dyn FnMut(usize, &Path);
 
+/// A fault-injection callback that optionally returns a synthetic I/O error
+/// before a move executes (e.g. `EPERM` from a server-side lock on NFS/FUSE).
+#[doc(hidden)]
+pub type MoveErrorHook<'a> = &'a mut dyn FnMut(usize, &Path) -> Option<io::Error>;
+
 /// Deterministic fault-injection points inside the move loop. Production
 /// callers never supply one; `apply_with_faults_for_tests` is the only way in.
 #[doc(hidden)]
@@ -364,6 +369,8 @@ pub struct ApplyFaults<'a> {
     pub force_link_unlink: bool,
     /// Runs after hard_link succeeds and before the source is removed.
     pub after_hard_link: Option<FaultHook<'a>>,
+    /// If it returns `Some(err)`, fails move `i` with `err` instead of moving.
+    pub inject_move_error: Option<MoveErrorHook<'a>>,
 }
 
 /// `apply` for an unbound plan with fault-injection points.
@@ -771,16 +778,10 @@ fn apply_plan_with_structured_progress(
         // Every entrypoint, including unbound selection plans, shares this
         // destination rule. Sources intentionally may come from other roots.
         let resolved_root = fs::canonicalize(&plan.root).map_err(ApplyError::Io)?;
+        let root_fd = pin_root_dir(&resolved_root)?;
         for group in plan.groups.iter().filter(|group| group.accepted) {
+            let _ = relative_destination_components(&group.name)?;
             let destination = plan.root.join(&group.name);
-            if Path::new(&group.name).is_absolute()
-                || group
-                    .name
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "..")
-            {
-                return Err(destination_outside_root());
-            }
             ensure_destination_under_root(&destination, &resolved_root)?;
         }
         let id = journal_id(plan);
@@ -798,29 +799,25 @@ fn apply_plan_with_structured_progress(
 
         // A locked root, existing destination folder, or source parent refuses
         // renames (or on Linux +a lets files be created without being removed).
-        // Check every required folder BEFORE `folds_case(&plan.root)` writes
-        // its probe file and BEFORE any move happens.
+        // Check every required folder through pinned descriptors BEFORE
+        // `folds_case(&plan.root)` writes its probe file and BEFORE any move.
+        // Walking from `root_fd` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+        // / `O_NOFOLLOW` applies the same ancestor policy to every destination
+        // path and refuses intermediate symlinks before any move or `mkdirat`.
         let mut checked_folders = HashSet::new();
-        check_folder_unlocked(&plan.root)?;
+        check_folder_fd_unlocked(root_fd.as_raw_fd(), &plan.root)?;
         checked_folders.insert(plan.root.clone());
         for g in plan.groups.iter().filter(|g| g.accepted) {
             let dest_dir = plan.root.join(&g.name);
             if crate::scan::is_synced(&dest_dir) && !plan.allow_sync {
                 return Err(ApplyError::DestinationIsSynced(dest_dir));
             }
-            // Check dest_dir and any existing intermediate folder under plan.root
-            // (including the real directory target of any intermediate symlink
-            // that `create_destination_dirs` will follow).
-            let mut ancestor = dest_dir.as_path();
-            while ancestor != plan.root.as_path() {
-                if checked_folders.insert(ancestor.to_path_buf()) {
-                    check_existing_dir_unlocked(ancestor, &resolved_root, &mut checked_folders)?;
-                }
-                match ancestor.parent() {
-                    Some(parent) => ancestor = parent,
-                    None => break,
-                }
-            }
+            check_destination_ancestors_under_root(
+                root_fd.as_raw_fd(),
+                plan,
+                &g.name,
+                &mut checked_folders,
+            )?;
             for src in &g.members {
                 // Removing a name from an immutable or append-only source parent
                 // fails with EPERM (Linux fs/namei.c `may_delete`). Check every
@@ -833,11 +830,15 @@ fn apply_plan_with_structured_progress(
                 // If an item's lock state cannot be verified or its probe errors
                 // (e.g. a denied flag read or EIO), propagate before `folds_case`
                 // and before moving earlier items rather than stopping partway.
+                // `NotInspectable` (NFS/CIFS/FUSE without GETFLAGS) proceeds and
+                // relies on move-time errors plus journal rollback.
                 match crate::scan::check_lock_at(src).map_err(ApplyError::Io)? {
                     crate::scan::LockState::Unknown => {
                         return Err(ApplyError::Io(unknown_lock_error(src)));
                     }
-                    crate::scan::LockState::Locked | crate::scan::LockState::Unlocked => {}
+                    crate::scan::LockState::Locked(_)
+                    | crate::scan::LockState::Unlocked
+                    | crate::scan::LockState::NotInspectable => {}
                 }
             }
         }
@@ -975,8 +976,10 @@ fn apply_plan_with_structured_progress(
             // Move-time flag check: an item locked after the scan is held and
             // counted, whatever the plan's tag policy. An unknown lock state
             // stops the apply rather than moving an unverified item.
+            // `NotInspectable` (NFS/CIFS/FUSE without GETFLAGS) proceeds; any
+            // server-side EPERM stops cleanly with prior moves journalled.
             match crate::scan::check_lock_at(&from).map_err(ApplyError::Io)? {
-                crate::scan::LockState::Locked => {
+                crate::scan::LockState::Locked(_) => {
                     j.entries[i].state = EntryState::Held;
                     held_locked += 1;
                     if let Some(sl) = sealer {
@@ -987,7 +990,7 @@ fn apply_plan_with_structured_progress(
                 crate::scan::LockState::Unknown => {
                     return Err(ApplyError::Io(unknown_lock_error(&from)));
                 }
-                crate::scan::LockState::Unlocked => {}
+                crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => {}
             }
             // The identity of the destination folder as checked here. The
             // move below is made into the folder with this identity, not into
@@ -1006,7 +1009,18 @@ fn apply_plan_with_structured_progress(
                 let existed_at_scan =
                     existing_destinations.contains(parent) || observed_identity.is_some();
                 if !existed_at_scan && !created_directories.contains_key(parent) {
-                    create_destination_dirs(parent, &mut j, sealer, &mut created_directories)?;
+                    let rel = parent
+                        .strip_prefix(&plan.root)
+                        .map_err(|_| destination_outside_root())?;
+                    let rel_str = rel.to_str().ok_or_else(destination_outside_root)?;
+                    create_destination_dirs_under_root(
+                        root_fd.as_raw_fd(),
+                        &plan.root,
+                        rel_str,
+                        &mut j,
+                        sealer,
+                        &mut created_directories,
+                    )?;
                 }
                 let expected =
                     observed_identity.or_else(|| created_directories.get(parent).copied());
@@ -1039,7 +1053,13 @@ fn apply_plan_with_structured_progress(
             {
                 return Err(ineligible_member(error, &mut j, sealer));
             }
-            let result = if faults.force_link_unlink {
+            let result = if let Some(err) = faults
+                .inject_move_error
+                .as_mut()
+                .and_then(|hook| hook(i, &from))
+            {
+                Err(err)
+            } else if faults.force_link_unlink {
                 let after_link = || {
                     if let Some(hook) = faults.after_hard_link.as_mut() {
                         hook(i, &to);
@@ -1557,55 +1577,399 @@ fn ensure_destination_under_root(destination: &Path, root: &Path) -> Result<(), 
     }
 }
 
-fn create_destination_dirs(
-    destination: &Path,
+fn relative_destination_components(name: &str) -> Result<Vec<&str>, ApplyError> {
+    if name.is_empty() || Path::new(name).is_absolute() || name.contains('\0') {
+        return Err(destination_outside_root());
+    }
+    let mut parts = Vec::new();
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(destination_outside_root());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err(destination_outside_root());
+    }
+    Ok(parts)
+}
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+
+#[cfg(unix)]
+enum ChildOpenError {
+    NotFound,
+    SymlinkOrEscape,
+    NotDirectory,
+    Io(io::Error),
+}
+
+/// Pin the plan root directory into a descriptor so every destination ancestor
+/// check and `mkdirat(2)` walks strictly beneath this pinned root inode.
+#[cfg(unix)]
+fn pin_root_dir(resolved_root: &Path) -> Result<OwnedFd, ApplyError> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_os = "linux")]
+    const AT_FDCWD: c_int = -100;
+    #[cfg(target_os = "macos")]
+    const AT_FDCWD: c_int = -2;
+
+    #[cfg(target_os = "linux")]
+    let flags: c_int =
+        crate::open_flags::O_PATH | crate::open_flags::O_DIRECTORY | crate::open_flags::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags: c_int = crate::open_flags::O_DIRECTORY | crate::open_flags::O_CLOEXEC;
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    let c_root = CString::new(resolved_root.as_os_str().as_bytes())
+        .map_err(|_| destination_outside_root())?;
+    // SAFETY: `AT_FDCWD` is valid, `c_root` is NUL-terminated, and `O_CREAT` is unset.
+    let fd = unsafe { openat(AT_FDCWD, c_root.as_ptr(), flags, 0 as c_uint) };
+    if fd < 0 {
+        return Err(ApplyError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh open descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Check whether `name` inside pinned `parent_fd` is a symlink without opening
+/// it (safe against devices and FIFOs; POSIX `readlinkat(2)`).
+#[cfg(unix)]
+fn is_symlink_at(parent_fd: RawFd, name: &std::ffi::CStr) -> io::Result<Option<bool>> {
+    use std::ffi::{c_char, c_int};
+
+    #[cfg(target_os = "linux")]
+    const EINVAL: i32 = 22;
+    #[cfg(target_os = "macos")]
+    const EINVAL: i32 = 22;
+    #[cfg(target_os = "linux")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const ENOENT: i32 = 2;
+
+    unsafe extern "C" {
+        fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
+    }
+
+    let mut byte: c_char = 0;
+    // SAFETY: `parent_fd` is a live directory fd, `name` is NUL-terminated,
+    // and `&mut byte` is a 1-byte writable buffer.
+    let n = unsafe { readlinkat(parent_fd, name.as_ptr(), &mut byte, 1) };
+    if n >= 0 {
+        return Ok(Some(true));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(EINVAL) => Ok(Some(false)),
+        Some(ENOENT) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+/// Open a single validated relative component directly beneath pinned
+/// `parent_fd` as a directory without ever following symlinks or escaping the
+/// pinned tree.
+///
+/// - **Linux**: calls `openat2(2)` (Linux >= 5.6; `include/uapi/linux/openat2.h`
+///   v6.14 L18-33; `__NR_openat2 = 437` on all supported CPUs in
+///   `scripts/syscall.tbl` v6.14 L380) with `O_PATH | O_DIRECTORY | O_CLOEXEC`
+///   and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Falls back on `ENOSYS`
+///   (kernel < 5.6) or `EPERM` (seccomp) to
+///   `openat(parent_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+/// - **macOS**: calls `openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+///   Darwin returns `ENOTDIR` for symlinks under `O_DIRECTORY | O_NOFOLLOW`, so
+///   `ENOTDIR` is disambiguated via `readlinkat(2)` on `parent_fd`.
+#[cfg(unix)]
+fn open_child_dir_nofollow(
+    parent_fd: RawFd,
+    name: &std::ffi::CStr,
+) -> Result<OwnedFd, ChildOpenError> {
+    use std::ffi::{c_char, c_int, c_uint};
+
+    #[cfg(target_os = "linux")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "linux")]
+    const EXDEV: i32 = 18;
+    #[cfg(target_os = "macos")]
+    const EXDEV: i32 = 18;
+    #[cfg(target_os = "linux")]
+    const ENOTDIR: i32 = 20;
+    #[cfg(target_os = "macos")]
+    const ENOTDIR: i32 = 20;
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_result: Result<c_int, io::Error> = {
+        use std::ffi::c_long;
+
+        // `openat2(2)` (Linux 5.6+): syscall 437 across all supported Linux CPUs
+        // (`scripts/syscall.tbl` v6.14 L380, `arch/*/syscalls/syscall*.tbl`).
+        const NR_OPENAT2: c_long = 437;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        const EPERM: i32 = 1;
+        const ENOSYS: i32 = 38;
+
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+        }
+
+        let path_flags = crate::open_flags::O_PATH
+            | crate::open_flags::O_DIRECTORY
+            | crate::open_flags::O_CLOEXEC;
+        let how = OpenHow {
+            flags: path_flags as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `how` is a valid
+        // UAPI `struct open_how` (24 bytes), and 6 `c_long` args satisfy musl.
+        let rc = unsafe {
+            syscall(
+                NR_OPENAT2,
+                parent_fd as c_long,
+                name.as_ptr() as usize as c_long,
+                (&how as *const OpenHow) as usize as c_long,
+                core::mem::size_of::<OpenHow>() as c_long,
+                0 as c_long,
+                0 as c_long,
+            )
+        };
+        if rc >= 0 {
+            Ok(rc as c_int)
+        } else {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENOSYS | EPERM)) {
+                let fallback_flags = path_flags | crate::open_flags::O_NOFOLLOW;
+                // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `O_CREAT` unset.
+                let fd = unsafe { openat(parent_fd, name.as_ptr(), fallback_flags, 0 as c_uint) };
+                if fd >= 0 {
+                    Ok(fd)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                Err(err)
+            }
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let raw_result: Result<c_int, io::Error> = {
+        let flags: c_int = crate::open_flags::O_DIRECTORY
+            | crate::open_flags::O_NOFOLLOW
+            | crate::open_flags::O_CLOEXEC;
+        // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `O_CREAT` unset.
+        let fd = unsafe { openat(parent_fd, name.as_ptr(), flags, 0 as c_uint) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+
+    match raw_result {
+        // SAFETY: syscall returned a fresh open descriptor.
+        Ok(fd) => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+        Err(err) => match err.raw_os_error() {
+            Some(ENOENT) => Err(ChildOpenError::NotFound),
+            Some(code) if code == crate::open_flags::ELOOP || code == EXDEV => {
+                Err(ChildOpenError::SymlinkOrEscape)
+            }
+            Some(ENOTDIR) => match is_symlink_at(parent_fd, name) {
+                Ok(Some(true)) => Err(ChildOpenError::SymlinkOrEscape),
+                Ok(Some(false)) => Err(ChildOpenError::NotDirectory),
+                Ok(None) => Err(ChildOpenError::NotFound),
+                Err(e) => Err(ChildOpenError::Io(e)),
+            },
+            _ => Err(ChildOpenError::Io(err)),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn mkdirat_fd(parent_fd: RawFd, name: &std::ffi::CStr) -> io::Result<()> {
+    use std::ffi::{c_char, c_int};
+
+    // Darwin SDK `sys/_types/_mode_t.h` defines `mode_t` as `u16`; Linux uses `u32`.
+    #[cfg(target_os = "macos")]
+    type ModeT = u16;
+    #[cfg(not(target_os = "macos"))]
+    type ModeT = u32;
+
+    unsafe extern "C" {
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int;
+    }
+
+    // SAFETY: `parent_fd` is a live directory fd and `name` is NUL-terminated.
+    if unsafe { mkdirat(parent_fd, name.as_ptr(), 0o777 as ModeT) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn fd_directory_identity(fd: RawFd) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `fd` is open for the duration of this call.
+    let dup = unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .ok()?;
+    let file = fs::File::from(dup);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Walk every existing ancestor component of `rel_name` starting from the
+/// pinned `root_fd` without following symlinks, lock-checking each pinned
+/// ancestor descriptor. Refuses intermediate symlinks uniformly.
+#[cfg(unix)]
+fn check_destination_ancestors_under_root(
+    root_fd: RawFd,
+    plan: &Plan,
+    rel_name: &str,
+    checked_folders: &mut HashSet<PathBuf>,
+) -> Result<(), ApplyError> {
+    use std::ffi::CString;
+
+    let components = relative_destination_components(rel_name)?;
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut current_path = plan.root.clone();
+
+    for comp in components {
+        current_path.push(comp);
+        let comp_c = CString::new(comp).map_err(|_| destination_outside_root())?;
+        let parent_fd = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+        match open_child_dir_nofollow(parent_fd, &comp_c) {
+            Ok(next_fd) => {
+                if checked_folders.insert(current_path.clone()) {
+                    check_folder_fd_unlocked(next_fd.as_raw_fd(), &current_path)?;
+                }
+                cur_fd = Some(next_fd);
+            }
+            Err(ChildOpenError::NotFound) => {
+                // Remaining components do not exist yet; nothing more to check.
+                return Ok(());
+            }
+            Err(ChildOpenError::NotDirectory) => {
+                // A non-symlink file holds this name; `create_destination_dirs_under_root`
+                // will return `DestinationBlocked` with this path.
+                return Ok(());
+            }
+            Err(ChildOpenError::SymlinkOrEscape) => {
+                // Preserve the named refusal when an observed real directory
+                // was replaced by a symlink since planning.
+                if plan.observed_directory_identity(&current_path).is_some() {
+                    return Err(ApplyError::DestinationDirectoryChanged(current_path));
+                }
+                return Err(destination_outside_root());
+            }
+            Err(ChildOpenError::Io(err)) => return Err(ApplyError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Create missing destination directories strictly beneath the pinned `root_fd`
+/// using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` / `openat(O_NOFOLLOW)`
+/// + `mkdirat(2)`, lock-checking every pinned ancestor descriptor along the walk.
+#[cfg(unix)]
+fn create_destination_dirs_under_root(
+    root_fd: RawFd,
+    root_path: &Path,
+    rel_name: &str,
     journal: &mut Journal,
     sealer: Option<&dyn Sealer>,
     created_this_apply: &mut HashMap<PathBuf, (u64, u64)>,
 ) -> Result<(), ApplyError> {
-    let mut missing = Vec::new();
-    let mut current = destination.to_path_buf();
-    loop {
-        match fs::metadata(&current) {
-            Ok(metadata) if metadata.is_dir() => {
-                if current == destination && !created_this_apply.contains_key(&current) {
+    use std::ffi::CString;
+
+    let components = relative_destination_components(rel_name)?;
+    check_folder_fd_unlocked(root_fd, root_path)?;
+
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut current_path = root_path.to_path_buf();
+
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        current_path.push(comp);
+        let comp_c = CString::new(*comp).map_err(|_| destination_outside_root())?;
+        let parent_fd = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+
+        match open_child_dir_nofollow(parent_fd, &comp_c) {
+            Ok(next_fd) => {
+                if is_last && !created_this_apply.contains_key(&current_path) {
                     return Err(ApplyError::Io(folder_appeared_error()));
                 }
-                break;
+                check_folder_fd_unlocked(next_fd.as_raw_fd(), &current_path)?;
+                cur_fd = Some(next_fd);
             }
-            Ok(_) => {
-                return Err(ApplyError::DestinationBlocked(current));
+            Err(ChildOpenError::SymlinkOrEscape) => {
+                return Err(destination_outside_root());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(current.clone()),
-            Err(error) => return Err(ApplyError::Io(error)),
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    for directory in missing.into_iter().rev() {
-        match fs::create_dir(&directory) {
-            Ok(()) => {
-                let identity = directory_identity(&directory)
-                    .ok_or_else(|| ApplyError::DestinationDirectoryChanged(directory.clone()))?;
-                if let Some(sealer) = sealer {
-                    journal
-                        .record_created_dir(&directory, identity.0, identity.1, sealer)
-                        .map_err(ApplyError::Journal)?;
+            Err(ChildOpenError::NotDirectory) => {
+                return Err(ApplyError::DestinationBlocked(current_path));
+            }
+            Err(ChildOpenError::Io(err)) => return Err(ApplyError::Io(err)),
+            Err(ChildOpenError::NotFound) => match mkdirat_fd(parent_fd, &comp_c) {
+                Ok(()) => {
+                    let next_fd = match open_child_dir_nofollow(parent_fd, &comp_c) {
+                        Ok(fd) => fd,
+                        Err(ChildOpenError::SymlinkOrEscape) => {
+                            return Err(destination_outside_root());
+                        }
+                        Err(_) => {
+                            return Err(ApplyError::DestinationDirectoryChanged(current_path));
+                        }
+                    };
+                    let identity = fd_directory_identity(next_fd.as_raw_fd()).ok_or_else(|| {
+                        ApplyError::DestinationDirectoryChanged(current_path.clone())
+                    })?;
+                    if let Some(sealer) = sealer {
+                        journal
+                            .record_created_dir(&current_path, identity.0, identity.1, sealer)
+                            .map_err(ApplyError::Journal)?;
+                    }
+                    created_this_apply.insert(current_path.clone(), identity);
+                    cur_fd = Some(next_fd);
                 }
-                created_this_apply.insert(directory, identity);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(match fs::metadata(&directory) {
-                    Ok(metadata) if !metadata.is_dir() => ApplyError::DestinationBlocked(directory),
-                    _ => ApplyError::Io(folder_appeared_error()),
-                });
-            }
-            Err(error) => return Err(ApplyError::Io(error)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(match open_child_dir_nofollow(parent_fd, &comp_c) {
+                        Err(ChildOpenError::SymlinkOrEscape) => destination_outside_root(),
+                        Err(ChildOpenError::NotDirectory) => {
+                            ApplyError::DestinationBlocked(current_path)
+                        }
+                        Ok(_) => ApplyError::Io(folder_appeared_error()),
+                        Err(ChildOpenError::Io(e)) => ApplyError::Io(e),
+                        Err(ChildOpenError::NotFound) => {
+                            ApplyError::DestinationDirectoryChanged(current_path)
+                        }
+                    });
+                }
+                Err(error) => return Err(ApplyError::Io(error)),
+            },
         }
     }
     Ok(())
@@ -1637,66 +2001,24 @@ fn unknown_lock_error(path: &Path) -> io::Error {
 
 fn check_folder_unlocked(dir: &Path) -> Result<(), ApplyError> {
     match crate::scan::check_lock_at(dir).map_err(ApplyError::Io)? {
-        crate::scan::LockState::Locked => Err(ApplyError::DestinationLocked(dir.to_path_buf())),
+        crate::scan::LockState::Locked(kind) => Err(ApplyError::DestinationLocked(Box::new((
+            dir.to_path_buf(),
+            kind,
+        )))),
         crate::scan::LockState::Unknown => Err(ApplyError::Io(unknown_lock_error(dir))),
-        crate::scan::LockState::Unlocked => Ok(()),
+        crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => Ok(()),
     }
 }
 
-fn check_existing_dir_unlocked(
-    dir: &Path,
-    resolved_root: &Path,
-    checked_folders: &mut HashSet<PathBuf>,
-) -> Result<(), ApplyError> {
-    let meta = match fs::symlink_metadata(dir) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(ApplyError::Io(err)),
-    };
-    if meta.file_type().is_symlink() {
-        // An intermediate symlink inside the root is followed by
-        // `create_destination_dirs`; check the real resolved ancestor
-        // directory it points to so a symlink cannot hide a locked parent.
-        let resolved = match fs::canonicalize(dir) {
-            Ok(resolved) => resolved,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Err(destination_outside_root());
-            }
-            Err(err) => return Err(ApplyError::Io(err)),
-        };
-        if !resolved.starts_with(resolved_root) {
-            return Err(destination_outside_root());
-        }
-        if !checked_folders.insert(resolved.clone()) {
-            return Ok(());
-        }
-        let target_meta = match fs::symlink_metadata(&resolved) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => return Err(ApplyError::Io(err)),
-        };
-        if !target_meta.is_dir() {
-            return Ok(());
-        }
-        return match crate::scan::check_lock_at(&resolved) {
-            Ok(crate::scan::LockState::Locked) => Err(ApplyError::DestinationLocked(resolved)),
-            Ok(crate::scan::LockState::Unknown) => {
-                Err(ApplyError::Io(unknown_lock_error(&resolved)))
-            }
-            Ok(crate::scan::LockState::Unlocked) => Ok(()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(ApplyError::Io(err)),
-        };
-    }
-    if !meta.is_dir() {
-        return Ok(());
-    }
-    match crate::scan::check_lock_at(dir) {
-        Ok(crate::scan::LockState::Locked) => Err(ApplyError::DestinationLocked(dir.to_path_buf())),
-        Ok(crate::scan::LockState::Unknown) => Err(ApplyError::Io(unknown_lock_error(dir))),
-        Ok(crate::scan::LockState::Unlocked) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(ApplyError::Io(err)),
+#[cfg(unix)]
+fn check_folder_fd_unlocked(fd: RawFd, display_path: &Path) -> Result<(), ApplyError> {
+    match crate::scan::check_lock_fd(fd).map_err(ApplyError::Io)? {
+        crate::scan::LockState::Locked(kind) => Err(ApplyError::DestinationLocked(Box::new((
+            display_path.to_path_buf(),
+            kind,
+        )))),
+        crate::scan::LockState::Unknown => Err(ApplyError::Io(unknown_lock_error(display_path))),
+        crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => Ok(()),
     }
 }
 
@@ -4812,5 +5134,73 @@ mod tests {
             assert!(ids.insert(journal_id(&plan)));
         }
         assert_eq!(ids.len(), N);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_destination_dirs_under_root_never_follows_intermediate_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "etude-mkdirat-nosym-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let inside = root.join("real");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link_out")).unwrap();
+        std::os::unix::fs::symlink(&inside, root.join("link_in")).unwrap();
+
+        let resolved_root = fs::canonicalize(&root).unwrap();
+        let root_fd = pin_root_dir(&resolved_root).unwrap();
+        let mut journal = Journal {
+            id: "unit".into(),
+            tool: "test".into(),
+            root: resolved_root.clone(),
+            entries: Vec::new(),
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Default::default(),
+        };
+        let mut created = HashMap::new();
+
+        for rel in ["link_out/escaped", "link_in/nested"] {
+            let err = create_destination_dirs_under_root(
+                root_fd.as_raw_fd(),
+                &resolved_root,
+                rel,
+                &mut journal,
+                None,
+                &mut created,
+            )
+            .expect_err("intermediate symlink must be refused by descriptor walk");
+            assert!(
+                matches!(err, ApplyError::StalePlan(ref e) if e.to_string().contains("destination must stay inside the plan root")),
+                "{rel}: {err:?}"
+            );
+        }
+        assert!(!outside.join("escaped").exists());
+        assert!(!inside.join("nested").exists());
+
+        // Direct path beneath real directory succeeds via pinned fd + mkdirat.
+        create_destination_dirs_under_root(
+            root_fd.as_raw_fd(),
+            &resolved_root,
+            "real/child/leaf",
+            &mut journal,
+            None,
+            &mut created,
+        )
+        .expect("direct descriptor walk must create nested dirs");
+        assert!(inside.join("child/leaf").is_dir());
+        assert!(created.contains_key(&resolved_root.join("real/child")));
+        assert!(created.contains_key(&resolved_root.join("real/child/leaf")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -131,7 +131,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v20/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
+later declaration: `v21/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
 current pins. Pack's current pin is `v3/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -664,9 +664,38 @@ held and counted as unreadable rather than assumed unlocked. A locked child
 folder is never entered and marks its parent's document scope unreadable so
 potentially-referenced sibling assets are held. On apply, a locked root,
 destination folder (or existing ancestor), or source parent refuses
-`plan_stale` before any move. `v20/sweep.json` pins this declaration and
-`v1/sweep.json` mirrors it; `v19/sweep.json` remains retained. The result
-envelope stays at version 4.
+`plan_stale` before any move. `v20/sweep.json` retains that declaration.
+
+**Declaration version 21 (sweep)** refines `locked_items` around the guiding
+rule for lock state: **return `Unknown` only when the filesystem CAN enforce an
+immutable or append-only lock that we cannot read.** Audited against Linux
+v6.14 by `statfs(2)` `f_type`: (a) filesystems whose generic flags are read via
+`statx(2)` or `FS_IOC_GETFLAGS` (`ext2`/`ext3`/`ext4`, `xfs`, `btrfs`, `tmpfs`,
+`overlayfs`, `f2fs`, `bcachefs`, `gfs2`, `hfsplus`, `ntfs3`, `ubifs`, `jfs`,
+`nilfs2`, `ocfs2`, `orangefs`, `ecryptfs`, `efivarfs`, `erofs`, and FUSE
+daemons implementing `FS_IOC_GETFLAGS`); (b) filesystems whose Linux v6.14
+source has no path setting `S_IMMUTABLE` or `S_APPEND` (`exfat`, `iso9660`,
+`udf`, classic `hfs`, `ramfs`, `squashfs`, `cramfs`, `minix`, `jffs2`, `romfs`)
+return `Unlocked`; (c) FAT (`vfat`/`msdos`) checks `FAT_IOCTL_GET_ATTRIBUTES`
+(`ATTR_SYS`) plus pinned-fd `statx(AT_EMPTY_PATH)` `(mnt_id, st_dev)` against
+byte-parsed, octal-unescaped `/proc/self/mountinfo` (`sys_immutable`) and gives
+`fatattr`/remount advice; (d) network and FUSE volumes where a server or daemon
+enforces locks we cannot locally inspect (`nfs`, `cifs`/`smb2`/`smb`, FUSE
+without `FS_IOC_GETFLAGS`, `9p`, `ceph`, `afs`, `coda`, `vboxsf`) return
+`NotInspectable` and proceed, relying on move-time errors and encrypted journal
+rollback. On procfs fallback, `/proc/self/fd` is checked against
+`/proc/<pid>/fd` and the magic-link target's `(st_dev, st_ino)` is verified
+before `O_RDONLY` open. A locked child folder narrows its hold to direct
+reference-family siblings in its parent scope under its own untouched reason
+(`untouched.held_near_locked_folder`, `"kept: beside a locked folder whose
+documents may reference it/them"`) instead of counting unrelated nested files
+as unreadable/`permission_denied`. On apply, destination ancestor checks and
+directory creation walk strictly beneath a pinned root descriptor via
+`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (Linux 5.6+, fallback
+`openat(O_DIRECTORY | O_NOFOLLOW)`) + `mkdirat(2)`, lock-checking each pinned
+ancestor descriptor and refusing intermediate symlinks uniformly.
+`v21/sweep.json` pins this declaration and `v1/sweep.json` mirrors it;
+`v20/sweep.json` remains retained. The result envelope stays at version 4.
 
 **Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`
