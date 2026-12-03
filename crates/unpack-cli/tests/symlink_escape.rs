@@ -213,82 +213,138 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
         .status()
         .unwrap();
     assert!(unpack.success(), "benign ZIP was refused: {unpack}");
-    // On a miss, say what is there and what the archive holds, as bytes.
-    let found = |name: &str| {
-        std::fs::read(dest.join(name)).unwrap_or_else(|error| {
-            let mut seen = Vec::new();
-            let mut stack = vec![dest.clone()];
-            while let Some(dir) = stack.pop() {
-                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-                    let path = entry.path();
-                    seen.push(format!("{:?}", path.strip_prefix(&dest).unwrap_or(&path)));
-                    if path.is_dir() {
-                        stack.push(path);
-                    }
-                }
-            }
-            let run = |args: &[&str]| {
-                Command::new("unzip")
-                    .args(args)
-                    .output()
-                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                    .unwrap_or_default()
-            };
-            let archive = archive.to_str().unwrap();
-            let fields: Vec<String> = run(&["-Z", "-v", archive])
-                .lines()
-                .filter(|l| {
-                    let l = l.to_ascii_lowercase();
-                    l.contains("central directory entry")
-                        || l.contains("general purpose")
-                        || l.contains("extra field")
-                        || l.contains("unicode")
-                        || l.contains("utf")
-                        || l.contains("0x7075")
-                        || l.contains("file system or operating system of origin")
-                })
-                .map(str::to_owned)
-                .collect();
-            let build: Vec<String> = run(&["-v"])
-                .lines()
-                .filter(|l| l.contains("UnZip") || l.contains("UNICODE") || l.contains("ICONV"))
-                .map(str::to_owned)
-                .collect();
-            let raw = Command::new("python3")
-                .args(["-I", "-c", "import sys, zipfile\nfor i in zipfile.ZipFile(sys.argv[1]).infolist():\n    print(hex(i.flag_bits), i.create_system, i.extra.hex(), i.orig_filename.encode('utf-8', 'surrogateescape').hex(), repr(i.filename))", archive])
-                .output()
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
-                .unwrap_or_default();
-            let packages = Command::new("dpkg-query")
-                .args(["-W", "zip", "unzip"])
-                .output()
-                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
-                .unwrap_or_default();
-            let mut direct = Command::new("unzip");
-            let probe = root.0.join("probe");
-            direct.env_clear().env("PATH", "/usr/bin:/bin").env("LC_ALL", "C");
-            direct.args(["-o", "-q", archive, "-d"]).arg(&probe);
-            let direct = direct.output().map(|out| out.status.success()).unwrap_or(false);
-            let probed: Vec<String> = std::fs::read_dir(&probe)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .map(|e| format!("{:?}", e.file_name()))
-                .collect();
-            panic!(
-                "{name:?}: {error}; extracted: {seen:?}; unzip -Z1: {:?}; entries: {fields:#?}; \
-                 raw (flags, system, extra, name bytes): {raw}; packages: {packages}; \
-                 plain `LC_ALL=C unzip -o -q` here (ok={direct}): {probed:?}; \
-                 unzip build: {build:?}; LANG={:?} LC_ALL={:?}",
-                run(&["-Z1", archive]),
-                std::env::var("LANG").ok(),
-                std::env::var("LC_ALL").ok(),
-            )
-        })
-    };
+    let found = |name: &str| read_or_show_tree(&dest, name);
     assert_eq!(found("nested/ spaced  name.txt"), b"nested");
     assert_eq!(found("café.txt"), b"utf8");
     assert_eq!(found("literal -> arrow.txt"), b"arrow");
+}
+
+/// The bytes of `name` under `dest`, or a failure that lists what was
+/// extracted, so a name the extractor rewrote is visible in the message.
+fn read_or_show_tree(dest: &std::path::Path, name: &str) -> Vec<u8> {
+    std::fs::read(dest.join(name)).unwrap_or_else(|error| {
+        let mut seen = Vec::new();
+        let mut stack = vec![dest.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                seen.push(format!("{:?}", path.strip_prefix(dest).unwrap_or(&path)));
+                if path.is_dir() {
+                    stack.push(path);
+                }
+            }
+        }
+        seen.sort();
+        panic!("{name:?}: {error}; extracted: {seen:?}")
+    })
+}
+
+/// A ZIP written byte by byte: each member is `(name bytes, general purpose
+/// flags, contents)`, stored, with the same 9-byte UT extra field Info-ZIP
+/// `zip` 3.0 writes. Info-ZIP UnZip 6.0 converts a UTF-8 name (flag bit 11,
+/// 0x800) to the local character set only while it reads a member's extra
+/// field (`fileio.c` lines 2337-2380 in Ubuntu's 6.0-29ubuntu1), so a member
+/// without one would not show the conversion.
+fn raw_zip(members: &[(&[u8], u16, &[u8])]) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 == 1 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+    let ut: &[u8] = &[0x55, 0x54, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0x60];
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for &(name, flags, data) in members {
+        let offset = u32::try_from(out.len()).unwrap();
+        let (crc, size) = (crc32(data), u32::try_from(data.len()).unwrap());
+        let name_len = u16::try_from(name.len()).unwrap();
+        let extra_len = u16::try_from(ut.len()).unwrap();
+        out.extend(0x0403_4b50u32.to_le_bytes());
+        for half in [20u16, flags, 0, 0, 0x21] {
+            out.extend(half.to_le_bytes());
+        }
+        for word in [crc, size, size] {
+            out.extend(word.to_le_bytes());
+        }
+        out.extend(name_len.to_le_bytes());
+        out.extend(extra_len.to_le_bytes());
+        out.extend(name);
+        out.extend(ut);
+        out.extend(data);
+        central.extend(0x0201_4b50u32.to_le_bytes());
+        for half in [0x031e_u16, 20, flags, 0, 0, 0x21] {
+            central.extend(half.to_le_bytes());
+        }
+        for word in [crc, size, size] {
+            central.extend(word.to_le_bytes());
+        }
+        for half in [name_len, extra_len, 0, 0, 0] {
+            central.extend(half.to_le_bytes());
+        }
+        central.extend((0o100_644u32 << 16).to_le_bytes());
+        central.extend(offset.to_le_bytes());
+        central.extend(name);
+        central.extend(ut);
+    }
+    let count = u16::try_from(members.len()).unwrap();
+    let start = u32::try_from(out.len()).unwrap();
+    let length = u32::try_from(central.len()).unwrap();
+    out.extend(central);
+    out.extend(0x0605_4b50u32.to_le_bytes());
+    for half in [0u16, 0, count, count] {
+        out.extend(half.to_le_bytes());
+    }
+    out.extend(length.to_le_bytes());
+    out.extend(start.to_le_bytes());
+    out.extend(0u16.to_le_bytes());
+    out
+}
+
+/// Names marked UTF-8 keep their bytes. Under `LC_ALL=C`, Ubuntu's UnZip
+/// 6.0-29ubuntu1 wrote `café.txt` as `caf#U00e9.txt` and its own listing
+/// agreed, so the audit passed and the file had the wrong name (Debian's
+/// 6.0-29+deb13u1 also wrote `music #L01f3b5.txt`). Unmarked names are bytes
+/// either way and must stay so.
+#[test]
+fn utf8_marked_zip_names_extract_with_their_own_bytes() {
+    let root = std::env::temp_dir().join(format!("unpack-zip-utf8-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let root = TestDir(root);
+    let archive = root.0.join("names.zip");
+    std::fs::write(
+        &archive,
+        raw_zip(&[
+            ("café.txt".as_bytes(), 0x800, b"marked"),
+            ("music \u{1f3b5}.txt".as_bytes(), 0x800, b"astral"),
+            ("plain é.txt".as_bytes(), 0, b"unmarked"),
+        ]),
+    )
+    .unwrap();
+
+    let dest = root.0.join("target");
+    let unpack = keyed_tool(env!("CARGO_BIN_EXE_unpack"))
+        .arg(&archive)
+        .arg("--into")
+        .arg(&dest)
+        .output()
+        .unwrap();
+    assert!(
+        unpack.status.success(),
+        "{}",
+        String::from_utf8_lossy(&unpack.stderr)
+    );
+    assert_eq!(read_or_show_tree(&dest, "café.txt"), b"marked");
+    assert_eq!(read_or_show_tree(&dest, "music \u{1f3b5}.txt"), b"astral");
+    assert_eq!(read_or_show_tree(&dest, "plain é.txt"), b"unmarked");
 }
 
 #[test]

@@ -245,7 +245,7 @@ pub fn declaration(
                     } else if custody {
                         "env_clear_with_fixed_PATH_and_LC_ALL=C_for_mdls_(macos_only);_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
                     } else {
-                        "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
+                        "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools_except_LC_ALL=C.UTF-8_for_unzip_on_linux;_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
                     }),
                 ),
             ]),

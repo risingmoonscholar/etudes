@@ -2398,7 +2398,7 @@ fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, 
         (Format::Dmg, _) => return Err("dmg unsupported".into()),
     };
     let resolved = resolve_extractor(tool)?;
-    let mut command = resolved.command();
+    let mut command = tool_command(tool, &resolved);
     // Pin GNU tar's quoting style explicitly so even a build compiled with a
     // non-default `DEFAULT_QUOTING_STYLE` matches `decode_tar_escape`.
     if tool == SystemTool::Tar && resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu) {
@@ -3450,6 +3450,42 @@ fn staging_destination(dest: &Path) -> std::io::Result<PathBuf> {
     ))
 }
 
+/// The locale a listing or extracting child runs in. `C` everywhere except
+/// `unzip` on Linux, which gets `C.UTF-8`.
+///
+/// Info-ZIP UnZip 6.0 as Debian and Ubuntu build it (`UNICODE_SUPPORT`, with
+/// `UTF8_MAYBE_NATIVE`) keeps a member's UTF-8 name as it is only when
+/// `nl_langinfo(CODESET)` is `UTF-8` (`unzip.c` lines 783-806 in Ubuntu's
+/// 6.0-29ubuntu1). Otherwise it converts the name to the locale's character
+/// set (`fileio.c` lines 2337-2380), and in `C` every non-ASCII character
+/// becomes an escape (`process.c` `wide_to_local_string`): `café.txt` is
+/// written as `caf#U00e9.txt`, and `unzip -Z` lists it that way too, so the
+/// listing and the tree agree on the wrong name. Under `C.UTF-8` the bytes
+/// are kept. UnZip sets only `LC_CTYPE` (`unzip.c` line 779), prints months
+/// from its own English table (`zipinfo.c` line 2321) and has no message
+/// catalogs, so nothing unpack parses changes. Names not marked UTF-8,
+/// including those from DOS and NTFS hosts that Debian's iconv patch looks
+/// at (`unix/unix.c` lines 1906-2083), were measured as the same bytes in
+/// both locales, in the listing and on disk.
+///
+/// Where `C.UTF-8` is not installed, `setlocale` fails and the child stays in
+/// `C`: the earlier behaviour. macOS `unzip` is built without
+/// `UNICODE_SUPPORT` and writes name bytes as they are, so it stays in `C`.
+fn tool_locale(tool: SystemTool) -> &'static str {
+    if cfg!(target_os = "linux") && tool == SystemTool::Unzip {
+        "C.UTF-8"
+    } else {
+        "C"
+    }
+}
+
+/// `resolved` as a command in the fixed environment, in [`tool_locale`].
+fn tool_command(tool: SystemTool, resolved: &system_tool::ResolvedTool) -> Command {
+    let mut command = resolved.command();
+    command.env("LC_ALL", tool_locale(tool));
+    command
+}
+
 /// Construct the complete extractor command.
 ///
 /// Tests inspect this `Command` at the process boundary; a helper that merely
@@ -3461,7 +3497,7 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
         // paths): path containment is part of the archive contract.
         Format::Zip => {
             let resolved = resolve_extractor(SystemTool::Unzip)?;
-            let mut command = resolved.command();
+            let mut command = tool_command(SystemTool::Unzip, &resolved);
             command.args(["-o", "-q"]).arg(archive).arg("-d").arg(dest);
             Ok(command)
         }
@@ -3824,7 +3860,7 @@ mod tests {
         );
     }
 
-    fn assert_fixed_tool_env(command: &Command) {
+    fn assert_fixed_tool_env(command: &Command, tool: SystemTool) {
         let envs: Vec<(&OsStr, Option<&OsStr>)> = command.get_envs().collect();
         assert_eq!(envs.len(), 2, "expected only PATH and LC_ALL, got {envs:?}");
         assert!(
@@ -3836,8 +3872,9 @@ mod tests {
             system_tool::TRUSTED_PATH
         );
         assert!(
-            envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))),
-            "expected LC_ALL=C"
+            envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new(tool_locale(tool))))),
+            "expected LC_ALL={}",
+            tool_locale(tool)
         );
     }
 
@@ -4000,7 +4037,7 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
                         command.get_args().collect::<Vec<_>>(),
                         expected.iter().map(OsStr::new).collect::<Vec<_>>()
                     );
-                    assert_fixed_tool_env(&command);
+                    assert_fixed_tool_env(&command, tool);
                 }
                 Err(reason) => {
                     // On minimal Linux hosts without Info-ZIP unzip or GNU tar,
@@ -4059,7 +4096,7 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
                         expected_args.extend(flags.iter().map(OsStr::new));
                         expected_args.push(archive.as_os_str());
                         assert_eq!(command.get_args().collect::<Vec<_>>(), expected_args);
-                        assert_fixed_tool_env(&command);
+                        assert_fixed_tool_env(&command, tool);
                     }
                     Err(reason) => {
                         assert_eq!(

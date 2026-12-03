@@ -785,8 +785,9 @@ or NixOS `/run/current-system/sw/bin`, never `$PATH`, refusing BusyBox `unzip`
 and validating `tar` against a GNU `tar`/`bsdtar` `--version` allowlist so
 symlinked or hardlinked BusyBox `tar` and unknown `tar` binaries are refused),
 `observation_scope.subprocess_environment` declares a cleared, fixed environment
-(`env_clear()`, `PATH` set to those trusted directories and `LC_ALL=C`) for
-archive and `df` children while recording that `/usr/bin/security` (macOS only,
+(`env_clear()`, `PATH` set to those trusted directories and `LC_ALL=C`, or
+`LC_ALL=C.UTF-8` for `unzip` on Linux so names marked UTF-8 keep their bytes)
+for archive and `df` children while recording that `/usr/bin/security` (macOS only,
 for the login keychain) inherits the caller's environment, and
 `network.subprocesses` marks `/usr/bin/security` as macOS only;
 `refusal_codes` for `journal_key_unavailable` names both macOS login keychain

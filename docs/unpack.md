@@ -70,7 +70,9 @@ that each resolved path is a regular executable file. Bare `.gz` files are
 decompressed by invoking the resolved `gzip` directly with `-d -c` rather than
 the `gunzip` wrapper script. Every archive and `df` child runs with a cleared,
 fixed environment (`env_clear()`, then `PATH` set to those trusted directories
-and `LC_ALL=C`), eliminating inherited variables such as `TAR_OPTIONS`, `GZIP`,
+and `LC_ALL=C`; on Linux `unzip` gets `LC_ALL=C.UTF-8` instead, because
+Debian's and Ubuntu's `unzip` writes a name marked UTF-8, such as `café.txt`,
+as `caf#U00e9.txt` in the `C` locale), eliminating inherited variables such as `TAR_OPTIONS`, `GZIP`,
 `GZIP_BINDIR`, `BZIP`, `BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`,
 `ZIPINFO`, and `ZIPINFOOPT` and preventing `ETUDE_JOURNAL_KEY` from leaking to
 external tools. On macOS, `/usr/bin/security` (invoked for the login keychain

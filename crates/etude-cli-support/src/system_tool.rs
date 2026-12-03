@@ -168,6 +168,9 @@ impl ResolvedTool {
 /// - GNU coreutils v9.7 `df` (`src/df.c` lines 1722–1725): `DF_BLOCK_SIZE`,
 ///   `POSIXLY_CORRECT`, plus gnulib `BLOCK_SIZE` and `BLOCKSIZE`.
 ///
+/// `unpack` runs `unzip` on Linux with `LC_ALL=C.UTF-8` in place of `C`, so
+/// names marked UTF-8 keep their bytes (see its `tool_locale`).
+///
 /// `LC_ALL=C` is kept because `unpack` parses ASCII 3-letter month names from
 /// bsdtar (`Jan  1  2024`), decodes C-locale tar listing escapes, matches
 /// English `strerror(ENOSPC)` / disk-full / unsupported-option diagnostics,
