@@ -563,6 +563,12 @@ fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
     let mtime = UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789);
     let atime = mtime - Duration::from_secs(300);
     let file = fs::File::open(&source).unwrap();
+    if file.metadata().unwrap().uid() == 0
+        && std::env::var("ETUDE_ALLOW_ROOT").as_deref() == Ok("1")
+    {
+        std::os::unix::fs::fchown(&file, Some(12345), Some(23456)).unwrap();
+    }
+    let owner = file.metadata().unwrap();
     file.set_permissions(fs::Permissions::from_mode(0o641))
         .unwrap();
     file.set_times(FileTimes::new().set_accessed(atime).set_modified(mtime))
@@ -577,6 +583,7 @@ fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
     assert_eq!(md.accessed().unwrap(), atime);
     assert_eq!(md.modified().unwrap(), mtime);
     assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!((md.uid(), md.gid()), (owner.uid(), owner.gid()));
     assert_eq!(md.len(), b"bytes on another disk".len() as u64);
     assert!(!source.exists());
 
@@ -590,6 +597,7 @@ fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
     assert_eq!(md.accessed().unwrap(), atime);
     assert_eq!(md.modified().unwrap(), mtime);
     assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!((md.uid(), md.gid()), (owner.uid(), owner.gid()));
     assert_eq!(fs::read(source).unwrap(), b"bytes on another disk");
     local.holding_empty();
 }

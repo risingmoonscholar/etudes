@@ -2808,6 +2808,7 @@ mod tests {
     // synthetic absolute paths. No real /System, /Applications, or /Library
     // is ever touched. No real $HOME is ever used as the `home` argument.
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn system_and_applications_and_library_stay_refused() {
         assert!(is_refused_system_location(Path::new(

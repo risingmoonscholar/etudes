@@ -994,8 +994,13 @@ mod tests {
                 &ScanError::RefusedSystemLocation(found.clone()),
             )
         };
-        assert!(line("/System").contains("/System is a system folder"));
-        assert!(line("/System/x").contains("/System/x is inside /System"));
+        // The platform's own system folders: macOS's /System, Linux's /etc (FHS).
+        #[cfg(not(target_os = "linux"))]
+        let root = "/System";
+        #[cfg(target_os = "linux")]
+        let root = "/etc";
+        assert!(line(root).contains(&format!("{root} is a system folder")));
+        assert!(line(&format!("{root}/x")).contains(&format!("{root}/x is inside {root}")));
         assert!(line("/a/Library/b").contains("is inside a folder named Library"));
         assert!(line("/a/Library").contains("is a folder named Library"));
         assert!(line("/a/node_modules/b").contains("a folder named node_modules"));

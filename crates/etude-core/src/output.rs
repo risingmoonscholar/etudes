@@ -135,6 +135,64 @@ fn set_mode_nofollow(path: &Path, mode: u32) -> io::Result<()> {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct PinnedMode {
+    file: fs::File,
+    original: u32,
+    changed: bool,
+}
+
+#[cfg(target_os = "linux")]
+impl PinnedMode {
+    fn set(&self, mode: u32) -> io::Result<()> {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        // fchmod on O_PATH returns EBADF. fchmodat with AT_EMPTY_PATH
+        // changes that very inode, even if its name is replaced.
+        // https://man7.org/linux/man-pages/man2/open.2.html
+        // https://man7.org/linux/man-pages/man2/fchmodat.2.html
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/fcntl.h
+        unsafe extern "C" {
+            fn fchmodat(fd: i32, path: *const std::ffi::c_char, mode: u32, flags: i32) -> i32;
+        }
+        let fd = self.file.as_raw_fd();
+        // SAFETY: the descriptor is live and the empty C string is static.
+        if unsafe { fchmodat(fd, c"".as_ptr(), mode, 0x1000) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.kind(),
+            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+        ) {
+            return Err(error);
+        }
+        // Older kernels/libcs lack empty-path chmod. Use the descriptor
+        // path just as libc does for no-follow chmod, after checking fstat.
+        // https://github.com/bminor/glibc/blob/master/sysdeps/unix/sysv/linux/fchmodat.c
+        // https://github.com/ifduyue/musl/blob/v1.2.5/src/stat/fchmodat.c
+        fs::set_permissions(
+            format!("/proc/self/fd/{fd}"),
+            fs::Permissions::from_mode(mode),
+        )
+    }
+
+    fn restore(&mut self) -> io::Result<()> {
+        self.set(self.original)?;
+        self.changed = false;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PinnedMode {
+    fn drop(&mut self) {
+        if self.changed {
+            let _ = self.restore();
+        }
+    }
+}
+
 /// Run `read` on `path`. An archive can hold a file whose mode gives even
 /// its owner no read permission; reading such a file back fails, and then
 /// nothing could show it unchanged. So when `read` is denied and `path` is a
@@ -170,11 +228,48 @@ fn reading<T>(path: &Path, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
         set_mode_nofollow(path, mode)?;
         outcome
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     {
-        let _ = path;
-        Err(denied)
+        use crate::open_flags::{O_NOFOLLOW, O_PATH};
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(path)?;
+        let before = file.metadata()?;
+        let original = before.mode() & 0o7777;
+        if !before.is_file() || original & 0o400 != 0 {
+            return Err(denied);
+        }
+        if original & 0o2000 != 0 {
+            // chmod can silently strip SGID for a group outside ours. Keep
+            // the file untouched unless both chmod calls can retain the bit.
+            // https://man7.org/linux/man-pages/man2/fchmod.2.html
+            // https://man7.org/linux/man-pages/man5/proc_pid_status.5.html
+            let status = fs::read_to_string("/proc/thread-self/status")?;
+            if !crate::linux_permissions::in_file_group(&status, before.gid()) {
+                return Err(denied);
+            }
+        }
+        let mut mode = PinnedMode {
+            file,
+            original,
+            changed: false,
+        };
+        mode.set(original | 0o400)?;
+        mode.changed = true;
+        let outcome = read();
+        mode.restore()?;
+        let after = fs::symlink_metadata(path)?;
+        if (before.dev(), before.ino()) != (after.dev(), after.ino()) {
+            return Err(io::Error::other(
+                "an item was replaced while it was being read",
+            ));
+        }
+        outcome
     }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    Err(denied)
 }
 
 /// Every path under `dir`, a folder before its contents, in name order.
@@ -626,6 +721,34 @@ mod tests {
             unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
             let _ = fs::remove_dir_all(&self.dir);
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_read_restores_the_pinned_inode_after_its_name_is_replaced() {
+        use std::cell::Cell;
+        use std::os::unix::fs::PermissionsExt;
+        let f = Fixture::new("pinned-mode");
+        let path = f.dir.join("file");
+        let moved = f.dir.join("original");
+        let other = f.dir.join("other");
+        fs::write(&path, b"original").unwrap();
+        fs::write(&other, b"other").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o640)).unwrap();
+        let retry = Cell::new(false);
+        let result = reading(&path, || {
+            if !retry.replace(true) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            assert_eq!(path.metadata()?.mode() & 0o7777, 0o400);
+            fs::rename(&path, &moved)?;
+            std::os::unix::fs::symlink(&other, &path)?;
+            Err::<(), _>(io::Error::other("read failed"))
+        });
+        assert!(result.is_err());
+        assert_eq!(moved.metadata().unwrap().mode() & 0o7777, 0);
+        assert_eq!(other.metadata().unwrap().mode() & 0o7777, 0o640);
     }
 
     #[test]

@@ -2182,8 +2182,11 @@ pub fn move_one_for_tests(from: &Path, to: &Path) -> io::Result<Method> {
 /// `fcopyfile`/`fclonefileat` is an implementation detail that "may change
 /// in the future" (doc.rust-lang.org/std/fs/fn.copy.html) -- not a
 /// contract. In practice it requests `COPYFILE_ALL`, which also copies the
-/// SOURCE's own pre-existing extended attributes (Finder tags, comments,
-/// any prior quarantine flag). sweep has no reason to propagate those.
+/// source's extended attributes such as Finder tags and comments. The flags
+/// here omit XATTR and ACL. Darwin handles quarantine separately and may
+/// apply it even with those flags omitted.
+/// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/copyfile.3.html
+/// https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.c
 ///
 /// This does not, and per issue #20 cannot, avoid every side effect on a
 /// destination that cannot store extended attributes (exFAT, FAT32):

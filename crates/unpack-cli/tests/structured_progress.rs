@@ -562,9 +562,11 @@ fn slow_zip(dir: &ProbeDir, members: usize) -> std::path::PathBuf {
 }
 
 /// Run until a record shows extraction under way, then signal, and return every
-/// line unpack wrote plus how many complete members staging held at that moment.
-fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usize, Option<i32>) {
+/// line unpack wrote and its exit code.
+fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, Option<i32>) {
+    use std::os::unix::process::CommandExt;
     let mut child = keyed_tool(UNPACK)
+        .process_group(0)
         .args([
             archive.to_str().unwrap(),
             "--into",
@@ -578,16 +580,28 @@ fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usiz
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let mut lines = Vec::new();
     let mut line = String::new();
-    let mut complete = None;
     while reader.read_line(&mut line).unwrap() > 0 {
         let seen = line.trim_end().to_string();
         line.clear();
-        let under_way = seen.contains("\"phase\":\"planning\"") && !seen.contains("\"planned\":0");
+        let under_way =
+            seen.contains("\"phase\":\"advancing\"") && !seen.contains("\"completed\":0,");
         lines.push(seen);
         if under_way {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            complete = Some(whole_members(dir));
-            tool("/bin/kill", &[signal, &child.id().to_string()], &dir.0);
+            // For SIGKILL, stop the extractor with the reporter so the
+            // staging tree witnesses the last record and no writer survives.
+            // SIGTERM goes to unpack alone to exercise its graceful cleanup.
+            // https://man7.org/linux/man-pages/man2/kill.2.html
+            if signal == "-KILL" {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // SAFETY: process_group(0) gave this child its own group.
+                // SIGKILL is 9 in Darwin sys/signal.h and Linux signal(7).
+                // https://man7.org/linux/man-pages/man7/signal.7.html
+                assert_eq!(unsafe { kill(-(child.id() as i32), 9) }, 0);
+            } else {
+                tool("/bin/kill", &[signal, &child.id().to_string()], &dir.0);
+            }
             break;
         }
     }
@@ -595,32 +609,27 @@ fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usiz
     std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
     lines.extend(rest.lines().map(str::to_string));
     let status = child.wait().unwrap();
-    (lines, complete.expect("extraction started"), status.code())
+    (lines, status.code())
 }
 
 fn whole_members(dir: &ProbeDir) -> usize {
-    let Some(staging) = std::fs::read_dir(&dir.0)
+    let staging = std::fs::read_dir(&dir.0)
         .unwrap()
-        .filter_map(Result::ok)
-        .find(|entry| entry.file_name().to_string_lossy().contains(".partial"))
-    else {
-        return usize::MAX;
-    };
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".partial"))
+        .expect("killed during extraction");
     std::fs::read_dir(staging.path())
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.metadata().is_ok_and(|m| m.len() == 1024 * 1024))
-                .count()
-        })
-        .unwrap_or(0)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.metadata().unwrap().len() == 1024 * 1024)
+        .count()
 }
 
 #[test]
 fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
     let dir = ProbeDir::new("kill");
     let archive = slow_zip(&dir, 300);
-    let (lines, whole, code) = interrupt(&dir, &archive, "-KILL");
+    let (lines, code) = interrupt(&dir, &archive, "-KILL");
     assert_eq!(code, None, "killed by signal");
     witness(
         "extract",
@@ -632,7 +641,9 @@ fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
             ..Default::default()
         },
     );
-    // Any record already written describes members complete by then.
+    // Count after the reporter has exited. It could emit another valid
+    // record between a pre-signal count and delivery of the signal.
+    let whole = whole_members(&dir);
     for row in &lines {
         if let Some(found) = row.split("\"completed\":").nth(1) {
             let completed: usize = found.split(',').next().unwrap().parse().unwrap();
@@ -646,7 +657,7 @@ fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
 fn a_sigterm_ends_in_an_error_with_the_last_observed_count() {
     let dir = ProbeDir::new("term");
     let archive = slow_zip(&dir, 300);
-    let (lines, _, code) = interrupt(&dir, &archive, "-TERM");
+    let (lines, code) = interrupt(&dir, &archive, "-TERM");
     assert_eq!(code, Some(2));
     witness(
         "extract",

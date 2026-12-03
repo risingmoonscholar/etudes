@@ -88,8 +88,11 @@ fn a_bad_request_is_refused_and_proposes_nothing() {
             &[],
             r#"{"schema_version":1,"plan_digest":"x","items":[{"id":"i-000000"}]}"#,
         ),
-        (&["--bogus"], REQUEST),
-        (&["--root"], REQUEST),
+        // Argument errors exit before reading stdin. A parent writing a
+        // request races the closing read end (EPIPE).
+        // https://man7.org/linux/man-pages/man7/pipe.7.html
+        (&["--bogus"], ""),
+        (&["--root"], ""),
     ] {
         let out = ask(args, request);
         assert_eq!(out.status.code(), Some(2), "{args:?} {request}");
