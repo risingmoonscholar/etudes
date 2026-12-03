@@ -979,12 +979,13 @@ def rich(parts):
     return "".join(out)
 
 
-def json_field(field):
-    """One key of a --json run, as a shell comment so it never reads as output."""
+def json_field(field, command=""):
+    """One key of a run's JSON, as a shell comment so it never reads as output."""
+    label = "--json" if "--json" in command.split() else "JSON reply"
     if not field["present"]:
-        text = f'# --json has no {field["path"]} key'
+        text = f'# {label} has no {field["path"]} key'
     else:
-        text = f'# --json {field["path"]}: {json.dumps(field["value"])}'
+        text = f'# {label} {field["path"]}: {json.dumps(field["value"])}'
     return f'<span class="jsonfield">{html.escape(text, quote=False)}</span>'
 
 
@@ -994,7 +995,7 @@ def terminal(runs):
     for run in runs:
         lines = [f'<span class="prompt">$ </span>{html.escape(run["command"], quote=False)}']
         lines += [html.escape(line, quote=False) for line in run["output"]]
-        lines += [json_field(field) for field in run.get("fields", [])]
+        lines += [json_field(field, run["command"]) for field in run.get("fields", [])]
         lines.append(f'<span class="exitline">exit {int(run["exit"])}</span>')
         blocks.append("\n".join(lines))
     return '<pre class="term"><code>' + "\n\n".join(blocks) + "</code></pre>"

@@ -181,7 +181,8 @@ def cut(lines, patterns, where):
 
 
 def json_fields(text, paths, where):
-    """For a --json run: [{"path", "present", "value"}] for each dotted key path."""
+    """For a run that prints one JSON object line (a --json run, or one reply
+    from etudes mcp): [{"path", "present", "value"}] for each dotted key path."""
     if not paths:
         return None
     docs = []
@@ -196,15 +197,28 @@ def json_fields(text, paths, where):
         raise RunError(f"{where}: expected one JSON object line in the output, found {len(docs)}")
     fields = []
     for path in paths:
-        node, present = docs[0], True
-        for key in path.split("."):
-            if isinstance(node, dict) and key in node:
-                node = node[key]
-            else:
-                present, node = False, None
-                break
+        present, node = walk(docs[0], path.split("."))
         fields.append({"path": path, "present": present, "value": node})
     return fields
+
+
+def walk(node, keys):
+    """(present, value) of a dotted key path. A key ending in [] is a list,
+    and the rest of the path is taken from each of its items."""
+    for n, key in enumerate(keys):
+        each = key.endswith("[]")
+        key = key[:-2] if each else key
+        if not (isinstance(node, dict) and key in node):
+            return False, None
+        node = node[key]
+        if each:
+            if not isinstance(node, list):
+                return False, None
+            values = [walk(item, keys[n + 1:]) for item in node]
+            if not all(present for present, _ in values):
+                return False, None
+            return True, [value for _, value in values]
+    return True, node
 
 
 def build_name(build):
@@ -451,11 +465,12 @@ class Scratch:
             text = text.replace(path, SCRATCH)
         return text.encode("utf-8")
 
-    def exec(self, argv, timeout=300, deny_exec=SECURITY):
+    def exec(self, argv, timeout=300, deny_exec=SECURITY, stdin=None):
+        feed = {"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}
         try:
             return subprocess.run(sandboxed(argv, self.root, deny_exec), cwd=self.work, env=self.env,
-                                  stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                  stderr=subprocess.STDOUT, timeout=timeout)
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  timeout=timeout, **feed)
         except subprocess.TimeoutExpired as error:
             raise RunError(f"{' '.join(argv)} did not finish within {timeout} s; it was stopped") from error
 
@@ -471,7 +486,18 @@ class Scratch:
         argv = shlex.split(command)
         if not argv or argv[0] != tool:
             raise RunError(f"the fixture command {command!r} does not start with {tool}")
-        done = self.exec([str(binary), *argv[1:]])
+        # A command may end in `< FILE`: FILE, made by the setup in the test
+        # folder, is its stdin, as a shell would give it. Otherwise stdin is closed.
+        stdin = None
+        if len(argv) >= 3 and argv[-2] == "<":
+            source = (self.work / argv[-1]).resolve()
+            if argv[-1].startswith("/") or ".." in Path(argv[-1]).parts or not source.is_file():
+                raise RunError(f"{command!r}: < names {argv[-1]}, which is not a file the setup made "
+                               "in the test folder")
+            stdin, argv = source.read_bytes(), argv[:-2]
+        if "<" in argv[1:]:
+            raise RunError(f"{command!r}: < may only come last, followed by one file")
+        done = self.exec([str(binary), *argv[1:]], stdin=stdin)
         try:
             data = self.normalize(done.stdout)
         except UnicodeDecodeError as error:

@@ -2,5 +2,5 @@
 Stashed 3 items.
 The selected folder is clear.
 
-  Operation id: 1796254471110068000-79532-0-8a202a3870ed854e. Restore with: stash pop --id 1796254471110068000-79532-0-8a202a3870ed854e
+  Operation id: 1796269327278739000-17321-0-8a66d896d2753da0. Restore with: stash pop --id 1796269327278739000-17321-0-8a66d896d2753da0
   No deadline.

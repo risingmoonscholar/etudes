@@ -1,8 +1,8 @@
 {
-  "_about": "The test folder and commands for the etudes 0.6.0 entry. scripts/release-runs.py runs setup with /bin/sh -eu inside an empty scratch folder, then each command in that folder in order. show lists the whole lines of the output the page shows: each regular expression picks the next line it matches. result names the files listed after the commands. next runs after the commands. intro says this is the first release of the combined binary: there is no build before it, so show and result name only the after side. capture takes a value a run prints, here unpack's undo id, for a later command that names it as <unpack-id>. The entries that name this one under release are its parts.",
+  "_about": "The test folder and commands for the etudes 0.6.0 entry. scripts/release-runs.py runs setup with /bin/sh -eu inside an empty scratch folder, then each command in that folder in order. show lists the whole lines of the output the page shows: each regular expression picks the next line it matches. result names the files listed after the commands. json names key paths of a run's one JSON reply that the page shows as comments; a key ending in [] is a list, and the rest of the path is read from each item. A command ending in < FILE gets that file from the test folder as stdin. next runs after the commands. intro says this is the first release of the combined binary: there is no build before it, so show and result name only the after side. capture takes a value a run prints, here unpack's undo id, for a later command that names it as <unpack-id>. The entries that name this one under release are its parts.",
   "intro": true,
   "folder": "downloads",
-  "describe": "a ZIP, photos.zip, holding 3 small image files in a folder, and a folder, desk, with 3 small text files",
+  "describe": "a ZIP, photos.zip, holding 3 small image files in a folder; a folder, desk, with 3 small text files; and tools-list.jsonl, one MCP request asking for the list of tools",
   "setup": [
     "# downloads: photos.zip, a ZIP of photos/img1.jpg to img3.jpg, and desk/ with",
     "# doc1.txt to doc3.txt.",
@@ -11,6 +11,8 @@
     "for n in 1 2 3; do printf 'doc %s\\n' \"$n\" > \"desk/doc$n.txt\"; done",
     "touch -t 202610010900 src/photos src/photos/* desk/*",
     "(cd src && /usr/bin/zip -qrX ../photos.zip photos)",
+    "# tools-list.jsonl: one JSON-RPC request, as an MCP client sends it on stdin.",
+    "printf '%s\\n' '{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}' > tools-list.jsonl",
     "rm -rf src"
   ],
   "runs": [
@@ -68,6 +70,15 @@
           "^etudes: undid unpack "
         ]
       }
+    },
+    {
+      "command": "etudes mcp < tools-list.jsonl",
+      "show": {
+        "after": []
+      },
+      "json": [
+        "result.tools[].name"
+      ]
     }
   ],
   "result": {

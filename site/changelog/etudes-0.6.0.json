@@ -42,7 +42,7 @@
         "command": "etudes unpack photos.zip",
         "output": [
           "  Extracted to photos/",
-          "  Take it back while it is unchanged: etudes undo 1796254471077720000-79525-0-2db9407b4e0974b2"
+          "  Take it back while it is unchanged: etudes undo 1796269327249157000-17314-0-c002daca20f784d8"
         ],
         "exit": 0
       },
@@ -57,32 +57,51 @@
         "command": "etudes pack desk",
         "output": [
           "pack: packed 3 files (1 folder) into <scratch>/work/desk.tar.gz",
-          "  take it back while it is unchanged: etudes undo 1796254471151796000-79533-0-affb64d65e01dcb6"
+          "  take it back while it is unchanged: etudes undo 1796269327319900000-17322-0-9ee0c3093f740860"
         ],
         "exit": 0
       },
       {
         "command": "etudes history",
         "output": [
-          "1796254471151796000-79533-0-affb64d65e01dcb6  pack    completed        planned=0 moved=1 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)",
-          "1796254471110068000-79532-0-8a202a3870ed854e  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)",
-          "1796254471077720000-79525-0-2db9407b4e0974b2  unpack  completed        planned=0 moved=4 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)"
+          "1796269327319900000-17322-0-9ee0c3093f740860  pack    completed        planned=0 moved=1 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
+          "1796269327278739000-17321-0-8a66d896d2753da0  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
+          "1796269327249157000-17314-0-c002daca20f784d8  unpack  completed        planned=0 moved=4 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)"
         ],
         "exit": 0
       },
       {
         "command": "etudes undo",
         "output": [
-          "etudes: undid pack 1796254471151796000-79533-0-affb64d65e01dcb6: removed 1 file and 0 folders. What it was made from is untouched."
+          "etudes: undid pack 1796269327319900000-17322-0-9ee0c3093f740860: removed 1 file and 0 folders. What it was made from is untouched."
         ],
         "exit": 0
       },
       {
-        "command": "etudes undo 1796254471077720000-79525-0-2db9407b4e0974b2",
+        "command": "etudes undo 1796269327249157000-17314-0-c002daca20f784d8",
         "output": [
-          "etudes: undid unpack 1796254471077720000-79525-0-2db9407b4e0974b2: removed 3 files and 1 folder. What it was made from is untouched."
+          "etudes: undid unpack 1796269327249157000-17314-0-c002daca20f784d8: removed 3 files and 1 folder. What it was made from is untouched."
         ],
         "exit": 0
+      },
+      {
+        "command": "etudes mcp < tools-list.jsonl",
+        "output": [],
+        "exit": 0,
+        "fields": [
+          {
+            "path": "result.tools[].name",
+            "present": true,
+            "value": [
+              "etudes_sweep",
+              "etudes_stash",
+              "etudes_unpack",
+              "etudes_pack",
+              "etudes_history",
+              "etudes_undo"
+            ]
+          }
+        ]
       }
     ],
     "result": {
@@ -115,20 +134,12 @@
     ],
     "command": "etudes history",
     "output": [
-      "1796254471151796000-79533-0-affb64d65e01dcb6  pack    reversed         planned=0 moved=0 reversed=1  not reversible  2026-12-02T23:34:31Z (0s ago)",
-      "1796254471110068000-79532-0-8a202a3870ed854e  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)",
-      "1796254471077720000-79525-0-2db9407b4e0974b2  unpack  reversed         planned=0 moved=0 reversed=4  not reversible  2026-12-02T23:34:31Z (0s ago)"
+      "1796269327319900000-17322-0-9ee0c3093f740860  pack    reversed         planned=0 moved=0 reversed=1  not reversible  2026-12-03T03:42:07Z (0s ago)",
+      "1796269327278739000-17321-0-8a66d896d2753da0  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
+      "1796269327249157000-17314-0-c002daca20f784d8  unpack  reversed         planned=0 moved=0 reversed=4  not reversible  2026-12-03T03:42:07Z (0s ago)"
     ],
     "exit": 0
   },
-  "builds": {
-    "after": {
-      "commit": "31c1a1c",
-      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
-      "sha256": "b20ff4ec2dc66b44ef3fb86f0b0b67c984611241b5a141ddb2f4dbe0c0e3f55e"
-    }
-  },
-  "runs_note": "The commands ran on a fresh copy of one synthetic folder, downloads: a ZIP, photos.zip, holding 3 small image files in a folder, and a folder, desk, with 3 small text files. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security.",
   "film": {
     "mov": "films/etudes-0.6.0.mp4",
     "still": "films/etudes-0.6.0.jpg",
@@ -140,7 +151,16 @@
       "One history for all four tools, without file names.",
       "etudes undo takes back the newest: the archive.",
       "Or name one by its id: the extraction.",
+      "For agents, etudes mcp serves the same tools over MCP.",
       "The stash in between is still held."
     ]
-  }
+  },
+  "builds": {
+    "after": {
+      "commit": "18b6151",
+      "rev": "18b615180a489b27271782243732ce21045ebf34",
+      "sha256": "b20ff4ec2dc66b44ef3fb86f0b0b67c984611241b5a141ddb2f4dbe0c0e3f55e"
+    }
+  },
+  "runs_note": "The commands ran on a fresh copy of one synthetic folder, downloads: a ZIP, photos.zip, holding 3 small image files in a folder; a folder, desk, with 3 small text files; and tools-list.jsonl, one MCP request asking for the list of tools. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
 }

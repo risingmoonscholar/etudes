@@ -44,10 +44,19 @@ def plain(parts):
     return "".join(p.get("code", p.get("text", "")) for p in parts)
 
 
+def notes(run):
+    """A run's JSON fields as the comment lines the site shows (build-site.py
+    json_field), so a field never reads as something the tool printed."""
+    label = "--json" if "--json" in run["command"].split() else "JSON reply"
+    return [f'# {label} has no {f["path"]} key' if not f["present"]
+            else f'# {label} {f["path"]}: {json.dumps(f["value"])}'
+            for f in run.get("fields", [])]
+
+
 def side(entry, name):
     data = entry[name]
     return {"build": data["build"],
-            "runs": [{"command": r["command"], "output": r["output"], "exit": r["exit"]}
+            "runs": [{"command": r["command"], "output": r["output"], "notes": notes(r), "exit": r["exit"]}
                      for r in data["runs"]]}
 
 
@@ -76,7 +85,8 @@ def main(argv):
         "tool": entry["tool"], "version": entry["version"],
         "headline": entry["headline"],
         "slate": [line.format(tool=entry["tool"], version=entry["version"]) for line in brand["slate"]["intro"]],
-        "runs": [{"command": r["command"], "output": r["output"], "exit": r["exit"], "caption": c}
+        "runs": [{"command": r["command"], "output": r["output"], "notes": notes(r), "exit": r["exit"],
+                  "caption": c}
                  for r, c in zip(runs, captions)],
         "parts": [],
     }
@@ -146,6 +156,7 @@ html, body { margin: 0; width: 1600px; height: 900px; overflow: hidden; backgrou
 .cmd { color: var(--code-fg); }
 .prompt { color: var(--muted); }
 .exit { color: var(--muted); }
+.note { color: var(--muted); font-style: italic; }
 .cursor { display: inline-block; width: 9px; height: 19px; background: var(--fg); vertical-align: -3px; }
 .line.held { box-shadow: inset 5px 0 0 var(--held); padding-left: 12px; margin-left: -12px; }
 .caption { position: absolute; left: 0; right: 0; bottom: 34px; text-align: center; font-size: 30px; font-weight: 500; }
@@ -206,7 +217,7 @@ function steps(runs) {
   let s = 0.5; const out = [];
   for (const r of runs) {
     const typed = s + r.command.length / TYPE;
-    const shown = typed + 0.3 + r.output.length * LINE;
+    const shown = typed + 0.3 + (r.output.length + r.notes.length) * LINE;
     const hold = /history/.test(r.command) ? 2.6 : 1.7;
     out.push({ start: s, typed, shown, end: shown + hold });
     s = shown + hold;
@@ -228,7 +239,10 @@ function terminal(runs, times, t, last) {
       const held = last !== undefined && i === runs.length - 1 && / stash .* completed /.test(l);
       html += `<div class="line${held ? " held" : ""}">${esc(l)}</div>`;
     });
-    if (lines === r.output.length) html += `<div class="line exit">exit ${r.exit}</div>`;
+    if (lines === r.output.length) {
+      r.notes.forEach(l => { html += `<div class="line note">${esc(l)}</div>`; });
+      html += `<div class="line exit">exit ${r.exit}</div>`;
+    }
     html += `<div class="line">&nbsp;</div>`;
   });
   return html;

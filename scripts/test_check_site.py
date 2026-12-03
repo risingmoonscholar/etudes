@@ -319,7 +319,7 @@ class EntryTest(unittest.TestCase):
         sides = ("after",) if entry.get("intro") else ("before", "after")
         for side in sides:
             for run in entry[side]["runs"]:
-                self.assertIn(run["command"], page)
+                self.assertIn(build.html.escape(run["command"], quote=False), page)
                 for line in run["output"]:
                     self.assertIn(build.html.escape(line, quote=False), page)
                 self.assertIn(f"exit {run['exit']}", page)
@@ -773,6 +773,44 @@ class ReleaseRunsTest(unittest.TestCase):
         fields = self.runs.json_fields(text, ["clear", "details.clear"], "x")
         self.assertEqual(fields, [{"path": "clear", "present": False, "value": None},
                                   {"path": "details.clear", "present": True, "value": False}])
+
+    def test_json_fields_read_a_key_from_each_item_of_a_list(self):
+        text = '{"result": {"tools": [{"name": "a"}, {"name": "b"}], "one": {"name": "c"}}}\n'
+        fields = self.runs.json_fields(text, ["result.tools[].name", "result.one[].name",
+                                              "result.tools[].size"], "x")
+        self.assertEqual([(f["present"], f["value"]) for f in fields],
+                         [(True, ["a", "b"]), (False, None), (False, None)])
+
+    def test_json_field_comment_names_a_reply_that_is_not_json_flag_output(self):
+        build = load_build()
+        field = {"path": "result.tools[].name", "present": True, "value": ["a"]}
+        self.assertIn("# JSON reply result.tools[].name: [&quot;a&quot;]".replace("&quot;", '"'),
+                      build.json_field(field, "etudes mcp < tools-list.jsonl"))
+        self.assertIn("# --json clear", build.json_field({"path": "clear", "present": True, "value": 1},
+                                                         "stash notes --json"))
+
+    def test_stdin_redirect_takes_only_a_file_the_setup_made(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = self.runs.Scratch(Path(tmp), "after", "0" * 64)
+            (scratch.work / "req.jsonl").write_text("{}\n")
+            (Path(tmp) / "outside.jsonl").write_text("{}\n")
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            for command in ("etudes mcp < missing.jsonl", "etudes mcp < ../../outside.jsonl",
+                            "etudes mcp < /etc/hosts", "etudes mcp < req.jsonl --flag"):
+                with self.assertRaises(self.runs.RunError, msg=command):
+                    scratch.run("etudes", "/bin/false", command, logs, "x.txt")
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "needs sandbox-exec (macOS)")
+    def test_stdin_redirect_feeds_the_file_and_the_log_keeps_the_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = self.runs.Scratch(Path(tmp), "after", "0" * 64)
+            (scratch.work / "req.jsonl").write_text('{"id": 1}\n')
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            run = scratch.run("cat", "/bin/cat", "cat < req.jsonl", logs, "x.txt")
+            self.assertEqual((run["command"], run["exit"]), ("cat < req.jsonl", 0))
+            self.assertEqual((logs / "x.txt").read_text(), '{"id": 1}\n')
 
     def test_runs_note_says_shortened_only_when_a_line_was_cut(self):
         record = json.loads((ROOT / "site/changelog/logs/sweep-0.5.5/record.json").read_text())
