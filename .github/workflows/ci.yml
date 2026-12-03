@@ -17,6 +17,32 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  commit-messages:
+    # Commit messages and identities never name an AI model, vendor or
+    # co-author. The whole history of the pushed commit is held to the
+    # publish.sh rule, and the commits new in this push or pull request to the
+    # stricter one. Required on main, so nothing that fails it can merge.
+    name: commit messages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - name: Check commit messages
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          range=""
+          if [ "$EVENT" = pull_request ]; then range="$BASE..HEAD"
+          elif [ "$EVENT" = push ] && [ -n "$BEFORE" ] && [ "$BEFORE" != 0000000000000000000000000000000000000000 ] \
+               && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then range="$BEFORE..HEAD"
+          fi
+          if [ -n "$range" ]; then sh scripts/check-commit-messages.sh "$range"; else sh scripts/check-commit-messages.sh; fi
+
   linux:
     name: fmt, clippy, test (linux x86_64)
     runs-on: ubuntu-latest
