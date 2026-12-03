@@ -1741,7 +1741,7 @@ fn is_symlink_at(parent_fd: RawFd, name: &std::ffi::CStr) -> io::Result<Option<b
 ///   and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Falls back on `ENOSYS`
 ///   (kernel < 5.6) or `EPERM` (seccomp) to
 ///   `openat(parent_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
-/// - **macOS**: calls `openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+/// - **macOS**: calls `openat(parent_fd, name, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)`.
 ///   Darwin returns `ENOTDIR` for symlinks under `O_DIRECTORY | O_NOFOLLOW`, so
 ///   `ENOTDIR` is disambiguated via `readlinkat(2)` on `parent_fd`.
 #[cfg(unix)]
@@ -1833,9 +1833,10 @@ fn open_child_dir_nofollow(
 
     #[cfg(target_os = "macos")]
     let raw_result: Result<c_int, io::Error> = {
-        let flags: c_int = crate::open_flags::O_DIRECTORY
-            | crate::open_flags::O_NOFOLLOW
-            | crate::open_flags::O_CLOEXEC;
+        // A writable, searchable destination may deny listing (mode 0300).
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.101.15/bsd/sys/fcntl.h
+        let flags: c_int =
+            at::O_SEARCH | crate::open_flags::O_NOFOLLOW | crate::open_flags::O_CLOEXEC;
         // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `O_CREAT` unset.
         let fd = unsafe { openat(parent_fd, name.as_ptr(), flags, 0 as c_uint) };
         if fd >= 0 {
