@@ -45,7 +45,8 @@ jobs:
         run: |
           sudo mkdir -p /mnt/etude-second-fs
           sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
-          echo "ETUDE_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
+          echo "ETUDE_TEST_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
+          echo "ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1" >> "$GITHUB_ENV"
       - run: cargo test --all
       # GitHub-hosted Ubuntu runners provide passwordless sudo
       # (https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
@@ -102,7 +103,8 @@ jobs:
         run: |
           sudo mkdir -p /mnt/etude-second-fs
           sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
-          echo "ETUDE_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
+          echo "ETUDE_TEST_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
+          echo "ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1" >> "$GITHUB_ENV"
       - run: cargo test --all
       - name: Run Linux locked-item tests with CAP_LINUX_IMMUTABLE
         run: |
