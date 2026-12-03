@@ -4,13 +4,30 @@ name: release
 # four targets, then makes the five 0.x.y GitHub Releases as drafts.
 #
 #   - Pushing an etudes-v* tag runs all of it. The four tool tags (sweep-v*,
-#     stash-v*, unpack-v*, pack-v*) must be pushed with it, annotated, on the
-#     same commit (RELEASING.md pushes all five with one --atomic push).
-#   - Run by hand (workflow_dispatch) it is a dry run: it builds, tests, signs
-#     and notarizes when the signing secrets are there, and checks everything,
-#     but it attests nothing and creates no release.
+#     stash-v*, unpack-v*, pack-v*) must be annotated and on the same commit.
+#     Push those four first, in one push, and then etudes-v* alone (RELEASING.md).
+#     GitHub creates no push event at all for a push of more than three tags:
+#     "Events will not be created for tags when more than three tags are
+#     pushed at once."
+#     (https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#push)
+#     So the four tool tags start nothing, and etudes-v* pushed alone starts
+#     this. If etudes-v* went first, this run waits up to ten minutes for the
+#     other four to arrive.
+#   - Run by hand (workflow_dispatch) on a branch, it is a dry run: it builds,
+#     tests, signs and notarizes when the signing secrets are there, and checks
+#     everything, but it attests nothing and creates no release.
+#   - Run by hand on an existing etudes-v* tag ("Use workflow from" the tag)
+#     with `publish` ticked, it does what the tag push does. That recovers a
+#     release whose push started no run. GITHUB_SHA and GITHUB_REF are then the
+#     tag's, as on a push, so the attestation names the tag's commit. The
+#     `release` environment's reviewers approve it as they approve a push.
 #
-# Why drafts. pages.yml deploys the site on `release: published`, and a release
+# A publishing run refuses unless the tagged commit is an ancestor of
+# origin/main, and unless every changelog run record matches the tagged
+# source (scripts/check-release-runs.py), the check pages.yml's site build
+# would otherwise fail on after the release is out.
+#
+# Why drafts. pages.yml deploys the site on `release: released`, and a release
 # published with this workflow's GITHUB_TOKEN would start no workflow at all:
 # "events triggered by the GITHUB_TOKEN will not create a new workflow run"
 # (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
@@ -28,6 +45,13 @@ on:
     tags:
       - 'etudes-v*'
   workflow_dispatch:
+    inputs:
+      publish:
+        description: >-
+          Publish: attest and draft the five releases. Only on an etudes-v* tag
+          (pick the tag under "Use workflow from"). Unticked, a dry run.
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -58,10 +82,11 @@ jobs:
       # so this needs no credentials.
       - name: Restore the tags as they are on the remote
         run: git fetch --force origin 'refs/tags/*:refs/tags/*'
-      - name: The version, and on a tag push the five annotated tags on this commit
+      - name: The version, and when publishing the five annotated tags on this commit
         id: version
         env:
           EVENT: ${{ github.event_name }}
+          PUBLISH_INPUT: ${{ inputs.publish }}
         run: |
           set -euo pipefail
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/etudes-cli/Cargo.toml", "rb"))["package"]["version"])')
@@ -69,22 +94,47 @@ jobs:
             v=$(python3 -c "import tomllib; print(tomllib.load(open('crates/$tool-cli/Cargo.toml', 'rb'))['package']['version'])")
             [ "$v" = "$version" ] || { echo "::error::crates/$tool-cli is $v, etudes-cli is $version"; exit 1; }
           done
-          if [ "$EVENT" = push ]; then
-            [ "$GITHUB_REF" = "refs/tags/etudes-v$version" ] || {
-              echo "::error::pushed $GITHUB_REF, but crates/etudes-cli/Cargo.toml is $version"; exit 1; }
-            for tool in sweep stash unpack pack etudes; do
-              tag="$tool-v$version"
-              [ "$(git cat-file -t "refs/tags/$tag" 2>/dev/null)" = tag ] || {
-                echo "::error::$tag is missing or lightweight; push all five annotated tags together (RELEASING.md)"; exit 1; }
-              [ "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA" ] || {
-                echo "::error::$tag is not on $GITHUB_SHA"; exit 1; }
-            done
-            echo "publish=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "publish=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::workflow_dispatch: a dry run. Nothing is attested or released."
-          fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" = workflow_dispatch ] && [ "$PUBLISH_INPUT" != true ]; then
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::workflow_dispatch without publish: a dry run. Nothing is attested or released."
+            exit 0
+          fi
+          [ "$GITHUB_REF" = "refs/tags/etudes-v$version" ] || {
+            echo "::error::publishing needs the etudes-v$version tag, and this run is on $GITHUB_REF. Run it on the tag (RELEASING.md)"; exit 1; }
+          [ "$(git rev-parse "$GITHUB_REF^{commit}")" = "$GITHUB_SHA" ] || {
+            echo "::error::$GITHUB_REF does not name $GITHUB_SHA"; exit 1; }
+          # The four tool tags may arrive after etudes-v*: wait up to ten
+          # minutes for them on a tag push.
+          for attempt in $(seq 1 20); do
+            missing=""
+            for tool in sweep stash unpack pack; do
+              git rev-parse --verify --quiet "refs/tags/$tool-v$version" >/dev/null || missing="$missing $tool-v$version"
+            done
+            [ -z "$missing" ] && break
+            if [ "$EVENT" != push ] || [ "$attempt" = 20 ]; then
+              echo "::error::missing tags:$missing. Push all five annotated tags (RELEASING.md)"; exit 1
+            fi
+            echo "::notice::waiting for$missing"
+            sleep 30
+            git fetch --force origin 'refs/tags/*:refs/tags/*'
+          done
+          for tool in sweep stash unpack pack etudes; do
+            tag="$tool-v$version"
+            [ "$(git cat-file -t "refs/tags/$tag")" = tag ] || {
+              echo "::error::$tag is lightweight; recreate it annotated on the same commit (RELEASING.md)"; exit 1; }
+            [ "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA" ] || {
+              echo "::error::$tag is not on $GITHUB_SHA"; exit 1; }
+          done
+          # Only reviewed code is released: the tagged commit must already be
+          # on main. The repository is public, so this needs no credentials.
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          git merge-base --is-ancestor "$GITHUB_SHA" origin/main || {
+            echo "::error::$GITHUB_SHA is not an ancestor of origin/main; release only a commit that is on main"; exit 1; }
+          # pages.yml builds the site at this commit, and the build refuses a
+          # changelog entry whose runs were made from other source.
+          python3 scripts/check-release-runs.py "$GITHUB_SHA"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
 
   build:
     name: test and build (${{ matrix.target }})
@@ -185,18 +235,12 @@ jobs:
     environment: release
     permissions:
       contents: read
+    # Each secret is given only to the step that uses it: import, sign or
+    # notarize. Nothing else in the job, the downloaded binaries included,
+    # sees them in its environment.
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       PUBLISH: ${{ needs.prepare.outputs.publish }}
-      # Secrets cannot be read in `if:`; a job env var can, and is empty when
-      # the secret is not set:
-      # https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#using-secrets-in-a-workflow
-      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
-      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
-      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-      APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
-      APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
-      APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -205,18 +249,29 @@ jobs:
         with:
           pattern: unsigned-*
           path: unsigned
+      # Secrets cannot be read in `if:`
+      # (https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#using-secrets-in-a-workflow).
+      # This step gets only whether each is set, 'true' or 'false', never a
+      # value.
       - name: Are the signing secrets set
         id: secrets
+        env:
+          SET_MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 != '' }}
+          SET_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD != '' }}
+          SET_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID != '' }}
+          SET_APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 != '' }}
+          SET_APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID != '' }}
+          SET_APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID != '' }}
         run: |
           missing=""
           for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_TEAM_ID \
                       APP_STORE_CONNECT_API_KEY_P8_BASE64 APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
-            [ -n "$(printenv "$name")" ] || missing="$missing $name"
+            [ "$(printenv "SET_$name")" = true ] || missing="$missing $name"
           done
           if [ -z "$missing" ]; then
             echo "sign=true" >> "$GITHUB_OUTPUT"
           elif [ "$PUBLISH" = true ]; then
-            echo "::error::a tag push needs every signing secret; missing:$missing. An unsigned macOS binary is never released."
+            echo "::error::publishing needs every signing secret; missing:$missing. An unsigned macOS binary is never released."
             exit 1
           else
             echo "sign=false" >> "$GITHUB_OUTPUT"
@@ -228,6 +283,10 @@ jobs:
       # https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications
       - name: Import the Developer ID Application certificate into a temporary keychain
         if: steps.secrets.outputs.sign == 'true'
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           keychain="$RUNNER_TEMP/etudes-signing.keychain-db"
@@ -252,6 +311,8 @@ jobs:
       # https://developer.apple.com/documentation/security/resolving-common-notarization-issues#Include-a-secure-timestamp
       - name: Sign with the hardened runtime and a secure timestamp
         if: steps.secrets.outputs.sign == 'true'
+        env:
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
           for target in aarch64-apple-darwin x86_64-apple-darwin; do
@@ -277,6 +338,10 @@ jobs:
       # distribution"). Gatekeeper finds the ticket online instead.
       - name: Notarize with the App Store Connect API key
         if: steps.secrets.outputs.sign == 'true'
+        env:
+          APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+          APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+          APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
         run: |
           set -euo pipefail
           key="$RUNNER_TEMP/AuthKey.p8"
@@ -470,13 +535,15 @@ jobs:
           {
             echo "## Five draft releases for $VERSION"
             echo
-            echo "Publish them after review, the four tools first, with your own gh login"
-            echo "(RELEASING.md). pages.yml deploys on the publish event."
+            echo "Publish them after review with your own gh login, in this order (RELEASING.md):"
+            echo "etudes first, then the Homebrew tap, then the four tools. pages.yml deploys"
+            echo "once, when the last of the five is published."
             echo
             echo '```sh'
+            echo "gh release edit etudes-v$VERSION --draft=false --latest"
+            echo "# write, check and push Formula/etudes.rb to the tap (RELEASING.md)"
             for tool in sweep stash unpack pack; do
               echo "gh release edit $tool-v$VERSION --draft=false --latest=false"
             done
-            echo "gh release edit etudes-v$VERSION --draft=false --latest"
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"

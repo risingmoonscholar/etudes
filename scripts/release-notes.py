@@ -59,13 +59,16 @@ def notes(tool, version):
             "notarized by Apple), Linux on x86_64 and aarch64 (static, musl). On Windows, "
             "use the Linux build inside WSL.", "",
             "## Check a download by hand", "",
+            "The `gh` line checks that the tarball has a build-provenance attestation from "
+            f"{REPO}, signed by its release workflow, `.github/workflows/release.yml`.", "",
             "```sh",
             f"curl -fsSLO https://github.com/{REPO}/releases/download/etudes-v{version}/"
             f"etudes-{version}-aarch64-apple-darwin.tar.gz",
             f"curl -fsSLO https://github.com/{REPO}/releases/download/etudes-v{version}/"
             f"etudes-{version}-SHA256SUMS",
             f"shasum -a 256 --check --ignore-missing etudes-{version}-SHA256SUMS",
-            f"gh attestation verify etudes-{version}-aarch64-apple-darwin.tar.gz --repo {REPO}",
+            f"gh attestation verify etudes-{version}-aarch64-apple-darwin.tar.gz --repo {REPO} \\",
+            f"  --signer-workflow {REPO}/.github/workflows/release.yml",
             "```", "",
             "Assets: " + ", ".join(f"`etudes-{version}-{t}.tar.gz`" for t in TARGETS)
             + f" and `etudes-{version}-SHA256SUMS`.",

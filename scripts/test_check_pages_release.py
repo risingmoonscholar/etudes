@@ -1,8 +1,9 @@
 import importlib.util
 import json
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -43,8 +44,17 @@ def workflow_lines():
     return WORKFLOW.read_text().splitlines()
 
 
-def named_steps():
+def job_lines(name):
     lines = workflow_lines()
+    start = lines.index(f"  {name}:")
+    end = next((i for i in range(start + 1, len(lines))
+                if lines[i].startswith("  ") and not lines[i].startswith("   ")
+                and lines[i].strip() and not lines[i].lstrip().startswith("#")), len(lines))
+    return lines[start:end]
+
+
+def named_steps(job="gate"):
+    lines = job_lines(job)
     steps_start = lines.index("    steps:") + 1
     steps = []
     for line in lines[steps_start:]:
@@ -62,6 +72,10 @@ def step_containing(steps, marker):
         if any(marker in line for line in step):
             return "\n".join(step)
     raise AssertionError(f"Pages workflow has no step containing {marker!r}")
+
+
+def significant(lines):
+    return [line for line in lines if line.strip() and not line.lstrip().startswith("#")]
 
 
 class PagesReleaseGateTests(unittest.TestCase):
@@ -170,6 +184,79 @@ class PagesReleaseGateTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "root must be an object"):
             release.check_page([], tags())
 
+    def test_a_partly_published_release_waits_instead_of_failing(self):
+        # The page is at 0.6.0 for every tool; only etudes is published.
+        listing = tags(sweep="0.5.5", stash="0.5.5", unpack="0.5.5", pack="0.5.9") \
+            + [release_row("etudes-v0.6.0")]
+        with self.assertRaises(release.Pending):
+            release.check_page(page(sweep="0.6.0", stash="0.6.0", unpack="0.6.0", pack="0.6.0"),
+                               listing, etudes_version="0.6.0")
+
+    def test_a_tool_with_no_release_yet_waits_when_the_page_names_it(self):
+        listing = [row for row in tags() if not row["tag_name"].startswith("pack-")]
+        with self.assertRaisesRegex(release.Pending, "no stable published release found for: pack"):
+            release.check_page(page(), listing)
+
+    def test_a_page_behind_a_published_release_fails_and_does_not_wait(self):
+        with self.assertRaises(ValueError) as caught:
+            release.check_page(page(), tags(pack="0.6.1"))
+        self.assertNotIsInstance(caught.exception, release.Pending)
+
+    def test_ahead_on_one_tool_and_behind_on_another_fails(self):
+        with self.assertRaises(ValueError) as caught:
+            release.check_page(page(sweep="0.5.3"), tags(stash="0.5.3"))
+        self.assertNotIsInstance(caught.exception, release.Pending)
+
+    def test_the_etudes_release_the_install_commands_name_must_be_published(self):
+        with self.assertRaisesRegex(release.Pending, "no stable published release found for: etudes"):
+            release.check_page(page(), tags(), etudes_version="0.6.0")
+        with self.assertRaisesRegex(release.Pending, "etudes: page has '0.6.0'"):
+            release.check_page(page(), tags() + [release_row("etudes-v0.5.9")], etudes_version="0.6.0")
+        with self.assertRaises(ValueError) as caught:
+            release.check_page(page(), tags() + [release_row("etudes-v0.6.1")], etudes_version="0.6.0")
+        self.assertNotIsInstance(caught.exception, release.Pending)
+        found = release.check_page(page(), tags() + [release_row("etudes-v0.6.0")], etudes_version="0.6.0")
+        self.assertEqual(found["etudes"], "0.6.0")
+
+    def test_five_publishes_deploy_once_in_either_order(self):
+        old = tags(sweep="0.5.5", stash="0.5.5", unpack="0.5.5", pack="0.5.9")
+        new = page(sweep="0.6.0", stash="0.6.0", unpack="0.6.0", pack="0.6.0")
+        for order in (["etudes", "sweep", "stash", "unpack", "pack"],
+                      ["sweep", "stash", "unpack", "pack", "etudes"]):
+            with self.subTest(order=order):
+                listing, outcomes = list(old), []
+                for tool in order:
+                    listing = listing + [release_row(f"{tool}-v0.6.0")]
+                    try:
+                        release.check_page(new, listing, etudes_version="0.6.0")
+                        outcomes.append("deploy")
+                    except release.Pending:
+                        outcomes.append("wait")
+                self.assertEqual(outcomes, ["wait"] * 4 + ["deploy"])
+
+    def test_main_writes_the_deploy_output(self):
+        payload = page()
+        html = ('<script type="application/json" id="transcripts-inline">'
+                + json.dumps(payload) + '</script>')
+        cases = (
+            (tags() + [release_row("etudes-v0.6.0")], 0, "deploy=true\n"),
+            (tags(), 0, "deploy=false\n"),
+            (tags(pack="0.6.1") + [release_row("etudes-v0.6.0")], 1, "deploy=false\n"),
+        )
+        for listing, code, output in cases:
+            with self.subTest(code=code, output=output), tempfile.TemporaryDirectory() as tmp:
+                out = Path(tmp) / "output"
+                with patch.object(release, "fetch_published_releases", return_value=listing), \
+                        patch.object(release, "etudes_version", return_value="0.6.0"), \
+                        patch.object(release.Path, "read_text",
+                                     side_effect=lambda *a, **k: json.dumps(payload)
+                                     if str(a[0]).endswith("transcripts.json") else html,
+                                     autospec=True), \
+                        patch.dict("os.environ", {"GITHUB_OUTPUT": str(out)}), \
+                        redirect_stderr(StringIO()), redirect_stdout(StringIO()):
+                    self.assertEqual(release.main(), code)
+                self.assertEqual(out.read_text(), output)
+
     def test_remote_tag_lookup_error_returns_failure(self):
         error = OSError("offline")
         stderr = StringIO()
@@ -208,48 +295,59 @@ class PagesReleaseGateTests(unittest.TestCase):
 
 
 class PagesReleaseWorkflowTests(unittest.TestCase):
-    def test_deployment_is_triggered_by_stable_release_or_promotion(self):
+    def test_deployment_is_triggered_once_by_a_stable_release_or_promotion(self):
+        # `published` and `released` both fire for one stable publish; with
+        # both listed, every publish deployed twice. `released` alone covers a
+        # stable publish and a prerelease promoted to a release.
         lines = workflow_lines()
-        events = lines[lines.index("on:"):lines.index("permissions:")]
-        significant = [line for line in events if line.strip() and not line.lstrip().startswith("#")]
-        self.assertEqual(significant, ["on:", "  release:", "    types: [published, released]"])
+        events = lines[lines.index("on:"):lines.index("permissions: {}")]
+        self.assertEqual(significant(events), ["on:", "  release:", "    types: [released]"])
 
-    def test_live_tag_gate_runs_before_pages_artifact_upload(self):
-        steps = named_steps()
-        gate = next(i for i, step in enumerate(steps)
-                    if any("Refuse unpublished or stale page versions" in line for line in step))
-        upload = next(i for i, step in enumerate(steps)
-                      if any("actions/upload-pages-artifact@" in line for line in step))
-        self.assertLess(gate, upload)
-        gate_step = "\n".join(steps[gate])
-        self.assertIn("run: python3 scripts/check-pages-release.py", gate_step)
-        self.assertNotIn("continue-on-error", gate_step)
+    def test_live_tag_gate_decides_whether_the_deploy_job_runs(self):
+        gate = step_containing(named_steps("gate"), "Refuse unpublished or stale page versions")
+        self.assertIn("run: python3 scripts/check-pages-release.py", gate)
+        self.assertIn("id: gate", gate)
+        self.assertNotIn("continue-on-error", gate)
+        gate_job = "\n".join(significant(job_lines("gate")))
+        self.assertIn("deploy: ${{ steps.gate.outputs.deploy }}", gate_job)
+        self.assertNotIn("upload-pages-artifact", gate_job)
+        self.assertNotIn("deploy-pages", gate_job)
+        deploy = significant(job_lines("deploy"))
+        self.assertIn("    needs: gate", deploy)
+        self.assertIn("    if: needs.gate.outputs.deploy == 'true'", deploy)
+        step_containing(named_steps("deploy"), "actions/upload-pages-artifact@")
+        step_containing(named_steps("deploy"), "actions/deploy-pages@")
+
+    def test_only_the_deploy_job_can_write_pages(self):
+        lines = workflow_lines()
+        self.assertIn("permissions: {}", lines)
+        self.assertNotIn("pages: write", "\n".join(job_lines("gate")))
+        self.assertIn("pages: write", "\n".join(job_lines("deploy")))
 
     def test_deployment_checks_event_action_and_exact_per_tool_tag(self):
-        step = step_containing(named_steps(), "Refuse invalid Pages release events")
+        step = step_containing(named_steps("gate"), "Refuse invalid Pages release events")
         self.assertIn('if [ "$GITHUB_EVENT_NAME" != "release" ]; then', step)
         self.assertIn("RELEASE_ACTION: ${{ github.event.action }}", step)
-        self.assertIn('"$RELEASE_ACTION" != "published"', step)
         self.assertIn('"$RELEASE_ACTION" != "released"', step)
+        self.assertNotIn('"published"', step)
         # GitHub sets no GITHUB_EVENT_ACTION; reading it refused every release.
         self.assertNotIn("GITHUB_EVENT_ACTION", step)
         self.assertIn(r"^refs/tags/(sweep|stash|unpack|pack|etudes)-v[0-9]+\.[0-9]+\.[0-9]+$", step)
         self.assertIn("exit 1", step)
 
-    def test_checkout_is_pinned_to_the_release_tag_tree(self):
-        checkout = step_containing(named_steps(), "actions/checkout@")
-        self.assertIn("ref: ${{ github.sha }}", checkout)
-        self.assertIn("commit GitHub associated with this release event", checkout)
-        self.assertNotIn("ref: main", checkout)
+    def test_checkouts_are_pinned_to_the_release_tag_tree_without_credentials(self):
+        for job in ("gate", "deploy"):
+            with self.subTest(job=job):
+                checkout = step_containing(named_steps(job), "actions/checkout@")
+                self.assertIn("ref: ${{ github.sha }}", checkout)
+                self.assertIn("commit GitHub associated with this release event", checkout)
+                self.assertIn("persist-credentials: false", checkout)
+                self.assertNotIn("ref: main", checkout)
 
     def test_prereleases_do_not_deploy_until_promoted(self):
-        lines = workflow_lines()
-        start = lines.index("  deploy:")
-        end = next(i for i in range(start + 1, len(lines))
-                   if lines[i].startswith("    runs-on:"))
-        job = lines[start:end]
-        significant = [line.strip() for line in job if line.strip() and not line.lstrip().startswith("#")]
-        joined = " ".join(significant)
+        lines = job_lines("gate")
+        end = next(i for i, line in enumerate(lines) if line.startswith("    runs-on:"))
+        joined = " ".join(line.strip() for line in significant(lines[:end]))
         self.assertIn("github.event.release.draft == false", joined)
         self.assertIn("github.event.release.prerelease == false", joined)
 
