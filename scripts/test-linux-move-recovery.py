@@ -47,6 +47,7 @@ int fsync(int fd) {
         if (copy >= 0) {
             if (fstat(copy, &st) < 0) abort();
             struct timespec times[2] = {st.st_atim, st.st_mtim};
+            times[1].tv_sec += 4; // move outside either filesystem timestamp bucket
             if (pwrite(copy, "X", 1, 32768) != 1 || futimens(copy, times) != 0) abort();
             close(copy);
         }
@@ -85,6 +86,31 @@ int unlinkat(int dir, const char *name, int flags) {
 """
 
 
+def check_access(result, before, after, context=False):
+    expected = []
+    # Fixtures have full destination owner permissions. Check each granted
+    # bit and its audience independently of the product's message grouping.
+    for bit, word in ((4, "readable"), (2, "writable"), (1, "executable")):
+        group_gain = bool((after & ~before) & (bit << 3))
+        other_gain = bool((after & ~before) & bit)
+        if group_gain or other_gain:
+            who = ("everyone on this computer" if group_gain and other_gain else
+                   "the file's group" if group_gain else "other users")
+            expected.append((word, who))
+    actual = []
+    notices = json.loads(result.stdout)["details"]["move_notices"]
+    context_message = "The copy uses the destination SELinux context."
+    assert sum(n["message"] == context_message for n in notices) == int(context), notices
+    for notice in notices:
+        message = notice["message"]
+        assert notice["entry_index"] == 0 and message.encode() in result.stderr
+        if message == context_message:
+            continue
+        access, who = message.removesuffix(" at the destination").split(" by ")
+        actual.extend((word, who) for word in access.replace(", ", " and ").split(" and "))
+    assert sorted(expected) == sorted(actual), (expected, actual)
+
+
 def main():
     os.umask(0o002)
     mount, binaries = (Path(arg).resolve(strict=True) for arg in sys.argv[1:])
@@ -98,13 +124,15 @@ def main():
         subprocess.run(["cc", "-Wall", "-Werror", "-x", "c", "-shared", "-fPIC",
                         "-", "-ldl", "-o", hook], input=SYNC_HOOK.encode(), check=True)
         for tool, reverse in (("sweep", "undo"), ("stash", "pop")):
-            for phase in ("stage", "published", "different", "landed", "modified", "context", "complete"):
+            for phase in ("stage", "published", "different", "landed", "modified", "context", "complete", "epoch", "upper", "restored"):
                 src = root / f"{tool}-{phase}.blendx"
                 data = b"0123456789abcdef" * 4096
                 with src.open("xb") as f:
                     f.write(data)
-                src.chmod(0o600)
-                os.utime(src, ns=(1600000001123456789,) * 2)
+                src.chmod(0o644 if phase == "complete" else 0o600)
+                before = src.stat().st_mode
+                stamp = {"epoch": 0, "upper": 4_400_000_000_000_000_000}.get(phase, 1600000001123456789)
+                os.utime(src, ns=(stamp,) * 2)
                 env = dict(os.environ, ETUDE_STATE_DIR=str(tmp / f"state-{tool}-{phase}"),
                            ETUDE_JOURNAL_KEY=secrets.token_hex(32))
                 def run(args, extra=None):
@@ -115,7 +143,7 @@ def main():
                          if tool == "sweep" else ["select", src, "--into", mount])
                 injection = dict(LD_PRELOAD=str(hook), TEST_COPY_PHASE=phase,
                                  TEST_COPY_ITEM=src.name, TEST_COPY_MOUNT=str(mount))
-                applied = run(apply, injection if phase != "complete" else None)
+                applied = run(apply, None if phase in ("complete", "epoch", "upper", "restored") else injection)
                 landed = list(mount.rglob(src.name))
                 stages = list(mount.rglob(".etude-stage-*"))
                 if phase == "modified":
@@ -125,14 +153,9 @@ def main():
                         path.rmdir()
                     print(f"{tool} rejected the modified copy", flush=True)
                     continue
-                if phase in ("complete", "context"):
-                    if phase == "context":
-                        assert b"destination SELinux context" in applied.stderr, applied
+                if phase in ("complete", "context", "epoch", "upper", "restored"):
                     assert applied.returncode == 0, applied
-                    notice = "readable by everyone on this computer at the destination"
-                    assert notice.encode() in applied.stderr
-                    item, = json.loads(applied.stdout)["details"]["move_notices"]
-                    assert (item["entry_index"], item["message"]) == (0, notice)
+                    check_access(applied, before, landed[0].stat().st_mode, phase == "context")
                     assert not src.exists() and len(landed) == 1 and not stages
                     assert landed[0].read_bytes() == data
                     assert (landed[0].stat().st_uid, landed[0].stat().st_gid) == (os.getuid(), os.getgid())
@@ -147,25 +170,25 @@ def main():
                     with landed[0].open("r+b") as f:
                         f.seek(len(data) // 2)
                         f.write(b"X")
+                if phase == "restored":
+                    killed = run([reverse, root] if tool == "sweep" else [reverse, "--latest"],
+                                 injection | {"TEST_COPY_PHASE": "landed"})
+                    assert killed.returncode == -signal.SIGKILL, killed
+                    assert src.read_bytes() == data and not landed[0].exists()
                 restored = run([reverse, root] if tool == "sweep" else [reverse, "--latest"])
                 if phase == "stage":
                     assert restored.returncode == 3 and stages[0].is_file(), restored
                     assert f"rm -- '{stages[0]}'".encode() in restored.stderr, restored
                     stages[0].unlink()
-                elif phase == "different":
-                    assert restored.returncode == 3 and landed[0].read_bytes() != data, restored
-                    assert f"cmp -- '{src}' '{landed[0]}'".encode() in restored.stderr, restored
+                elif phase in ("different", "published"):
+                    assert restored.returncode == 0 and landed[0].is_file(), restored
+                    assert (landed[0].read_bytes() == data) == (phase == "published")
+                    assert f"rm -- '{landed[0]}'".encode() in restored.stderr, restored
+                    again = run([reverse, root] if tool == "sweep" else [reverse, "--latest"])
+                    assert again.returncode == 1 and landed[0].is_file(), again
                     landed[0].unlink()
                 else:
                     assert restored.returncode == 0 and not landed[0].exists(), restored
-                    if phase == "published":
-                        assert b"removed the identical destination copy" in restored.stderr
-                        # A second restore must leave a newly created identical file alone.
-                        landed[0].parent.mkdir(parents=True, exist_ok=True)
-                        landed[0].write_bytes(data)
-                        again = run([reverse, root] if tool == "sweep" else [reverse, "--latest"])
-                        assert again.returncode == 1 and landed[0].read_bytes() == data, again
-                        landed[0].unlink()
                 assert src.read_bytes() == data
                 src.unlink()
                 for path in sorted(mount.rglob("*"), reverse=True):
@@ -184,14 +207,25 @@ def main():
             assert selected.returncode == 0, selected
             stashed, = holding.rglob(item.name)
             stashed.chmod(0o600)
-            popped = subprocess.run([binaries / "stash", "pop", "--latest", "--json"],
-                                    capture_output=True, env=env, check=True)
-            notice, = json.loads(popped.stdout)["details"]["move_notices"]
-            assert notice["message"] == "readable by everyone on this computer at the destination"
-            assert notice["message"].encode() in popped.stderr and notice["entry_index"] == 0
+            # Kill pop while its stage is still in the original source parent.
+            reverse = [binaries / "stash", "pop", "--latest", "--json"]
+            killed = subprocess.run(reverse, capture_output=True, env=env | dict(
+                LD_PRELOAD=str(hook), TEST_COPY_PHASE="stage", TEST_COPY_ITEM=item.name,
+                TEST_COPY_MOUNT=str(mount)))
+            assert killed.returncode == -signal.SIGKILL, killed
+            stage, = mount.glob(".etude-stage-*")
+            popped = subprocess.run(reverse, capture_output=True, env=env)
+            assert popped.returncode == 3 and stage.is_file(), popped
+            assert f"rm -- '{stage}'".encode() in popped.stderr, popped
+            check_access(popped, 0o600, item.stat().st_mode)
+            # Every entry has now been reversed. The journal still finds
+            # this stage until the operator removes it.
+            again = subprocess.run(reverse, capture_output=True, env=env)
+            assert again.returncode == 3 and f"rm -- '{stage}'".encode() in again.stderr, again
+            stage.unlink()
             assert item.read_bytes() == b"return trip"
             item.unlink()
-            print("stash pop reported wider read access on restore", flush=True)
+            print("stash pop restored the item and reported the stage in its original folder on both retries", flush=True)
 
 
 if __name__ == "__main__":

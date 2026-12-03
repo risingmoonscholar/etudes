@@ -582,21 +582,13 @@ pub(crate) struct RunWriter<W: DurableWrite = fs::File> {
 }
 
 impl<W: DurableWrite> RunWriter<W> {
-    pub(crate) fn record_move(
+    pub(crate) fn record_done(
         &mut self,
         index: usize,
         method: Method,
-        copied_mtime: Option<i64>,
         sealer: &dyn Sealer,
     ) -> Result<(), JournalError> {
-        if let Some(mtime) = copied_mtime {
-            self.writer.append(
-                format!("done\t{index}\t{}\t{mtime}\n", method.tag()).as_bytes(),
-                sealer,
-            )
-        } else {
-            self.writer.record_done(index, method, sealer)
-        }
+        self.writer.record_done(index, method, sealer)
     }
 
     /// Flush the run once, before it reports success.
@@ -1168,7 +1160,7 @@ impl Journal {
                     }
                 }
                 // Apply's frames, written 0..n as it walks forward.
-                Some("done") if f.len() == 3 || (f.len() == 4 && f[2] == "copy") => {
+                Some("done") if f.len() == 3 => {
                     let index: usize = f[1].parse().map_err(|_| {
                         JournalError::Malformed("journal damaged: progress record index")
                     })?;
@@ -1182,11 +1174,6 @@ impl Journal {
                     }
                     self.entries[index].state = EntryState::Moved;
                     self.entries[index].method = method;
-                    if let Some(mtime) = f.get(3) {
-                        self.entries[index].mtime_secs = mtime.parse().map_err(|_| {
-                            JournalError::Malformed("invalid copied modification time")
-                        })?;
-                    }
                     expected_done += 1;
                 }
                 // Apply's frames for an entry it did not leave moved. `held`

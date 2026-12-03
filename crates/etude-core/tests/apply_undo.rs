@@ -1494,6 +1494,7 @@ fn allow_sync_granted_on_an_unsynced_root_still_covers_a_destination_that_looks_
     cleanup(&root);
 }
 
+#[cfg(not(target_os = "linux"))]
 #[test]
 fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
     // Issue #5's crash shape, which on macOS can now only arise from the
@@ -1566,6 +1567,134 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
     assert_eq!(r.restored, 0, "nothing was moved back");
 
     cleanup(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_restores_earlier_move_after_an_identical_or_different_eexist_collision() {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = lock();
+    for (case, collision) in [
+        ("identical", b"second".as_slice()),
+        ("different", b"unique"),
+    ] {
+        let (root, _fixture, _) = setup(case);
+        let files = [root.join("one.txt"), root.join("second.txt")];
+        fs::write(&files[0], b"first").unwrap();
+        fs::write(&files[1], b"second").unwrap();
+        let plan = Plan::with_groups(
+            &scan::scan(
+                &root,
+                &ScanConfig {
+                    grace: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            vec![plan::Group {
+                name: "Collected".into(),
+                signal: plan::Signal::Collected { count: 2 },
+                members: files.to_vec(),
+                accepted: true,
+            }],
+        );
+        let to = root.join("Collected/second.txt");
+        let mut insert_collision = |index, _: &std::path::Path| {
+            if index == 1 {
+                fs::write(&to, collision).unwrap();
+            }
+        };
+        let failure = apply::apply_with_faults_for_tests(
+            &plan,
+            "test",
+            Some(&TestSeal),
+            apply::ApplyFaults {
+                before_rename: Some(&mut insert_collision),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{failure:?}"
+        );
+        let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+        let ino = to.metadata().unwrap().ino();
+        assert!(!files[0].exists());
+        assert_eq!(
+            journal.entries[1].state,
+            etude_core::journal::EntryState::Planned
+        );
+        let undo = apply::undo(&mut journal, &TestSeal);
+        assert!(undo.error.is_none(), "{:?}", undo.error);
+        assert_eq!(undo.restored, 1);
+        assert_eq!(undo.move_notices[0].path, to);
+        assert_eq!(fs::read(&files[0]).unwrap(), b"first");
+        assert_eq!(fs::read(&files[1]).unwrap(), b"second");
+        assert_eq!(fs::read(&to).unwrap(), collision);
+        assert_eq!(to.metadata().unwrap().ino(), ino);
+        let loaded = Journal::latest_sealed("test", &TestSeal).unwrap();
+        assert!(!apply::has_undo_work(&loaded, &TestSeal));
+        cleanup(&root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ETUDE_TEST_FAT_DESTINATION mounted in an empty writable fixture"]
+fn fat_move_writes_a_released_three_field_done_frame() {
+    use etude_core::journal::Sealer;
+    let _guard = lock();
+    let destination = PathBuf::from(std::env::var_os("ETUDE_TEST_FAT_DESTINATION").unwrap());
+    let root = destination.parent().unwrap();
+    let source = root.join("epoch.qoi");
+    let file = fs::File::create_new(&source).unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    drop(file);
+    let scan = scan::scan(
+        root,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan = Plan::with_groups(
+        &scan,
+        vec![plan::Group {
+            name: destination
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            signal: plan::Signal::Collected { count: 1 },
+            members: vec![source.clone()],
+            accepted: true,
+        }],
+    );
+    let applied =
+        apply::apply_with_faults_for_tests(&plan, "test", Some(&TestSeal), Default::default())
+            .unwrap();
+    let mut journal = Journal::load_sealed("test", &applied.journal_id, &TestSeal).unwrap();
+    assert_eq!(journal.entries[0].method, Method::CopyUnlink);
+    assert_eq!(journal.entries[0].mtime_secs, 0);
+    let raw = fs::read(journal.path()).unwrap();
+    let mut frames = raw.as_slice();
+    let mut done = Vec::new();
+    while !frames.is_empty() {
+        let len = u32::from_le_bytes(frames[..4].try_into().unwrap()) as usize;
+        let plain = TestSeal.open(&frames[4..4 + len]).unwrap();
+        if plain.starts_with(b"done\t") {
+            done.push(String::from_utf8(plain).unwrap());
+        }
+        frames = &frames[4 + len..];
+    }
+    // sweep-v0.5.5 and stash-v0.5.5 apply_progress accept exactly three fields.
+    assert_eq!(done, ["done\t0\tcopy\n"]);
+    assert_eq!(apply::items_not_as_left(&journal), 0);
+    assert_eq!(apply::undo(&mut journal, &TestSeal).restored, 1);
+    fs::remove_file(source).unwrap();
 }
 
 #[test]

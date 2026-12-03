@@ -462,7 +462,7 @@ pub fn declaration(
         ),
     ];
     if custody {
-        fields.push(("move_notices", j::str("details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery")));
+        fields.push(("move_notices", j::str("details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.")));
         fields.push((
             "plan_binding",
             j::obj(&[
@@ -1311,7 +1311,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
                     "finder_tag_names",
@@ -1337,7 +1336,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
                     "finder_tag_names",
@@ -1387,7 +1385,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "project_marker_names",
                     "journal_key",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
@@ -1411,7 +1408,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "terminal_input",
                     "journal_key",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
@@ -1431,9 +1427,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
-                    "journal_duplicate_comparison_bytes",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "finder_tag_names",
                 ],
@@ -1482,7 +1476,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                 ],
                 &[
                     "selected_tree_entries",
@@ -1500,7 +1493,6 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "os_random_bytes_for_selection_holding",
                     "journal_key",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "journal_store",
                     "journal_recorded_paths_metadata",
@@ -1522,9 +1514,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
-                    "journal_duplicate_comparison_bytes",
                     "cross_device_source_bytes",
-                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                 ],
                 &[

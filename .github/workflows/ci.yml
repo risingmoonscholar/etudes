@@ -68,6 +68,8 @@ jobs:
                 trap 'sudo losetup -d "$loop"' EXIT
                 sudo mount -t "$fs" -o "uid=$(id -u),gid=$(id -g),umask=$mask" "$loop" "$work/root/Sorted"
                 trap 'sudo umount "$work/root/Sorted" && sudo losetup -d "$loop"' EXIT
+                ETUDE_TEST_FAT_DESTINATION="$work/root/Sorted" ETUDE_STATE_DIR="$work/frame-state" \
+                  cargo test -p etude-core --test apply_undo fat_move_writes_a_released_three_field_done_frame -- --ignored --exact
                 python3 scripts/test-linux-move-recovery.py "$work/root/Sorted" target/debug
               )
             done

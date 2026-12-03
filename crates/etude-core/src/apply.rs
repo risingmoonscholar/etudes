@@ -282,25 +282,22 @@ pub struct MoveNotice {
     /// Zero-based index in the original plan and journal.
     pub index: usize,
     pub path: PathBuf,
-    pub message: &'static str,
+    pub message: String,
 }
 
 #[derive(Debug)]
 struct MoveOutcome {
     method: Method,
-    widened: bool,
-    copied_mtime: Option<i64>,
+    notices: Vec<String>,
 }
 
 impl MoveOutcome {
-    fn report_access(&self, notices: &mut Vec<MoveNotice>, index: usize, path: &Path) {
-        if self.widened {
-            notices.push(MoveNotice {
-                index,
-                path: path.to_owned(),
-                message: "readable by everyone on this computer at the destination",
-            });
-        }
+    fn report_notices(self, notices: &mut Vec<MoveNotice>, index: usize, path: &Path) {
+        notices.extend(self.notices.into_iter().map(|message| MoveNotice {
+            index,
+            path: path.to_owned(),
+            message,
+        }));
     }
 }
 
@@ -308,8 +305,7 @@ impl From<Method> for MoveOutcome {
     fn from(method: Method) -> Self {
         Self {
             method,
-            widened: false,
-            copied_mtime: None,
+            notices: Vec::new(),
         }
     }
 }
@@ -1162,11 +1158,8 @@ fn apply_plan_with_structured_progress(
                     return Err(ApplyError::Io(error));
                 }
             };
-            outcome.report_access(&mut move_notices, i, &to);
             let method = outcome.method;
-            if let Some(mtime) = outcome.copied_mtime {
-                j.entries[i].mtime_secs = mtime;
-            }
+            outcome.report_notices(&mut move_notices, i, &to);
             j.entries[i].method = method;
             j.entries[i].state = EntryState::Moved;
             any_moved = true;
@@ -1178,7 +1171,7 @@ fn apply_plan_with_structured_progress(
                 progress_writer
                     .as_mut()
                     .expect("a sealed journal has an append handle")
-                    .record_move(i, method, outcome.copied_mtime, sl)
+                    .record_done(i, method, sl)
                     .map_err(ApplyError::Journal)?;
                 event.journalled += 1;
             }
@@ -1206,7 +1199,7 @@ fn apply_plan_with_structured_progress(
                 };
                 match move_into_validated(back, &from, origin) {
                     Ok(back) => {
-                        back.report_access(&mut move_notices, i, &from);
+                        back.report_notices(&mut move_notices, i, &from);
                         moved -= 1;
                         event.completed = moved;
                         held_tagged += 1;
@@ -1552,7 +1545,7 @@ fn apply_tags(
         report.tagged += 1;
         event.completed = report.tagged;
         progress_writer
-            .record_move(i, Method::Tag, None, sl)
+            .record_done(i, Method::Tag, sl)
             .map_err(ApplyError::Journal)?;
         event.journalled += 1;
         if let Some(hook) = faults.after_rename.as_mut() {
@@ -3224,7 +3217,7 @@ fn recovery_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        linux::fat_rounded_mtime(path, recorded, actual)
+        linux::copy_mtime_matches(path, recorded, actual)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3306,7 +3299,9 @@ pub fn items_not_as_left(j: &Journal) -> usize {
                         .modified()
                         .ok()
                         .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_none_or(|time| time.as_secs() as i64 != e.mtime_secs)
+                        .is_none_or(|time| {
+                            !recovery_mtime_matches(&e.to, e.mtime_secs, time.as_secs() as i64)
+                        })
             }
         })
         .count()
@@ -3327,8 +3322,7 @@ pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
 pub fn has_interrupted_stage(j: &Journal) -> bool {
     #[cfg(target_os = "linux")]
     {
-        j.entries.iter().any(|e| e.state == EntryState::Planned)
-            && !stage_notice::for_journal(j).is_empty()
+        !stage_notice::for_journal(j).is_empty()
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3460,7 +3454,11 @@ pub fn next_undo_journal(journals: &[Journal], sealer: &dyn Sealer) -> Option<us
                             && recorded.inode == planned.inode
                             && fingerprint(&recorded.to).is_ok_and(|(size, mtime, inode, hash)| {
                                 size == recorded.size
-                                    && mtime == recorded.mtime_secs
+                                    && recovery_mtime_matches(
+                                        &recorded.to,
+                                        recorded.mtime_secs,
+                                        mtime,
+                                    )
                                     && hash == recorded.edge_hash
                                     && (recorded.method != Method::Rename
                                         || inode == recorded.inode)
@@ -3568,14 +3566,8 @@ fn undo_selected_with_progress(
     #[cfg(target_os = "linux")]
     let stages = stage_notice::for_journal(j);
 
-    // Apply moves entries in order and seals a done record after each, so
-    // after a crash exactly one entry can be mid-flight: the successor of the
-    // last recorded done. That position is the authorship proof the first
-    // version of this recovery lacked. Sweep wrote down that it was about to
-    // create precisely this link at precisely this path, and the plan-time
-    // collision check had verified the destination was empty. Inference from
-    // inode equality alone could not distinguish sweep's interrupted link
-    // from a hard link the user made; position can.
+    // Apply can be interrupted between moving the first planned item and
+    // appending its done frame. Later planned items never started.
     let first_planned = j
         .entries
         .iter()
@@ -3654,6 +3646,38 @@ fn undo_selected_with_progress(
                 advance!();
                 continue;
             }
+            if Some(i) == first_planned
+                && cfg!(target_os = "linux")
+                && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
+                && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
+            {
+                // Even identical files or two links to one inode can be an
+                // EEXIST collision. The journal authorizes neither removal.
+                let from = crate::quoted_path(&e.from);
+                let to = crate::quoted_path(&e.to);
+                eprintln!(
+                    "A copy may have been left at {to}. The original is still at {from}. If they match and you want to remove the copy, run rm -- {to}"
+                );
+                r.move_notices.push(MoveNotice {
+                    index: i,
+                    path: e.to.clone(),
+                    message: "Possible interrupted copy. Both files were kept.".to_owned(),
+                });
+                // Retire the unstarted suffix together so a later undo cannot
+                // mistake any of these destinations for unrecorded moves.
+                for later in &mut j.entries[i..] {
+                    if later.state == EntryState::Planned {
+                        later.state = EntryState::Held;
+                    }
+                }
+                if let Err(err) = j.save_sealed(sealer) {
+                    r.error = Some(ApplyError::Journal(err));
+                    break;
+                }
+                event.journalled += 1;
+                advance!();
+                continue;
+            }
             if let Some(parent) = e.from.parent()
                 && !validated_directory_matches(j, parent)
                 && (e.to.exists() || !e.from.exists())
@@ -3667,50 +3691,13 @@ fn undo_selected_with_progress(
                 advance!();
                 continue;
             }
-            if e.to.exists() && e.from.exists() && same_file(&e.to, &e.from) {
-                // The interrupted link+unlink of the fallback path: one file,
-                // two names, and the journal says sweep made the second.
-                #[cfg(target_os = "linux")]
-                let removed = linux::undo_interrupted_link(j, &e);
-                #[cfg(not(target_os = "linux"))]
-                let removed = fs::remove_file(&e.to);
-                match removed {
-                    Ok(()) => r.healed.push(e.to.clone()),
-                    // Do not swallow it. Undo reporting a tidy it did not
-                    // manage is the shape this whole fix exists to remove.
-                    Err(err) => {
-                        r.error = Some(ApplyError::Io(err));
-                        break;
-                    }
-                }
-            } else if cfg!(target_os = "linux")
-                && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
-                && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
+            if !cfg!(target_os = "linux")
+                && e.to.exists()
+                && e.from.exists()
+                && same_file(&e.to, &e.from)
             {
-                #[cfg(target_os = "linux")]
-                match linux::undo_interrupted_copy(j, &e) {
-                    Ok(()) => {
-                        let message =
-                            "removed the identical destination copy left by the interrupted move";
-                        r.move_notices.push(MoveNotice {
-                            index: i,
-                            path: e.to.clone(),
-                            message,
-                        });
-                        // Seal this recovery and the never-started suffix together.
-                        // A later user copy at either destination must stay theirs.
-                        j.entries[i].state = EntryState::Reversed;
-                        for later in &mut j.entries[i + 1..] {
-                            if later.state == EntryState::Planned {
-                                later.state = EntryState::Held;
-                            }
-                        }
-                        if let Err(err) = j.save_sealed(sealer) {
-                            r.error = Some(ApplyError::Journal(err));
-                            break;
-                        }
-                        event.journalled += 1;
-                    }
+                match fs::remove_file(&e.to) {
+                    Ok(()) => r.healed.push(e.to.clone()),
                     Err(err) => {
                         r.error = Some(ApplyError::Io(err));
                         break;
@@ -3757,7 +3744,7 @@ fn undo_selected_with_progress(
                     }
                     match move_back(j, &e, source) {
                         Ok(outcome) => {
-                            outcome.report_access(&mut r.move_notices, i, &e.from);
+                            outcome.report_notices(&mut r.move_notices, i, &e.from);
                             r.restored += 1;
                         }
                         Err(err) => {
@@ -3800,7 +3787,11 @@ fn undo_selected_with_progress(
                 && match fingerprint(&e.from) {
                     Ok((size, mtime, _inode, hash)) => {
                         size == e.size
-                            && recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+                            && (recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+                                || (e.method == Method::CopyUnlink
+                                    && e.to.parent().is_some_and(|dir| {
+                                        recovery_mtime_matches(dir, e.mtime_secs, mtime)
+                                    })))
                             && hash == e.edge_hash
                     }
                     Err(_) => false,
@@ -3831,7 +3822,11 @@ fn undo_selected_with_progress(
         // Inode survives rename(2) but not a cross-device copy, so it is only
         // evidence for the Rename case.
         let inode_ok = e.method != Method::Rename || inode == e.inode;
-        if size != e.size || mtime != e.mtime_secs || hash != e.edge_hash || !inode_ok {
+        if size != e.size
+            || !recovery_mtime_matches(&e.to, e.mtime_secs, mtime)
+            || hash != e.edge_hash
+            || !inode_ok
+        {
             r.skipped_changed.push(e.to.clone());
             advance!();
             continue;
@@ -3881,7 +3876,7 @@ fn undo_selected_with_progress(
         }
         match move_back(j, &e, source) {
             Ok(outcome) => {
-                outcome.report_access(&mut r.move_notices, i, &e.from);
+                outcome.report_notices(&mut r.move_notices, i, &e.from);
                 j.entries[i].state = EntryState::Reversed;
                 r.restored += 1;
                 // Persist it now, not at the end. Issue #7: a kill here used
@@ -4351,7 +4346,7 @@ mod tests {
     }
 
     /// A real process dies at the fallback seam, leaving the successor of a
-    /// durable move under two names. Recovery must collapse only that entry.
+    /// durable move under two names. Undo must still restore the durable move.
     #[cfg(unix)]
     #[test]
     fn killed_link_unlink_successor_recovers_one_copy() {
@@ -4427,14 +4422,23 @@ mod tests {
             let report = undo(&mut journal, &TestSeal);
             assert!(report.error.is_none(), "{:?}", report.error);
             assert_eq!(report.restored, 1);
-            assert_eq!(report.healed, vec![root.join("Collected/file-1.txt")]);
+            if cfg!(target_os = "linux") {
+                assert!(report.healed.is_empty());
+                assert_eq!(report.move_notices[0].index, 1);
+                assert!(root.join("Collected/file-1.txt").is_file());
+            } else {
+                assert_eq!(report.healed, vec![root.join("Collected/file-1.txt")]);
+            }
             for i in 0..3 {
                 assert_eq!(
                     fs::read(root.join(format!("file-{i}.txt"))).unwrap(),
                     format!("bytes-{i}").as_bytes()
                 );
             }
-            assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+            assert_eq!(
+                fs::read_dir(&root).unwrap().count(),
+                if cfg!(target_os = "linux") { 4 } else { 3 }
+            );
             let again = undo(&mut journal, &TestSeal);
             assert!(again.error.is_none());
             assert_eq!(again.restored, 0);
