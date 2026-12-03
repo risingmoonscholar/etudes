@@ -3526,6 +3526,10 @@ fn tar_missing_helper(stderr: &[u8], fmt: Format) -> Option<String> {
             .and_then(|(_, tail)| tail.split_once('"'))
             .map(|(name, _)| name)
     })?;
+    // bsdtar names the whole command it runs ("xz -d -qq", "bzip2 -d"):
+    // libarchive 3.7.7, archive_read_support_filter_{xz,bzip2,gzip}.c, printed
+    // by archive_read_support_filter_program.c. The program is the first word.
+    let program = program.split(' ').next().unwrap_or(program);
     if program != helper.binary_name() {
         return Some(format!(
             "tar could not execute its configured decompressor {}.",
@@ -4128,9 +4132,13 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         let msg = tar_missing_helper(gnu_xz, Format::TarXz).expect("missing xz");
         assert!(msg.contains("xz was not found"), "{msg}");
 
-        let bsd_xz = b"tar: Can't initialize filter; unable to run program \"xz\"\n";
+        let bsd_xz = b"tar: Can't initialize filter; unable to run program \"xz -d -qq\"\n";
         let msg = tar_missing_helper(bsd_xz, Format::TarXz).expect("missing xz in bsdtar");
         assert!(msg.contains("xz was not found"), "{msg}");
+
+        let bsd_bz2 = b"tar: Can't initialize filter; unable to run program \"bzip2 -d\"\n";
+        let msg = tar_missing_helper(bsd_bz2, Format::TarBz2).expect("missing bzip2 in bsdtar");
+        assert!(msg.contains("bzip2 was not found"), "{msg}");
 
         assert!(tar_missing_helper(b"tar: Damaged archive\n", Format::TarBz2).is_none());
         assert!(tar_missing_helper(gnu_bz2, Format::Tar).is_none());

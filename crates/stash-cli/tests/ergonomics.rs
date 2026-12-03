@@ -459,17 +459,14 @@ fn pop_requires_a_writable_journal_lock_before_moving_any_item() {
     assert_eq!(out.status.code(), Some(3));
     let said = text(&out.stderr);
     assert!(
-        said.contains("could not hold the undo record in "),
+        said.contains("could not open the undo record in "),
         "{said}"
     );
     assert!(
         said.contains(": permission denied. Nothing was restored."),
         "{said}"
     );
-    assert!(
-        said.contains(&format!("run `stash pop --id {id}` again.")),
-        "{said}"
-    );
+    assert!(said.contains("run the same command again."), "{said}");
     assert_eq!(
         fs::read(holding(&f.path("tree")).join("note")).unwrap(),
         b"held"

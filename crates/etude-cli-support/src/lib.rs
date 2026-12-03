@@ -132,13 +132,16 @@ pub fn journal_write_problem(error: &etude_core::journal::JournalError) -> Strin
 }
 
 /// Text for an undo record this run could not hold before restoring: where
-/// it is, why, that nothing was restored, and the command to run again.
+/// it is, why when the system said why, that nothing was restored, and to run
+/// the same command again.
 ///
-/// Holding opens the record for writing, so a record that cannot be written
-/// (immutable, read-only volume) is refused here, before anything moves. The
-/// reason is read by opening the record the same way again; it only explains
-/// the refusal and decides nothing.
-pub fn unheld_record(path: &std::path::Path, again: &str) -> String {
+/// Holding opens the record for writing and locks it, so a record that cannot
+/// be written (immutable, read-only volume) or locked (a failed remote lock)
+/// is refused here, before anything moves. The reason is read by opening the
+/// record the same way again; it only explains the refusal and decides nothing.
+/// The step is the same command, not a rebuilt one: a rebuilt `--id` command
+/// would drop narrowing options such as an item or `--if-due`.
+pub fn unheld_record(path: &std::path::Path) -> String {
     let mut options = std::fs::OpenOptions::new();
     options.read(true).write(true);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -146,14 +149,17 @@ pub fn unheld_record(path: &std::path::Path, again: &str) -> String {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
     }
-    let why = match options.open(path) {
-        Err(error) => plain_io_error(&error),
-        Ok(_) => "it was replaced while this run opened it".to_owned(),
-    };
     let place = path.parent().map_or_else(|| shown(path), shown);
+    let why = match options.open(path) {
+        Err(error) => format!(
+            "could not open the undo record in {place}: {}",
+            plain_io_error(&error)
+        ),
+        Ok(_) => format!("could not lock the undo record in {place}"),
+    };
     format!(
-        "could not hold the undo record in {place}: {why}. Nothing was restored.\n\
-         \x20      Once the record can be written, run `{again}` again."
+        "{why}. Nothing was restored.\n\
+         \x20      When that is fixed, run the same command again."
     )
 }
 
@@ -163,14 +169,20 @@ mod tests {
     fn unheld_record_names_the_place_the_reason_and_the_step() {
         let dir = std::env::temp_dir().join(format!("etude-unheld-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let missing = dir.join("stash-x.journal");
-        let text = super::unheld_record(&missing, "stash pop --id x");
+        let record = dir.join("stash-x.journal");
+        let text = super::unheld_record(&record);
         assert!(text.starts_with(&format!(
-            "could not hold the undo record in {}: no such file or directory.",
+            "could not open the undo record in {}: no such file or directory.",
             super::shown(&dir)
         )));
         assert!(text.contains("Nothing was restored."));
-        assert!(text.ends_with("run `stash pop --id x` again."));
+        assert!(text.ends_with("run the same command again."));
+        // Opens, so the refusal was the lock: no reason is invented.
+        std::fs::write(&record, b"").unwrap();
+        assert!(super::unheld_record(&record).starts_with(&format!(
+            "could not lock the undo record in {}. Nothing",
+            super::shown(&dir)
+        )));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

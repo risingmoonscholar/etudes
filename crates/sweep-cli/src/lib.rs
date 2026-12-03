@@ -6152,10 +6152,7 @@ fn finish_undo(
         match etude_core::journal::state_dir() {
             Ok(dir) => eprintln!(
                 "sweep: {}",
-                etude_cli_support::unheld_record(
-                    &dir.join(format!("sweep-{}.journal", j.id)),
-                    &format!("sweep undo --id {}", j.id)
-                )
+                etude_cli_support::unheld_record(&dir.join(format!("sweep-{}.journal", j.id)))
             ),
             Err(_) => eprintln!("sweep: could not hold the undo record. Nothing was restored."),
         }

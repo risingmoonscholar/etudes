@@ -560,16 +560,13 @@ fn undo_requires_a_writable_journal_lock_before_moving_any_item() {
     assert_eq!(out.status.code(), Some(3));
     let said = String::from_utf8_lossy(&out.stderr);
     assert!(
-        said.contains("could not hold the undo record in "),
+        said.contains("could not open the undo record in "),
         "{said}"
     );
     assert!(
         said.contains(": permission denied. Nothing was restored."),
         "{said}"
     );
-    assert!(
-        said.contains(&format!("run `sweep undo --id {id}` again.")),
-        "{said}"
-    );
+    assert!(said.contains("run the same command again."), "{said}");
     assert!(case.root.0.join("photo_1.png").symlink_metadata().is_err());
 }

@@ -2429,10 +2429,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // pop may have restored items since it was first read.
     let Some(_hold) = hold_for_pop(&j) else {
         match batches::record_path(&j.id) {
-            Ok(path) => eprintln!(
-                "stash: {}",
-                etude_cli_support::unheld_record(&path, &format!("stash pop --id {}", j.id))
-            ),
+            Ok(path) => eprintln!("stash: {}", etude_cli_support::unheld_record(&path)),
             Err(_) => eprintln!("stash: could not hold the undo record. Nothing was restored."),
         }
         return fail(etude_cli_support::reason::Code::JournalUnreadable);
