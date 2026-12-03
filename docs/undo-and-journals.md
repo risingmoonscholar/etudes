@@ -42,7 +42,7 @@ A cross-filesystem move copies the file's logical bytes. A sparse file may
 need space for its full length. The tools stage the copy, check its ownership
 and permissions, sync its contents, and publish it under the final name in one
 operation. A sync client or indexer opening the final name sees a complete
-file. The destination directory is synced before the source is removed.
+file. The destination directory is synced before the source is removed. The source directory is then synced before the move is journalled. [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html).
 Cross-filesystem moves require readable mount information under `/proc/self`
 to identify the mounted drivers and their `nosuid` flags.
 
@@ -57,7 +57,7 @@ and [v6.10 descriptor lookup](https://github.com/torvalds/linux/blob/v6.10/fs/na
 Only an `EOPNOTSUPP` from the unnamed open allows a named stage. In the
 destination directory the tools reserve `.etude-stage-<operation-id>-<number>`
 using exclusive creation. An occupied staging name belongs to whoever put it
-there. The tools try a different number. They check the actual empty stage's
+there. The tools try up to 128 names. The msdos driver can truncate different suffixes to one 8.3 name. [Linux v6.14 msdos name formatting](https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_msdos.c). They check the actual empty stage's
 owner, group and initial permissions before writing any source data. Setgid
 directories, `grpid` mounts and synthetic ownership can assign a group that
 differs from the caller's. Checking this same inode also works when a filesystem
@@ -103,7 +103,7 @@ of them) and who gained it (`everyone on this computer`, `the file's group`
 or `other users` at the destination). After copying, syncing and publishing,
 the tools check the completed inode's ownership, effective mode, link count,
 size and timestamps (without rereading source or copy bytes) before removing
-the original. The sealed `done` journal frame stays at its released three
+the original. The sealed base records the original mode. Undo and pop cap the restored permissions at that mode and report access this cap prevented. An older record without a mode requires manual restoration from a mount that masks permissions. The sealed `done` journal frame stays at its released three
 fields; recovery accounts for FAT and exFAT timestamp rounding, range limits
 and mount timezone offsets against the original recorded modification time.
 [Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),

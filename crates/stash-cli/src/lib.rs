@@ -204,6 +204,18 @@ fn run_main(args: Vec<String>) -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    if !args.first().is_some_and(|arg| {
+        matches!(
+            arg.as_str(),
+            "version" | "--version" | "-V" | "help" | "verify" | "lesson"
+        )
+    }) && !args.iter().any(|arg| arg == "--no-journal")
+        && let Err(error) = etude_core::journal::try_state_dir()
+    {
+        eprintln!("stash: {error}");
+        return refuse(etude_cli_support::reason::Code::MissingInput);
+    }
+
     // The operation lookup must not run the legacy migration used by normal
     // commands: it is a strictly read-only query against the named journal.
     if args
@@ -718,7 +730,7 @@ fn journal_metadata(
     Ok(etude_core::journal::Metadata {
         reason: reason.map(str::to_owned),
         expires_at,
-        created: Vec::new(),
+        ..Default::default()
     })
 }
 
@@ -1129,17 +1141,12 @@ fn execute_stash(
     }
     let downloads = downloads_in_plan(&bound.plan);
     let mut progress = etude_cli_support::progress::Reporter::for_operation("stash", "stash");
-    // Held until this command returns.
-    let mut hold = StashHold::new();
     let result = etude_core::apply::apply_bound_with_structured_progress_outcome(
         &bound,
         &context,
         sl.as_ref().map(|s| s as &dyn etude_core::journal::Sealer),
         None,
-        |event| {
-            hold.update(&event);
-            progress.update(event)
-        },
+        |event| progress.update(event),
     );
     progress.settle();
     etude_cli_support::envelope::apply_notices(&result);
@@ -1465,17 +1472,12 @@ fn cmd_select(args: &[String]) -> ExitCode {
     plan.journal_metadata = metadata.clone();
     let downloads = downloads_in_plan(&plan);
     let mut progress = etude_cli_support::progress::Reporter::for_operation("stash", "stash");
-    // Held until this command returns.
-    let mut hold = StashHold::new();
     let result = etude_core::apply::apply_with_structured_progress_outcome(
         &plan,
         "stash",
         Some(&sealer),
         None,
-        |event| {
-            hold.update(&event);
-            progress.update(event)
-        },
+        |event| progress.update(event),
     );
     progress.settle();
     etude_cli_support::envelope::apply_notices(&result);
@@ -2170,8 +2172,6 @@ fn refuse_empty_folder_word() -> ExitCode {
 /// the file, so a hold on a file that is no longer the record is let go and
 /// taken again on the current one.
 ///
-/// No hold (a volume without advisory locks, or a record that cannot be
-/// opened) leaves pop as it was; the record is read again either way.
 fn hold_for_pop(journal: &etude_core::Journal) -> Option<std::fs::File> {
     hold_record(&journal.id).0
 }
@@ -2199,53 +2199,6 @@ fn say_waiting_to_choose() {
             "stash: a `stash` or `stash pop` is writing an undo record that this pop reads to choose a stash. Waiting for it to finish.\n\
              \x20      Press Ctrl-C to stop waiting; that changes nothing."
         );
-    }
-}
-
-/// A stash's hold on its own record while it moves items, so that a pop that
-/// starts meanwhile waits for the stash instead of restoring around it (see
-/// [`hold_for_pop`]). The record does not exist until the stash saves it, so
-/// the hold is taken at the first recorded move. The record is this run's:
-/// its id carries this process's id and a creation time after `started`.
-struct StashHold {
-    started: u128,
-    tried: bool,
-    _file: Option<std::fs::File>,
-}
-
-impl StashHold {
-    fn new() -> Self {
-        Self {
-            started: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            tried: false,
-            _file: None,
-        }
-    }
-
-    fn update(&mut self, event: &etude_core::apply::StructuredProgress) {
-        if self.tried || event.phase != etude_core::apply::ProgressPhase::Advancing {
-            return;
-        }
-        self.tried = true;
-        let pid = std::process::id().to_string();
-        let Ok(entries) = std::fs::read_dir(etude_core::journal::state_dir()) else {
-            return;
-        };
-        let own = entries
-            .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-            .filter_map(|name| {
-                let id = name.strip_prefix("stash-")?.strip_suffix(".journal")?;
-                let created = etude_core::journal::creation_time(id)?;
-                (id.split('-').nth(1) == Some(pid.as_str()) && created >= self.started)
-                    .then(|| (created, id.to_owned()))
-            })
-            .max();
-        if let Some((_, id)) = own {
-            self._file = hold_record_at(&batches::record_path(&id), || {});
-        }
     }
 }
 
@@ -2298,9 +2251,9 @@ fn flock_record(file: &std::fs::File, wait: bool) -> std::io::Result<()> {
 }
 
 /// Open a record file to hold it, never through a link or into a FIFO.
-fn open_record(path: &Path) -> std::io::Result<std::fs::File> {
+fn open_record(path: &Path, exclusive: bool) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
-    options.read(true);
+    options.read(true).write(exclusive);
     // Do not follow a replacement symlink or block on a replacement FIFO.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
@@ -2317,9 +2270,11 @@ fn record_in_use(id: &str) -> bool {
     if !etude_core::journal::valid_journal_id(id) {
         return false;
     }
-    open_record(&batches::record_path(id)).is_ok_and(|file| {
-        matches!(flock_record(&file, false),
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock)
+    open_record(&batches::record_path(id), false).is_ok_and(|file| {
+        matches!(
+            file.try_lock_shared(),
+            Err(std::fs::TryLockError::WouldBlock)
+        )
     })
 }
 
@@ -2327,7 +2282,7 @@ fn hold_record_at(path: &Path, mut on_wait: impl FnMut()) -> Option<std::fs::Fil
     use std::os::unix::fs::MetadataExt;
     // Each turn follows one save by the other pop, so a few are plenty.
     for _ in 0..100 {
-        let file = open_record(path).ok()?;
+        let file = open_record(path, true).ok()?;
         // A status that tests the hold takes it for an instant. Only a hold
         // that lasts is another run.
         let mut free = flock_record(&file, false);
@@ -2573,7 +2528,10 @@ fn cmd_pop(args: &[String]) -> ExitCode {
     };
     // Held until pop returns. Read the record again under the hold: another
     // pop may have restored items since it was first read.
-    let _hold = hold_for_pop(&j);
+    let Some(_hold) = hold_for_pop(&j) else {
+        eprintln!("stash: could not lock the undo record. Nothing was restored.");
+        return fail(etude_cli_support::reason::Code::JournalUnreadable);
+    };
     let had_work = !journal_is_fully_undone(&j) || waited_on().contains(&j.id);
     j = match etude_core::Journal::load_sealed_exact("stash", &j.id, &sl) {
         Ok(journal) => journal,
@@ -3138,6 +3096,14 @@ struct Expired {
     bytes: u64,
 }
 
+/// Every intermediate directory was made and journalled by this stash.
+fn gc_directory_matches(journal: &etude_core::Journal, path: &Path) -> bool {
+    journal
+        .created_directories
+        .iter()
+        .any(|made| made.path == path && dir_identity(path) == Some((made.device, made.inode)))
+}
+
 /// Why an expired batch cannot be purged safely, or what it would delete.
 /// Every path must sit inside the batch's own `.stash-` holding folder,
 /// directly under the stash's folder, with no link anywhere on the way.
@@ -3146,9 +3112,8 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
         return Err("its undo record is damaged; restore it with stash pop first");
     }
     let holding = batches::holding(&journal).map_err(|_| "its holding folder is not on record")?;
-    let metadata = std::fs::symlink_metadata(&holding).map_err(|_| "its holding folder is gone")?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err("its holding folder is not an ordinary folder");
+    if !gc_directory_matches(&journal, &holding) {
+        return Err("its holding folder is missing, replaced, or has no recorded identity");
     }
     let real_root = journal
         .root
@@ -3178,6 +3143,15 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
                 .any(|part| !matches!(part, std::path::Component::Normal(_)))
         {
             return Err("an item is recorded outside its holding folder");
+        }
+        if !entry
+            .to
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(&holding))
+            .all(|p| gc_directory_matches(&journal, p))
+        {
+            return Err("a folder on the way to an item was replaced");
         }
         match std::fs::symlink_metadata(&entry.to) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
@@ -3230,6 +3204,14 @@ fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
         let size = batches::tree_usage(item)
             .map(|usage| usage.bytes)
             .unwrap_or(0);
+        if !item
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(&plan.holding))
+            .all(|p| gc_directory_matches(&plan.journal, p))
+        {
+            return (deleted, bytes, false);
+        }
         match purge_item(item) {
             Ok(()) => {
                 deleted += 1;
@@ -3245,6 +3227,7 @@ fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
             }
         }
     }
+    complete &= gc_directory_matches(&plan.journal, &plan.holding);
     if complete {
         if selection::is_selection_root(&plan.journal.root) {
             selection::remove_empty_root(&plan.journal);
@@ -4730,7 +4713,9 @@ fn place(batch: &etude_core::Journal) -> Place {
             let mut other = false;
             for entry in batch.entries.iter().filter(|entry| entry.is_moved()) {
                 match size_and_time(&entry.from) {
-                    Some((size, mtime)) if size == entry.size && mtime == entry.mtime_secs => {}
+                    Some((size, mtime))
+                        if size == entry.size
+                            && etude_core::journal::mtime_matches(entry.mtime_secs, mtime) => {}
                     Some(_) => other = true,
                     None => missing = true,
                 }
@@ -4764,13 +4749,7 @@ fn place(batch: &etude_core::Journal) -> Place {
 /// as the record's fingerprint reads them (the link itself, not its target).
 fn size_and_time(path: &Path) -> Option<(u64, i64)> {
     let meta = etude_core::scan::observe_read("metadata", std::fs::symlink_metadata(path)).ok()?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|since| since.as_secs() as i64)
-        .unwrap_or(0);
-    Some((meta.len(), mtime))
+    Some((meta.len(), etude_core::journal::mtime_seconds(&meta)))
 }
 
 /// Whether `stash pop` can restore `batch` from where its record says.

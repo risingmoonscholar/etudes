@@ -506,7 +506,7 @@ fn same_item(
             && device == Some(metadata.dev())
             && metadata.ino() == entry.inode
             && metadata.len() == entry.size
-            && metadata.mtime() == entry.mtime_secs,
+            && journal::mtime_matches(entry.mtime_secs, metadata.mtime()),
     ))
 }
 
@@ -873,6 +873,30 @@ mod tests {
         let changed = refuses(&f, &root, &id);
         assert_eq!((changed.modified, changed.added), (1, 0));
         assert_eq!(changed.modified_examples, vec![root.join("a.txt")]);
+    }
+
+    #[test]
+    fn pre_epoch_output_can_be_undone_with_current_and_legacy_fingerprints() {
+        let f = Fixture::new("pre-epoch");
+        for legacy in [false, true] {
+            let root = f.tree();
+            let path = root.join("a.txt");
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH - std::time::Duration::from_millis(500))
+                .unwrap();
+            let record = record_tree("unpack", &f.dir.join("in.zip"), &root, &Plain).unwrap();
+            let mut journal = f.load(&record.id);
+            let entry = journal.entries.iter_mut().find(|e| e.to == path).unwrap();
+            assert_eq!(entry.mtime_secs, -1);
+            if legacy {
+                entry.mtime_secs = 0;
+            }
+            assert!(matches!(
+                undo(&mut journal, &Plain).unwrap(),
+                Outcome::Removed(_)
+            ));
+        }
     }
 
     #[test]

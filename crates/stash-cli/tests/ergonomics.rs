@@ -420,6 +420,51 @@ fn gc_purges_an_expired_selection_and_its_private_root() {
 }
 
 #[test]
+fn gc_and_auto_purge_keep_a_replacement_folder_and_the_journal() {
+    let f = Fixture::new();
+    f.write("tree/note", b"original");
+    f.stash("tree", &["--ttl", "0m"]);
+    let journal = f.journals().pop().unwrap();
+    let record = fs::read(&journal).unwrap();
+    let held = holding(&f.path("tree"));
+    fs::rename(&held, f.path("retained")).unwrap();
+    fs::create_dir(&held).unwrap();
+    let replacement = held.join("note");
+    let content = b"abcdefghijklmnopqrstuvwxyz";
+    fs::write(&replacement, content).unwrap();
+    let gc = f.run(&["gc", "--json"]);
+    assert_eq!(gc.status.code(), Some(2));
+    assert_eq!(query(&gc, "value['details']['freed_bytes']"), "0");
+    f.write("other/new", b"new");
+    let auto = f.run(&[f.path("other").to_str().unwrap(), "--json"]);
+    assert!(auto.status.success());
+    assert_eq!(
+        query(&auto, "value['details']['purged_expired']['skipped']"),
+        "1"
+    );
+    assert_eq!(fs::read(replacement).unwrap(), content);
+    assert_eq!(fs::read(f.path("retained/note")).unwrap(), b"original");
+    assert_eq!(fs::read(journal).unwrap(), record);
+}
+
+#[test]
+fn pop_requires_a_writable_journal_lock_before_moving_any_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = Fixture::new();
+    f.write("tree/note", b"held");
+    let id = f.stash("tree", &[]);
+    let record = f.journals().pop().unwrap();
+    fs::set_permissions(record, fs::Permissions::from_mode(0o400)).unwrap();
+    let out = f.run(&["pop", "--id", &id, "--json"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert!(text(&out.stderr).contains("could not lock"));
+    assert_eq!(
+        fs::read(holding(&f.path("tree")).join("note")).unwrap(),
+        b"held"
+    );
+}
+
+#[test]
 fn gc_never_follows_a_holding_folder_swapped_for_a_link() {
     let f = Fixture::new();
     f.write("tree/victim.txt", b"precious");

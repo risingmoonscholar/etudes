@@ -1317,6 +1317,7 @@ impl MemberEligibility {
                         && !is_hidden(&name)
                         && !never_enter(&name)
                         && !is_package(&name)
+                        && !is_document_package(&name)
                         && !name_matches(&name, BUNDLE_MARKERS)
                         && !IN_FLIGHT_SUFFIXES
                             .iter()
@@ -1845,6 +1846,10 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
 
     // Refuse system locations outright, by absolute position. See
     // `is_refused_system_location`.
+    if is_refused_system_location(&root) {
+        return Err(ScanError::RefusedSystemLocation(root.clone()));
+    }
+
     // A project as the SCAN ROOT is the case depth alone cannot cover. Not
     // descending protects a project that sits inside the folder being swept;
     // it does nothing when the project IS that folder, which is what happens
@@ -1897,10 +1902,6 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
             root: root.clone(),
             marker,
         });
-    }
-
-    if is_refused_system_location(&root) {
-        return Err(ScanError::RefusedSystemLocation(root.clone()));
     }
 
     let root_is_synced = is_synced(&root);
@@ -2570,6 +2571,12 @@ mod tests {
 
     #[test]
     fn the_filesystem_root_is_refused() {
+        reset_receipt();
+        assert!(matches!(
+            scan(Path::new("/"), &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+        assert!(!receipt_json().contains("directory_enumeration"));
         assert!(is_refused_system_location(Path::new("/")));
         assert_eq!(
             refused_location(Path::new("/")),
@@ -3389,6 +3396,11 @@ mod tests {
             fs::create_dir_all(dir.join("Data")).unwrap();
             fs::write(dir.join("index.xml"), b"xml").unwrap();
             fs::write(dir.join("Data/slide.png"), b"png").unwrap();
+            assert!(
+                MemberEligibility::default()
+                    .check(&root, &dir.join("Data/slide.png"))
+                    .is_err()
+            );
         }
 
         // Regular files with the same suffixes.

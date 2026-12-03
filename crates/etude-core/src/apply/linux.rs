@@ -192,7 +192,7 @@ fn move_with(
         identity(&md),
         &dst_dir,
         dst,
-        source.operation,
+        (source.operation, source.permissions),
         File::sync_all,
     )
 }
@@ -774,11 +774,35 @@ fn set_copy_permissions(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum CopyPermissions {
+    Forward(Option<u32>),
+    Restore(Option<u32>),
+}
+
+impl CopyPermissions {
+    fn mode(self, source: u32, mount: Mount<'_>) -> io::Result<u32> {
+        let source = source & 0o7777;
+        match self {
+            Self::Forward(Some(planned)) if planned != source => {
+                Err(source_changed(SourceChanged::Item))
+            }
+            Self::Restore(Some(original)) => Ok(source & original),
+            Self::Restore(None) if matches!(mount.kind, b"vfat" | b"msdos" | b"exfat") => {
+                Err(io::Error::other(
+                    "the holding volume masks permissions and this undo record has no original mode; restore the file manually",
+                ))
+            }
+            _ => Ok(source),
+        }
+    }
+}
+
 fn create_copy(
     directory: &File,
     dst: &OsStr,
     operation: &str,
-    source: &Metadata,
+    mode: u32,
     #[cfg(test)] force_named: bool,
 ) -> io::Result<(File, Option<OsString>)> {
     // vfs_tmpfile reports EOPNOTSUPP when there is no tmpfile operation.
@@ -805,24 +829,21 @@ fn create_copy(
     if !crate::journal::valid_journal_id(operation) {
         return Err(io::Error::other("invalid operation ID for copy staging"));
     }
-    for n in 0..=u64::MAX {
+    // msdos_format_name can truncate every suffix to the same 8.3 entry.
+    // https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_msdos.c
+    for n in 0..128 {
         let name = OsString::from(format!(".etude-stage-{operation}-{n}"));
         if name.as_bytes().eq_ignore_ascii_case(dst.as_bytes()) {
             continue;
         }
-        match open_at(
-            directory,
-            &name,
-            O_WRONLY | O_CREAT | O_EXCL,
-            source.mode() & 0o600,
-        ) {
+        match open_at(directory, &name, O_WRONLY | O_CREAT | O_EXCL, mode & 0o600) {
             Ok(file) => return Ok((file, Some(name))),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         }
     }
     Err(io::Error::other(
-        "could not reserve an unused copy staging name",
+        "could not reserve a copy staging name after 128 attempts; the filesystem may truncate names",
     ))
 }
 
@@ -840,8 +861,8 @@ fn copy_unlink(
     original: (u64, u64),
     dst_dir: &File,
     dst: &OsStr,
-    operation: &str,
-    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    (operation, permissions): (&str, CopyPermissions),
+    mut sync_directory: impl FnMut(&File) -> io::Result<()>,
 ) -> io::Result<MoveOutcome> {
     // O_NONBLOCK avoids waiting for a FIFO substituted before open. O_EXCL
     // with O_CREAT also refuses dangling symlinks at the destination.
@@ -854,6 +875,8 @@ fn copy_unlink(
     check_unlink_directory(src_dir, before.uid())?;
     let mounts = fs::read("/proc/self/mountinfo")?;
     let src_mount = file_mount(&source, &mounts)?;
+    let mode = permissions.mode(before.mode(), src_mount)?;
+    let source_directory = open_at(src_dir, OsStr::new("."), O_DIRECTORY, 0)?;
     let source_label = checked_label(&source, CopySide::Source, src_mount)?;
     // fsync on an O_PATH descriptor fails. Reopen the pinned directory for
     // reading before creating anything. A search-only directory still works
@@ -877,7 +900,7 @@ fn copy_unlink(
             &directory,
             dst,
             operation,
-            &before,
+            mode,
             #[cfg(test)]
             force_named,
         )
@@ -891,11 +914,20 @@ fn copy_unlink(
     let result = (|| {
         let created = copy.metadata()?;
         let made = identity(&created);
+        if let CopyPermissions::Restore(Some(original)) = permissions
+            && synthetic
+            && created.mode() & 0o7777 & !original != 0
+        {
+            let details = access_notices(original, created.mode()).join(", ");
+            return Err(io::Error::other(format!(
+                "the destination would grant permissions beyond the original mode {original:o}: {details}"
+            )));
+        }
         if stage.is_some() {
             // A synthetic filesystem can assign ownership or mask permissions.
             // Check the real empty stage before writing a single source byte.
             if (created.uid(), created.gid()) != (before.uid(), before.gid())
-                || (!synthetic && created.mode() & 0o7777 & !before.mode() != 0)
+                || (!synthetic && created.mode() & 0o7777 & !mode != 0)
             {
                 return Err(io::Error::other(
                     "the named stage could not preserve file ownership or permissions",
@@ -927,7 +959,7 @@ fn copy_unlink(
                 .set_accessed(before.accessed()?)
                 .set_modified(before.modified()?),
         )?;
-        let mut mode = before.mode() & 0o7777;
+        let mut mode = mode;
         if src_mount.nosuid || dst_mount.nosuid {
             mode &= !0o6000;
         }
@@ -942,6 +974,14 @@ fn copy_unlink(
         let copied = scan::observe_read("metadata", copy.metadata())?;
         if bytes != before.len() || copied.len() != bytes {
             return Err(io::Error::other(COPY_MISMATCH));
+        }
+        if let CopyPermissions::Restore(Some(original)) = permissions
+            && copied.mode() & 0o7777 & !original != 0
+        {
+            return Err(io::Error::other(format!(
+                "the destination would grant permissions beyond the original mode {original:o}: {}",
+                access_notices(original, copied.mode()).join(", ")
+            )));
         }
         if !synthetic && (copied.mode() & 0o7777 != mode || copied.mtime() != before.mtime()) {
             return Err(io::Error::other(
@@ -1005,6 +1045,11 @@ fn copy_unlink(
         }
         remove_source(src_dir, src, &source, dst_dir, dst, made)?;
         let mut notices = access_notices(before.mode(), final_copy.mode());
+        if let CopyPermissions::Restore(Some(original)) = permissions {
+            for gained in access_notices(original, before.mode()) {
+                notices.push(format!("Kept the original permissions. Copying the holding volume's mode would have made the file {gained}."));
+            }
+        }
         if source_label != copy_label {
             notices.push("The copy uses the destination SELinux context.".to_owned());
         }
@@ -1013,7 +1058,7 @@ fn copy_unlink(
             notices,
         })
     })();
-    result.map_err(|e| {
+    let outcome = result.map_err(|e| {
         // The open source pins its inode. A positive link count means it is
         // still reachable, including when its original name was moved aside.
         // https://man7.org/linux/man-pages/man2/unlink.2.html
@@ -1036,7 +1081,12 @@ fn copy_unlink(
         } else {
             e
         }
-    })
+    })?;
+    // The unlink is a change to the source directory. On failure keep the
+    // published file and the pending journal entry, even for a hard-linked source.
+    // https://man7.org/linux/man-pages/man2/fsync.2.html
+    sync_directory(&source_directory)?;
+    Ok(outcome)
 }
 
 // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/stat.h#L27-L40
@@ -1455,6 +1505,88 @@ mod tests {
     }
 
     #[test]
+    fn restoring_a_copy_caps_permissions_before_publication_and_reports_the_difference() {
+        let dir = Scratch::new("restore-mode");
+        let src = dir.0.join("source");
+        fs::write(&src, b"held").unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o777)).unwrap();
+        let from = SourceCheck {
+            permissions: CopyPermissions::Restore(Some(0o640)),
+            ..SourceCheck::unchecked(&src)
+        };
+        let outcome = move_with(
+            from,
+            &dir.0.join("dest"),
+            None,
+            |_, _, _, _| Err(io::ErrorKind::CrossesDevices.into()),
+            File::sync_all,
+        )
+        .unwrap();
+        assert_eq!(
+            dir.0.join("dest").metadata().unwrap().mode() & 0o7777,
+            0o640
+        );
+        assert!(!outcome.notices.is_empty());
+    }
+
+    #[test]
+    fn source_directory_sync_failure_after_unlink_keeps_the_destination() {
+        let dir = Scratch::new("source-sync");
+        let source = dir.0.join("source");
+        fs::write(&source, b"held").unwrap();
+        fs::hard_link(&source, dir.0.join("other-name")).unwrap();
+        let dest_dir = dir.0.join("out");
+        fs::create_dir(&dest_dir).unwrap();
+        let src_parent = open_checked_folder(&dir.0, None).unwrap();
+        let dst_parent = open_checked_folder(&dest_dir, None).unwrap();
+        let mut syncs = Vec::new();
+        let error = copy_unlink(
+            &src_parent,
+            OsStr::new("source"),
+            identity(&source.metadata().unwrap()),
+            &dst_parent,
+            OsStr::new("dest"),
+            ("test", CopyPermissions::Forward(None)),
+            |dir| {
+                syncs.push(identity(&dir.metadata()?));
+                if syncs.len() == 1 {
+                    assert!(source.exists());
+                    dir.sync_all()
+                } else {
+                    assert!(!source.exists());
+                    Err(io::Error::other("source directory sync failed"))
+                }
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            syncs,
+            [
+                identity(&dst_parent.metadata().unwrap()),
+                identity(&src_parent.metadata().unwrap())
+            ]
+        );
+        assert_eq!(error.to_string(), "source directory sync failed");
+        assert_eq!(fs::read(dest_dir.join("dest")).unwrap(), b"held");
+    }
+
+    #[test]
+    fn exhausted_stage_names_refuse_without_touching_any_occupant() {
+        let dir = Scratch::new("stage-names");
+        let folder = open_checked_folder(&dir.0, None).unwrap();
+        for i in 0..128 {
+            fs::write(dir.0.join(format!(".etude-stage-test-{i}")), b"occupied").unwrap();
+        }
+        assert!(
+            create_copy(&folder, OsStr::new("dest"), "test", 0o600, true)
+                .unwrap_err()
+                .to_string()
+                .contains("128 attempts")
+        );
+        assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 128);
+    }
+
+    #[test]
     fn a_failed_directory_sync_rolls_back_before_unlink() {
         let dir = Scratch::new("sync");
         let source = dir.0.join("source");
@@ -1466,7 +1598,7 @@ mod tests {
             identity(&source.metadata().unwrap()),
             &folder,
             OsStr::new("dest"),
-            "test",
+            ("test", CopyPermissions::Forward(None)),
             |directory| {
                 directory.sync_all().unwrap();
                 assert_eq!(
@@ -1992,6 +2124,7 @@ mod tests {
         fs::write(&source, b"original").unwrap();
         let check = SourceCheck {
             operation: "test",
+            permissions: CopyPermissions::Forward(None),
             path: &source,
             folder: Some(identity(&src_dir.metadata().unwrap())),
             item: Some(identity(&source.metadata().unwrap())),

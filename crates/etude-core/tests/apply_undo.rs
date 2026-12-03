@@ -1649,6 +1649,9 @@ fn fat_move_writes_a_released_three_field_done_frame() {
     let root = destination.parent().unwrap();
     let source = root.join("epoch.qoi");
     let file = fs::File::create_new(&source).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
     file.set_modified(std::time::UNIX_EPOCH).unwrap();
     drop(file);
     let scan = scan::scan(
@@ -1694,6 +1697,10 @@ fn fat_move_writes_a_released_three_field_done_frame() {
     assert_eq!(done, ["done\t0\tcopy\n"]);
     assert_eq!(apply::items_not_as_left(&journal), 0);
     assert_eq!(apply::undo(&mut journal, &TestSeal).restored, 1);
+    assert_eq!(
+        source.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
     fs::remove_file(source).unwrap();
 }
 
@@ -2955,14 +2962,16 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
     let metadata = etude_core::journal::Metadata {
         reason: Some("tidy before the demo".into()),
         expires_at: Some(4_000_000_000),
-        created: Vec::new(),
+        ..Default::default()
     };
     p.journal_metadata = metadata.clone();
     let p = BoundPlan::from_plan(p, context()).expect("bind fixture plan");
 
     let rep = apply::apply(&p, &context(), Some(&TestSeal), None).expect("apply");
     let mut j = Journal::load_sealed("test", &rep.journal_id, &TestSeal).expect("journal loads");
-    assert_eq!(j.metadata, metadata);
+    assert_eq!(j.metadata.reason, metadata.reason);
+    assert_eq!(j.metadata.expires_at, metadata.expires_at);
+    assert_eq!(j.metadata.created, metadata.created);
     let raw = fs::read(j.path()).unwrap();
     assert!(
         !raw.windows(b"tidy before".len())
@@ -2973,6 +2982,6 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
     assert!(ur.error.is_none(), "{:?}", ur.error);
     j.save_sealed(&TestSeal).unwrap();
     let again = Journal::load_sealed("test", &rep.journal_id, &TestSeal).unwrap();
-    assert_eq!(again.metadata, metadata, "a rewrite dropped the metadata");
+    assert_eq!(again.metadata, j.metadata, "a rewrite dropped the metadata");
     cleanup(&root);
 }

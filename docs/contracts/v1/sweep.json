@@ -735,7 +735,7 @@
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
     },
-    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.",
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. Linux restore also reports access it prevented using the original mode. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.",
     "plan_binding": {
       "artifact_schema_version": 1,
       "digest": "sha256_metadata_configuration_and_choices",
