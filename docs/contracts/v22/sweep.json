@@ -398,6 +398,7 @@
         "TMPDIR",
         "ETUDE_STATE_DIR",
         "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
         "ETUDE_JOURNAL_KEY",
         "SWEEP_GRACE_SECS"
       ],
@@ -898,7 +899,7 @@
     },
     "tag_scheme": {
       "flag": "--scheme tags",
-      "platform": "macos_only;_refused_by_name_elsewhere",
+      "platform": "macos_only;_--scheme_tags_and_--include-tagged_refused_elsewhere",
       "tag_source": "every_tag_name_comes_from_the_caller_through_--map_EXT=TAG;_sweep_invents_none",
       "applied_by": "apply_--plan_FILE_--plan_digest_SHA_--yes_only;_the_live_apply_and_review_paths_refuse_tags",
       "writes": "adds_one_tag_to_the_tag_list_of_planned_files;_existing_tags_kept_in_their_order;_nothing_moved_renamed_created_or_deleted",

@@ -60,26 +60,45 @@ done
 assert_eq "macos_only;_reported_as_not_applicable_on_linux" \
   "$(field "$W/contract-unpack.json" 'r["details"]["quarantine"]["platform"]')" \
   "unpack contract declares quarantine as macOS only and not_applicable on Linux"
+assert_eq True "$(field "$W/contract-sweep.json" '"XDG_DATA_HOME" in r["details"]["observation_scope"]["environment"]')" \
+  "sweep contract declares XDG_DATA_HOME for Linux Trash checks"
+assert_eq True "$(field "$W/contract-stash.json" '"XDG_DATA_HOME" in r["details"]["observation_scope"]["environment"]')" \
+  "stash contract declares XDG_DATA_HOME for Linux Trash checks"
+assert_eq True "$(field "$W/contract-unpack.json" 'any("/usr/bin_or_/bin/tar" in s for s in r["details"]["network"]["subprocesses"])')" \
+  "unpack contract declares trusted /usr/bin or /bin tool resolution"
+assert_eq True "$(field "$W/contract-pack.json" 'any("/usr/bin_or_/bin/gzip" in s for s in r["details"]["network"]["subprocesses"])')" \
+  "pack contract declares trusted /usr/bin or /bin gzip resolution"
 
-# 2. Copied macOS packages and bundles stay whole at depth 2 and refuse as roots.
+# 2. Copied macOS packages, bundles, and iWork directory packages stay whole at
+#    depth 2 and refuse as roots; regular .key files stay regular credentials.
 B="$W/bundles"
-mkdir -p "$B/Foo.app/Contents/MacOS" "$B/Track.logicx" "$B/Box"
+mkdir -p "$B/Foo.app/Contents/MacOS" "$B/Track.logicx" "$B/Report.pages/Data" "$B/Budget.numbers/Data" "$B/Deck.key/Data" "$B/Box"
 for i in 1 2 3 4; do
   printf 'png %s\n' "$i" >"$B/Foo.app/Contents/MacOS/icon$i.png"
   printf 'wav %s\n' "$i" >"$B/Track.logicx/bounce$i.wav"
 done
+for pkg in Report.pages Budget.numbers Deck.key; do
+  printf '<xml/>\n' >"$B/$pkg/index.xml"
+  printf 'png\n' >"$B/$pkg/Data/preview.png"
+done
+printf 'private key bytes\n' >"$B/server.key"
 for i in 1 2 3; do
   printf 'mesh %s\n' "$i" >"$B/model$i.bpy"
 done
 
 "$SWEEP" "$B" --depth 2 --json >"$W/scan-bundles.json" 2>"$W/scan-bundles.err"; code=$?
-assert_eq 1 "$code" "sweep scan of folder with Foo.app, Track.logicx and unmapped .bpy exits 1 (nothing_to_do)"
-assert_eq True "$(field "$W/scan-bundles.json" 'r["details"]["left_alone"]["packages_skipped"] >= 1')" \
-  "Track.logicx is counted as a skipped package"
-assert_eq True "$(field "$W/scan-bundles.json" 'all(not g["name"] in ("Images", "Audio") for g in r["details"]["groups"])')" \
-  "sweep never enters Foo.app or Track.logicx at depth 2"
+assert_eq 1 "$code" "sweep scan of folder with bundles, iWork packages, server.key and unmapped .bpy exits 1 (nothing_to_do)"
+assert_eq True "$(field "$W/scan-bundles.json" 'r["details"]["left_alone"]["packages_skipped"] >= 4')" \
+  "Track.logicx and the three iWork directory packages are counted as skipped packages"
+assert_eq True "$(field "$W/scan-bundles.json" 'r["details"]["left_alone"]["looks_personal"] >= 1')" \
+  "regular server.key file stays held as a personal credential"
+assert_eq True "$(field "$W/scan-bundles.json" 'all(not g["name"] in ("Images", "Audio", "Documents", "Data") for g in r["details"]["groups"])')" \
+  "sweep never enters Foo.app, Track.logicx, or iWork directory packages at depth 2"
 assert_exit 2 "sweep refuses Foo.app as root" -- "$SWEEP" "$B/Foo.app" --json
 assert_exit 2 "sweep refuses Track.logicx as root" -- "$SWEEP" "$B/Track.logicx" --json
+assert_exit 2 "sweep refuses Report.pages as root" -- "$SWEEP" "$B/Report.pages" --json
+assert_exit 2 "sweep refuses Budget.numbers as root" -- "$SWEEP" "$B/Budget.numbers" --json
+assert_exit 2 "sweep refuses Deck.key as root" -- "$SWEEP" "$B/Deck.key" --json
 
 # 3. Stale pending profile file is removed via flock(2) during --save-routes.
 printf 'stale\n' >"$ETUDE_STATE_DIR/.sweep-existing-profile.pending"
@@ -104,12 +123,14 @@ assert_eq "keep me" "$(cat "$S/note.txt")" "stash round-trip preserves exact byt
 P="$W/pack-src"
 mkdir -p "$P"
 printf 'hello parity\n' >"$P/readme.txt"
-"$PACK" "$P" -o "$W/parity.tar" --json >"$W/pack.json" 2>"$W/pack.err"; code=$?
-assert_eq 0 "$code" "pack exits 0"
+# Run pack (.tar.gz) and unpack with PATH empty/untrusted to prove neither tool
+# consults $PATH when resolving gzip or tar.
+PATH="/nonexistent" "$PACK" "$P" -o "$W/parity.tar.gz" --json >"$W/pack.json" 2>"$W/pack.err"; code=$?
+assert_eq 0 "$code" "pack .tar.gz succeeds with PATH=/nonexistent (trusted gzip resolution)"
 PACK_ID="$(field "$W/pack.json" 'r["details"]["undo"]["id"]')"
 
-"$UNPACK" "$W/parity.tar" --into "$W/parity-out" --json >"$W/unpack.json" 2>"$W/unpack.err"; code=$?
-assert_eq 0 "$code" "unpack exits 0"
+PATH="/nonexistent" "$UNPACK" "$W/parity.tar.gz" --into "$W/parity-out" --json >"$W/unpack.json" 2>"$W/unpack.err"; code=$?
+assert_eq 0 "$code" "unpack .tar.gz succeeds with PATH=/nonexistent (trusted tar resolution)"
 UNPACK_ID="$(field "$W/unpack.json" 'r["details"]["undo"]["id"]')"
 assert_eq "hello parity" "$(cat "$W/parity-out/readme.txt")" "unpack extracted exact bytes"
 if [ "$(uname -s)" = "Darwin" ]; then
@@ -127,7 +148,7 @@ assert_eq True "$(field "$W/history.json" "any(row['id'] == '$PACK_ID' for row i
 assert_exit 0 "etudes undo removes unpack output" -- "$ETUDES" undo "$UNPACK_ID" --json
 assert_exit 0 "etudes undo removes pack output" -- "$ETUDES" undo "$PACK_ID" --json
 [ ! -e "$W/parity-out" ] && pass "etudes undo removed extracted directory" || fail "extracted directory still exists"
-[ ! -e "$W/parity.tar" ] && pass "etudes undo removed packed archive" || fail "packed archive still exists"
+[ ! -e "$W/parity.tar.gz" ] && pass "etudes undo removed packed archive" || fail "packed archive still exists"
 
 # 5. Local 0600 journal.key creation and destruction when keychain is unavailable.
 if keychain_fence_works; then

@@ -289,3 +289,139 @@ fn linux_help_verify_and_plan_output_contain_no_macos_assumptions() {
         "Linux lesson 1 should say file manager, not Finder: {lesson_out}"
     );
 }
+
+#[test]
+fn linux_refuses_include_tagged_consistently_with_scheme_tags() {
+    let (base, _cleanup) = scratch("include-tagged");
+    let work = base.join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    for i in 1..=3 {
+        std::fs::write(work.join(format!("doc{i}.pdf")), b"x").unwrap();
+    }
+
+    for argv in [
+        vec![
+            work.to_string_lossy().into_owned(),
+            "--include-tagged".into(),
+            "--json".into(),
+        ],
+        vec![
+            "apply".into(),
+            work.to_string_lossy().into_owned(),
+            "--include-tagged".into(),
+            "--yes".into(),
+            "--json".into(),
+        ],
+        vec![
+            "review".into(),
+            work.to_string_lossy().into_owned(),
+            "--include-tagged".into(),
+        ],
+    ] {
+        let out = keyed_tool(env!("CARGO_BIN_EXE_sweep"))
+            .env("SWEEP_GRACE_SECS", "0")
+            .args(&argv)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(2),
+            "expected exit 2 for {argv:?}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("Finder tags exist only on macOS"),
+            "expected clear macOS-only refusal for {argv:?}: {stderr}"
+        );
+    }
+
+    // Nothing was moved by apply --include-tagged --yes.
+    for i in 1..=3 {
+        assert!(work.join(format!("doc{i}.pdf")).exists());
+    }
+}
+
+#[test]
+fn linux_allows_library_folder_refuses_trash_and_holds_iwork_packages() {
+    let (base, _cleanup) = scratch("trash-and-iwork");
+    let home = base.join("home");
+    let xdg_data = base.join("xdg-data");
+
+    // 1. A user folder named `Library` is allowed on Linux.
+    let library = home.join("Library");
+    std::fs::create_dir_all(&library).unwrap();
+    for i in 1..=3 {
+        std::fs::write(library.join(format!("paper{i}.pdf")), b"x").unwrap();
+    }
+    let lib_plan = keyed_tool(env!("CARGO_BIN_EXE_sweep"))
+        .env("HOME", &home)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("SWEEP_GRACE_SECS", "0")
+        .arg(&library)
+        .output()
+        .unwrap();
+    assert!(
+        lib_plan.status.success(),
+        "Library folder should be sweepable on Linux: {}",
+        String::from_utf8_lossy(&lib_plan.stderr)
+    );
+
+    // 2. Freedesktop Trash directories refuse.
+    let xdg_trash = xdg_data.join("Trash");
+    let default_trash = home.join(".local/share/Trash");
+    let vol_trash_uid = base.join("vol/.Trash-1000");
+    let vol_trash_sub = base.join("vol/.Trash/1000");
+    for t in [&xdg_trash, &default_trash, &vol_trash_uid, &vol_trash_sub] {
+        std::fs::create_dir_all(t).unwrap();
+        std::fs::write(t.join("a.pdf"), b"x").unwrap();
+        let res = keyed_tool(env!("CARGO_BIN_EXE_sweep"))
+            .env("HOME", &home)
+            .env("XDG_DATA_HOME", &xdg_data)
+            .env("SWEEP_GRACE_SECS", "0")
+            .arg(t)
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(2),
+            "Trash {} must be refused: stdout={} stderr={}",
+            t.display(),
+            String::from_utf8_lossy(&res.stdout),
+            String::from_utf8_lossy(&res.stderr)
+        );
+    }
+
+    // 3. iWork directory packages stay whole while `.key` regular file stays a credential.
+    let docs = base.join("docs");
+    for dir in ["Report.pages", "Budget.numbers", "Deck.key"] {
+        let p = docs.join(dir);
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("index.xml"), b"xml").unwrap();
+    }
+    std::fs::write(docs.join("server.key"), b"key").unwrap();
+    for i in 1..=3 {
+        std::fs::write(docs.join(format!("note{i}.pdf")), b"pdf").unwrap();
+    }
+    let out = keyed_tool(env!("CARGO_BIN_EXE_sweep"))
+        .env("SWEEP_GRACE_SECS", "0")
+        .arg(&docs)
+        .args(["--depth", "2"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "sweep failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("3 folders were left alone because each is a single-item package"),
+        "expected 3 iWork packages held whole: {stdout}"
+    );
+    assert!(
+        stdout.contains("1 file looks like a personal record and was not touched"),
+        "expected server.key regular file held as personal credential: {stdout}"
+    );
+}

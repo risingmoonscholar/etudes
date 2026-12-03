@@ -1,10 +1,13 @@
 //! The archive bytes: a deterministic tar stream, compressed by
-//! `/usr/bin/gzip -n` or not at all, hashed as it is written.
+//! a trusted system `gzip -n -6 -c` (resolved from `/usr/bin` then `/bin`,
+//! never `$PATH`) or not at all, hashed as it is written.
 //!
 //! Files are read on the command thread, so the read receipt counts them.
 //! For `.tar.gz` a second thread copies gzip's output to the file and hashes
 //! it; gzip runs with an empty environment (`GZIP` in it would change the
-//! level) and `-n`, so no name or time reaches the gzip header.
+//! level) and `-n`, so no name or time reaches the gzip header. Both GNU/BSD
+//! gzip and BusyBox gzip (verified in BusyBox 1.36.1 `archival/gzip.c`) accept
+//! `-n -6 -c` and omit filenames and timestamps (`mtime = 0`).
 
 use crate::tar;
 use crate::walk::{Item, Kind};
@@ -14,7 +17,7 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::process::{Command, Stdio};
 
-pub const GZIP: &str = "/usr/bin/gzip";
+use etude_cli_support::system_tool::{self, SystemTool};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Format {
@@ -195,7 +198,10 @@ pub fn write(items: &[Item], format: Format, file: &mut File) -> Result<Written,
 }
 
 fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
-    let mut command = Command::new(GZIP);
+    let gzip_tool = system_tool::resolve(SystemTool::Gzip)
+        .map_err(|error| WriteError::Compressor(error.to_string()))?;
+    let gzip_label = etude_cli_support::shown(&gzip_tool.path);
+    let mut command = Command::new(&gzip_tool.path);
     // gzip gets an empty environment: it reads options from one otherwise.
     // Each variable is removed by name; the test-key check reserves the
     // one-call form for runs of this project's own tools.
@@ -210,7 +216,7 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
         .spawn()
         .map_err(|error| {
             WriteError::Compressor(format!(
-                "could not start {GZIP}: {}",
+                "could not start {gzip_label}: {}",
                 etude_cli_support::plain_io_error(&error)
             ))
         })?;
@@ -241,7 +247,9 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
             // A write error on gzip's input usually means gzip stopped; its
             // own failure says more than the broken pipe.
             Err(WriteError::Output(_)) if !matches!(&status, Ok(s) if s.success()) => {
-                return Err(WriteError::Compressor(format!("{GZIP} stopped early")));
+                return Err(WriteError::Compressor(format!(
+                    "{gzip_label} stopped early"
+                )));
             }
             Err(error) => return Err(error),
         };
@@ -252,9 +260,11 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
                 sha256,
                 bytes,
             }),
-            Ok(status) => Err(WriteError::Compressor(format!("{GZIP} failed ({status})"))),
+            Ok(status) => Err(WriteError::Compressor(format!(
+                "{gzip_label} failed ({status})"
+            ))),
             Err(error) => Err(WriteError::Compressor(format!(
-                "could not wait for {GZIP}: {}",
+                "could not wait for {gzip_label}: {}",
                 etude_cli_support::plain_io_error(&error)
             ))),
         }

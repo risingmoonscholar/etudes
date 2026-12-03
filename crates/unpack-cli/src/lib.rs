@@ -43,11 +43,26 @@ use etude_core::apply::{ProgressPhase, StructuredProgress};
 use etude_core::open_flags::{F_DUPFD_CLOEXEC, F_SETFD};
 use safety::Unsafe;
 
-// `unpack` deliberately targets the macOS system extractors.  Do not replace
-// these with PATH lookups: the executable is part of the safety boundary.
-const UNZIP: &str = "/usr/bin/unzip";
-const TAR: &str = "/usr/bin/tar";
-const GUNZIP: &str = "/usr/bin/gunzip";
+use etude_cli_support::system_tool::{self, SystemTool};
+
+// Resolve extractors only from trusted system directories (`/usr/bin`, then
+// `/bin`), never from `$PATH`: a writable `$PATH` entry would let an untrusted
+// executable substitute the extractor inside unpack's safety boundary.
+const UNZIP_TOOL: &str = "unzip";
+const TAR_TOOL: &str = "tar";
+const GUNZIP_TOOL: &str = "gunzip";
+
+fn resolve_extractor(tool: SystemTool) -> Result<PathBuf, String> {
+    let name = match tool {
+        SystemTool::Unzip => UNZIP_TOOL,
+        SystemTool::Tar => TAR_TOOL,
+        SystemTool::Gunzip => GUNZIP_TOOL,
+        other => other.binary_name(),
+    };
+    system_tool::resolve_named(tool, name)
+        .map(|resolved| resolved.path)
+        .map_err(|error| error.to_string())
+}
 
 #[cfg(unix)]
 static SIGTERM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -1302,6 +1317,13 @@ fn unpack_checked(
             );
             return failure(ReasonCode::InternalError, None);
         }
+        Err(ListError::UnsafeTarPrefix) => {
+            eprintln!(
+                "unpack: refused: {} contains an unsafe member path (tar reported stripping a leading '/' or '..' prefix while listing). Nothing was extracted.",
+                shown(archive)
+            );
+            return refusal(ReasonCode::UnsafeInput, input_subject(archive));
+        }
     };
     if entries.is_empty() {
         eprintln!("unpack: the archive is empty. Nothing was extracted.");
@@ -2085,6 +2107,9 @@ enum ListError {
     Tool(String),
     /// The tool could not open unpack's private copy, on every attempt.
     CopyUnopened,
+    /// BusyBox `tar` stripped a leading `/` or `..` prefix during `-t`, hiding
+    /// an unsafe member path from stdout (BusyBox 1.36.1 `unsafe_prefix.c`).
+    UnsafeTarPrefix,
 }
 
 /// zipinfo's fifth column starts with `t` or `b`, in upper case when the member
@@ -2162,22 +2187,23 @@ fn list_members(anchor: &ArchiveAnchor, fmt: Format) -> Result<TypedListing, Lis
 /// the evidence used for the safety decision, and their argv must not inherit
 /// extraction flags by accident.
 fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, String> {
-    let (bin, args): (&str, &[&str]) = match (fmt, typed) {
-        (Format::Zip, false) => (UNZIP, &["-Z1"]),
-        (Format::Zip, true) => (UNZIP, &["-Z"]),
-        (Format::Tar, false) => (TAR, &["-tf"]),
-        (Format::Tar, true) => (TAR, &["-tvf"]),
-        (Format::TarGz, false) => (TAR, &["-tzf"]),
-        (Format::TarGz, true) => (TAR, &["-tvzf"]),
-        (Format::TarBz2, false) => (TAR, &["-tjf"]),
-        (Format::TarBz2, true) => (TAR, &["-tvjf"]),
-        (Format::TarXz, false) => (TAR, &["-tJf"]),
-        (Format::TarXz, true) => (TAR, &["-tvJf"]),
+    let (tool, args): (SystemTool, &[&str]) = match (fmt, typed) {
+        (Format::Zip, false) => (SystemTool::Unzip, &["-Z1"]),
+        (Format::Zip, true) => (SystemTool::Unzip, &["-Z"]),
+        (Format::Tar, false) => (SystemTool::Tar, &["-tf"]),
+        (Format::Tar, true) => (SystemTool::Tar, &["-tvf"]),
+        (Format::TarGz, false) => (SystemTool::Tar, &["-tzf"]),
+        (Format::TarGz, true) => (SystemTool::Tar, &["-tvzf"]),
+        (Format::TarBz2, false) => (SystemTool::Tar, &["-tjf"]),
+        (Format::TarBz2, true) => (SystemTool::Tar, &["-tvjf"]),
+        (Format::TarXz, false) => (SystemTool::Tar, &["-tJf"]),
+        (Format::TarXz, true) => (SystemTool::Tar, &["-tvJf"]),
         (Format::Gz, _) => {
             return Err("gzip has no member listing command".into());
         }
         (Format::Dmg, _) => return Err("dmg unsupported".into()),
     };
+    let bin = resolve_extractor(tool)?;
     let mut command = Command::new(bin);
     // Read only to tell a copy unzip could not open from a damaged archive.
     command.args(args).arg(archive).stderr(Stdio::piped());
@@ -2248,12 +2274,32 @@ fn after_first_time_column(rest: &str) -> Option<&str> {
                 continue;
             };
             let token = &rest[begin..end];
-            let is_time = token.len() == 5
+            // BSD tar, GNU tar, and zipinfo print `HH:MM`. BusyBox tar prints
+            // `YYYY-MM-DD HH:MM:SS` (`archival/libarchive/header_verbose_list.c`
+            // in BusyBox 1.36.1). Require the preceding `YYYY-MM-DD` token for
+            // `HH:MM:SS` so a filename containing a timestamp is never split.
+            let is_time = (token.len() == 5
                 && token.as_bytes()[2] == b':'
                 && token
                     .bytes()
                     .enumerate()
-                    .all(|(i, b)| i == 2 || b.is_ascii_digit());
+                    .all(|(i, b)| i == 2 || b.is_ascii_digit()))
+                || (token.len() == 8
+                    && token.as_bytes()[2] == b':'
+                    && token.as_bytes()[5] == b':'
+                    && token
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, b)| i == 2 || i == 5 || b.is_ascii_digit())
+                    && previous.is_some_and(|date: &str| {
+                        date.len() == 10
+                            && date.as_bytes()[4] == b'-'
+                            && date.as_bytes()[7] == b'-'
+                            && date
+                                .bytes()
+                                .enumerate()
+                                .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+                    }));
             // BSD tar prints an old timestamp as `Jan  1  2024`. GNU tar and
             // zip both retain a time column, so a hyphen in an owner or group
             // name is never evidence that a preceding four-digit size is a
@@ -2296,6 +2342,17 @@ fn listing_output(
                 .output()
                 .map_err(|e| ListError::Tool(e.to_string()))?;
             if out.status.success() {
+                if !matches!(fmt, Format::Zip | Format::Gz) {
+                    // BusyBox tar calls `strip_unsafe_prefix()` even during
+                    // `-tf`/`-tvf`, removing leading `/` and `../` from stdout
+                    // while logging `removing leading '...' from member names`
+                    // to stderr (BusyBox 1.36.1 `unsafe_prefix.c`). Refuse
+                    // rather than trusting sanitized member names.
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if stderr.contains("removing leading ") {
+                        return Err(ListError::UnsafeTarPrefix);
+                    }
+                }
                 Ok(out)
             } else if fmt == Format::Zip
                 // Measured: `unzip -Z` prints the message on stdout, `-Z1` on
@@ -2307,6 +2364,12 @@ fn listing_output(
                 )
             {
                 Err(ListError::CopyUnopened)
+            } else if !matches!(fmt, Format::Zip | Format::Gz) && tar_lacks_flag(&out.stderr) {
+                Err(ListError::Tool(format!(
+                    "system tar does not support the compression flag needed for {}. \
+                     Install GNU tar (for example: apk add tar, apt install tar, or dnf install tar)",
+                    format_name(fmt)
+                )))
             } else {
                 Err(ListError::Unreadable)
             }
@@ -2408,7 +2471,8 @@ fn folder_of(dest: &Path) -> &Path {
 }
 
 fn free_bytes(p: &Path) -> Option<u64> {
-    let out = Command::new("df").arg("-Pk").arg(p).output().ok()?;
+    let df = system_tool::resolve(SystemTool::Df).ok()?;
+    let out = Command::new(&df.path).arg("-Pk").arg(p).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
     // POSIX -P guarantees one line per filesystem, columns:
     // Filesystem 1024-blocks Used Available Capacity Mounted-on
@@ -3017,7 +3081,7 @@ fn extract(
     let extracted = on_private_copy(
         copy_open_attempts(fmt),
         || {
-            let mut cmd = extractor_command(fmt, anchor.next_command_path(), dest);
+            let mut cmd = extractor_command(fmt, anchor.next_command_path(), dest)?;
             anchor.prepare(&mut cmd)?;
             if let Some(lock) = lock {
                 lock.inherit(&mut cmd);
@@ -3198,20 +3262,22 @@ fn staging_destination(dest: &Path) -> std::io::Result<PathBuf> {
 ///
 /// Tests inspect this `Command` at the process boundary; a helper that merely
 /// returns a vector would not prove what is actually passed to the child.
-fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Command {
+fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command, String> {
     match fmt {
         // -o overwrites only inside our freshly-created destination; -q is
         // presentation only. In particular, do not add unzip's -j (junk
         // paths): path containment is part of the archive contract.
         Format::Zip => {
-            let mut command = Command::new(UNZIP);
+            let bin = resolve_extractor(SystemTool::Unzip)?;
+            let mut command = Command::new(bin);
             command.args(["-o", "-q"]).arg(archive).arg("-d").arg(dest);
-            command
+            Ok(command)
         }
         Format::Gz => {
-            let mut command = Command::new(GUNZIP);
+            let bin = resolve_extractor(SystemTool::Gunzip)?;
+            let mut command = Command::new(bin);
             command.arg("-c").arg(archive);
-            command
+            Ok(command)
         }
         _ => {
             let flag = match fmt {
@@ -3221,11 +3287,17 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Command {
                 Format::TarXz => "-xJf",
                 _ => unreachable!("dmg and zip handled above"),
             };
-            let mut command = Command::new(TAR);
+            let bin = resolve_extractor(SystemTool::Tar)?;
+            let mut command = Command::new(bin);
             command.arg(flag).arg(archive).arg("-C").arg(dest);
-            command
+            Ok(command)
         }
     }
+}
+
+fn tar_lacks_flag(stderr: &[u8]) -> bool {
+    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    text.contains("unrecognized option") || text.contains("invalid option")
 }
 
 fn remove_junk(dest: &Path) -> usize {
@@ -3511,64 +3583,90 @@ mod tests {
     fn extractor_commands_are_pinned_at_the_process_boundary() {
         let archive = Path::new("/tmp/archive.tar.gz");
         let dest = Path::new("/tmp/dest");
-        for (format, bin, expected) in [
+        for (format, tool, expected) in [
             (
                 Format::Zip,
-                UNZIP,
+                SystemTool::Unzip,
                 vec!["-o", "-q", "/tmp/archive.tar.gz", "-d", "/tmp/dest"],
             ),
             (
                 Format::Tar,
-                TAR,
+                SystemTool::Tar,
                 vec!["-xf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
             ),
             (
                 Format::TarGz,
-                TAR,
+                SystemTool::Tar,
                 vec!["-xzf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
             ),
             (
                 Format::TarBz2,
-                TAR,
+                SystemTool::Tar,
                 vec!["-xjf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
             ),
             (
                 Format::TarXz,
-                TAR,
+                SystemTool::Tar,
                 vec!["-xJf", "/tmp/archive.tar.gz", "-C", "/tmp/dest"],
             ),
-            (Format::Gz, GUNZIP, vec!["-c", "/tmp/archive.tar.gz"]),
+            (
+                Format::Gz,
+                SystemTool::Gunzip,
+                vec!["-c", "/tmp/archive.tar.gz"],
+            ),
         ] {
-            let command = extractor_command(format, archive, dest);
-            assert_eq!(command.get_program(), OsStr::new(bin));
-            assert_eq!(
-                command.get_args().collect::<Vec<_>>(),
-                expected.iter().map(OsStr::new).collect::<Vec<_>>()
-            );
+            match resolve_extractor(tool) {
+                Ok(expected_bin) => {
+                    let command = extractor_command(format, archive, dest).unwrap();
+                    assert_eq!(command.get_program(), expected_bin.as_os_str());
+                    assert_eq!(
+                        command.get_args().collect::<Vec<_>>(),
+                        expected.iter().map(OsStr::new).collect::<Vec<_>>()
+                    );
+                }
+                Err(reason) => {
+                    // On minimal Linux hosts without Info-ZIP unzip, extractor_command
+                    // must refuse with the same clear diagnostic rather than panicking.
+                    assert_eq!(
+                        extractor_command(format, archive, dest).unwrap_err(),
+                        reason
+                    );
+                }
+            }
         }
     }
 
     #[test]
     fn plain_and_typed_listing_commands_are_pinned_at_the_process_boundary() {
         let archive = Path::new("/tmp/archive.tar.gz");
-        for (format, bin, plain, typed) in [
-            (Format::Zip, UNZIP, vec!["-Z1"], vec!["-Z"]),
-            (Format::Tar, TAR, vec!["-tf"], vec!["-tvf"]),
-            (Format::TarGz, TAR, vec!["-tzf"], vec!["-tvzf"]),
-            (Format::TarBz2, TAR, vec!["-tjf"], vec!["-tvjf"]),
-            (Format::TarXz, TAR, vec!["-tJf"], vec!["-tvJf"]),
+        for (format, tool, plain, typed) in [
+            (Format::Zip, SystemTool::Unzip, vec!["-Z1"], vec!["-Z"]),
+            (Format::Tar, SystemTool::Tar, vec!["-tf"], vec!["-tvf"]),
+            (Format::TarGz, SystemTool::Tar, vec!["-tzf"], vec!["-tvzf"]),
+            (Format::TarBz2, SystemTool::Tar, vec!["-tjf"], vec!["-tvjf"]),
+            (Format::TarXz, SystemTool::Tar, vec!["-tJf"], vec!["-tvJf"]),
         ] {
             for (typed_row, flags) in [(false, plain), (true, typed)] {
-                let command = listing_command(format, archive, typed_row).unwrap();
-                assert_eq!(command.get_program(), OsStr::new(bin));
-                assert_eq!(
-                    command.get_args().collect::<Vec<_>>(),
-                    flags
-                        .iter()
-                        .map(OsStr::new)
-                        .chain(std::iter::once(archive.as_os_str()))
-                        .collect::<Vec<_>>()
-                );
+                match resolve_extractor(tool) {
+                    Ok(expected_bin) => {
+                        let command = listing_command(format, archive, typed_row).unwrap();
+                        assert_eq!(command.get_program(), expected_bin.as_os_str());
+                        assert_eq!(
+                            command.get_args().collect::<Vec<_>>(),
+                            flags
+                                .iter()
+                                .map(OsStr::new)
+                                .chain(std::iter::once(archive.as_os_str()))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                    Err(reason) => {
+                        assert_eq!(
+                            listing_command(format, archive, typed_row).unwrap_err(),
+                            reason
+                        );
+                    }
+                }
             }
         }
     }

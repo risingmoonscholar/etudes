@@ -206,8 +206,10 @@ jobs:
       # harmless program, and fails the step if the fence is unavailable.
       - name: cargo test --all inside the keychain fence, leaving nothing in the temp folder
         run: bash scripts/check-temp-leak.sh -- bash scripts/keychain-fenced-test.sh
-      # The suite again with sockets denied by the OS. sandbox-exec is macOS
-      # only; the script exits 2 elsewhere, so the linux job does not run it.
+      # The suite again with sockets denied by the OS. On macOS this uses
+      # Seatbelt (sandbox-exec); on Linux the script uses unprivileged
+      # `unshare --user --map-current-user --net`, which Ubuntu 24.04 AppArmor
+      # restricts by default unless kernel.apparmor_restrict_unprivileged_userns=0.
       - run: bash scripts/no-network-test.sh
       - name: Check the claims the docs make
         run: bash scripts/check-claims.sh

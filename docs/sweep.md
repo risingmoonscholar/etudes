@@ -219,6 +219,7 @@ present: it never reads the tag names (only `--scheme tags` does, to add to
 them), never reads Finder comments, and gives a caller a count, not names or
 paths. Held tagged items are not counted in the "Scanned N items" total; the
 JSON plan reports them separately as `tagged_skipped`. `--include-tagged`
+(macOS only; refused on Linux because Finder tags exist only on macOS)
 organises tagged items anyway; it prints a warning on stderr every time, and
 the tag stays on the item through a move on the same volume. A tagged item that
 would have to cross volumes stays where it is, because a cross-volume copy does
