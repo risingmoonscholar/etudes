@@ -227,10 +227,39 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
                     }
                 }
             }
-            let listing = Command::new("unzip").arg("-Z1").arg(&archive).output();
+            let run = |args: &[&str]| {
+                Command::new("unzip")
+                    .args(args)
+                    .output()
+                    .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                    .unwrap_or_default()
+            };
+            let archive = archive.to_str().unwrap();
+            let fields: Vec<String> = run(&["-Z", "-v", archive])
+                .lines()
+                .filter(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.contains("central directory entry")
+                        || l.contains("general purpose")
+                        || l.contains("extra field")
+                        || l.contains("unicode")
+                        || l.contains("utf")
+                        || l.contains("0x7075")
+                        || l.contains("file system or operating system of origin")
+                })
+                .map(str::to_owned)
+                .collect();
+            let build: Vec<String> = run(&["-v"])
+                .lines()
+                .filter(|l| l.contains("UnZip") || l.contains("UNICODE") || l.contains("ICONV"))
+                .map(str::to_owned)
+                .collect();
             panic!(
-                "{name:?}: {error}; extracted: {seen:?}; unzip -Z1: {:?}",
-                listing.map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                "{name:?}: {error}; extracted: {seen:?}; unzip -Z1: {:?}; entries: {fields:#?}; \
+                 unzip build: {build:?}; LANG={:?} LC_ALL={:?}",
+                run(&["-Z1", archive]),
+                std::env::var("LANG").ok(),
+                std::env::var("LC_ALL").ok(),
             )
         })
     };
