@@ -30,14 +30,17 @@ pub struct Preferences {
     pub digest: String,
 }
 
-pub fn path() -> PathBuf {
-    etude_core::journal::state_dir().join(FILE_NAME)
+pub fn path() -> Result<PathBuf, etude_core::journal::MissingStateFolder> {
+    Ok(etude_core::journal::state_dir()?.join(FILE_NAME))
 }
 
 /// Read the preferences without creating or changing anything. `Ok(None)`
 /// when there is no file.
 pub fn load() -> Result<Option<Preferences>, String> {
-    load_at(&path())
+    let Ok(path) = path() else {
+        return Ok(None);
+    };
+    load_at(&path)
 }
 
 pub(crate) fn load_at(path: &Path) -> Result<Option<Preferences>, String> {
@@ -413,7 +416,7 @@ pub struct Saved {
 /// and renamed over the file, then the folder is flushed. A failure leaves
 /// the old file as it was.
 pub fn save(new: &[MemoryRule]) -> Result<Saved, String> {
-    save_at(&path(), new)
+    save_at(&path().map_err(|e| e.to_string())?, new)
 }
 
 pub(crate) fn save_at(path: &Path, new: &[MemoryRule]) -> Result<Saved, String> {

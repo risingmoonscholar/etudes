@@ -8,7 +8,7 @@ The workspace tests cover sweep, stash, unpack, pack and the multi-call
 `etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 1207 tests
+cargo test --all                # 1211 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -63,7 +63,9 @@ directory containing the Linux binaries to
 both tools as the current unprivileged user. It stops the real move process
 with SIGKILL at file sync, publication and source unlink, then runs the
 ordinary restore commands. Use mount options `uid=1000,gid=1000` and run
-once each with `umask=0002` and `umask=0000`.
+once each with `umask=0002` and `umask=0000`. Also run with
+`fmask=0133,dmask=0022` to verify that a Unix executable held on the mount
+regains mode 0755 and that a read-only file can be restored to the mount.
 
 ## Tests never use your keychain
 

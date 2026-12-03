@@ -52,8 +52,8 @@ fn now() -> u64 {
         .as_secs()
 }
 
-pub fn dir() -> PathBuf {
-    etude_core::journal::state_dir().join("plans")
+pub fn dir() -> Result<PathBuf, etude_core::journal::MissingStateFolder> {
+    Ok(etude_core::journal::state_dir()?.join("plans"))
 }
 
 /// `p-` and the first 16 hex digits of the digest.
@@ -155,7 +155,7 @@ unsafe extern "C" {
 /// The cache folder, made private if it is new and refused if it is not a
 /// real folder of this user.
 fn ensure_dir() -> std::io::Result<PathBuf> {
-    ensure_dir_at(dir())
+    ensure_dir_at(dir()?)
 }
 
 fn ensure_dir_at(dir: PathBuf) -> std::io::Result<PathBuf> {
@@ -274,7 +274,7 @@ pub enum Missing {
 /// record's full digest, which checks the bytes and every observation.
 pub fn find(id: &str) -> Result<(PathBuf, Meta), Missing> {
     use std::os::unix::fs::MetadataExt;
-    let dir = dir();
+    let dir = dir().map_err(|_| Missing::NotFound)?;
     // Only a real folder of this user is the cache; a link is not followed.
     match std::fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() && meta.uid() == unsafe { getuid() } => {}
@@ -294,7 +294,7 @@ pub fn find(id: &str) -> Result<(PathBuf, Meta), Missing> {
 
 /// The record saved for the plan with this full digest, if any.
 pub fn meta_for_digest(digest: &str) -> Option<Meta> {
-    meta_for_digest_in(&dir(), digest)
+    meta_for_digest_in(&dir().ok()?, digest)
 }
 
 fn meta_for_digest_in(dir: &Path, digest: &str) -> Option<Meta> {
@@ -307,7 +307,9 @@ fn meta_for_digest_in(dir: &Path, digest: &str) -> Option<Meta> {
 
 /// Remove a plan and its record.
 pub fn remove(id: &str) {
-    let dir = dir();
+    let Ok(dir) = dir() else {
+        return;
+    };
     let _ = std::fs::remove_file(dir.join(format!("{id}.plan")));
     let _ = std::fs::remove_file(dir.join(format!("{id}.meta")));
 }

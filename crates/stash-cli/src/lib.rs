@@ -207,13 +207,12 @@ fn run_main(args: Vec<String>) -> ExitCode {
     if !args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "version" | "--version" | "-V" | "help" | "verify" | "lesson"
+            "version" | "--version" | "-V" | "help" | "lesson"
         )
-    }) && !args.iter().any(|arg| arg == "--no-journal")
-        && let Err(error) = etude_core::journal::try_state_dir()
+    }) && !flag(&args, "--no-journal")
+        && let Err(error) = etude_core::journal::state_dir()
     {
-        eprintln!("stash: {error}");
-        return refuse(etude_cli_support::reason::Code::MissingInput);
+        return etude_cli_support::missing_state_folder("stash", error);
     }
 
     // The operation lookup must not run the legacy migration used by normal
@@ -1892,10 +1891,12 @@ fn print_unreadable(unreadable: &[batches::Unreadable]) {
 /// one that belongs to that folder. An id still reaches a record that opens.
 /// Why a record did not open. One being written now is not damaged.
 fn record_problem(id: &str, error: &etude_core::journal::JournalError) -> String {
-    if batches::being_written(id, error) {
+    if batches::being_written(id, error)
+        && let Ok(path) = batches::record_path(id)
+    {
         return format!(
             "the undo record {} is being written now: a `stash` or `stash pop` is running on it. Run this again when it finishes.",
-            etude_cli_support::shown(&batches::record_path(id))
+            etude_cli_support::shown(&path)
         );
     }
     etude_cli_support::problems::record_open_problem("stash", id, error)
@@ -2221,7 +2222,9 @@ fn hold_record_saying(id: &str, mut say: impl FnMut()) -> (Option<std::fs::File>
     if !etude_core::journal::valid_journal_id(id) {
         return (None, false);
     }
-    let path = batches::record_path(id);
+    let Ok(path) = batches::record_path(id) else {
+        return (None, false);
+    };
     let mut waited = false;
     let file = hold_record_at(&path, || {
         waited = true;
@@ -2270,7 +2273,10 @@ fn record_in_use(id: &str) -> bool {
     if !etude_core::journal::valid_journal_id(id) {
         return false;
     }
-    open_record(&batches::record_path(id), false).is_ok_and(|file| {
+    let Ok(path) = batches::record_path(id) else {
+        return false;
+    };
+    open_record(&path, false).is_ok_and(|file| {
         matches!(
             file.try_lock_shared(),
             Err(std::fs::TryLockError::WouldBlock)
@@ -3092,8 +3098,7 @@ fn pop_one_item(
 struct Expired {
     journal: etude_core::Journal,
     holding: PathBuf,
-    items: Vec<PathBuf>,
-    bytes: u64,
+    items: Vec<usize>,
 }
 
 /// Every intermediate directory was made and journalled by this stash.
@@ -3131,8 +3136,12 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
         return Err("its holding folder is not where stash made it");
     }
     let mut items = Vec::new();
-    let mut bytes = 0u64;
-    for entry in journal.entries.iter().filter(|entry| entry.is_moved()) {
+    for (index, entry) in journal
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| e.is_moved())
+    {
         let inside = entry
             .to
             .strip_prefix(&holding)
@@ -3166,18 +3175,12 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
         if !parent.starts_with(&real_holding) {
             return Err("a folder on the way to an item is a link");
         }
-        bytes = bytes.saturating_add(
-            batches::tree_usage(&entry.to)
-                .map_err(|_| "an item cannot be checked")?
-                .bytes,
-        );
-        items.push(entry.to.clone());
+        items.push(index);
     }
     Ok(Expired {
         journal,
         holding,
         items,
-        bytes,
     })
 }
 
@@ -3192,33 +3195,60 @@ fn purge_item(path: &Path) -> std::io::Result<()> {
     }
 }
 
+#[derive(Default)]
+struct Purge {
+    items: usize,
+    bytes: u64,
+    complete: bool,
+    changed: Vec<usize>,
+}
+
 /// Delete what one planned batch holds, then its empty holding folder and its
 /// record. Returns the items deleted, their bytes, and whether all of it went.
 /// The one place a stash's payload is deleted: `stash gc` and the purge that
 /// ends a stash both come through here, after [`gc_plan`] accepted the batch.
-fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
-    let mut deleted = 0usize;
-    let mut bytes = 0u64;
-    let mut complete = true;
-    for item in &plan.items {
-        let size = batches::tree_usage(item)
-            .map(|usage| usage.bytes)
-            .unwrap_or(0);
+fn purge_plan(plan: &Expired, dry_run: bool) -> Purge {
+    let mut result = Purge {
+        complete: true,
+        ..Purge::default()
+    };
+    for &index in &plan.items {
+        let entry = &plan.journal.entries[index];
+        let item = &entry.to;
         if !item
             .ancestors()
             .skip(1)
             .take_while(|p| p.starts_with(&plan.holding))
             .all(|p| gc_directory_matches(&plan.journal, p))
         {
-            return (deleted, bytes, false);
+            result.complete = false;
+            return result;
         }
-        match purge_item(item) {
+        let Ok(usage) = batches::tree_usage(item) else {
+            eprintln!(
+                "stash: could not read {}. Kept its undo record.",
+                etude_cli_support::shown(item)
+            );
+            result.complete = false;
+            continue;
+        };
+        if !etude_core::apply::held_item_matches(entry).unwrap_or(false) {
+            result.changed.push(index);
+            eprintln!(
+                "stash: {} changed or cannot be verified. Kept the item and its undo record.",
+                etude_cli_support::shown(item)
+            );
+            result.complete = false;
+            continue;
+        }
+        let deletion = if dry_run { Ok(()) } else { purge_item(item) };
+        match deletion {
             Ok(()) => {
-                deleted += 1;
-                bytes = bytes.saturating_add(size);
+                result.items += 1;
+                result.bytes = result.bytes.saturating_add(usage.bytes);
             }
             Err(error) => {
-                complete = false;
+                result.complete = false;
                 eprintln!(
                     "stash: could not delete an item of {}: {}.",
                     plan.journal.id,
@@ -3227,15 +3257,15 @@ fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
             }
         }
     }
-    complete &= gc_directory_matches(&plan.journal, &plan.holding);
-    if complete {
+    result.complete &= gc_directory_matches(&plan.journal, &plan.holding);
+    if result.complete && !dry_run {
         if selection::is_selection_root(&plan.journal.root) {
             selection::remove_empty_root(&plan.journal);
         } else {
             let _ = std::fs::remove_dir(&plan.holding);
         }
         if let Err(error) = plan.journal.forget() {
-            complete = false;
+            result.complete = false;
             eprintln!(
                 "stash: deleted what {} held, but could not remove its undo record: {}.",
                 plan.journal.id,
@@ -3243,7 +3273,7 @@ fn purge_plan(plan: &Expired) -> (usize, u64, bool) {
             );
         }
     }
-    (deleted, bytes, complete)
+    result
 }
 
 /// What the purge at the end of a stash did.
@@ -3282,10 +3312,10 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
             done.skipped += 1;
             continue;
         };
-        let (deleted, bytes, complete) = purge_plan(&plan);
-        done.items += deleted;
-        done.freed_bytes = done.freed_bytes.saturating_add(bytes);
-        if complete {
+        let result = purge_plan(&plan, false);
+        done.items += result.items;
+        done.freed_bytes = done.freed_bytes.saturating_add(result.bytes);
+        if result.complete {
             done.batches += 1;
         } else {
             done.skipped += 1;
@@ -3410,15 +3440,12 @@ fn cmd_gc(args: &[String]) -> ExitCode {
     let mut failed = 0usize;
     let mut rows = Vec::new();
     for plan in &planned {
-        let deleted;
-        let bytes;
-        let mut complete = true;
-        if dry_run {
-            deleted = plan.items.len();
-            bytes = plan.bytes;
-        } else {
-            (deleted, bytes, complete) = purge_plan(plan);
-        }
+        let Purge {
+            items: deleted,
+            bytes,
+            complete,
+            changed,
+        } = purge_plan(plan, dry_run);
         if complete {
             purged_batches += 1;
         } else {
@@ -3440,6 +3467,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
             ),
             ("reason", reason_json(&plan.journal.metadata)),
             ("complete", j::bool(complete)),
+            ("changed_items", j::arr(changed.into_iter().map(j::num))),
         ]));
         if !flag(args, "--json") {
             let verb = if dry_run { "would delete" } else { "deleted" };
@@ -4264,7 +4292,10 @@ fn cmd_status_id(args: &[String]) -> ExitCode {
         eprintln!("stash: invalid operation id");
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     }
-    let path = etude_core::journal::state_dir().join(format!("stash-{id}.journal"));
+    let path = match etude_core::journal::state_dir() {
+        Ok(dir) => dir.join(format!("stash-{id}.journal")),
+        Err(e) => return etude_cli_support::missing_state_folder("stash", e),
+    };
     match std::fs::symlink_metadata(&path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             eprintln!("stash: no operation found for that id");
@@ -4291,7 +4322,7 @@ fn cmd_status_id(args: &[String]) -> ExitCode {
             #[cfg(not(target_os = "macos"))]
             let missing = format!(
                 "there is no key file at {} (readable only by you), so undo records cannot be read",
-                etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+                etude_cli_support::shown(&path.with_file_name(etude_keep::KEY_FILE))
             );
             eprintln!(
                 "{}",
@@ -5253,7 +5284,10 @@ mod tests {
         assert!(r.error.is_none(), "unexpected undo error: {:?}", r.error);
         journal.save_sealed(&TestSeal).expect("resave journal");
 
-        assert!(journal.path().is_file(), "restore removed the journal");
+        assert!(
+            journal.path().unwrap().is_file(),
+            "restore removed the journal"
+        );
         assert_eq!(find_holding(&root), None, "holding directory survived pop");
         assert!(
             journal_for_root("stash", &TestSeal, &target).0.is_none(),

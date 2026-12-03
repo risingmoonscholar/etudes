@@ -49,6 +49,7 @@ const KEY_FILE_MAX: u64 = 256;
 
 #[derive(Debug)]
 pub enum KeepError {
+    MissingStateFolder(etude_core::journal::MissingStateFolder),
     Keychain(String),
     SuppliedKey,
     Crypto(&'static str),
@@ -66,6 +67,7 @@ pub enum KeepError {
 impl std::fmt::Display for KeepError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            KeepError::MissingStateFolder(e) => e.fmt(f),
             KeepError::SuppliedKey => write!(
                 f,
                 "ETUDE_JOURNAL_KEY must contain exactly 64 ASCII hex digits (32 random bytes)"
@@ -111,13 +113,7 @@ fn unhex(s: &str) -> Option<Vec<u8>> {
         .collect()
 }
 
-/// Where the local key file lives: the journal state directory.
-///
-/// The same directory as `etude_core::journal::state_dir()`, by calling it,
-/// so the key and the journals it seals can never be looked for in two places.
-pub fn state_dir() -> PathBuf {
-    etude_core::journal::state_dir()
-}
+use etude_core::journal::state_dir;
 
 /// A journal sealer over one key, for the tools that only write a record.
 pub struct Keyed(pub [u8; 32]);
@@ -147,13 +143,17 @@ pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
     #[cfg(target_os = "macos")]
     {
         key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
-            stored_key(&state_dir(), keychain_key, |path| {
-                eprintln!(
-                    "etudes: created local journal key at {} (0600)",
-                    path.display()
-                );
-                created(path);
-            })
+            stored_key(
+                &state_dir().map_err(KeepError::MissingStateFolder)?,
+                keychain_key,
+                |path| {
+                    eprintln!(
+                        "etudes: created local journal key at {} (0600)",
+                        path.display()
+                    );
+                    created(path);
+                },
+            )
         })
     }
     #[cfg(not(target_os = "macos"))]
@@ -163,7 +163,7 @@ pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
         // attempt to execute /usr/bin/security here.
         key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
             stored_key(
-                &state_dir(),
+                &state_dir().map_err(KeepError::MissingStateFolder)?,
                 || Err(KeepError::Keychain(String::new())),
                 |path| {
                     eprintln!(
@@ -185,13 +185,18 @@ pub fn key_if_present() -> Result<Option<[u8; 32]>, KeepError> {
     #[cfg(target_os = "macos")]
     {
         key_if_present_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
-            existing_key(&state_dir(), read_key)
+            existing_key(
+                &state_dir().map_err(KeepError::MissingStateFolder)?,
+                read_key,
+            )
         })
     }
     #[cfg(not(target_os = "macos"))]
     {
         key_if_present_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
-            existing_key(&state_dir(), || Ok(None))
+            existing_key(&state_dir().map_err(KeepError::MissingStateFolder)?, || {
+                Ok(None)
+            })
         })
     }
 }
@@ -593,14 +598,17 @@ pub fn destroy_key() -> bool {
     if std::env::var_os("ETUDE_JOURNAL_KEY").is_some() {
         return false;
     }
+    let Ok(dir) = state_dir() else {
+        return false;
+    };
     #[cfg(target_os = "macos")]
     {
-        destroy_stored_key(&state_dir(), destroy_keychain_key)
+        destroy_stored_key(&dir, destroy_keychain_key)
     }
     #[cfg(not(target_os = "macos"))]
     {
         // On Linux there is no keychain store; an already-absent key file is gone.
-        destroy_stored_key(&state_dir(), || true)
+        destroy_stored_key(&dir, || true)
     }
 }
 
@@ -914,6 +922,7 @@ mod key_file_tests {
 
     /// Serializes the tests that read or change `ETUDE_STATE_DIR`, which is
     /// process-wide; without it one test can see another's value mid-run.
+    #[cfg(target_os = "linux")]
     static STATE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     const HEX: &str = "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a";
@@ -1195,12 +1204,6 @@ mod key_file_tests {
         let dir = Dir::new("destroy-keychain");
         assert!(destroy_stored_key(&dir.0, || true));
         assert!(!destroy_stored_key(&dir.0, || false));
-    }
-
-    #[test]
-    fn the_key_file_lives_beside_the_journals() {
-        let _env = STATE_ENV.lock().unwrap_or_else(|e| e.into_inner());
-        assert_eq!(state_dir(), etude_core::journal::state_dir());
     }
 
     #[test]

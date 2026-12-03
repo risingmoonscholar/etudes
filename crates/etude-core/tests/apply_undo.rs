@@ -1682,7 +1682,7 @@ fn fat_move_writes_a_released_three_field_done_frame() {
     let mut journal = Journal::load_sealed("test", &applied.journal_id, &TestSeal).unwrap();
     assert_eq!(journal.entries[0].method, Method::CopyUnlink);
     assert_eq!(journal.entries[0].mtime_secs, 0);
-    let raw = fs::read(journal.path()).unwrap();
+    let raw = fs::read(journal.path().unwrap()).unwrap();
     let mut frames = raw.as_slice();
     let mut done = Vec::new();
     while !frames.is_empty() {
@@ -1700,6 +1700,30 @@ fn fat_move_writes_a_released_three_field_done_frame() {
     assert_eq!(
         source.metadata().unwrap().permissions().mode() & 0o7777,
         0o600
+    );
+    // Old journals lack an original mode. The mode granted by the holding
+    // mount must not silently become the restored file's permissions.
+    let applied =
+        apply::apply_with_faults_for_tests(&plan, "test", Some(&TestSeal), Default::default())
+            .unwrap();
+    let mut legacy = Journal::load_sealed("test", &applied.journal_id, &TestSeal).unwrap();
+    legacy.metadata.original_modes.clear();
+    legacy.save_sealed(&TestSeal).unwrap();
+    let held = fs::metadata(&legacy.entries[0].to)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    let report = apply::undo(&mut legacy, &TestSeal);
+    assert_eq!(report.restored, 1, "{:?}", report.error);
+    let restored = source.metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(restored, held & 0o600);
+    assert_eq!(
+        report
+            .move_notices
+            .iter()
+            .any(|n| n.message.contains("No original mode")),
+        held != restored
     );
     fs::remove_file(source).unwrap();
 }
@@ -2186,7 +2210,8 @@ fn a_torn_final_frame_still_lets_undo_restore_everything() {
     // record whose body never arrives. Four bytes, exactly what CI showed.
     let jpath = Journal::load_sealed("test", &rep.journal_id, &TestSeal)
         .expect("journal loads")
-        .path();
+        .path()
+        .unwrap();
     let mut raw = fs::read(&jpath).expect("read journal");
     raw.extend_from_slice(&4144u32.to_le_bytes());
     fs::write(&jpath, &raw).expect("write torn journal");
@@ -2248,7 +2273,7 @@ fn a_journal_missing_several_records_restores_nothing() {
     // Cut back to the base frame plus nothing: every entry reads Planned while
     // every file is at its destination. A truncation on a frame boundary, so
     // the tail does not even register as torn.
-    let jpath = full.path();
+    let jpath = full.path().unwrap();
     let raw = fs::read(&jpath).expect("read");
     let base_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
     fs::write(&jpath, &raw[..4 + base_len]).expect("truncate");
@@ -2520,7 +2545,7 @@ fn a_single_contended_destination_is_restored_by_its_recorded_owner() {
 fn unjournalled_moves_and_unproven_owners_still_refuse() {
     let _g = lock();
     let (root, mut journals) = contended_journals("unproven", 5);
-    let before = fs::read(journals[0].path()).unwrap();
+    let before = fs::read(journals[0].path().unwrap()).unwrap();
     // The files exist, but the process that moved them left no journal.
     assert_eq!(apply::next_undo_journal(&journals[..1], &TestSeal), Some(0));
     assert_eq!(apply::undo(&mut journals[0], &TestSeal).unrecorded_moves, 4);
@@ -2536,7 +2561,7 @@ fn unjournalled_moves_and_unproven_owners_still_refuse() {
     }
     assert_eq!(apply::next_undo_journal(&journals, &TestSeal), Some(0));
     assert_eq!(apply::undo(&mut journals[0], &TestSeal).unrecorded_moves, 4);
-    assert_eq!(fs::read(journals[0].path()).unwrap(), before);
+    assert_eq!(fs::read(journals[0].path().unwrap()).unwrap(), before);
     for i in 0..5 {
         assert!(!root.join(format!("file-{i}")).exists());
         assert_eq!(
@@ -2972,7 +2997,7 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
     assert_eq!(j.metadata.reason, metadata.reason);
     assert_eq!(j.metadata.expires_at, metadata.expires_at);
     assert_eq!(j.metadata.created, metadata.created);
-    let raw = fs::read(j.path()).unwrap();
+    let raw = fs::read(j.path().unwrap()).unwrap();
     assert!(
         !raw.windows(b"tidy before".len())
             .any(|w| w == b"tidy before"),

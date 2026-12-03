@@ -279,13 +279,12 @@ fn run_main(args: Vec<String>) -> ExitCode {
     if !args.first().is_some_and(|arg| {
         matches!(
             arg.as_str(),
-            "version" | "--version" | "-V" | "help" | "verify" | "lesson"
+            "version" | "--version" | "-V" | "help" | "lesson"
         )
-    }) && !args.iter().any(|arg| arg == "--no-journal")
-        && let Err(error) = etude_core::journal::try_state_dir()
+    }) && !has(&args, "--no-journal")
+        && let Err(error) = etude_core::journal::state_dir()
     {
-        eprintln!("sweep: {error}");
-        return refusal(etude_cli_support::reason::Code::MissingInput, None);
+        return etude_cli_support::missing_state_folder("sweep", error);
     }
 
     // Status is a strictly read-only journal query. It must run before legacy
@@ -453,9 +452,14 @@ fn cmd_status(args: &[String]) -> ExitCode {
             let missing =
                 "there is no key in the login keychain, so undo records cannot be read".to_owned();
             #[cfg(not(target_os = "macos"))]
+            let dir = match etude_core::journal::state_dir() {
+                Ok(dir) => dir,
+                Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+            };
+            #[cfg(not(target_os = "macos"))]
             let missing = format!(
                 "there is no key file at {} (readable only by you), so undo records cannot be read",
-                etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+                etude_cli_support::shown(&dir.join(etude_keep::KEY_FILE))
             );
             eprintln!(
                 "{}",
@@ -661,7 +665,10 @@ fn record_held_by_another(id: &str) -> bool {
     if !etude_core::journal::valid_journal_id(id) {
         return false;
     }
-    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    let Ok(dir) = etude_core::journal::state_dir() else {
+        return false;
+    };
+    let path = dir.join(format!("sweep-{id}.journal"));
     let Some(file) = open_record_for_lock(&path) else {
         return false;
     };
@@ -740,7 +747,10 @@ fn status_record_being_written(id: &str) -> ExitCode {
         Some(Subject::wait("journal", None)),
     ));
     etude_cli_support::envelope::status("error");
-    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    let path = match etude_core::journal::state_dir() {
+        Ok(dir) => dir.join(format!("sweep-{id}.journal")),
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
     eprintln!(
         "sweep: cannot report it now: an apply or undo is writing the undo record {} at this\n\
          moment, so it changed each time sweep read it. It is not damaged. Nothing was changed.\n\
@@ -2310,7 +2320,7 @@ fn memory_report(
     args: &[String],
 ) -> Option<(String, String)> {
     use etude_core::json as j;
-    let file = preferences::path();
+    let file = preferences::path().ok()?;
     if has(args, "--no-memory") {
         return Some((
             j::obj(&[
@@ -2896,7 +2906,10 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
                 Err(error) => {
                     return etude_cli_support::problems::plan_export_problem(
                         "sweep",
-                        &plan_cache::dir(),
+                        &match plan_cache::dir() {
+                            Ok(p) => p,
+                            Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+                        },
                         &bound.root,
                         &error,
                     )
@@ -4440,7 +4453,10 @@ fn preferences_saved_detail(
                 "replaced",
                 j::arr(replaced.iter().map(preferences::rule_json)),
             ),
-            ("file", j::path(&preferences::path())),
+            (
+                "file",
+                preferences::path().map_or_else(|_| "null".into(), |p| j::path(&p)),
+            ),
             ("written", j::bool(written)),
         ]),
     );
@@ -4480,7 +4496,11 @@ fn finish_after_apply(after: Option<AfterApply>, complete: bool, mut code: ExitC
         preferences_saved_detail("nothing_new", None, &[], &[], false);
         return code;
     }
-    let file = etude_cli_support::shown(&preferences::path());
+    let path = match preferences::path() {
+        Ok(p) => p,
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
+    let file = etude_cli_support::shown(&path);
     match preferences::save(&rules) {
         Ok(saved) => {
             if saved.written {
@@ -4528,7 +4548,7 @@ fn finish_after_apply(after: Option<AfterApply>, complete: bool, mut code: ExitC
             etude_cli_support::envelope::status("incomplete");
             code = failure(
                 etude_cli_support::reason::Code::ProfileWriteFailed,
-                profile_subject(&preferences::path()),
+                profile_subject(&path),
             );
         }
     }
@@ -4590,7 +4610,10 @@ fn save_routes_refusal(error: &existing_profile::PrepareError, maps: &[plan::Map
         .iter()
         .map(|map| (map.ext.clone(), map.folder.clone()))
         .collect();
-    let profile = existing_profile::profile_location();
+    let profile = match existing_profile::profile_location() {
+        Ok(p) => p,
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
     routes_saved_detail(
         "not_saved",
         Some("refused_before_moves"),
@@ -5395,7 +5418,10 @@ fn cmd_propose(args: &[String]) -> ExitCode {
             Err(error) => {
                 return etude_cli_support::problems::plan_export_problem(
                     "sweep",
-                    &plan_cache::dir(),
+                    &match plan_cache::dir() {
+                        Ok(p) => p,
+                        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+                    },
                     &proposed.plan.root,
                     &error,
                 )
@@ -6080,7 +6106,9 @@ fn hold_for_undo(id: &str, doing: &str) -> Option<std::fs::File> {
     if !etude_core::journal::valid_journal_id(id) {
         return None;
     }
-    let path = etude_core::journal::state_dir().join(format!("sweep-{id}.journal"));
+    let path = etude_core::journal::state_dir()
+        .ok()?
+        .join(format!("sweep-{id}.journal"));
     hold_record(&path, id, doing)
 }
 
@@ -6331,7 +6359,7 @@ fn routes_kept_line(j: &etude_core::Journal) -> Option<String> {
         .join(", ");
     Some(format!(
         "  Saved routes stay in the routes profile ({list}). To drop one, delete its [[routes]] block from {}",
-        etude_cli_support::shown(&existing_profile::profile_location())
+        etude_cli_support::shown(&existing_profile::profile_location().ok()?)
     ))
 }
 
@@ -7111,7 +7139,11 @@ fn forget_shared_key_consent() -> bool {
     );
     #[cfg(not(target_os = "macos"))]
     {
-        let key_file = etude_keep::state_dir().join(etude_keep::KEY_FILE);
+        let dir = match etude_core::journal::state_dir() {
+            Ok(dir) => dir,
+            Err(_) => return false,
+        };
+        let key_file = dir.join(etude_keep::KEY_FILE);
         println!(
             "\n\
   sweep and stash share one journal key at {} (mode 0600, readable only by you).\n\
@@ -7137,7 +7169,10 @@ fn destroy_shared_key() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
-    let key_file = etude_keep::state_dir().join(etude_keep::KEY_FILE);
+    let key_file = match etude_core::journal::state_dir() {
+        Ok(dir) => dir.join(etude_keep::KEY_FILE),
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
     let local = std::fs::symlink_metadata(&key_file).is_ok();
     if etude_keep::destroy_key() {
         if local {
@@ -7210,8 +7245,11 @@ fn explain_kept_stash_records(records: &[PathBuf], shown_dir: &str) {
     };
     #[cfg(not(target_os = "macos"))]
     let key = {
-        let key_file =
-            etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE));
+        let dir = match etude_core::journal::state_dir() {
+            Ok(dir) => dir,
+            Err(_) => return,
+        };
+        let key_file = etude_cli_support::shown(&dir.join(etude_keep::KEY_FILE));
         if std::env::var_os("ETUDE_JOURNAL_KEY").is_some() {
             format!(
                 "the key in ETUDE_JOURNAL_KEY, which forget cannot destroy, or the key file at {key_file}"
@@ -7249,9 +7287,14 @@ fn warn_stash_records_lose_their_key(count: usize) {
     #[cfg(target_os = "macos")]
     let target = "the keychain key".to_owned();
     #[cfg(not(target_os = "macos"))]
+    let dir = match etude_core::journal::state_dir() {
+        Ok(dir) => dir,
+        Err(_) => return,
+    };
+    #[cfg(not(target_os = "macos"))]
     let target = format!(
         "the journal key at {}",
-        etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+        etude_cli_support::shown(&dir.join(etude_keep::KEY_FILE))
     );
     eprintln!(
         "sweep: --yes destroys {target} now. {} made with it will no longer\n\
@@ -7265,7 +7308,10 @@ fn cmd_forget(args: &[String]) -> ExitCode {
     use std::io::IsTerminal;
 
     use etude_cli_support::reason::{Code, Subject};
-    let dir = etude_core::journal::state_dir();
+    let dir = match etude_core::journal::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
     let shown_dir = etude_cli_support::shown(&dir);
     let mut n = 0;
     let mut stash_records = Vec::new();
@@ -7370,7 +7416,10 @@ fn cmd_forget(args: &[String]) -> ExitCode {
 }
 
 fn verify() -> ExitCode {
-    let dir = etude_core::journal::state_dir();
+    let dir = match etude_core::journal::state_dir() {
+        Ok(dir) => dir,
+        Err(e) => return etude_cli_support::missing_state_folder("sweep", e),
+    };
     let count = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -8356,7 +8405,7 @@ mod tests {
         let _env = STATE_DIR_ENV.lock().unwrap_or_else(|e| e.into_inner());
         unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
 
-        let dir = etude_core::journal::state_dir();
+        let dir = etude_core::journal::state_dir().unwrap();
         let mut sweep = 0;
         let mut stash_present = false;
         for e in std::fs::read_dir(&dir).unwrap().flatten() {

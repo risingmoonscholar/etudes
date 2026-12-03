@@ -173,11 +173,11 @@ fn move_with(
         let e = match link_pinned(&pinned, &dst_dir, dst) {
             Ok(()) => {
                 let id = identity(&md);
-                let result = sync_link(&directory)
+                let result = super::supported_directory_sync(sync_link(&directory))
                     .and_then(|()| remove_source(&src_dir, src, &pinned, &dst_dir, dst, id));
                 return result.map(|()| Method::Rename.into()).map_err(|e| {
                     let intact = pinned.metadata().is_ok_and(|md| md.nlink() > 1);
-                    rollback_published(e, intact, &dst_dir, dst, &pinned)
+                    rollback_copy(e, intact, &dst_dir, dst, &pinned)
                 });
             }
             Err(e) => e,
@@ -405,21 +405,24 @@ fn unlink_pinned(directory: &File, name: &OsStr, pinned: &File) -> io::Result<()
     unlink_at(directory, name)
 }
 
-fn rollback_published(
+fn rollback_copy(
     error: io::Error,
     source_exists: bool,
     directory: &File,
     name: &OsStr,
     pinned: &File,
 ) -> io::Error {
-    if source_exists {
-        match unlink_pinned(directory, name, pinned) {
-            Ok(()) => return error,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return error,
-            Err(_) => {}
-        }
+    if source_exists && unlink_pinned(directory, name, pinned).is_ok() {
+        return error;
     }
-    copy_left_behind(error)
+    if pinned
+        .metadata()
+        .is_ok_and(|md| identity_at(directory, name).ok() == Some(identity(&md)))
+    {
+        copy_left_behind(error, name)
+    } else {
+        error
+    }
 }
 
 fn remove_source(
@@ -787,11 +790,9 @@ impl CopyPermissions {
             Self::Forward(Some(planned)) if planned != source => {
                 Err(source_changed(SourceChanged::Item))
             }
-            Self::Restore(Some(original)) => Ok(source & original),
+            Self::Restore(Some(original)) => Ok(original),
             Self::Restore(None) if matches!(mount.kind, b"vfat" | b"msdos" | b"exfat") => {
-                Err(io::Error::other(
-                    "the holding volume masks permissions and this undo record has no original mode; restore the file manually",
-                ))
+                Ok(source & 0o600)
             }
             _ => Ok(source),
         }
@@ -914,15 +915,6 @@ fn copy_unlink(
     let result = (|| {
         let created = copy.metadata()?;
         let made = identity(&created);
-        if let CopyPermissions::Restore(Some(original)) = permissions
-            && synthetic
-            && created.mode() & 0o7777 & !original != 0
-        {
-            let details = access_notices(original, created.mode()).join(", ");
-            return Err(io::Error::other(format!(
-                "the destination would grant permissions beyond the original mode {original:o}: {details}"
-            )));
-        }
         if stage.is_some() {
             // A synthetic filesystem can assign ownership or mask permissions.
             // Check the real empty stage before writing a single source byte.
@@ -975,12 +967,16 @@ fn copy_unlink(
         if bytes != before.len() || copied.len() != bytes {
             return Err(io::Error::other(COPY_MISMATCH));
         }
-        if let CopyPermissions::Restore(Some(original)) = permissions
-            && copied.mode() & 0o7777 & !original != 0
-        {
+        let effective = copied.mode() & 0o7777;
+        let mode_ok = match permissions {
+            CopyPermissions::Restore(Some(_)) => effective == mode,
+            CopyPermissions::Restore(None) => effective & !mode == 0,
+            CopyPermissions::Forward(_) => true,
+        };
+        if !mode_ok {
             return Err(io::Error::other(format!(
-                "the destination would grant permissions beyond the original mode {original:o}: {}",
-                access_notices(original, copied.mode()).join(", ")
+                "the destination could not restore permissions {mode:04o} (effective mode {:04o})",
+                copied.mode() & 0o7777
             )));
         }
         if !synthetic && (copied.mode() & 0o7777 != mode || copied.mtime() != before.mtime()) {
@@ -1016,7 +1012,7 @@ fn copy_unlink(
         // The file sync above covers its data and metadata. Persist the name
         // after publication and before the final source checks and unlink.
         // https://man7.org/linux/man-pages/man2/fsync.2.html
-        sync_directory(&directory)?;
+        super::supported_directory_sync(sync_directory(&directory))?;
         #[cfg(test)]
         tests::run_after_copy();
         if verify_copy_access(&copy, dst_mount)? != copy_label
@@ -1050,6 +1046,14 @@ fn copy_unlink(
                 notices.push(format!("Kept the original permissions. Copying the holding volume's mode would have made the file {gained}."));
             }
         }
+        if matches!(permissions, CopyPermissions::Restore(None))
+            && before.mode() & 0o7777 != effective
+        {
+            notices.push(format!(
+                "No original mode was recorded. Restored mode {effective:04o} from holding mode {:04o}.",
+                before.mode() & 0o7777
+            ));
+        }
         if source_label != copy_label {
             notices.push("The copy uses the destination SELinux context.".to_owned());
         }
@@ -1062,31 +1066,25 @@ fn copy_unlink(
         // The open source pins its inode. A positive link count means it is
         // still reachable, including when its original name was moved aside.
         // https://man7.org/linux/man-pages/man2/unlink.2.html
-        if published {
-            let source_exists = source.metadata().is_ok_and(|md| md.nlink() > 0);
-            rollback_published(e, source_exists, dst_dir, dst, &copy)
-        } else if let Some(name) = stage {
-            if !source.metadata().is_ok_and(|md| md.nlink() > 0) {
-                return io::Error::other(format!(
-                    "{e}. Kept stage {name:?} because the source could not be found"
-                ));
-            }
-            match unlink_pinned(&directory, &name, &copy) {
-                Ok(()) => e,
-                Err(cleanup) if cleanup.kind() == io::ErrorKind::NotFound => e,
-                Err(cleanup) => {
-                    io::Error::other(format!("{e}. Could not clean up stage {name:?}: {cleanup}"))
-                }
-            }
+        let name = if published {
+            Some(dst)
+        } else {
+            stage.as_deref()
+        };
+        if let Some(name) = name {
+            let intact = source.metadata().is_ok_and(|md| md.nlink() > 0);
+            rollback_copy(e, intact, &directory, name, &copy)
         } else {
             e
         }
     })?;
-    // The unlink is a change to the source directory. On failure keep the
-    // published file and the pending journal entry, even for a hard-linked source.
+    // The source name is already gone. Record the move even if the directory
+    // cannot confirm durability.
     // https://man7.org/linux/man-pages/man2/fsync.2.html
-    sync_directory(&source_directory)?;
-    Ok(outcome)
+    Ok(super::finish_copy(
+        sync_directory(&source_directory),
+        outcome,
+    ))
 }
 
 // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/stat.h#L27-L40
@@ -1540,7 +1538,7 @@ mod tests {
         let src_parent = open_checked_folder(&dir.0, None).unwrap();
         let dst_parent = open_checked_folder(&dest_dir, None).unwrap();
         let mut syncs = Vec::new();
-        let error = copy_unlink(
+        let outcome = copy_unlink(
             &src_parent,
             OsStr::new("source"),
             identity(&source.metadata().unwrap()),
@@ -1558,7 +1556,7 @@ mod tests {
                 }
             },
         )
-        .unwrap_err();
+        .unwrap();
         assert_eq!(
             syncs,
             [
@@ -1566,7 +1564,13 @@ mod tests {
                 identity(&src_parent.metadata().unwrap())
             ]
         );
-        assert_eq!(error.to_string(), "source directory sync failed");
+        assert!(
+            outcome
+                .notices
+                .last()
+                .unwrap()
+                .contains("source directory sync failed")
+        );
         assert_eq!(fs::read(dest_dir.join("dest")).unwrap(), b"held");
     }
 
@@ -2184,7 +2188,7 @@ mod tests {
             fs::remove_file(&swapped).unwrap();
             fs::write(swapped, b"another writer").unwrap();
         })));
-        assert!(super::super::is_copy_left_behind(
+        assert!(!super::super::is_copy_left_behind(
             &dir.force_error(io::ErrorKind::CrossesDevices).unwrap_err()
         ));
         assert_eq!(fs::read(&dest).unwrap(), b"another writer");

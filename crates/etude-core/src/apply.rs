@@ -34,10 +34,78 @@ use crate::plan::{BindingContext, BoundPlan, Plan};
 mod linux;
 #[cfg(target_os = "linux")]
 use linux::{identity_at, move_into_validated, open_checked_folder};
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod stage_notice;
 
 const COPY_MISMATCH: &str = "cross-device copy size mismatch";
+
+// Some filesystems have no directory fsync operation. File sync errors
+// still propagate before publication. https://man7.org/linux/man-pages/man2/fsync.2.html
+// https://github.com/torvalds/linux/blob/v6.14/fs/sync.c (vfs_fsync_range)
+fn supported_directory_sync(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+fn finish_copy(source_sync: io::Result<()>, mut outcome: MoveOutcome) -> MoveOutcome {
+    if let Err(error) = supported_directory_sync(source_sync) {
+        outcome.notices.push(format!(
+            "The move finished, but syncing the source directory failed: {error}"
+        ));
+    }
+    outcome
+}
+
+#[cfg(target_os = "macos")]
+fn sync_file(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Rust uses F_FULLFSYNC without a fallback. Some filesystems implement only fsync.
+    // https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/fs/unix.rs
+    // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fcntl.2
+    full_sync_or_fsync(file.sync_all(), || {
+        unsafe extern "C" {
+            fn fsync(fd: i32) -> i32;
+        }
+        loop {
+            // SAFETY: the borrowed file owns this descriptor throughout the call.
+            if unsafe { fsync(file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn full_sync_or_fsync(
+    result: io::Result<()>,
+    fsync: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match result {
+        // Darwin sys/errno.h: ENOTTY (25), for an unsupported control operation.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) || e.raw_os_error() == Some(25) =>
+        {
+            fsync()
+        }
+        result => result,
+    }
+}
 
 /// A Finder tag arrived on the original while it was copied to another
 /// disk, and the copy could not be removed. The original keeps its tag.
@@ -56,7 +124,7 @@ pub fn is_copy_mismatch(error: &io::Error) -> bool {
 /// source was gone and it was the only one left. It wraps the error that
 /// stopped the move.
 #[derive(Debug)]
-struct CopyLeftBehind(io::Error);
+struct CopyLeftBehind(io::Error, std::ffi::OsString);
 
 impl std::fmt::Display for CopyLeftBehind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -70,8 +138,8 @@ impl std::error::Error for CopyLeftBehind {
     }
 }
 
-fn copy_left_behind(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), CopyLeftBehind(error))
+fn copy_left_behind(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
+    io::Error::new(error.kind(), CopyLeftBehind(error, leaf.to_owned()))
 }
 
 /// True when a failed move left a copy or a second name at its destination.
@@ -79,6 +147,11 @@ pub fn is_copy_left_behind(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<CopyLeftBehind>())
+}
+
+fn left_copy_path(error: &io::Error, destination: &Path) -> Option<PathBuf> {
+    let left = error.get_ref()?.downcast_ref::<CopyLeftBehind>()?;
+    Some(destination.with_file_name(&left.1))
 }
 
 /// Why a move that left a copy failed, for the caller to print beside the
@@ -941,7 +1014,7 @@ fn apply_plan_with_structured_progress(
             }
         }
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for stage in stage_notice::find(j.entries.iter().filter_map(|e| e.to.parent()), None) {
             eprintln!("{}", stage_notice::notice(&stage));
         }
@@ -1087,7 +1160,7 @@ fn apply_plan_with_structured_progress(
             // and lock checks. The move below takes the item out of that
             // folder only while both hold.
             let source = SourceCheck {
-                #[cfg(target_os = "linux")]
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
                 operation: &id,
                 #[cfg(target_os = "linux")]
                 permissions: linux::CopyPermissions::Forward(
@@ -1132,7 +1205,7 @@ fn apply_plan_with_structured_progress(
                 // The move failed and could not take back the copy it made.
                 // Stop, and name that copy: the item was not moved.
                 Err(error) if is_copy_left_behind(&error) => {
-                    copy_left = Some(to.clone());
+                    copy_left = left_copy_path(&error, &to);
                     return Err(ApplyError::Io(left_copy_reason(error)));
                 }
                 Err(error) if is_folder_changed(&error) => {
@@ -1200,7 +1273,7 @@ fn apply_plan_with_structured_progress(
                     .parent()
                     .and_then(|parent| validated_identity(&j, parent));
                 let back = SourceCheck {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
                     operation: &id,
                     #[cfg(target_os = "linux")]
                     permissions: linux::CopyPermissions::Restore(
@@ -1274,7 +1347,10 @@ fn apply_plan_with_structured_progress(
             tagged_not_returned,
             hold_record_failed,
             journal_id: id,
-            journal_path: sealer.map(|_| j.path()),
+            journal_path: sealer
+                .map(|_| j.path())
+                .transpose()
+                .map_err(ApplyError::Journal)?,
             ..Default::default()
         })
     })();
@@ -1566,7 +1642,7 @@ fn apply_tags(
         progress(*event);
     }
     progress_writer.finish().map_err(ApplyError::Journal)?;
-    report.journal_path = Some(j.path());
+    report.journal_path = Some(j.path().map_err(ApplyError::Journal)?);
     Ok(report)
 }
 
@@ -2253,7 +2329,7 @@ fn source_change(error: &io::Error) -> Option<SourceChanged> {
 /// it was last checked by path. `None` holds nothing.
 #[derive(Debug, Clone, Copy)]
 struct SourceCheck<'a> {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     operation: &'a str,
     #[cfg(target_os = "linux")]
     permissions: linux::CopyPermissions,
@@ -2267,7 +2343,7 @@ impl<'a> SourceCheck<'a> {
     /// Hold nothing: the folder is opened by path, as `move_one` always has.
     fn unchecked(path: &'a Path) -> Self {
         Self {
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
             operation: "standalone",
             #[cfg(target_os = "linux")]
             permissions: linux::CopyPermissions::Forward(None),
@@ -2289,7 +2365,7 @@ fn move_into_validated(
     to: &Path,
     expected: Option<(u64, u64)>,
 ) -> io::Result<MoveOutcome> {
-    move_into_validated_with(source, to, expected, rename_excl_at).map(Into::into)
+    move_into_validated_with(source, to, expected, rename_excl_at)
 }
 
 #[cfg(target_os = "macos")]
@@ -2298,18 +2374,11 @@ fn move_into_validated_with(
     to: &Path,
     expected: Option<(u64, u64)>,
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     let (source_folder, source_leaf) = open_source(source)?;
     let (parent, leaf) = split_path(to)?;
     let folder = open_checked_folder(parent, expected)?;
-    move_into_folder(
-        source.path,
-        &source_folder,
-        source_leaf,
-        &folder,
-        leaf,
-        rename,
-    )
+    move_into_folder(source, &source_folder, source_leaf, &folder, leaf, rename)
 }
 
 /// Open the folder a move's source is in, held to its recorded identity the
@@ -2607,13 +2676,13 @@ fn undo_copy(
     source_exists: bool,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
-    made: (u64, u64),
+    made: Option<(u64, u64)>,
 ) -> io::Error {
-    let still_ours = identity_at(folder, leaf).is_ok_and(|now| now == made);
-    if source_exists && still_ours && unlink_at(folder, leaf).is_ok() {
-        error
+    let still_ours = made.is_some_and(|id| identity_at(folder, leaf).ok() == Some(id));
+    if still_ours && (!source_exists || unlink_at(folder, leaf).is_err()) {
+        copy_left_behind(error, leaf)
     } else {
-        copy_left_behind(error)
+        error
     }
 }
 
@@ -2749,6 +2818,7 @@ const COPY_DATA_AND_STAT_FLAGS: u32 = COPYFILE_STAT | COPYFILE_DATA | COPYFILE_E
 /// a link. A failed copy removes the file it created.
 #[cfg(target_os = "macos")]
 fn copy_data_and_stat(
+    operation: &str,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
@@ -2769,9 +2839,13 @@ fn copy_data_and_stat(
     }
     // SAFETY: openat returned a new descriptor that nothing else owns.
     let source = unsafe { fs::File::from_raw_fd(source_fd) };
-    let (stage, copy) = reserve_copy_stage(folder, leaf)?;
+    let (stage, copy) = reserve_copy_stage(folder, leaf, operation)?;
     use std::os::unix::fs::MetadataExt;
-    let made = copy.metadata().map(|m| (m.dev(), m.ino()))?;
+    // Empty files on Apple FAT filesystems can acquire a different file ID
+    // on their first write. Sample the open file at publication or rollback.
+    // https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdos_appex/FATVolume.m#L94-L119
+    // https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L6455-L6460
+    let made = || copy.metadata().map(|m| (m.dev(), m.ino()));
     let outcome = (|| {
         // Short-name aliases and filesystem collation can identify two
         // spellings as one entry. Check before writing any source bytes.
@@ -2800,13 +2874,18 @@ fn copy_data_and_stat(
         if source.metadata()?.len() != copy.metadata()?.len() {
             return Err(io::Error::other(COPY_MISMATCH));
         }
-        copy.sync_all()?;
-        if identity_at(folder, &stage)? != made {
+        sync_file(&copy)?;
+        if identity_at(folder, &stage)? != made()? {
             return Err(io::Error::other("the staging name changed during the move"));
         }
         // renameatx_np(RENAME_EXCL) atomically publishes the complete copy.
         // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/rename.2
-        rename_excl_at(folder, &stage, folder, leaf)
+        match rename_excl_at(folder, &stage, folder, leaf) {
+            Err(e) if e.raw_os_error() == Some(at::ENOTSUP) => {
+                rename_if_absent(folder, &stage, folder, leaf)
+            }
+            result => result,
+        }
     })();
     let outcome = match outcome {
         Ok(()) => Ok((source, copy)),
@@ -2815,7 +2894,7 @@ fn copy_data_and_stat(
             source.metadata().is_ok_and(|m| m.nlink() > 0),
             folder,
             &stage,
-            made,
+            made().ok(),
         )),
     };
     crate::scan::observe_read("cross_device_bytes", outcome)
@@ -2825,6 +2904,7 @@ fn copy_data_and_stat(
 fn reserve_copy_stage(
     folder: &fs::File,
     final_name: &std::ffi::OsStr,
+    operation: &str,
 ) -> io::Result<(std::ffi::OsString, fs::File)> {
     use std::os::fd::{AsRawFd, FromRawFd};
     use std::os::unix::ffi::OsStrExt;
@@ -2832,7 +2912,7 @@ fn reserve_copy_stage(
     static NEXT: AtomicU64 = AtomicU64::new(0);
     for _ in 0..128 {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let stage = std::ffi::OsString::from(format!(".etude-stage-{}-{n}", std::process::id()));
+        let stage = std::ffi::OsString::from(format!(".etude-stage-{operation}-{n}"));
         if stage.as_bytes().eq_ignore_ascii_case(final_name.as_bytes()) {
             continue;
         }
@@ -2875,31 +2955,32 @@ fn move_one_macos_with(
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
 ) -> io::Result<Method> {
     move_into_validated_with(SourceCheck::unchecked(from), to, None, rename)
+        .map(|outcome| outcome.method)
 }
 
 /// Move between two opened folders. `from` is the source's path, used only
 /// for the Finder tag check, which macOS can make only by path.
 #[cfg(target_os = "macos")]
 fn move_into_folder(
-    from: &Path,
+    source: SourceCheck<'_>,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     match rename(from_folder, from_leaf, folder, leaf) {
         // One syscall, no crash window, refuses to clobber. See rename_excl_at.
-        Ok(()) => Ok(Method::Rename),
+        Ok(()) => Ok(Method::Rename.into()),
         // EXDEV: cross-device, copy exclusively, verify, then unlink source.
         Err(e) if e.raw_os_error() == Some(at::EXDEV) => {
-            copy_unlink(from, from_folder, from_leaf, folder, leaf)
+            copy_unlink(source, from_folder, from_leaf, folder, leaf)
         }
         // ENOTSUP: a filesystem without renameatx_np. Fall back to
         // link+unlink, which keeps the old crash window on that volume only;
         // undo's successor-entry recovery covers it.
         Err(e) if e.raw_os_error() == Some(at::ENOTSUP) => {
-            link_unlink_at(from_folder, from_leaf, folder, leaf)
+            link_unlink_at(from_folder, from_leaf, folder, leaf).map(Into::into)
         }
         Err(e) => Err(e),
     }
@@ -2935,7 +3016,7 @@ fn link_unlink_at(
                 let linked = metadata.identity();
                 let source_exists =
                     identity_at(from_folder, from_leaf).is_ok_and(|now| now == linked);
-                return Err(undo_copy(error, source_exists, folder, leaf, linked));
+                return Err(undo_copy(error, source_exists, folder, leaf, Some(linked)));
             }
             return Ok(Method::Rename);
         }
@@ -2946,6 +3027,27 @@ fn link_unlink_at(
             return Err(error);
         }
     }
+    rename_if_absent(from_folder, from_leaf, folder, leaf).map(|()| Method::Rename)
+}
+
+/// Used only on filesystems without exclusive rename. Destination writers
+/// are outside the move threat model. lstat through the pinned directory
+/// rejects even a dangling symlink before the atomic rename.
+#[cfg(target_os = "macos")]
+fn rename_if_absent(
+    from_folder: &fs::File,
+    from_leaf: &std::ffi::OsStr,
+    folder: &fs::File,
+    leaf: &std::ffi::OsStr,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    match identity_at(folder, leaf) {
+        Ok(_) => return Err(io::Error::from_raw_os_error(at::EEXIST)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let f = c_path(from_leaf)?;
+    let t = c_path(leaf)?;
     // SAFETY: valid NUL-terminated strings and open descriptors.
     let rc = unsafe {
         at::renameat(
@@ -2956,7 +3058,7 @@ fn link_unlink_at(
         )
     };
     if rc == 0 {
-        Ok(Method::Rename)
+        Ok(())
     } else {
         Err(io::Error::last_os_error())
     }
@@ -2999,7 +3101,10 @@ fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
                 {
                     Err(error)
                 }
-                Err(error) => Err(copy_left_behind(error)),
+                Err(error) => Err(copy_left_behind(
+                    error,
+                    to.file_name().unwrap_or(to.as_os_str()),
+                )),
             }
         }
         Err(e) => Err(e),
@@ -3027,16 +3132,17 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 /// Finder tag check uses the path `from`: macOS reads that attribute by path.
 #[cfg(target_os = "macos")]
 fn copy_unlink(
-    from: &Path,
+    checked_source: SourceCheck<'_>,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     // The copy below requests data and POSIX stat only, so a Finder tag would
     // not reach the destination. A tagged item is refused before anything is
     // copied, and asked again before the source is unlinked in case a tag
     // arrived during the copy.
+    let from = checked_source.path;
     if crate::scan::has_finder_tag(from)? {
         return Err(tagged_across_volumes());
     }
@@ -3047,7 +3153,13 @@ fn copy_unlink(
         return Err(io::Error::from_raw_os_error(at::EXDEV));
     }
     let original = original.identity();
-    let (source, copy) = copy_data_and_stat(from_folder, from_leaf, folder, leaf)?;
+    let (source, copy) = copy_data_and_stat(
+        checked_source.operation,
+        from_folder,
+        from_leaf,
+        folder,
+        leaf,
+    )?;
     let made = {
         use std::os::unix::fs::MetadataExt;
         copy.metadata().map(|m| (m.dev(), m.ino()))
@@ -3057,7 +3169,7 @@ fn copy_unlink(
     let checked = (|| {
         use std::os::unix::fs::MetadataExt;
         // Persist the published name before removing the source.
-        folder.sync_all()?;
+        supported_directory_sync(sync_file(folder))?;
         #[cfg(test)]
         COPY_MADE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -3093,20 +3205,19 @@ fn copy_unlink(
         unlink_at(from_folder, from_leaf)
     })();
     match checked {
-        // A failed post-unlink sync must keep the published name for recovery.
+        // Source removal succeeded. Record the move and any durability notice.
         // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fsync.2
-        Ok(()) => from_folder.sync_all().map(|()| Method::CopyUnlink),
+        Ok(()) => Ok(finish_copy(
+            sync_file(from_folder),
+            Method::CopyUnlink.into(),
+        )),
         Err(error) => {
             // The source still exists while its file has a name anywhere,
             // even if it was moved aside. A source deleted outright leaves
             // the copy as the only one, so the copy stays.
             use std::os::unix::fs::MetadataExt;
             let source_exists = source.metadata().is_ok_and(|now| now.nlink() > 0);
-            match made {
-                Ok(made) => Err(undo_copy(error, source_exists, folder, leaf, made)),
-                // Which file the copy is cannot be told, so it stays.
-                Err(_) => Err(copy_left_behind(error)),
-            }
+            Err(undo_copy(error, source_exists, folder, leaf, made.ok()))
         }
     }
 }
@@ -3148,7 +3259,7 @@ fn remove_second_name(error: io::Error, from: &Path, to: &Path) -> io::Error {
             return error;
         }
     }
-    copy_left_behind(error)
+    copy_left_behind(error, to.file_name().unwrap_or(to.as_os_str()))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -3290,10 +3401,42 @@ fn recovery_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
     {
         linux::copy_mtime_matches(path, recorded, actual)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        // Apple's FAT mtime uses a two-second field. Check the volume type
+        // only on a mismatch that rounding could explain.
+        // https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdosfs.kextproj/msdosfs.kmodproj/msdosfs_conv.c#L141-L145
+        actual == (recorded & !1) && is_macos_msdos(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = path;
         false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_msdos(path: &Path) -> bool {
+    // Darwin's 64-bit statfs has 72 bytes before f_fstypename[16] and
+    // 2080 after it (two MAXPATHLEN names, flags and seven reserved words).
+    // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/sys/mount.h
+    #[repr(C)]
+    struct StatFs {
+        prefix: [u64; 9],
+        name: [u8; 16],
+        tail: [u8; 2080],
+    }
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
+        fn statfs(path: *const core::ffi::c_char, buf: *mut StatFs) -> i32;
+    }
+    let Ok(name) = c_path(path.as_os_str()) else {
+        return false;
+    };
+    let mut buf = std::mem::MaybeUninit::<StatFs>::zeroed();
+    // SAFETY: name is terminated and statfs initializes the buffer on success.
+    unsafe {
+        statfs(name.as_ptr(), buf.as_mut_ptr()) == 0 && (*buf.as_ptr()).name.starts_with(b"msdos\0")
     }
 }
 
@@ -3387,13 +3530,23 @@ pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
     folders
 }
 
+/// Check the held item before either restoring or purging it. Inodes survive
+/// renames. A cross-volume copy has its own inode and may round the mtime.
+pub fn held_item_matches(entry: &Entry) -> io::Result<bool> {
+    let (size, mtime, inode, hash) = fingerprint(&entry.to)?;
+    Ok(size == entry.size
+        && recovery_mtime_matches(&entry.to, entry.mtime_secs, mtime)
+        && hash == entry.edge_hash
+        && (entry.method != Method::Rename || inode == entry.inode))
+}
+
 /// An unpublished stage is identified only for reporting. Its name cannot authorize deletion.
 pub fn has_interrupted_stage(j: &Journal) -> bool {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         !stage_notice::for_journal(j).is_empty()
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         let _ = j;
         false
@@ -3632,7 +3785,7 @@ fn undo_selected_with_progress(
     mut progress: impl FnMut(StructuredProgress),
 ) -> UndoReport {
     let mut r = UndoReport::default();
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let stages = stage_notice::for_journal(j);
 
     // Apply can be interrupted between moving the first planned item and
@@ -3880,25 +4033,18 @@ fn undo_selected_with_progress(
             advance!();
             continue;
         }
-        let (size, mtime, inode, hash) = match fingerprint(&e.to) {
-            Ok(f) => f,
+        match held_item_matches(&e) {
+            Ok(true) => {}
+            Ok(false) => {
+                r.skipped_changed.push(e.to.clone());
+                advance!();
+                continue;
+            }
             Err(_) => {
                 r.skipped_missing.push(e.to.clone());
                 advance!();
                 continue;
             }
-        };
-        // Inode survives rename(2) but not a cross-device copy, so it is only
-        // evidence for the Rename case.
-        let inode_ok = e.method != Method::Rename || inode == e.inode;
-        if size != e.size
-            || !recovery_mtime_matches(&e.to, e.mtime_secs, mtime)
-            || hash != e.edge_hash
-            || !inode_ok
-        {
-            r.skipped_changed.push(e.to.clone());
-            advance!();
-            continue;
         }
         if e.from.symlink_metadata().is_ok() {
             // Something is at the origin. A review talked me out of treating a
@@ -3966,7 +4112,7 @@ fn undo_selected_with_progress(
         advance!();
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     if !stages.is_empty() {
         let message = stages
             .iter()
@@ -4174,7 +4320,7 @@ fn moved_source<'a>(
         None => now,
     };
     Ok(SourceCheck {
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         operation: &journal.id,
         #[cfg(target_os = "linux")]
         permissions: linux::CopyPermissions::Restore(None),
@@ -4422,6 +4568,35 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn unsupported_full_sync_falls_back_and_preserves_the_fsync_error() {
+        for errno in [22, 25, at::ENOTSUP] {
+            let fallback = || Err(io::Error::from_raw_os_error(5));
+            assert_eq!(
+                full_sync_or_fsync(Err(io::Error::from_raw_os_error(errno)), fallback)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(5)
+            );
+        }
+        assert!(
+            full_sync_or_fsync(Err(io::Error::from_raw_os_error(5)), || panic!(
+                "unexpected fallback"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unsupported_directory_sync_finishes_the_move() {
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported] {
+            let outcome = finish_copy(Err(kind.into()), Method::CopyUnlink.into());
+            assert_eq!(outcome.method, Method::CopyUnlink);
+            assert!(outcome.notices.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn killed_cross_volume_copy_leaves_only_a_partial_stage() {
         use std::os::unix::process::ExitStatusExt;
         if let Some(root) = std::env::var_os("ETUDE_PARTIAL_MAC_COPY") {
@@ -4464,9 +4639,13 @@ mod tests {
             );
             MAC_COPY_STATE.set(state);
             let root = PathBuf::from(root);
-            move_one_macos_with(
-                &root.join("from/item.dat"),
+            move_into_validated_with(
+                SourceCheck {
+                    operation: "test-killed-move",
+                    ..SourceCheck::unchecked(&root.join("from/item.dat"))
+                },
                 &root.join("to/item.dat"),
+                None,
                 exdev,
             )
             .unwrap();
@@ -4501,6 +4680,18 @@ mod tests {
                 .to_string_lossy()
                 .starts_with(".etude-stage-")
         );
+        let (device, inode) = file_identity(&m.dir.join("to")).unwrap();
+        let journal = Journal {
+            id: "test-killed-move".into(),
+            created_directories: vec![CreatedDirectory {
+                path: m.dir.join("to"),
+                device,
+                inode,
+            }],
+            ..Journal::default()
+        };
+        assert!(has_interrupted_stage(&journal));
+        assert_eq!(stage_notice::for_journal(&journal), [stages[0].path()]);
         let partial = fs::read(stages[0].path()).unwrap();
         assert!(partial.starts_with(&data[..4096]));
         assert_ne!(partial, data);
@@ -4973,6 +5164,7 @@ mod tests {
         let folder_md = fs::symlink_metadata(&from_folder).expect("lstat folder");
         let item_md = fs::symlink_metadata(&source).expect("lstat item");
         let check = SourceCheck {
+            operation: "standalone",
             path: &source,
             folder: Some((folder_md.dev(), folder_md.ino())),
             item: Some((item_md.dev(), item_md.ino())),
@@ -4986,7 +5178,7 @@ mod tests {
             })
             .expect("the fallback proceeds");
 
-        assert_eq!(method, expected);
+        assert_eq!(method.method, expected);
         assert_eq!(
             fs::read(to_folder.join("item.dat")).expect("item landed"),
             b"payload",
@@ -5267,6 +5459,27 @@ mod tests {
         assert_eq!(fs::read(&m.destination).expect("copy left"), b"payload");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unpublished_copy_reports_the_existing_stage_name() {
+        let m = FailedMove::new("left-stage");
+        let parent = m.destination.parent().unwrap();
+        let folder = fs::File::open(parent).unwrap();
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            io::Error::other("copy interrupted"),
+            false,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert_eq!(left_copy_path(&error, &m.destination), Some(stage.clone()));
+        assert!(stage.is_file());
+        assert!(!m.destination.exists());
+    }
+
     /// A source deleted by someone else after the copy landed leaves the copy
     /// as the only one. It is kept, never removed, and reported.
     #[cfg(target_os = "macos")]
@@ -5307,7 +5520,7 @@ mod tests {
     }
 
     /// The copy was replaced by someone else's file before the cleanup. That
-    /// file is never removed; the failure reports the name as left.
+    /// file is never removed or suggested for manual removal.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_replaced_copy_is_not_removed() {
@@ -5322,7 +5535,7 @@ mod tests {
         });
         let error = move_one_macos_with(&m.source, &m.destination, exdev)
             .expect_err("the source removal must fail");
-        assert!(is_copy_left_behind(&error), "{error}");
+        assert!(!is_copy_left_behind(&error), "{error}");
         assert_eq!(fs::read(&m.destination).unwrap(), b"someone else's");
         assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
     }
@@ -5331,10 +5544,13 @@ mod tests {
     /// described as "left in place": the reason names only the original.
     #[test]
     fn a_left_copy_after_a_late_tag_does_not_say_left_in_place() {
-        let reason = left_copy_reason(copy_left_behind(tagged_across_volumes()));
+        let reason = left_copy_reason(copy_left_behind(tagged_across_volumes(), "item".as_ref()));
         assert!(!reason.to_string().contains("left in place"), "{reason}");
         assert!(reason.to_string().contains("original was kept"), "{reason}");
-        let plain = left_copy_reason(copy_left_behind(io::Error::from_raw_os_error(13)));
+        let plain = left_copy_reason(copy_left_behind(
+            io::Error::from_raw_os_error(13),
+            "item".as_ref(),
+        ));
         assert_eq!(plain.raw_os_error(), Some(13));
     }
 
@@ -5367,6 +5583,7 @@ mod tests {
         let folder = fs::File::open(&dir).expect("open folder");
         drop(
             copy_data_and_stat(
+                "test",
                 &folder,
                 from.file_name().unwrap(),
                 &folder,

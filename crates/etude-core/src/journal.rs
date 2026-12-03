@@ -368,34 +368,22 @@ impl std::fmt::Display for JournalError {
 ///   undo history is never silently orphaned, and a one-time notice prints the
 ///   command to move it.
 /// - On every platform, `ETUDE_STATE_DIR` overrides everything.
-pub fn state_dir() -> PathBuf {
-    try_state_dir().unwrap_or_else(|error| {
-        eprintln!("etudes: {error}");
-        std::process::exit(2)
-    })
-}
-
-/// Resolve the undo store without substituting a shared temporary directory.
-pub fn try_state_dir() -> io::Result<PathBuf> {
+pub fn state_dir() -> Result<PathBuf, MissingStateFolder> {
     if let Some(dir) = std::env::var_os("ETUDE_STATE_DIR").filter(|dir| !dir.is_empty()) {
         return Ok(PathBuf::from(dir));
     }
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute());
-    let missing = || {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "no state folder is configured. Set ETUDE_STATE_DIR to a folder for your undo records.",
-        )
-    };
     #[cfg(target_os = "linux")]
     {
         let xdg = std::env::var_os("XDG_STATE_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute());
         let Some(home) = home else {
-            return xdg.map(|path| path.join("etudes")).ok_or_else(missing);
+            return xdg
+                .map(|path| path.join("etudes"))
+                .ok_or(MissingStateFolder);
         };
         let (chosen, legacy) = resolve_linux_state_dir(&home, xdg.as_deref());
         if let Some((old, new)) = legacy {
@@ -409,7 +397,32 @@ pub fn try_state_dir() -> io::Result<PathBuf> {
     #[cfg(not(target_os = "linux"))]
     {
         home.map(|p| p.join("Library/Application Support/etudes"))
-            .ok_or_else(missing)
+            .ok_or(MissingStateFolder)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MissingStateFolder;
+
+impl From<MissingStateFolder> for JournalError {
+    fn from(error: MissingStateFolder) -> Self {
+        Self::Io(error.into())
+    }
+}
+
+impl std::fmt::Display for MissingStateFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "no state folder is configured. Set ETUDE_STATE_DIR to a folder for your undo records.",
+        )
+    }
+}
+
+impl std::error::Error for MissingStateFolder {}
+
+impl From<MissingStateFolder> for io::Error {
+    fn from(error: MissingStateFolder) -> Self {
+        Self::new(io::ErrorKind::InvalidInput, error)
     }
 }
 
@@ -525,7 +538,7 @@ pub fn migrate_legacy_state_dir() {
         let Some(old) = legacy_state_dir() else {
             return;
         };
-        let Ok(new) = try_state_dir() else { return };
+        let Ok(new) = state_dir() else { return };
         if new.exists() || !old.exists() {
             return;
         }
@@ -756,16 +769,12 @@ fn append_progress(
 }
 
 impl Journal {
-    pub fn path(&self) -> PathBuf {
-        self.path_in(&state_dir())
-    }
-
     fn path_in(&self, store: &Path) -> PathBuf {
         store.join(format!("{}-{}.journal", self.tool, self.id))
     }
 
-    fn try_path(&self) -> Result<PathBuf, JournalError> {
-        Ok(self.path_in(&try_state_dir().map_err(JournalError::Io)?))
+    pub fn path(&self) -> Result<PathBuf, JournalError> {
+        Ok(self.path_in(&state_dir()?))
     }
 
     /// Serialise. Line-oriented so a truncated write loses at most one entry.
@@ -820,14 +829,14 @@ impl Journal {
                 directory.inode
             ));
         }
-        for e in &self.entries {
+        for (index, e) in self.entries.iter().enumerate() {
             s.push_str(&format!(
                 "mv\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&e.from),
                 esc(&e.to),
                 e.method.tag(),
                 e.size,
-                e.mtime_secs,
+                e.mtime_secs.max(0),
                 e.inode,
                 e.edge_hash,
                 match e.state {
@@ -861,6 +870,9 @@ impl Journal {
                     change.previous.as_deref().map_or("-".to_string(), hex),
                     hex(&change.written)
                 ));
+            }
+            if e.mtime_secs < 0 {
+                s.push_str(&format!("mtime\t{index}\t{}\n", e.mtime_secs));
             }
         }
         s
@@ -902,6 +914,22 @@ impl Journal {
                         f[1].parse()
                             .map_err(|_| JournalError::Malformed("expiry"))?,
                     );
+                }
+                Some("mtime") => {
+                    let ["mtime", index, seconds] = f.as_slice() else {
+                        return Err(JournalError::Malformed("signed mtime"));
+                    };
+                    let entry = index
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| j.entries.get_mut(i))
+                        .filter(|e| e.mtime_secs == 0)
+                        .ok_or(JournalError::Malformed("mtime index"))?;
+                    entry.mtime_secs = seconds
+                        .parse::<i64>()
+                        .ok()
+                        .filter(|s| *s < 0)
+                        .ok_or(JournalError::Malformed("signed mtime"))?;
                 }
                 Some("mode") => {
                     let ["mode", index, mode] = f.as_slice() else {
@@ -1032,7 +1060,7 @@ impl Journal {
         let file = fs::OpenOptions::new()
             .append(true)
             .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
-            .open(self.try_path()?)
+            .open(self.path()?)
             .map_err(JournalError::Io)?;
         if !file.metadata().map_err(JournalError::Io)?.is_file() {
             return Err(JournalError::Malformed("journal must be a regular file"));
@@ -1172,9 +1200,7 @@ impl Journal {
         if !valid_component(tool, 64) {
             return Err(JournalError::Malformed("invalid journal tool"));
         }
-        let path = try_state_dir()
-            .map_err(JournalError::Io)?
-            .join(format!("{tool}-{id}.journal"));
+        let path = state_dir()?.join(format!("{tool}-{id}.journal"));
         let metadata =
             crate::scan::observe_read("metadata", fs::symlink_metadata(&path)).map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
@@ -1434,7 +1460,7 @@ impl Journal {
         let bytes = sealer
             .seal(self.encode().as_bytes())
             .map_err(JournalError::Seal)?;
-        let dir = try_state_dir().map_err(JournalError::Io)?;
+        let dir = state_dir()?;
         fs::create_dir_all(&dir).map_err(JournalError::Io)?;
         // 0700, not 0600: a directory needs the execute bit to be entered, so
         // 0600 makes it impossible to create the journal inside it.
@@ -1489,7 +1515,7 @@ impl Journal {
     }
 
     pub fn forget(&self) -> Result<(), JournalError> {
-        fs::remove_file(self.try_path()?).map_err(JournalError::Io)
+        fs::remove_file(self.path()?).map_err(JournalError::Io)
     }
 }
 
@@ -1501,7 +1527,7 @@ impl Journal {
 /// asked before the work, so a store that cannot be written refuses with
 /// nothing done. It cannot promise the later save: the disk can still fill.
 pub fn store_writable() -> Result<(), JournalError> {
-    let dir = try_state_dir().map_err(JournalError::Io)?;
+    let dir = state_dir()?;
     fs::create_dir_all(&dir).map_err(JournalError::Io)?;
     restrict_dir(&dir);
     let nanos = SystemTime::now()
@@ -1559,7 +1585,7 @@ fn expired_candidates() -> Vec<(String, JournalCandidate)> {
     };
     let Ok(rd) = crate::scan::observe_read(
         "directory_enumeration",
-        try_state_dir().and_then(fs::read_dir),
+        state_dir().map_err(io::Error::from).and_then(fs::read_dir),
     ) else {
         return Vec::new();
     };
@@ -1824,7 +1850,7 @@ pub fn candidates_unordered(tool: &str) -> Result<Vec<JournalCandidate>, Journal
 
 /// Inventory journals across tool namespaces without relying on recency.
 pub fn all_candidates_unordered() -> Result<Vec<(String, JournalCandidate)>, JournalError> {
-    let dir = try_state_dir().map_err(JournalError::Io)?;
+    let dir = state_dir()?;
     let entries =
         crate::scan::observe_read("directory_enumeration", fs::read_dir(dir)).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -1878,7 +1904,7 @@ fn candidates_with_times_as(
     category: &'static str,
 ) -> Result<Vec<(SystemTime, JournalCandidate)>, JournalError> {
     let prefix = format!("{tool}-");
-    let dir = try_state_dir().map_err(JournalError::Io)?;
+    let dir = state_dir()?;
     let mut journals = Vec::new();
     let entries = crate::scan::observe_read(category, fs::read_dir(&dir)).map_err(|e| {
         if e.kind() == std::io::ErrorKind::NotFound {
@@ -2802,7 +2828,7 @@ mod tests {
             "missing",
             "fifo",
         ] {
-            let path = journal.path();
+            let path = journal.path().unwrap();
             let _ = fs::remove_file(&path);
             journal.save_sealed(&Identity).unwrap();
             let candidate = candidates_by_recency("test").unwrap().remove(0);
@@ -2925,7 +2951,7 @@ mod tests {
             ..Journal::default()
         };
         journal.save_sealed(&MarkSeal(1)).expect("save");
-        let path = journal.path();
+        let path = journal.path().unwrap();
         set_mtime_secs_ago(&path, (TTL_DAYS + 5) * 86_400);
         path
     }
@@ -3085,7 +3111,7 @@ mod tests {
             ..Journal::default()
         };
         other_key.save_sealed(&MarkSeal(2)).unwrap();
-        set_mtime_secs_ago(&other_key.path(), (TTL_DAYS + 5) * 86_400);
+        set_mtime_secs_ago(&other_key.path().unwrap(), (TTL_DAYS + 5) * 86_400);
         let swept = aged_record(&dir, "sweep", "popped", &[EntryState::Reversed]);
 
         assert_eq!(prune_finished("stash", &MarkSeal(1)), 2);
@@ -3096,7 +3122,7 @@ mod tests {
             "a stash with an unrecorded move was dropped"
         );
         assert!(
-            other_key.path().exists(),
+            other_key.path().unwrap().exists(),
             "an unreadable stash record was dropped"
         );
         assert!(
@@ -3129,7 +3155,7 @@ mod tests {
             ..Journal::default()
         };
         other_key.save_sealed(&MarkSeal(2)).unwrap();
-        set_mtime_secs_ago(&other_key.path(), (TTL_DAYS + 5) * 86_400);
+        set_mtime_secs_ago(&other_key.path().unwrap(), (TTL_DAYS + 5) * 86_400);
         let altered = dir.join("sweep-altered.journal");
         fs::write(&altered, b"\x05\0\0\0garbage").unwrap();
         set_mtime_secs_ago(&altered, (TTL_DAYS + 5) * 86_400);
@@ -3137,7 +3163,7 @@ mod tests {
         assert_eq!(prune_expired(&MarkSeal(1)), 1);
         assert!(!opens.exists(), "an old record that opens survived");
         assert!(
-            other_key.path().exists(),
+            other_key.path().unwrap().exists(),
             "a record under another key was dropped by age"
         );
         assert!(altered.exists(), "a damaged record was dropped by age");
@@ -3198,7 +3224,10 @@ mod tests {
         #[cfg(unix)]
         let before = SYNC_DIR_CALLS.load(std::sync::atomic::Ordering::SeqCst);
         j.save_sealed(&Identity).expect("save_sealed");
-        assert!(j.path().exists(), "journal file missing after save");
+        assert!(
+            j.path().unwrap().exists(),
+            "journal file missing after save"
+        );
         #[cfg(unix)]
         {
             let after = SYNC_DIR_CALLS.load(std::sync::atomic::Ordering::SeqCst);
@@ -3551,13 +3580,13 @@ mod tests {
         // chop a few trailing bytes off, landing inside entry 1's frame
         // rather than on a frame boundary. Entry 0's frame is untouched and
         // fully intact.
-        let full = fs::read(j.path()).expect("read journal");
+        let full = fs::read(j.path().unwrap()).expect("read journal");
         assert!(
             full.len() > 4,
             "test setup: journal too short to truncate meaningfully"
         );
         let truncated = &full[..full.len() - 3];
-        fs::write(j.path(), truncated).expect("write truncated journal");
+        fs::write(j.path().unwrap(), truncated).expect("write truncated journal");
 
         // The property: no move that completed on disk may end up invisible
         // to undo. There are two ways to honour it, and the code changed
@@ -3739,7 +3768,7 @@ mod tests {
         };
         // Pre-framing write_bytes: sealed blob only, no length prefix.
         let sealed = Identity.seal(j.encode().as_bytes()).expect("seal legacy");
-        fs::write(j.path(), sealed).expect("write legacy journal");
+        fs::write(j.path().unwrap(), sealed).expect("write legacy journal");
 
         let back = Journal::load_sealed("test", "legacy", &Identity).expect("load legacy");
         assert_eq!(back.entries.len(), 2);
@@ -3799,22 +3828,22 @@ mod tests {
         let _xdg = RestoreEnvVar::unset("XDG_STATE_HOME");
         let _state = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         assert!(
-            try_state_dir()
+            state_dir()
                 .unwrap_err()
                 .to_string()
                 .contains("ETUDE_STATE_DIR")
         );
         {
             let _override = RestoreEnvVar::set("ETUDE_STATE_DIR", &raw);
-            assert_eq!(try_state_dir().unwrap(), raw);
+            assert_eq!(state_dir().unwrap(), raw);
         }
         #[cfg(target_os = "linux")]
         {
             let _xdg = RestoreEnvVar::set("XDG_STATE_HOME", &raw);
-            assert_eq!(try_state_dir().unwrap(), raw.join("etudes"));
+            assert_eq!(state_dir().unwrap(), raw.join("etudes"));
         }
         let _home = RestoreEnvVar::set("HOME", &raw);
-        assert!(try_state_dir().unwrap().starts_with(raw));
+        assert!(state_dir().unwrap().starts_with(raw));
     }
 
     /// Issue #23's contract: the un-overridden default is the macOS
@@ -3866,7 +3895,7 @@ mod tests {
         let fake_home = std::env::temp_dir().join(format!("etudes_home_{}", std::process::id()));
         let _home = RestoreEnvVar::set("HOME", &fake_home);
 
-        let got = state_dir();
+        let got = state_dir().unwrap();
 
         assert_eq!(
             got,
@@ -3887,7 +3916,7 @@ mod tests {
         let _home = RestoreEnvVar::set("HOME", &fake_home);
         let _xdg = RestoreEnvVar::set("XDG_STATE_HOME", "/somewhere/that/must/be/ignored");
 
-        let got = state_dir();
+        let got = state_dir().unwrap();
 
         assert_eq!(
             got,
@@ -3953,16 +3982,16 @@ mod tests {
 
         // Default: $HOME/.local/state/etudes when XDG_STATE_HOME is unset.
         let _xdg = RestoreEnvVar::unset("XDG_STATE_HOME");
-        assert_eq!(state_dir(), fake_home.join(".local/state/etudes"));
+        assert_eq!(state_dir().unwrap(), fake_home.join(".local/state/etudes"));
 
         // Explicit absolute XDG_STATE_HOME wins over default.
         let xdg_dir = fake_home.join("xdg");
         let _xdg2 = RestoreEnvVar::set("XDG_STATE_HOME", &xdg_dir);
-        assert_eq!(state_dir(), xdg_dir.join("etudes"));
+        assert_eq!(state_dir().unwrap(), xdg_dir.join("etudes"));
 
         // Relative XDG_STATE_HOME is ignored per XDG Base Directory Spec.
         let _xdg3 = RestoreEnvVar::set("XDG_STATE_HOME", "not/absolute");
-        assert_eq!(state_dir(), fake_home.join(".local/state/etudes"));
+        assert_eq!(state_dir().unwrap(), fake_home.join(".local/state/etudes"));
         drop(_xdg3);
         drop(_xdg2);
 
@@ -3971,7 +4000,7 @@ mod tests {
         fs::create_dir_all(&legacy).unwrap();
         fs::write(legacy.join("sweep-keep.journal"), b"keep").unwrap();
         migrate_legacy_state_dir();
-        assert_eq!(state_dir(), legacy);
+        assert_eq!(state_dir().unwrap(), legacy);
         assert!(legacy.join("sweep-keep.journal").exists());
 
         let _ = fs::remove_dir_all(&fake_home);
@@ -3986,7 +4015,7 @@ mod tests {
         let explicit = std::env::temp_dir().join(format!("etudes_explicit_{}", std::process::id()));
         let _override = RestoreEnvVar::set("ETUDE_STATE_DIR", &explicit);
 
-        let got = state_dir();
+        let got = state_dir().unwrap();
 
         assert_eq!(got, explicit, "an explicit override must still win");
     }
@@ -4090,6 +4119,28 @@ mod metadata_tests {
         let back = Journal::decode(&text).unwrap();
         assert_eq!(back.metadata, metadata);
         assert_eq!(back.entries.len(), 1);
+    }
+
+    #[test]
+    fn pre_epoch_time_uses_the_released_zero_field_and_a_signed_extension() {
+        let mut j = stash_journal(Default::default());
+        j.entries[0].mtime_secs = -63_158_400;
+        let encoded = j.encode();
+        let mv = encoded
+            .lines()
+            .find(|line| line.starts_with("mv\t"))
+            .unwrap();
+        assert_eq!(mv.split('\t').nth(5), Some("0"));
+        assert_eq!(
+            Journal::decode(&encoded).unwrap().entries[0].mtime_secs,
+            -63_158_400
+        );
+        let legacy = encoded
+            .lines()
+            .filter(|l| !l.starts_with("mtime\t"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_eq!(Journal::decode(&legacy).unwrap().entries[0].mtime_secs, 0);
     }
 
     #[test]

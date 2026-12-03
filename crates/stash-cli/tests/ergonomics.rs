@@ -465,6 +465,36 @@ fn pop_requires_a_writable_journal_lock_before_moving_any_item() {
 }
 
 #[test]
+fn gc_keeps_replaced_items_inside_the_original_holding_folder() {
+    let f = Fixture::new();
+    f.write("tree/item", b"old");
+    f.write("tree/folder/item", b"old");
+    f.write("tree/unchanged", b"old");
+    f.stash("tree", &["--ttl", "0m"]);
+    let held = holding(&f.path("tree"));
+    for name in ["item", "folder"] {
+        fs::rename(held.join(name), f.path(name)).unwrap();
+    }
+    fs::write(held.join("item"), b"new").unwrap();
+    fs::create_dir(held.join("folder")).unwrap();
+    fs::write(held.join("folder/item"), b"new").unwrap();
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
+        let out = f.run(&args);
+        assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+        assert_eq!(query(&out, "value['details']['purged_items']"), "1");
+        assert_eq!(
+            query(&out, "len(value['details']['batches'][0]['changed_items'])"),
+            "2"
+        );
+        assert!(text(&out.stderr).contains("changed"));
+        assert_eq!(fs::read(held.join("item")).unwrap(), b"new");
+        assert_eq!(fs::read(held.join("folder/item")).unwrap(), b"new");
+        assert_eq!(f.journals().len(), 1);
+    }
+    assert!(!held.join("unchanged").exists());
+}
+
+#[test]
 fn gc_never_follows_a_holding_folder_swapped_for_a_link() {
     let f = Fixture::new();
     f.write("tree/victim.txt", b"precious");

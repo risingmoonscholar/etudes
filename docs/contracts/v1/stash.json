@@ -505,7 +505,7 @@
       ]
     },
     "persistent_state": {
-      "journal_store": "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved)",
+      "journal_store": "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved);_unconfigured_store_refuses_journal_operations_with_missing_input",
       "journal_namespace": "stash",
       "journal_ttl_days": 30,
       "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_macos_shared_login_keychain;_on_linux_or_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
@@ -542,7 +542,7 @@
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
     },
-    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. Linux restore also reports access it prevented using the original mode. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.",
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. Linux restore uses the recorded mode and reports access it prevented. Without a recorded mode it reports differences from the held copy. A source directory sync failure after removal is reported as a completed move with a notice. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.",
     "plan_binding": {
       "artifact_schema_version": 1,
       "digest": "sha256_metadata_configuration_and_choices",
@@ -632,7 +632,7 @@
       "ttl": "--ttl_DURATION_on_stash_and_select_seals_expires_at_unix_seconds_in_the_journal;_batches_without_it_never_expire",
       "lazy_gc": "a_stash_or_select_that_exits_0_with_a_journal_ends_by_purging_expired_ttl_batches_exactly_as_stash_gc_does;_same_expiry_test_same_containment_checks_same_deletion;_never_the_batch_that_run_made;_never_a_batch_without_--ttl;_never_creates_a_key;_skipped_by_--no-gc_--no-journal_--export-plan_and_any_refusal;_details.purged_expired:_ran_batches_items_freed_bytes_skipped;_status_and_list_never_purge;_irreversible",
       "origins": "status_and_list_--show-origins:_explicit_opt_in_for_any_caller_including_an_agent;_root_is_the_stash's_folder_and_origins_lists_the_parent_folders_of_held_items'_original_paths,_sorted,_at_most_50;_never_an_item's_name;_without_it_root_is_<redacted>;_--paths_still_answers_only_to_a_terminal",
-      "gc": "stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_holding_directory_identities_must_match_the_journal_before_deletion;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible",
+      "gc": "stash_gc_[--dry-run];_no_background_process;_expired_ttl_batches_only;_every_held_path_must_resolve_inside_its_own_.stash-_holding_folder_directly_under_the_journal_root_with_no_link_on_the_way;_holding_directory_identities_and_each_held_item_fingerprint_must_match_the_journal_before_deletion;_changed_items_and_their_records_are_kept_and_their_zero_based_indices_reported_in_batches[].changed_items;_items_deleted_without_following_links_then_empty_holding_folders_and_the_journal_removed;_a_damaged_record_is_skipped;_dry_run_deletes_nothing;_details_purged_batches_purged_items_freed_bytes;_nothing_expired_is_nothing_to_do_exit_1;_irreversible",
       "remaining_held": "reported_from_nofollow_destination_metadata_after_partial_restore;_changed_or_missing_items_are_not_claimed_restored",
       "latest": "latest_live_stash_by_original_creation_nanos_in_current_id;_ties_refused;_legacy_unrecognised_ids_use_modification_time_with_its_tie_barrier_among_live_stashes_in_scope_only;_a_tie_is_journal_times_tied_with_details.same_time_records_listing_every_tied_id_with_its_pop_--id_step",
       "latest_scope": "no_path_means_machine_wide_stash_journals;_path_limits_to_exact_journal_root",
