@@ -219,7 +219,7 @@ class PagesReleaseWorkflowTests(unittest.TestCase):
         gate = next(i for i, step in enumerate(steps)
                     if any("Refuse unpublished or stale page versions" in line for line in step))
         upload = next(i for i, step in enumerate(steps)
-                      if any("actions/upload-pages-artifact@v3" in line for line in step))
+                      if any("actions/upload-pages-artifact@" in line for line in step))
         self.assertLess(gate, upload)
         gate_step = "\n".join(steps[gate])
         self.assertIn("run: python3 scripts/check-pages-release.py", gate_step)
@@ -237,7 +237,7 @@ class PagesReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("exit 1", step)
 
     def test_checkout_is_pinned_to_the_release_tag_tree(self):
-        checkout = step_containing(named_steps(), "actions/checkout@v4")
+        checkout = step_containing(named_steps(), "actions/checkout@")
         self.assertIn("ref: ${{ github.sha }}", checkout)
         self.assertIn("commit GitHub associated with this release event", checkout)
         self.assertNotIn("ref: main", checkout)

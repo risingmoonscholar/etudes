@@ -305,7 +305,7 @@ class EntryTest(unittest.TestCase):
         # that publishes must have them, or a "not tagged yet" footer would go
         # out on the release.
         text = (ROOT / ".github/workflows/pages.yml").read_text()
-        checkout = text.index("uses: actions/checkout@v4")
+        checkout = text.index("uses: actions/checkout@")
         check = text.index("python3 scripts/check-site.py --dir _site")
         self.assertLess(checkout, check)
         step = text[checkout:text.index("- name:", checkout)]
