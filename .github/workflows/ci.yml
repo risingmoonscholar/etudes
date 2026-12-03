@@ -8,33 +8,33 @@ on:
   push:
   pull_request:
 
+# Read-only by default; a job that needs more says so.
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#permissions
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   linux:
-    name: second-platform check, non-blocking (ubuntu)
+    name: fmt, clippy, test (linux x86_64)
     runs-on: ubuntu-latest
-    # Not a support claim. This project is macOS only. See the readme.
+    # Linux is a supported platform: release.yml ships static musl builds for
+    # x86_64 and aarch64, and the README and site name Linux. This job and
+    # linux-arm64 are the per-push evidence for that claim, so both must be
+    # required checks on main (a branch-protection setting, RELEASING.md); a
+    # red here must stop a merge, as a red macOS job does.
     #
-    # It runs because a second machine is the cheapest way to find out what the
-    # first one let you assume. In one afternoon it caught six things: a test
-    # reading munmap'd memory, three tests that assumed a keychain exists, one
-    # that asserted a property of the machine it was written on, and a real bug
-    # in apply. Apply refused legal work on a case-sensitive filesystem. This
-    # filesystem type exists on macOS too. The mac suite could not detect it
-    # structurally.
-    #
-    # It fails loudly and it does not gate anything. Those are different
-    # things and continue-on-error confuses them: it renders a failed job as a
-    # green check with a warning nobody opens, which is the exact shape this
-    # project argues against. So the job goes red when it goes red.
-    #
-    # Non-blocking is a branch-protection decision, not a workflow one. This is
-    # deliberately NOT in the required-checks list, so a red here never stops a
-    # merge. It just sits there being true.
+    # The Linux jobs began as a second machine to find out what the first one
+    # let us assume. In one afternoon they caught six things: a test reading
+    # munmap'd memory, three tests that assumed a keychain exists, one that
+    # asserted a property of the machine it was written on, and a real bug in
+    # apply, which refused legal work on a case-sensitive filesystem.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -73,15 +73,16 @@ jobs:
           done
 
   linux-arm64:
-    name: second-platform check, non-blocking (ubuntu-arm64)
+    name: fmt, clippy, test (linux aarch64)
     # Standard GitHub-hosted arm64 Ubuntu runner label:
     # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
     runs-on: ubuntu-24.04-arm
-    # Non-blocking (not in required checks) alongside the x86_64 Linux job.
-    # Verifies ARM64-specific open flags (O_NOFOLLOW, O_DIRECTORY), syscall
+    # A required check, as the x86_64 Linux job is. Verifies ARM64-specific open flags (O_NOFOLLOW, O_DIRECTORY), syscall
     # numbers (statx=291, renameat2=276), and ioctl encodings on real hardware.
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -98,9 +99,13 @@ jobs:
   macos:
     name: fmt, clippy, test, no-network (macos)
     runs-on: macos-latest
+    permissions:
+      contents: read
+      issues: read # scripts/check-issues.py reads the public issues
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           # The agent demo check compares against a base and needs its history.
           fetch-depth: 0
       # A pull request is judged against its base. Anything else is judged
@@ -166,6 +171,8 @@ jobs:
         run: python3 -m unittest discover -s scripts -p 'test_check_release.py' -v
       - name: Pages release gate rejects unpublished and stale demos
         run: python3 -m unittest discover -s scripts -p 'test_check_pages_release.py' -v
+      - name: The install script, packaging, formula and release workflows refuse what they must
+        run: python3 -m unittest discover -s scripts -p 'test_release_supply_chain.py' -v
       - name: Install and exercise the local release candidate
         run: python3 scripts/check-release.py --candidate
 
@@ -239,6 +246,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: stable
@@ -280,6 +289,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          persist-credentials: false
           # Two commits, so a pull request can be diffed against its base.
           fetch-depth: 0
 
@@ -306,10 +316,13 @@ jobs:
           printf '%s\n' "$changed" | bash scripts/stress-ci-scope.sh "${{ github.event_name }}" >> "$GITHUB_OUTPUT"
 
       - name: Say what was decided
+        env:
+          RUN: ${{ steps.scope.outputs.run }}
+          REASON: ${{ steps.scope.outputs.reason }}
         run: |
-          echo "run the suite: ${{ steps.scope.outputs.run }}"
-          echo "because: ${{ steps.scope.outputs.reason }}"
-          if [ "${{ steps.scope.outputs.run }}" = "no" ]; then
+          echo "run the suite: $RUN"
+          echo "because: $REASON"
+          if [ "$RUN" = "no" ]; then
             echo ""
             echo "The adversarial suite did NOT run against this change."
             echo "This check is green because nothing in the diff can reach the"

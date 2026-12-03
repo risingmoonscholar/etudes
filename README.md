@@ -21,11 +21,13 @@ has been added. [Undo and journals](docs/undo-and-journals.md)
 
 ## Install
 
+<!-- release-candidate -->
 **0.6.0 is a release candidate.** The commands below work once the
 `etudes-v0.6.0` release is published. Until then, build it from a clone, as
 the last part of this section shows. The newest published release is 0.5.5,
 which has sweep, stash and unpack only: see
 [Published releases](https://github.com/risingmoonscholar/etudes/releases).
+<!-- /release-candidate -->
 
 One binary, `etudes`, runs all four tools. With Homebrew, on macOS or Linux:
 
@@ -35,9 +37,11 @@ brew install risingmoonscholar/etudes/etudes
 
 Or run the install script. It downloads the build for your machine from the
 GitHub release and checks its SHA-256 against the release's checksum file.
-If the GitHub CLI is installed and signed in, it also verifies the build's
-attestation, and it says whether it did. It puts `etudes` in `~/.local/bin`
-(set `ETUDES_INSTALL_DIR` to choose another folder) and never uses sudo.
+If GitHub CLI 2.49 or later is installed and signed in, it also verifies the
+build's attestation, and it says whether it did. It puts `etudes` in
+`~/.local/bin` (set `ETUDES_INSTALL_DIR` to choose another folder), with
+`sweep`, `stash`, `unpack` and `pack` linked to it as Homebrew does, and never
+uses sudo.
 
 ```sh
 curl -fsSL https://risingmoonscholar.github.io/etudes/install.sh | sh
@@ -50,8 +54,9 @@ static binaries. On Windows, use the Linux build inside WSL.
 To download and check a build by hand, set `t` to `aarch64-apple-darwin`,
 `x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or
 `aarch64-unknown-linux-musl`. On Linux, use `sha256sum` in place of
-`shasum -a 256`. The `gh` line verifies that the release workflow built the
-tarball from this repository.
+`shasum -a 256`. The `gh` line checks that the tarball has a build-provenance
+attestation from this repository, signed by its release workflow,
+`.github/workflows/release.yml`.
 
 ```sh
 v=0.6.0 t=aarch64-apple-darwin
@@ -59,7 +64,8 @@ base=https://github.com/risingmoonscholar/etudes/releases/download/etudes-v$v
 curl -fsSLO "$base/etudes-$v-$t.tar.gz"
 curl -fsSLO "$base/etudes-$v-SHA256SUMS"
 shasum -a 256 --check --ignore-missing "etudes-$v-SHA256SUMS"
-gh attestation verify "etudes-$v-$t.tar.gz" --repo risingmoonscholar/etudes
+gh attestation verify "etudes-$v-$t.tar.gz" --repo risingmoonscholar/etudes \
+  --signer-workflow risingmoonscholar/etudes/.github/workflows/release.yml
 tar -xzf "etudes-$v-$t.tar.gz"
 mkdir -p ~/.local/bin && cp "etudes-$v-$t/etudes" ~/.local/bin/
 ```
@@ -96,6 +102,7 @@ cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag p
 cargo install --locked --git https://github.com/risingmoonscholar/etudes --tag etudes-v0.6.0 etudes-cli
 ```
 
+<!-- release-candidate -->
 Until the tags are published, run this from the root of a clone of the
 candidate. For a standalone tool, use `crates/sweep-cli`, `crates/stash-cli`,
 `crates/unpack-cli` or `crates/pack-cli`.
@@ -103,6 +110,7 @@ candidate. For a standalone tool, use `crates/sweep-cli`, `crates/stash-cli`,
 ```sh
 cargo install --locked --path crates/etudes-cli
 ```
+<!-- /release-candidate -->
 
 ## First use
 
@@ -133,7 +141,8 @@ then. It does not apply the plan you saw. To move only a plan you have seen,
 see [Applying an observed plan](docs/plan-binding.md).
 
 To see all the commands and options of a tool, run `sweep help`, `stash help`,
-`unpack help` or `pack help`.
+`unpack help` or `pack help`. Homebrew and the install script link those
+names to `etudes`; `etudes sweep help` and the others work everywhere.
 
 ## Documentation
 
