@@ -132,13 +132,13 @@
     "before": {
       "name": "tag stash-v0.5.3",
       "tag": "stash-v0.5.3",
-      "commit": "23681e5",
-      "rev": "23681e5da0f5d87fce55f6e1c0be91acabbf2b13",
+      "commit": "ac71ba0",
+      "rev": "ac71ba06f511c3cc6895448f4c97d30c4851834f",
       "sha256": "1effefac0d5f8aff16c2b13af3d05ce7819dc190ec13e166f5803ef51acd2a48"
     },
     "after": {
-      "commit": "9a0101d",
-      "rev": "9a0101d6a118db06d3d8b179cca33a446fdcf6b1",
+      "commit": "b2e3e50",
+      "rev": "b2e3e508697f08e0186db5daedb719521256232c",
       "sha256": "38e32e44de969c3f12428923268452c46f067a950d31fdaa0194fe6716c7ff2b"
     }
   },

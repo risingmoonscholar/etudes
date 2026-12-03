@@ -17,8 +17,8 @@
   "builds": {
     "before": {
       "ref": "stash-v0.5.3",
-      "rev": "23681e5da0f5d87fce55f6e1c0be91acabbf2b13",
-      "commit": "23681e5",
+      "rev": "ac71ba06f511c3cc6895448f4c97d30c4851834f",
+      "commit": "ac71ba0",
       "tag": "stash-v0.5.3",
       "build": "cargo build --release --locked -p stash-cli",
       "version_output": "stash 0.5.3",
@@ -26,8 +26,8 @@
     },
     "after": {
       "ref": "stash-v0.5.4",
-      "rev": "9a0101d6a118db06d3d8b179cca33a446fdcf6b1",
-      "commit": "9a0101d",
+      "rev": "b2e3e508697f08e0186db5daedb719521256232c",
+      "commit": "b2e3e50",
       "tag": "stash-v0.5.4",
       "build": "cargo build --release --locked -p stash-cli",
       "version_output": "stash 0.5.4",

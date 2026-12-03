@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-24",
-  "revision": "0c06cb2dfd581129fe4272431eaf66744db4eb72",
+  "revision": "0958f488afc7b6d3568a84144a45a8f839420d05",
   "working_tree_changes": "Pages gate, tests, and evidence edits are uncommitted; no Rust product source changed after this revision.",
   "environment": {
     "cargo_net_offline": true,
@@ -16,7 +16,7 @@
       "exit_code": 0,
       "result": "PASS",
       "stdout": [
-        "mode=candidate checkout=0c06cb2dfd581129fe4272431eaf66744db4eb72",
+        "mode=candidate checkout=0958f488afc7b6d3568a84144a45a8f839420d05",
         "installing sweep 0.5.3",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.3",

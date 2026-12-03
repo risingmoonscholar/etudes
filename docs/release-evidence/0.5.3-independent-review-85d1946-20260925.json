@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-25",
-  "reviewed_revision": "02a779dbd1f1836ffaec0e927797aadb24c7cc90",
+  "reviewed_revision": "668517b09c28c32fdf44d553478204195dc6d662",
   "method": "Night Watch, auto-review, sandbox enabled; read-only prompt",
   "review_result": "No product defect found for the scoped #103 and #12 changes. The follow-up review found the evidence, documentation, scale scenario, and workflow corrections sound.",
   "product_review": {
@@ -34,17 +34,17 @@
         "stash": "0.5.3",
         "unpack": "0.5.3"
       },
-      "capture_commit": "b0ce5ac",
+      "capture_commit": "7ab25c6",
       "field_name": "stdout"
     },
     "pages_gate_scope": "scripts/check-pages-release.py validates the checked-out demo/transcripts.json and demo/index.html against live stable GitHub Release records. It does not fetch the hosted manifest. The hosted manifest was fetched separately by this review.",
     "publication": "No push, tag, release, or deployment was performed."
   },
   "evidence_findings": [
-    "The Pages-workflow evidence described revision a243d4b and an uncommitted worktree although the reviewed state was clean at 02a779d.",
+    "The Pages-workflow evidence described revision 079fb1c and an uncommitted worktree although the reviewed state was clean at 668517b.",
     "The candidate-check evidence pointed to the wrong folder for the independent review. The record is at docs/release-evidence/0.5.3-independent-release-review-20260925.json.",
     "The local Pages gate result was described as a rejection of the hosted manifest, which it does not fetch.",
-    "The release account described the a243d4b state as current and did not distinguish a future-deployment gate from correction of already-hosted content."
+    "The release account described the 079fb1c state as current and did not distinguish a future-deployment gate from correction of already-hosted content."
   ],
   "follow_up_review": {
     "result": "PASS",

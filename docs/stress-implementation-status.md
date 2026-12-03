@@ -22,7 +22,7 @@ from this branch, not a release certification or independent-review result.
 The latest recorded full run, on 2026-10-16, covered 57 scenarios:
 **1063 passed, 0 failed, 5 unproven**.
 
-The earlier fast-tier run on 2026-09-24 at `40dda59` (46 scenarios then)
+The earlier fast-tier run on 2026-09-24 at `de0a7c6` (46 scenarios then)
 completed on this host with **627 passed, 0 failed, 1 unproven**; its retained
 result bundle is
 `20260924T080630Z-77995`. The unproven assertion was the NFC/NFD cross-device
@@ -32,7 +32,7 @@ the 9 load and 8 platform contracts as not run.
 [Issue #103](https://github.com/risingmoonscholar/etudes/issues/103) tracks the
 remaining cross-device Unicode witness with a falsifiable closure condition.
 
-The load tier completed at `fc11cda` with **103 passed, 0 failed, 0 unproven**;
+The load tier completed at `90c83e3` with **103 passed, 0 failed, 0 unproven**;
 its retained result bundle is `20260924T082229Z-29801`. The 9,999-file timing
 case measured: build 0.46 s, plan 1.97 s, apply 44.38 s, undo 45.50 s,
 verification 0.32 s, cleanup 0.29 s. The earlier 1,100-file smoke run only

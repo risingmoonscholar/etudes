@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-11-05T12:35:40.333416+00:00",
-  "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+  "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
   "candidate": "0.5.4",
   "machine": {
     "os": "macOS",
@@ -13,13 +13,13 @@
   "agent_demo_base": "sweep-v0.5.3. An earlier record used --base origin/main on main, which compared a commit with itself and so checked nothing.",
   "run_notes": [
     "Every command ran once on this revision. No other stress run was active during the full stress command.",
-    "The tags still point at 2db007f. This record is the candidate for moving them. Moving tags is the owner's step, and the published install check runs after it.",
+    "The tags still point at 3523a46. This record is the candidate for moving them. Moving tags is the owner's step, and the published install check runs after it.",
     "Every test command ran with a throwaway ETUDE_JOURNAL_KEY, so the test suite did not use the login keychain."
   ],
   "commands": {
     "fmt": {
       "command": "cargo fmt --all --check",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:06:03.451231+00:00",
       "completed_at": "2026-11-05T12:06:03.742923+00:00",
@@ -30,7 +30,7 @@
     },
     "clippy": {
       "command": "cargo clippy --all-targets --all-features -- -D warnings",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:06:03.743204+00:00",
       "completed_at": "2026-11-05T12:06:05.253652+00:00",
@@ -55,7 +55,7 @@
     },
     "tests": {
       "command": "cargo test --all",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:06:05.253889+00:00",
       "completed_at": "2026-11-05T12:11:18.433169+00:00",
@@ -80,14 +80,14 @@
     },
     "candidate_install": {
       "command": "python3 scripts/check-release.py --candidate",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:11:18.433388+00:00",
       "completed_at": "2026-11-05T12:11:25.619664+00:00",
       "result": "PASS",
       "log_sha256": "552160a438db0b896e4669c8591796c9675e64612e5dd39eeaa64345b366c4ae",
       "stdout": [
-        "mode=candidate checkout=4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+        "mode=candidate checkout=ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
         "installing sweep 0.5.4",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.4",
@@ -105,7 +105,7 @@
     },
     "claims": {
       "command": "bash scripts/check-claims.sh",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:11:25.619917+00:00",
       "completed_at": "2026-11-05T12:16:26.503187+00:00",
@@ -130,7 +130,7 @@
     },
     "transcripts": {
       "command": "bash scripts/check-transcripts-reproduce.sh",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:16:26.503654+00:00",
       "completed_at": "2026-11-05T12:16:29.287080+00:00",
@@ -147,7 +147,7 @@
     },
     "no_network": {
       "command": "bash scripts/no-network-test.sh",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:16:29.287304+00:00",
       "completed_at": "2026-11-05T12:21:26.693156+00:00",
@@ -172,7 +172,7 @@
     },
     "tool_contracts": {
       "command": "python3 scripts/check-tool-contracts.py",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:21:26.693547+00:00",
       "completed_at": "2026-11-05T12:21:48.333727+00:00",
@@ -197,7 +197,7 @@
     },
     "agent_demo": {
       "command": "python3 scripts/check-agent-demo.py --base sweep-v0.5.3",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:21:48.334029+00:00",
       "completed_at": "2026-11-05T12:21:48.451598+00:00",
@@ -216,7 +216,7 @@
     },
     "full_stress": {
       "command": "bash scripts/stress-ratchet.sh",
-      "revision": "4be51e0577da1dc2d2558337c9f3e4fd5ef15d76",
+      "revision": "ce75eab9f4a75ea930c98f7be15bf3c41b8bf728",
       "exit_code": 0,
       "started_at": "2026-11-05T12:21:48.451843+00:00",
       "completed_at": "2026-11-05T12:35:40.333416+00:00",

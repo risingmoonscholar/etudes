@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-10-13T08:34:27.263173+00:00",
-  "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+  "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
   "candidate": "0.5.4",
   "machine": {
     "os": "macOS",
@@ -12,14 +12,14 @@
   "commands": {
     "candidate_install": {
       "command": "python3 scripts/check-release.py --candidate",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:21:28.256306+00:00",
       "completed_at": "2026-10-13T08:21:29.472849+00:00",
       "result": "PASS",
       "log_sha256": "2e71386d82bdd17c5baecc9bdd192b42b1e877d9c9325fbe6db05a81c95ae655",
       "stdout": [
-        "mode=candidate checkout=d5584cc24015075fbd692a251f4b1c09ad0377dc",
+        "mode=candidate checkout=37318e4b6e89b25abd3f2606c1584ae3923103c5",
         "installing sweep 0.5.4",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.4",
@@ -31,7 +31,7 @@
     },
     "release_gate_unit_tests": {
       "command": "python3 -m unittest discover -s scripts -p test_check_release.py -v",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:21:29.473248+00:00",
       "completed_at": "2026-10-13T08:21:29.554900+00:00",
@@ -41,7 +41,7 @@
     },
     "format": {
       "command": "cargo fmt --all --check",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:21:29.555100+00:00",
       "completed_at": "2026-10-13T08:21:29.700850+00:00",
@@ -50,7 +50,7 @@
     },
     "clippy": {
       "command": "cargo clippy --all-targets --all-features -- -D warnings",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:21:29.701141+00:00",
       "completed_at": "2026-10-13T08:21:30.898145+00:00",
@@ -59,7 +59,7 @@
     },
     "workspace_tests": {
       "command": "cargo test --all",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:21:30.898380+00:00",
       "completed_at": "2026-10-13T08:22:53.763322+00:00",
@@ -69,7 +69,7 @@
     },
     "claims": {
       "command": "bash scripts/sync-claims.sh && bash scripts/check-claims.sh",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:22:53.763566+00:00",
       "completed_at": "2026-10-13T08:26:23.587266+00:00",
@@ -78,7 +78,7 @@
     },
     "transcripts": {
       "command": "bash scripts/check-transcripts-reproduce.sh",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:26:23.587525+00:00",
       "completed_at": "2026-10-13T08:26:25.701876+00:00",
@@ -87,7 +87,7 @@
     },
     "no_network": {
       "command": "bash scripts/no-network-test.sh",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:26:25.702087+00:00",
       "completed_at": "2026-10-13T08:27:36.186979+00:00",
@@ -96,7 +96,7 @@
     },
     "tool_contracts": {
       "command": "python3 scripts/check-tool-contracts.py </dev/null",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:27:36.187249+00:00",
       "completed_at": "2026-10-13T08:27:38.575132+00:00",
@@ -105,14 +105,14 @@
     },
     "full_stress": {
       "command": "bash scripts/stress-ratchet.sh </dev/null",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "started_at": "2026-10-13T08:27:38.575395+00:00",
       "completed_at": "2026-10-13T08:32:57.931411+00:00",
       "result": "PASS",
       "log_sha256": "092a040f7272231222f9a30c7eccc18cffb580fd709bab02115dc1826b54f7b4",
       "bundle": "stress/results/20261013T082738Z-53784/summary.json",
-      "reported_revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "reported_revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "runner": {
         "arch": "arm64",
         "os": "Darwin"
@@ -138,7 +138,7 @@
     },
     "release_pages_unit_tests": {
       "command": "python3 -m unittest discover -s scripts -p test_check_pages_release.py -v",
-      "revision": "d5584cc24015075fbd692a251f4b1c09ad0377dc",
+      "revision": "37318e4b6e89b25abd3f2606c1584ae3923103c5",
       "exit_code": 0,
       "tests_run": 22,
       "result": "PASS",

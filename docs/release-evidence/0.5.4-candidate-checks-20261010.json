@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-10-10T09:22:14Z",
-  "revision": "74df578e172d13b6583b5e3c511c09e6a47bffa9",
+  "revision": "6712045d65cd929f096a7f6e8d1426e1e69b872d",
   "candidate": "0.5.4",
   "commands": {
     "candidate_install": {
@@ -16,7 +16,7 @@
       "exit_code": 0,
       "result": "PASS",
       "stdout": [
-        "mode=candidate checkout=74df578e172d13b6583b5e3c511c09e6a47bffa9",
+        "mode=candidate checkout=6712045d65cd929f096a7f6e8d1426e1e69b872d",
         "installing sweep 0.5.4",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.4",
@@ -57,8 +57,8 @@
       "unproven": 4,
       "not_run": [],
       "result": "PASS",
-      "reported_revision": "16d9a63f834b29b064107d769f33c323a37d9056",
-      "note": "The ratchet bundle reports the worktree base revision because the release candidate was validated from its working tree before commit 74df578; no source files changed between the run and that commit."
+      "reported_revision": "5ea58fab1ca35377c93d26919084553e251afcb4",
+      "note": "The ratchet bundle reports the worktree base revision because the release candidate was validated from its working tree before commit 6712045; no source files changed between the run and that commit."
     },
     "host_gates": {
       "format": "PASS",
