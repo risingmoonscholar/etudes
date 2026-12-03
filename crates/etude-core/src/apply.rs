@@ -30,6 +30,11 @@ use crate::journal::{
 };
 use crate::plan::{BindingContext, BoundPlan, Plan};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{identity_at, move_into_validated, open_checked_folder, unlink_at};
+
 const COPY_MISMATCH: &str = "cross-device copy size mismatch";
 
 /// A Finder tag arrived on the original while it was copied to another
@@ -995,11 +1000,16 @@ fn apply_plan_with_structured_progress(
                 return Err(ineligible_member(error, &mut j, sealer));
             }
             let result = if faults.force_link_unlink {
-                move_one_link_unlink_with(&from, &to, || {
+                let after_link = || {
                     if let Some(hook) = faults.after_hard_link.as_mut() {
                         hook(i, &to);
                     }
-                })
+                };
+                #[cfg(target_os = "linux")]
+                let result = linux::move_with_link(source, &to, checked_folder, after_link);
+                #[cfg(not(target_os = "linux"))]
+                let result = move_one_link_unlink_with(&from, &to, after_link);
+                result
             } else {
                 move_into_validated(source, &to, checked_folder)
             };
@@ -1750,7 +1760,7 @@ struct SourceCheck<'a> {
     item: Option<(u64, u64)>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<'a> SourceCheck<'a> {
     /// Hold nothing: the folder is opened by path, as `move_one` always has.
     fn unchecked(path: &'a Path) -> Self {
@@ -1804,7 +1814,7 @@ fn move_into_validated_with(
 /// `getxattr` by path and `fgetxattr` on an open file), and the lock check is
 /// the scan's own `lstat` helper. A lock that arrives after that check still
 /// makes the system refuse the rename, so it cannot move a locked item.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_source(source: SourceCheck<'_>) -> io::Result<(fs::File, &std::ffi::OsStr)> {
     let (parent, leaf) = split_path(source.path)?;
     let folder = open_checked_folder(parent, source.folder).map_err(|error| {
@@ -1822,10 +1832,10 @@ fn open_source(source: SourceCheck<'_>) -> io::Result<(fs::File, &std::ffi::OsSt
     Ok((folder, leaf))
 }
 
-/// Off macOS there is no `renameatx_np`, and the move is made by path. The
+/// On remaining platforms, the move is made by path. The
 /// source folder and the item are checked by path just before the move, which
 /// leaves the gap between that check and the move.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
@@ -1948,7 +1958,7 @@ fn c_path(path: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
 }
 
 /// The folder and final name of a move's source or destination path.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn split_path(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(leaf)) if parent.as_os_str().is_empty() => Ok((Path::new("."), leaf)),
@@ -2006,9 +2016,9 @@ fn open_checked_folder(folder: &Path, expected: Option<(u64, u64)>) -> io::Resul
     Ok(opened)
 }
 
-/// Off macOS there is no `renameatx_np`. The identity is checked by path just
+/// On remaining platforms the identity is checked by path just
 /// before the move, which leaves the gap between that check and the move.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_into_checked(from: &Path, to: &Path, expected: (u64, u64)) -> io::Result<Method> {
     if let Some(parent) = to.parent()
         && !directory_matches(parent, expected)
@@ -2083,7 +2093,7 @@ fn unlink_at(folder: &fs::File, leaf: &std::ffi::OsStr) -> io::Result<()> {
 /// If the name stays, say so in the error.
 /// The name `leaf` in `folder` must still be the file this move made, given
 /// by its device and inode; a file put there by anyone else is never removed.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn undo_copy(
     error: io::Error,
     source_exists: bool,
@@ -2287,7 +2297,7 @@ fn copy_data_and_stat(
     crate::scan::observe_read("cross_device_bytes", outcome)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
     move_into_validated(SourceCheck::unchecked(from), to, None)
 }
@@ -2390,9 +2400,8 @@ fn link_unlink_at(
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
-    #[cfg(not(target_os = "macos"))]
     if crate::scan::observe_read("metadata", fs::symlink_metadata(from))?
         .file_type()
         .is_file()
@@ -2548,11 +2557,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The pre-#5 strategy, kept for non-macOS builds; on macOS the fallback for
+/// The pre-#5 strategy for targets other than macOS and Linux; on macOS the fallback for
 /// filesystems without `renameatx_np` is `link_unlink_at`. Two syscalls, so a
 /// crash between them leaves one file under two names; undo's
 /// successor-entry recovery is what makes that survivable.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_one_link_unlink(from: &Path, to: &Path) -> io::Result<Method> {
     move_one_link_unlink_with(from, to, || {})
 }
@@ -2560,6 +2569,7 @@ fn move_one_link_unlink(from: &Path, to: &Path) -> io::Result<Method> {
 /// A link-then-unlink move made the name `to` and could not remove `from`.
 /// Remove `to` only while `from` is still the same file, so the item always
 /// keeps one name. If `to` stays, say so in the error.
+#[cfg(not(target_os = "linux"))]
 fn remove_second_name(error: io::Error, from: &Path, to: &Path) -> io::Error {
     #[cfg(unix)]
     {
@@ -2575,6 +2585,7 @@ fn remove_second_name(error: io::Error, from: &Path, to: &Path) -> io::Error {
     copy_left_behind(error)
 }
 
+#[cfg(not(target_os = "linux"))]
 fn move_one_link_unlink_with(
     from: &Path,
     to: &Path,
@@ -3719,7 +3730,7 @@ mod tests {
     /// A folder you may write into but not list (mode 0300) took a rename by
     /// path. The move into the opened folder must still accept it, so the
     /// folder is opened for search only, not for reading.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_move_into_a_write_only_folder_still_succeeds() {
         use std::os::unix::fs::PermissionsExt;

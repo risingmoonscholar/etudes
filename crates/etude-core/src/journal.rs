@@ -1821,6 +1821,33 @@ pub fn fingerprint(p: &Path) -> io::Result<(u64, i64, u64, u64)> {
     Ok((size, mtime, inode, hash))
 }
 
+fn open_for_fingerprint(path: &Path) -> io::Result<fs::File> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Fingerprinting precedes both the move and its undo. Preserve the
+        // user's access time for the copy whenever the filesystem allows it.
+        // A non-owner can have read permission but lack permission for NOATIME.
+        // https://man7.org/linux/man-pages/man2/open.2.html
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+        const O_NOATIME: i32 = 0o1000000;
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h
+        const EPERM: i32 = 1;
+        match fs::File::options()
+            .read(true)
+            .custom_flags(O_NOATIME)
+            .open(path)
+        {
+            Err(e) if e.raw_os_error() == Some(EPERM) => {}
+            result => return result,
+        }
+    }
+    fs::File::open(path)
+}
+
 /// FNV-1a over the first and last 4 KiB.
 ///
 /// This detects accidental change: an edit, a replacement, a different file at
@@ -1828,7 +1855,7 @@ pub fn fingerprint(p: &Path) -> io::Result<(u64, i64, u64, u64)> {
 /// as one: an adversary can trivially preserve it.
 pub fn edge_hash(p: &Path, size: u64) -> io::Result<u64> {
     const EDGE: u64 = 4096;
-    let mut f = crate::scan::observe_read("file_open", fs::File::open(p))?;
+    let mut f = crate::scan::observe_read("file_open", open_for_fingerprint(p))?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |buf: &[u8], h: &mut u64| {
         for b in buf {
