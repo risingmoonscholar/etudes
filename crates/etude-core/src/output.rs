@@ -946,10 +946,18 @@ mod tests {
             .unwrap()
             .id;
         // The same bytes under a new inode are not the file that was made.
-        fs::remove_file(root.join("a.txt")).unwrap();
-        fs::write(root.join("a.txt"), b"alpha").unwrap();
+        // Each replacement is made while the original still holds its inode,
+        // so it cannot be given the same number back: ext4 reuses a freed
+        // inode number at once, and a file and folder deleted and remade in
+        // the same second with the same bytes and size would then match by
+        // every field the record keeps (device, inode, size, mtime seconds,
+        // SHA-256). That case is not caught; the only thing it can remove is
+        // a byte-for-byte copy of what was made.
+        fs::write(root.join("a.txt.new"), b"alpha").unwrap();
+        fs::rename(root.join("a.txt.new"), root.join("a.txt")).unwrap();
+        fs::create_dir(root.join("empty.new")).unwrap();
         fs::remove_dir(root.join("empty")).unwrap();
-        fs::create_dir(root.join("empty")).unwrap();
+        fs::rename(root.join("empty.new"), root.join("empty")).unwrap();
         let changed = refuses(&f, &root, &id);
         assert_eq!(changed.added, 0);
         assert!(changed.modified >= 1, "{changed:?}");
