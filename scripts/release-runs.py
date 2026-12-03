@@ -10,9 +10,10 @@ A tool's first release has no build before it. Its fixture says
 "intro": true, names only the after side in show and result, and is run with
 --after alone. The entry then has one side and "intro": true.
 
-Example, at tag time:
+Example, once the source is frozen and before anything is tagged (the site is
+built at the tag commit, so the after side must be that commit):
 
-    scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.4 --after sweep-v0.6.0
+    scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.4 --after HEAD
 
 What it does:
   1. Refuses, before it builds anything, a ref whose sweep or stash source
