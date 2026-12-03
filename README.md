@@ -66,8 +66,14 @@ mkdir -p ~/.local/bin && cp "etudes-$v-$t/etudes" ~/.local/bin/
 
 `etudes --version` prints `etudes 0.6.0`.
 
-To use the tools from an agent, register a local stdio server in your MCP
-client's settings. The command is the installed `etudes` binary, and its one
+To use the tools from an agent in Claude Code or Codex, add it with one command.
+
+```sh
+claude mcp add etudes -- etudes mcp
+codex mcp add etudes -- etudes mcp
+```
+
+For another MCP client, register a local stdio server in its settings. The command is the installed `etudes` binary, and its one
 argument is `mcp`. `command -v etudes` prints the binary's absolute path, for
 a client with a different search path. `etudes --tool-schema` prints the tool
 definitions the client receives. [Agent guide](docs/agents.md)

@@ -34,11 +34,12 @@ jobs:
     # deliberately NOT in the required-checks list, so a red here never stops a
     # merge. It just sits there being true.
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       # The whole suite on a second filesystem, then the locked-item tests
@@ -80,11 +81,12 @@ jobs:
     # Verifies ARM64-specific open flags (O_NOFOLLOW, O_DIRECTORY), syscall
     # numbers (statx=291, renameat2=276), and ioctl encodings on real hardware.
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       # The whole suite on a second filesystem, then the locked-item tests
@@ -97,7 +99,7 @@ jobs:
     name: fmt, clippy, test, no-network (macos)
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # The agent demo check compares against a base and needs its history.
           fetch-depth: 0
@@ -116,10 +118,11 @@ jobs:
           python3 scripts/check-agent-demo.py --base "$base"
       - name: The agent demo check rejects a change it cannot prove
         run: python3 -m unittest discover -s scripts -p 'test_check_agent_demo.py' -v
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - name: The temp-folder check can tell a leak from a clean run
@@ -225,7 +228,7 @@ jobs:
       # the part of it someone can download in a few seconds.
       - name: Keep the demo's evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: refusal-demo-evidence
           path: ${{ runner.temp }}/evidence
@@ -235,12 +238,14 @@ jobs:
     name: dependency policy (cargo deny)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: stable
       # Installs the cargo-deny binary rather than building it from source, so
       # this job stays fast; it does not add anything to the workspace's own
       # dependency graph.
-      - uses: EmbarkStudios/cargo-deny-action@v2
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           # deny.toml configures all four sections and all four currently
           # pass; run them all so a newly-introduced problem in any of them
@@ -273,7 +278,7 @@ jobs:
     # a green check that quietly checked nothing is the failure this repo
     # keeps finding in itself.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           # Two commits, so a pull request can be diffed against its base.
           fetch-depth: 0
@@ -323,9 +328,11 @@ jobs:
       - name: The stress baseline rejects assertion and scenario loss
         run: python3 -m unittest discover -s scripts -p 'test_check_stress_baseline.py' -v
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         if: steps.scope.outputs.run == 'yes'
-      - uses: Swatinem/rust-cache@v2
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.scope.outputs.run == 'yes'
       - name: Run the applicable stress tier
         if: steps.scope.outputs.run == 'yes'
@@ -346,7 +353,7 @@ jobs:
       # can additionally preserve its journal and tree evidence.
       - name: Keep stress results and failure evidence
         if: always() && steps.scope.outputs.run == 'yes' 
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: stress-evidence
           path: |

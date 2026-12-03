@@ -1135,7 +1135,10 @@ def install_section(tools, versions, count):
 </div>
 <div>
 <h3 id="mcp">Use it from an agent</h3>
-<p>Register a local stdio server in your MCP client's settings. The command is the installed <code>etudes</code> binary, and its one argument is <code>mcp</code>. <code>command -v etudes</code> prints the binary's absolute path, for a client with a different search path. <code>etudes --tool-schema</code> prints the tool definitions the client receives.</p>
+<p>In Claude Code or Codex, add it with one command.</p>
+{copyable("claude mcp add etudes -- etudes mcp", "the Claude Code command")}
+{copyable("codex mcp add etudes -- etudes mcp", "the Codex command")}
+<p>For another MCP client, register a local stdio server in its settings. The command is the installed <code>etudes</code> binary, and its one argument is <code>mcp</code>. <code>command -v etudes</code> prints the binary's absolute path, for a client with a different search path. <code>etudes --tool-schema</code> prints the tool definitions the client receives.</p>
 {copyable("etudes mcp", "the MCP server command")}
 </div>
 <div>
@@ -1284,14 +1287,14 @@ def build_home(pages):
                     f'{esc(entry["tool"])} {esc(entry["version"])}</a>')
     release_link = f'<p class="entry-more">{" · ".join(more)}</p>'
     names = ", ".join(t["name"] for t in tools[:-1]) + f" and {tools[-1]['name']}"
-    description = (f"Études is a set of file tools for macOS: {names}. "
+    description = (f"Études is a set of file tools for macOS and Linux: {names}. "
                    "Each tool installs and runs on its own.")
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Études: careful file tools for macOS</title>
+<title>Études: careful file tools for macOS and Linux</title>
 <meta name="description" content="{esc_attr(description)}">
 <meta property="og:title" content="Études">
 <meta property="og:description" content="{esc_attr(description)}">
@@ -1305,7 +1308,7 @@ def build_home(pages):
 {topbar(root, "home")}
 <main id="main">
 <section class="hero" aria-labelledby="title">
-<h1 id="title">Études is a set of file tools for macOS.</h1>
+<h1 id="title">Études is a set of file tools for macOS and Linux.</h1>
 <p class="sub">Each tool installs and runs on its own.</p>
 <ul class="toolrow" aria-label="The tools">{cards}</ul>
 </section>
@@ -1399,7 +1402,7 @@ def build_index(pages):
     )
     content = (
         '<h1 id="docs">Docs</h1>\n'
-        '<p class="lead">Études is a set of careful file tools for macOS. Each tool installs '
+        '<p class="lead">Études is a set of careful file tools for macOS and Linux. Each tool installs '
         "and runs on its own. Every move is checked first, and every failure says why.</p>\n"
         f'<h2 id="{tools_id}"><a class="anchor" href="#{tools_id}">Tools</a></h2>\n'
         f'<div class="cards">{cards}</div>\n{shared}'

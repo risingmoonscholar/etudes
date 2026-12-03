@@ -26,8 +26,8 @@
     },
     "after": {
       "ref": "HEAD",
-      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
-      "commit": "31c1a1c",
+      "rev": "cfc0c78ccb968f2efd0ed783bb20136cf3d1161e",
+      "commit": "cfc0c78",
       "tag": null,
       "build": "cargo build --release --locked -p unpack-cli",
       "version_output": "unpack 0.6.0",

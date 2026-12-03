@@ -51,7 +51,14 @@ See [JSON and exit codes](json-and-exit-codes.md).
 
 ## Connect an MCP client
 
-Register a local stdio server in the client's MCP settings. Set the executable
+In Claude Code or Codex, one command registers it.
+
+```sh
+claude mcp add etudes -- etudes mcp
+codex mcp add etudes -- etudes mcp
+```
+
+For another client, register a local stdio server in its MCP settings. Set the executable
 to the installed `etudes` binary (an absolute path works if the client has a
 different search path) and give it one argument, `mcp`. The client starts
 `etudes mcp` and exchanges newline-delimited JSON-RPC messages on stdin and
