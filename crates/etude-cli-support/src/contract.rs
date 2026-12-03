@@ -154,8 +154,8 @@ pub fn declaration(
         (
             "schema_version",
             j::num(match tool {
-                Tool::Sweep => SCHEMA_VERSION + 16,
-                Tool::Stash => 16,
+                Tool::Sweep => 21,
+                Tool::Stash => 17,
                 Tool::Unpack => SCHEMA_VERSION + 8,
                 // Pack's own declaration states PACK_SCHEMA_VERSION.
                 Tool::Pack => SCHEMA_VERSION + 8,
@@ -185,11 +185,13 @@ pub fn declaration(
                         Tool::Sweep => &[
                             "explicit_tty_consent_text_prefix",
                             "cross_device_copy",
+                            "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
                             "journal_fingerprint_prefixes",
                             "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin",
                         ],
                         Tool::Stash => &[
                             "cross_device_copy",
+                            "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
                             "journal_fingerprint_prefixes",
                             "explicit_selection_path_list_bytes",
                         ],
@@ -460,6 +462,7 @@ pub fn declaration(
         ),
     ];
     if custody {
+        fields.push(("move_notices", j::str("details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery")));
         fields.push((
             "plan_binding",
             j::obj(&[
@@ -1307,6 +1310,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
                     "finder_tag_names",
@@ -1332,6 +1336,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
                     "finder_tag_names",
@@ -1381,6 +1386,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "project_marker_names",
                     "journal_key",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
@@ -1404,6 +1410,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "terminal_input",
                     "journal_key",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "sweep_existing_profile_bytes",
                     "sweep_preferences_bytes",
@@ -1423,7 +1430,9 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
+                    "journal_duplicate_comparison_bytes",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "finder_tag_names",
                 ],
@@ -1472,6 +1481,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_key",
                     "journal_fingerprint_bytes",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                 ],
                 &[
                     "selected_tree_entries",
@@ -1489,6 +1499,7 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "os_random_bytes_for_selection_holding",
                     "journal_key",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                     "journal_store",
                     "journal_recorded_paths_metadata",
@@ -1510,7 +1521,9 @@ fn operation_scopes(tool: Tool) -> Vec<String> {
                     "journal_store",
                     "journal_key",
                     "journal_recorded_paths_metadata",
+                    "journal_duplicate_comparison_bytes",
                     "cross_device_source_bytes",
+                    "linux_mount_masked_copy_bytes",
                     "journal_fingerprint_bytes",
                 ],
                 &[

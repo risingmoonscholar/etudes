@@ -652,6 +652,23 @@ is destroyed. It still removes no stash record. `v19/sweep.json` pins this
 declaration and `v18/sweep.json` remains retained.
 The result envelope stays at version 4.
 
+**Declaration versions 21 (sweep) and 17 (stash)** add optional
+`details.move_notices` to apply and restore results. Each notice gives the
+zero-based journal `entry_index`, a redacted destination `path`, and a
+`message`. The CLI numbers the same items starting at one. On Linux a notice
+accompanies a move granting additional group or other read access, or
+recovery of an identical published copy. The common result envelope stays
+at version 4. The current fixtures are pinned in `v21/sweep.json` and
+`v17/stash.json`.
+
+The `linux_mount_masked_copy_bytes` domain permits rereading the source and
+destination for moves to FAT and exFAT. The `journal_duplicate_comparison_bytes`
+domain covers full comparison of the first unrecorded source and destination
+during undo or pop. Each comparison reads the regular files in bounded chunks.
+A completed copy whose mtime changed at whole-second precision records the
+observed seconds as a fourth field in its sealed `done` frame. Readers from
+earlier releases reject this frame. Existing three-field records still replay.
+
 **Declaration version 20 (sweep)** updates `locked_items` for Linux lock
 detection and locked-folder sibling protection. On Linux, `sweep` reads
 `STATX_ATTR_IMMUTABLE` and `STATX_ATTR_APPEND` via `statx(2)` relative to a

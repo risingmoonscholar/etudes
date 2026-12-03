@@ -24,9 +24,10 @@ touched.
 ### Linux moves between filesystems
 
 Sweep and stash protect files from loss or exposure caused by their own moves.
-Processes running under the same user ID, administrators, and processes that
-already have permission to write the destination file fall outside this threat
-model. A writer with that permission can change the file as soon as the move
+The move trusts processes running under the same user ID, administrators,
+members of groups granted directory write access, and writers authorized by
+a selected volume's mount policy. This includes people who already have write
+access to the destination file. A writer with that permission can change the file as soon as the move
 finishes.
 
 A cross-filesystem move copies the file's logical bytes. A sparse file may
@@ -66,17 +67,43 @@ ordinary journal recovery applies. On an ordinary error the running tool
 checks the open inode against the name and rolls back while another copy
 remains and the directory permits safe removal.
 
-Later apply and undo runs report possible staging files in the operation root
-and, on undo, in recorded restore directories outside it. Protected directories,
-packages and directory items being moved stay opaque. The notice
-includes the path and an exact, shell-quoted `rm --` command. Check that the
-original is intact, the previous operation has stopped, and the reported file
-is its stage before running that command. A matching name can be a user's
-own file. The journal records no identity for an unpublished stage, so
-recovery leaves every such name in place.
+Apply looks for possible stages in its planned destination directories. Undo
+and pop inspect the immediate contents of the recorded destination folders
+and folders the operation created. Even a kill during the first item leaves
+a discoverable stage. The notice identifies the operation's stage by name
+and prints a shell-quoted `rm --` command. Verify that the original is intact
+and the previous operation has stopped before removing it. A matching name
+alone cannot authorize automatic deletion.
 
-**Access checks.** The copy must preserve the Linux owner, group, mode and
-SELinux context. An extended POSIX access ACL on either inode, a Smack label,
+If publication finished before the kill, the original and destination can
+both exist. For the first unrecorded move, undo and pop compare the two
+regular files by size and then by every byte. They recheck their identities
+and timestamps before removing a redundant copy. If the files differ, the
+tools give both paths and a quoted `cmp --` command.
+
+**Access checks.** The copy must preserve the Linux owner and group. Linux
+vfat, msdos and exFAT supply permissions from the mount. Moving to one of
+these volumes accepts that policy, including directory write access on mounts
+with mask 0000. If the effective mode adds group or other read access, the
+CLI and JSON identify the item as “readable by everyone on this computer at
+the destination”. The tools check the completed inode's effective mode, size
+and timestamps, and reread the source and copy before removing the original.
+The journal records the effective copied modification time when its seconds
+differ. [Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),
+[FAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/fat/file.c#L421-L455),
+[exFAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/exfat/file.c#L107-L142),
+[FAT timestamps](https://github.com/torvalds/linux/blob/v6.14/fs/fat/misc.c#L259-L286)
+and [exFAT timestamps](https://github.com/torvalds/linux/blob/v6.14/fs/exfat/misc.c#L61-L101).
+
+On SELinux systems, the copy requests the source creation context before it
+writes any data. When policy prevents preservation, the tool reports the
+difference and accepts the context the destination enforces. It checks the
+source and destination contexts again before unlinking. This follows the
+default cross-filesystem policy in GNU mv. [GNU coreutils 9.7 move defaults](https://github.com/coreutils/coreutils/blob/v9.7/src/mv.c#L121-L148)
+and [creation context handling](https://github.com/coreutils/coreutils/blob/v9.7/src/copy.c#L1012-L1075).
+
+On filesystems with per-file permissions, the copy must preserve mode.
+If either mount has `nosuid`, the tools clear the set-ID bits on the copy. An extended POSIX access ACL on either inode, a Smack label,
 an NFSv4 ACL or another unhandled access attribute stops the move. The same
 applies if attribute listing is unsupported. Direct probes can detect known
 labels and ACLs, but cannot inventory filesystem-specific access attributes.
@@ -100,15 +127,15 @@ source and syncs the destination directory. Both link-and-unlink and
 copy-and-unlink require a readable destination directory. They recheck device
 and inode immediately before removing a name. Linux `unlinkat` resolves the
 name again, leaving a short interval in which a same-UID process can swap it.
-The tools refuse these fallbacks in directories writable by other users,
-including through the POSIX ACL mask. A shared sticky directory is usable
-when its directory and entry owners are the caller or root. The sticky rule
-also exempts the directory owner, so a third-party owner cannot safely be
-assumed harmless. Rollback repeats the protection check. Ordinary exclusive
-rename remains available in shared and search-only directories.
+On filesystems with per-file permissions, the tools refuse these fallbacks
+when an access ACL has a named user entry with write permission, or when the
+directory grants write to others without sticky protection. A group-writable
+directory such as 0775 is usable. The tools trust the owner of a chosen
+sticky directory, who can remove entries there under the sticky rule. Rollback
+repeats the protection check. Ordinary exclusive rename remains available in shared and search-only directories.
 [Linux v6.14 deletion checks](https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3079-L3140),
 [sticky directories](https://man7.org/linux/man-pages/man7/inode.7.html)
-and [POSIX ACL masks](https://man7.org/linux/man-pages/man5/acl.5.html).
+and [Linux v6.14 ACL entries](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl.h).
 
 Before source removal, the copy must still have one link, the expected
 metadata and the same nanosecond ctime sampled just after publication.

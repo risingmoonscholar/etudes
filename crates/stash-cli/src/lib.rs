@@ -1078,6 +1078,7 @@ fn execute_stash(
         },
     );
     progress.settle();
+    etude_cli_support::envelope::apply_notices(&result);
     let code = (|| match result {
         Ok(r) => {
             if sl.is_some() {
@@ -1406,6 +1407,7 @@ fn cmd_select(args: &[String]) -> ExitCode {
         },
     );
     progress.settle();
+    etude_cli_support::envelope::apply_notices(&result);
     let code = (|| match result {
         Ok(report) => {
             if report.moved > 0 {
@@ -1711,18 +1713,7 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError) -> ExitCode {
 /// When the tail is damaged the answer is no, so the restore runs and its
 /// successor-entry recovery checks the filesystem instead of the journal.
 fn journal_is_fully_undone(j: &etude_core::Journal) -> bool {
-    if j.progress_tail_damaged {
-        return false;
-    }
-    // Ask the disk, not just the entries. A journal cut back to its base frame
-    // has every entry reading Planned and no torn tail to notice, so the check
-    // above passes and the entries agree there is nothing to reverse -- while
-    // every file is still at its destination. Answering "already restored"
-    // there is not a partial job, it is untrue.
-    if etude_core::apply::unrecorded_moves(j) > 0 {
-        return false;
-    }
-    !j.entries.iter().any(|e| e.is_moved())
+    etude_core::journal::is_finished(j)
 }
 
 /// Load an enumerated journal, warning on every failure. Even NotFound is
@@ -2578,6 +2569,7 @@ fn cmd_pop(args: &[String]) -> ExitCode {
         progress.update(event)
     });
     progress.settle();
+    etude_cli_support::envelope::move_notices(&r.move_notices);
     let code = (|| {
         if r.unrecorded_moves > 1 {
             return refuse_missing_entries(&j, r.unrecorded_moves);
@@ -2952,6 +2944,7 @@ fn pop_one_item(
             return fail(etude_cli_support::reason::Code::OperationIncomplete);
         }
     };
+    etude_cli_support::envelope::move_notices(&report.move_notices);
     let code = (|| {
         if report.unrecorded_moves > 1 {
             return refuse_missing_entries(journal, report.unrecorded_moves);

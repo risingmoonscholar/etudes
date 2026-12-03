@@ -33,10 +33,9 @@ and planning code. The tests use the workspace fixture generator.
 
 ### Linux cross-filesystem moves
 
-The current Ubuntu CI job runs `cargo test --all` with its ordinary runner
-identity. It supplies none of the four cross-filesystem test variables below.
-The selection test tries `/mnt/other` by default and prints a skip reason if
-it is unusable. The group and ENOSPC tests are ignored by the default suite.
+Both Ubuntu CI jobs mount a second filesystem and require the selection test
+to run. They run the suite with umask 0002. The group and ENOSPC tests need
+additional provisioning.
 
 | Variable | Value to supply in a provisioned CI job |
 | --- | --- |
@@ -45,11 +44,19 @@ it is unusable. The group and ENOSPC tests are ignored by the default suite.
 | `ETUDE_TEST_SECOND_GID` | A supplementary group different from the primary group. For example, run as `--user 1000:1000 --group-add 1001` and supply `1001`. This exercises actual ownership, setgid inheritance and interruption. |
 | `ETUDE_TEST_SMALL_TMPFS` | A dedicated writable tmpfs smaller than 12 MiB for the ENOSPC test, e.g. `/mnt/small` with `--tmpfs /mnt/small:rw,size=4m,mode=1777`. |
 
-Run as UID 1000 with a normal private-file creation mask, e.g. `umask 022`,
-and export the values above. Run `cargo test --all`, then
+Run as UID 1000 and export the values above. Run `cargo test --all`, then
 `cargo test -p etude-core --lib apply::linux::tests -- --ignored` to include
 the provisioned tests. The crash tests set `ETUDE_TEST_KILL_COPY_IN` and
 `ETUDE_TEST_NAMED_COPY_IN` only for their child processes.
+
+For the FAT recovery check, mount a fresh vfat or exFAT volume at the only
+entry in a disposable, writable test folder. Supply its mount path and the
+directory containing the Linux binaries to
+`python3 scripts/test-linux-move-recovery.py MOUNT BIN_DIR`. The test runs
+both tools as the current unprivileged user. It stops the real move process
+with SIGKILL at file sync, publication and source unlink, then runs the
+ordinary restore commands. Use mount options `uid=1000,gid=1000` and run
+once each with `umask=0002` and `umask=0000`.
 
 ## Tests never use your keychain
 

@@ -170,6 +170,8 @@ pub fn is_folder_appeared(error: &io::Error) -> bool {
 /// failed journal writes, and when no journal was requested.
 #[derive(Debug)]
 pub struct ApplyFailure {
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Box<[MoveNotice]>,
     pub error: ApplyError,
     pub durable_journal_id: Option<String>,
     /// Items that had left their original place, or files that had a tag
@@ -178,14 +180,13 @@ pub struct ApplyFailure {
     pub moved: usize,
     /// The destination of an item that was not moved, where the failed move
     /// left a copy or a second name it could not remove. The original is
-    /// still at its own path unless it was deleted during the move. Undo does
-    /// not know about this copy.
-    pub copy_left: Option<PathBuf>,
+    /// still at its own path unless it was deleted during the move.
+    pub copy_left: Option<Box<Path>>,
     /// Folders this apply created that are still there, still the folder it
     /// made, when it stopped after moving something. The journal records each
     /// one, so undo removes it once it is empty. Empty when nothing moved: a
     /// failure that moved nothing removes the folders it made.
-    pub created_folders: Vec<PathBuf>,
+    pub created_folders: Box<[PathBuf]>,
     /// The attempt took nothing from its place and its saved journal, if
     /// any, now reads refused. Only then can a vanished source be reported
     /// as a stale plan.
@@ -276,8 +277,47 @@ impl std::fmt::Display for ApplyError {
     }
 }
 
+#[derive(Debug)]
+pub struct MoveNotice {
+    /// Zero-based index in the original plan and journal.
+    pub index: usize,
+    pub path: PathBuf,
+    pub message: &'static str,
+}
+
+#[derive(Debug)]
+struct MoveOutcome {
+    method: Method,
+    widened: bool,
+    copied_mtime: Option<i64>,
+}
+
+impl MoveOutcome {
+    fn report_access(&self, notices: &mut Vec<MoveNotice>, index: usize, path: &Path) {
+        if self.widened {
+            notices.push(MoveNotice {
+                index,
+                path: path.to_owned(),
+                message: "readable by everyone on this computer at the destination",
+            });
+        }
+    }
+}
+
+impl From<Method> for MoveOutcome {
+    fn from(method: Method) -> Self {
+        Self {
+            method,
+            widened: false,
+            copied_mtime: None,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ApplyReport {
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Vec<MoveNotice>,
     /// Items now at their destinations. An item that was tagged during its
     /// move and could not be returned is still counted here, because it is
     /// there; it is also counted in `tagged_not_returned`.
@@ -729,6 +769,7 @@ fn apply_plan_with_structured_progress(
         journalled: 0,
         phase: ProgressPhase::Planning,
     };
+    let mut move_notices = Vec::new();
     let mut durable_journal_id = None;
     let mut copy_left = None;
     let mut created_directories = HashMap::new();
@@ -740,15 +781,6 @@ fn apply_plan_with_structured_progress(
     let mut move_outcome_unknown = false;
     let mut nothing_taken = false;
     let result = (|| {
-        #[cfg(target_os = "linux")]
-        stage_notice::report(
-            &plan.root,
-            plan.groups
-                .iter()
-                .flat_map(|g| &g.members)
-                .map(PathBuf::as_path),
-            false,
-        );
         validate(&mut durable_journal_id)?;
         if let Some(hook) = faults.after_validate.as_mut() {
             hook(0, &plan.root);
@@ -903,6 +935,10 @@ fn apply_plan_with_structured_progress(
             }
         }
 
+        #[cfg(target_os = "linux")]
+        for stage in stage_notice::find(j.entries.iter().filter_map(|e| e.to.parent()), None) {
+            eprintln!("{}", stage_notice::notice(&stage));
+        }
         event.planned = j.entries.len();
         for entry in &j.entries {
             if let Some(parent) = entry.from.parent() {
@@ -1061,13 +1097,13 @@ fn apply_plan_with_structured_progress(
                 #[cfg(target_os = "linux")]
                 let result = linux::move_with_link(source, &to, checked_folder, after_link);
                 #[cfg(not(target_os = "linux"))]
-                let result = move_one_link_unlink_with(&from, &to, after_link);
+                let result = move_one_link_unlink_with(&from, &to, after_link).map(Into::into);
                 result
             } else {
                 move_into_validated(source, &to, checked_folder)
             };
-            let method = match result {
-                Ok(method) => method,
+            let outcome = match result {
+                Ok(outcome) => outcome,
                 // The move failed and could not take back the copy it made.
                 // Stop, and name that copy: the item was not moved.
                 Err(error) if is_copy_left_behind(&error) => {
@@ -1106,6 +1142,11 @@ fn apply_plan_with_structured_progress(
                     return Err(ApplyError::Io(error));
                 }
             };
+            outcome.report_access(&mut move_notices, i, &to);
+            let method = outcome.method;
+            if let Some(mtime) = outcome.copied_mtime {
+                j.entries[i].mtime_secs = mtime;
+            }
             j.entries[i].method = method;
             j.entries[i].state = EntryState::Moved;
             any_moved = true;
@@ -1117,7 +1158,7 @@ fn apply_plan_with_structured_progress(
                 progress_writer
                     .as_mut()
                     .expect("a sealed journal has an append handle")
-                    .record_done(i, method, sl)
+                    .record_move(i, method, outcome.copied_mtime, sl)
                     .map_err(ApplyError::Journal)?;
                 event.journalled += 1;
             }
@@ -1144,7 +1185,8 @@ fn apply_plan_with_structured_progress(
                     item: file_identity(&to),
                 };
                 match move_into_validated(back, &from, origin) {
-                    Ok(_) => {
+                    Ok(back) => {
+                        back.report_access(&mut move_notices, i, &from);
                         moved -= 1;
                         event.completed = moved;
                         held_tagged += 1;
@@ -1198,6 +1240,7 @@ fn apply_plan_with_structured_progress(
             writer.finish().map_err(ApplyError::Journal)?;
         }
         Ok(ApplyReport {
+            move_notices: std::mem::take(&mut move_notices),
             moved,
             held_tagged,
             held_locked,
@@ -1245,11 +1288,12 @@ fn apply_plan_with_structured_progress(
     };
     created_folders.sort();
     result.map_err(|error| ApplyFailure {
+        move_notices: move_notices.into(),
         error,
         durable_journal_id,
         moved,
-        copy_left,
-        created_folders,
+        copy_left: copy_left.map(PathBuf::into_boxed_path),
+        created_folders: created_folders.into(),
         nothing_taken,
     })
 }
@@ -1488,7 +1532,7 @@ fn apply_tags(
         report.tagged += 1;
         event.completed = report.tagged;
         progress_writer
-            .record_done(i, Method::Tag, sl)
+            .record_move(i, Method::Tag, None, sl)
             .map_err(ApplyError::Journal)?;
         event.journalled += 1;
         if let Some(hook) = faults.after_rename.as_mut() {
@@ -1913,8 +1957,8 @@ fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
     expected: Option<(u64, u64)>,
-) -> io::Result<Method> {
-    move_into_validated_with(source, to, expected, rename_excl_at)
+) -> io::Result<MoveOutcome> {
+    move_into_validated_with(source, to, expected, rename_excl_at).map(Into::into)
 }
 
 #[cfg(target_os = "macos")]
@@ -1971,7 +2015,7 @@ fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
     expected: Option<(u64, u64)>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     if let (Some(identity), Some(parent)) = (source.folder, source.path.parent())
         && !directory_matches(parent, identity)
     {
@@ -1986,6 +2030,7 @@ fn move_into_validated(
         Some(identity) => move_into_checked(source.path, to, identity),
         None => move_one(source.path, to),
     }
+    .map(Into::into)
 }
 
 /// Bit values and declarations from the real SDK headers, not from memory:
@@ -2433,7 +2478,7 @@ fn copy_data_and_stat(
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
-    move_into_validated(SourceCheck::unchecked(from), to, None)
+    move_into_validated(SourceCheck::unchecked(from), to, None).map(|outcome| outcome.method)
 }
 
 /// The rename operation is injected only in unit tests, allowing the EXDEV
@@ -2759,6 +2804,8 @@ fn move_one_link_unlink_with(
 #[must_use = "check `error`: undo() no longer returns a Result, so a failed \
               partial restore is silent unless this field is inspected"]
 pub struct UndoReport {
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Vec<MoveNotice>,
     pub restored: usize,
     /// Entries a previous, killed undo had already put back. Counted rather
     /// than re-walked: issue #7 was that these looked identical to entries
@@ -2848,6 +2895,21 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+fn recovery_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
+    if recorded == actual {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::fat_rounded_mtime(path, recorded, actual)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Reverse a journal, verifying each file before touching it.
 ///
 /// A file that changed since apply is **reported and skipped**, never
@@ -2882,25 +2944,26 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
 /// restored" while every file is still at its destination -- which is not a
 /// half-restore but a plain untruth, and it exits 1 as though all were well.
 pub fn unrecorded_moves(j: &Journal) -> usize {
-    j.entries
+    unrecorded_entries(j).count()
+}
+
+fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
+    let successor = j
+        .entries
         .iter()
-        .filter(|e| {
-            // A tag entry writes in place. Equal bytes cannot prove ownership
-            // of a write, so a missing done record is never a recoverable move.
-            if e.tag.is_some() {
-                return false;
-            }
-            // symlink_metadata, not exists(): exists() follows the last
-            // component, so a symlink at the destination reports on whatever
-            // it points at. A dangling one would read as absent and a live one
-            // as present, and neither says anything about whether sweep's file
-            // is there. What is being asked is "is something at this path",
-            // and the link itself is something.
-            e.state == EntryState::Planned
-                && e.to.symlink_metadata().is_ok()
-                && e.from.symlink_metadata().is_err()
-        })
-        .count()
+        .position(|e| e.state == EntryState::Planned);
+    j.entries.iter().enumerate().filter_map(move |(i, e)| {
+        if e.state != EntryState::Planned || e.tag.is_some() {
+            return None;
+        }
+        let dest = e.to.symlink_metadata().ok()?;
+        let missing_origin = e.from.symlink_metadata().is_err();
+        let both_files = cfg!(target_os = "linux")
+            && Some(i) == successor
+            && dest.is_file()
+            && e.from.symlink_metadata().is_ok_and(|md| md.is_file());
+        (missing_origin || both_files).then_some(e)
+    })
 }
 
 /// How many moved items are not as apply left them: the file is gone from its
@@ -2929,16 +2992,26 @@ pub fn items_not_as_left(j: &Journal) -> usize {
 /// The folders holding files a damaged record no longer lists as moved, so the
 /// person can find them. Each is a folder apply made or chose.
 pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = j
-        .entries
-        .iter()
-        .filter(|e| e.tag.is_none() && e.state == EntryState::Planned)
-        .filter(|e| e.to.symlink_metadata().is_ok() && e.from.symlink_metadata().is_err())
+    let mut folders: Vec<PathBuf> = unrecorded_entries(j)
         .filter_map(|e| e.to.parent().map(Path::to_path_buf))
         .collect();
     folders.sort();
     folders.dedup();
     folders
+}
+
+/// An unpublished stage is identified only for reporting. Its name cannot authorize deletion.
+pub fn has_interrupted_stage(j: &Journal) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        j.entries.iter().any(|e| e.state == EntryState::Planned)
+            && !stage_notice::for_journal(j).is_empty()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = j;
+        false
+    }
 }
 
 /// Whether a journal still needs undo, including unrecorded crash recovery.
@@ -2953,6 +3026,7 @@ pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
         || j.entries.iter().any(Entry::is_moved)
         || unrecorded_moves(j) > 0
+        || has_interrupted_stage(j)
         || j.entries
             .iter()
             .any(|entry| entry.method == Method::Tag && entry.state == EntryState::Planned)
@@ -3169,13 +3243,7 @@ fn undo_selected_with_progress(
 ) -> UndoReport {
     let mut r = UndoReport::default();
     #[cfg(target_os = "linux")]
-    stage_notice::report(
-        &j.root,
-        j.entries
-            .iter()
-            .flat_map(|e| [e.from.as_path(), e.to.as_path()]),
-        true,
-    );
+    let stages = stage_notice::for_journal(j);
 
     // Apply moves entries in order and seals a done record after each, so
     // after a crash exactly one entry can be mid-flight: the successor of the
@@ -3292,13 +3360,46 @@ fn undo_selected_with_progress(
                         break;
                     }
                 }
+            } else if cfg!(target_os = "linux")
+                && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
+                && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
+            {
+                #[cfg(target_os = "linux")]
+                match linux::undo_interrupted_copy(j, &e) {
+                    Ok(()) => {
+                        let message =
+                            "removed the identical destination copy left by the interrupted move";
+                        r.move_notices.push(MoveNotice {
+                            index: i,
+                            path: e.to.clone(),
+                            message,
+                        });
+                        // Seal this recovery and the never-started suffix together.
+                        // A later user copy at either destination must stay theirs.
+                        j.entries[i].state = EntryState::Reversed;
+                        for later in &mut j.entries[i + 1..] {
+                            if later.state == EntryState::Planned {
+                                later.state = EntryState::Held;
+                            }
+                        }
+                        if let Err(err) = j.save_sealed(sealer) {
+                            r.error = Some(ApplyError::Journal(err));
+                            break;
+                        }
+                        event.journalled += 1;
+                    }
+                    Err(err) => {
+                        r.error = Some(ApplyError::Io(err));
+                        break;
+                    }
+                }
             } else if e.to.exists() && !e.from.exists() {
                 // Issue #14's shape: the move landed and the crash beat the
                 // done record. The fingerprint must still match what apply
                 // recorded, or this is not the file sweep moved.
                 if let Ok((size, mtime, _ino, hash)) = fingerprint(&e.to)
                     && size == e.size
-                    && mtime == e.mtime_secs
+                    && recovery_mtime_matches(&e.to, e.mtime_secs, mtime)
                     && hash == e.edge_hash
                 {
                     // No done record: the move may have been a cross-disk
@@ -3332,7 +3433,10 @@ fn undo_selected_with_progress(
                         hook(i, &e.from);
                     }
                     match move_back(j, &e, source) {
-                        Ok(_) => r.restored += 1,
+                        Ok(outcome) => {
+                            outcome.report_access(&mut r.move_notices, i, &e.from);
+                            r.restored += 1;
+                        }
                         Err(err) => {
                             r.error = Some(err);
                             break;
@@ -3372,7 +3476,9 @@ fn undo_selected_with_progress(
             let is_the_file = e.from.exists()
                 && match fingerprint(&e.from) {
                     Ok((size, mtime, _inode, hash)) => {
-                        size == e.size && mtime == e.mtime_secs && hash == e.edge_hash
+                        size == e.size
+                            && recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+                            && hash == e.edge_hash
                     }
                     Err(_) => false,
                 };
@@ -3451,7 +3557,8 @@ fn undo_selected_with_progress(
             hook(i, &e.from);
         }
         match move_back(j, &e, source) {
-            Ok(_) => {
+            Ok(outcome) => {
+                outcome.report_access(&mut r.move_notices, i, &e.from);
                 j.entries[i].state = EntryState::Reversed;
                 r.restored += 1;
                 // Persist it now, not at the end. Issue #7: a kill here used
@@ -3472,6 +3579,21 @@ fn undo_selected_with_progress(
         advance!();
     }
 
+    #[cfg(target_os = "linux")]
+    if !stages.is_empty() {
+        let message = stages
+            .iter()
+            .map(|p| stage_notice::notice(p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if r.error.is_none() {
+            r.error = Some(ApplyError::Io(io::Error::other(format!(
+                "{message}\nManual verification is required"
+            ))));
+        } else {
+            eprintln!("{message}");
+        }
+    }
     event.phase = if r.error.is_some() {
         ProgressPhase::Error
     } else {
@@ -3686,7 +3808,7 @@ fn move_back(
     journal: &Journal,
     entry: &Entry,
     source: SourceCheck<'_>,
-) -> Result<Method, ApplyError> {
+) -> Result<MoveOutcome, ApplyError> {
     let origin = entry
         .from
         .parent()
