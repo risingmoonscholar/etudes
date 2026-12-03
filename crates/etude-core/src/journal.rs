@@ -1814,30 +1814,29 @@ pub fn fingerprint(p: &Path) -> io::Result<(u64, i64, u64, u64)> {
 }
 
 fn open_for_fingerprint(path: &Path) -> io::Result<fs::File> {
-    #[cfg(all(
-        target_os = "linux",
-        any(target_arch = "aarch64", target_arch = "x86_64")
-    ))]
+    let mut options = fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
     {
+        use crate::open_flags::NOFOLLOW_NONBLOCK;
         use std::os::unix::fs::OpenOptionsExt;
-        // Fingerprinting precedes both the move and its undo. Preserve the
-        // user's access time for the copy whenever the filesystem allows it.
-        // A non-owner can have read permission but lack permission for NOATIME.
-        // https://man7.org/linux/man-pages/man2/open.2.html
-        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
-        const O_NOATIME: i32 = 0o1000000;
-        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h
-        const EPERM: i32 = 1;
-        match fs::File::options()
-            .read(true)
-            .custom_flags(O_NOATIME)
-            .open(path)
+        #[cfg(target_os = "linux")]
         {
-            Err(e) if e.raw_os_error() == Some(EPERM) => {}
-            result => return result,
+            // An unprivileged non-owner may read a file yet get EPERM for
+            // O_NOATIME. Keep the symlink and FIFO guards on the retry.
+            // https://man7.org/linux/man-pages/man2/open.2.html
+            // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h
+            match options
+                .custom_flags(NOFOLLOW_NONBLOCK | crate::open_flags::O_NOATIME)
+                .open(path)
+            {
+                Err(e) if e.raw_os_error() == Some(1) => {}
+                result => return result,
+            }
         }
+        options.custom_flags(NOFOLLOW_NONBLOCK);
     }
-    fs::File::open(path)
+    options.open(path)
 }
 
 /// FNV-1a over the first and last 4 KiB.
@@ -1848,6 +1847,12 @@ fn open_for_fingerprint(path: &Path) -> io::Result<fs::File> {
 pub fn edge_hash(p: &Path, size: u64) -> io::Result<u64> {
     const EDGE: u64 = 4096;
     let mut f = crate::scan::observe_read("file_open", open_for_fingerprint(p))?;
+    if !f.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "only regular files can be fingerprinted by content",
+        ));
+    }
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let feed = |buf: &[u8], h: &mut u64| {
         for b in buf {
@@ -1876,6 +1881,36 @@ pub fn edge_hash(p: &Path, size: u64) -> io::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_link_or_fifo_substituted_before_hashing_is_refused() {
+        let root = std::env::temp_dir().join(format!("etudes-edge-open-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let target = root.join("target");
+        fs::write(&target, b"x").unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(
+            edge_hash(&link, 1).unwrap_err().raw_os_error(),
+            Some(crate::open_flags::ELOOP)
+        );
+        let fifo = root.join("fifo");
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || tx.send(edge_hash(&fifo, 0)).unwrap());
+        let result = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("fingerprinting blocked on a FIFO");
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[derive(Default)]
     struct AppendProbe {
         bytes: Vec<u8>,

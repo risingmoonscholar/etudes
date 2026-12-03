@@ -66,6 +66,38 @@ pub const O_NOFOLLOW: i32 = 1 << 15;
 ))]
 pub const O_NOFOLLOW: i32 = 1 << 17;
 
+// O_DIRECTORY is also architecture-specific. ARM and PowerPC override the
+// generic definition, while inheriting O_NOATIME and __O_TMPFILE.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/arm64/include/uapi/asm/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/arm/include/uapi/asm/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/powerpc/include/uapi/asm/fcntl.h
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub(crate) const O_DIRECTORY: i32 = 0o40000;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+pub(crate) const O_DIRECTORY: i32 = 0o200000;
+
+#[cfg(target_os = "linux")]
+pub(crate) const O_NOATIME: i32 = 0o1000000;
+#[cfg(target_os = "linux")]
+pub(crate) const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
+
 /// Pin the Linux inode without opening it for I/O.
 // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
 #[cfg(target_os = "linux")]

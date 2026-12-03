@@ -109,14 +109,22 @@ pub fn parent_of(path: &Path) -> &Path {
 }
 
 fn publish_no_replace(from: &Path, to: &Path) -> Result<(), PublishError> {
-    match rename_excl(from, to) {
+    publish_with(from, to, rename_excl)
+}
+
+fn publish_with(
+    from: &Path,
+    to: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), PublishError> {
+    let _rename_error = match rename(from, to) {
         Ok(()) => return Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             return Err(PublishError::Exists);
         }
         Err(error) if !unsupported(&error) => return Err(PublishError::Io(error)),
-        Err(_) => {}
-    }
+        Err(error) => error,
+    };
     // link refuses an existing destination, including in the Linux fallback.
     // https://man7.org/linux/man-pages/man2/link.2.html
     match std::fs::hard_link(from, to) {
@@ -127,7 +135,11 @@ fn publish_no_replace(from: &Path, to: &Path) -> Result<(), PublishError> {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
             Err(PublishError::Exists)
         }
-        Err(error) => Err(PublishError::Io(error)),
+        Err(error) => {
+            #[cfg(target_os = "linux")]
+            let error = etude_core::linux_rename::link_error(_rename_error, error);
+            Err(PublishError::Io(error))
+        }
     }
 }
 
@@ -161,7 +173,7 @@ fn rename_excl(from: &Path, to: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-use etude_core::linux_rename::{no_replace as rename_excl, unavailable as unsupported};
+use etude_core::linux_rename::{may_link as unsupported, no_replace as rename_excl};
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn rename_excl(_from: &Path, _to: &Path) -> std::io::Result<()> {
@@ -205,6 +217,43 @@ mod tests {
         assert!(
             !again_path.exists(),
             "a refused publish removes its temporary file"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_publication_renames_and_uses_the_link_fallback_only_when_needed() {
+        let dir = scratch("linux-rename");
+        let from = dir.join("from");
+        let to = dir.join("to");
+        // A directory cannot be hard-linked. A successful publish through
+        // the production entry point witnesses the exclusive rename itself.
+        // https://man7.org/linux/man-pages/man2/link.2.html
+        std::fs::create_dir(&from).unwrap();
+        publish_no_replace(&from, &to).unwrap();
+        std::fs::remove_dir(&to).unwrap();
+        std::fs::write(&from, b"first").unwrap();
+        // ENOSYS and EINVAL come from the Linux UAPI errno headers.
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h
+        let unavailable = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(38));
+        publish_with(&from, &to, unavailable).unwrap();
+        std::fs::write(&from, b"second").unwrap();
+        assert!(matches!(
+            publish_with(&from, &to, unavailable),
+            Err(PublishError::Exists)
+        ));
+        assert_eq!(std::fs::read(&to).unwrap(), b"first");
+
+        std::fs::remove_file(&from).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        assert!(
+            matches!(publish_with(&from, &dir.join("free"), |_, _| Err(std::io::Error::from_raw_os_error(22))),
+            Err(PublishError::Io(e)) if e.raw_os_error() == Some(22))
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

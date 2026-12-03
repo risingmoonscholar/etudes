@@ -12,17 +12,38 @@ pub fn no_replace(from: &Path, to: &Path) -> io::Result<()> {
     no_replace_at(AT_FDCWD, from.as_os_str(), AT_FDCWD, to.as_os_str())
 }
 
-/// EINVAL includes filesystems that cannot honor NOREPLACE, e.g. NFS and
-/// older FUSE servers. ENOSYS covers older kernels. A fallback must itself
-/// refuse collisions, since EINVAL can have other causes.
+/// Only unambiguous failures establish that exclusive rename is unavailable.
+/// EINVAL can also describe an invalid directory move or an invalid filename.
 /// https://man7.org/linux/man-pages/man2/rename.2.html
-/// https://github.com/torvalds/linux/blob/v6.14/fs/nfs/dir.c
-/// https://github.com/torvalds/linux/blob/v6.14/fs/fuse/dir.c
+/// https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_vfat.c
+/// https://github.com/torvalds/linux/blob/v6.14/fs/exfat/namei.c
 pub fn unavailable(error: &io::Error) -> bool {
     // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h
-    error.kind() == io::ErrorKind::InvalidInput
-        || error.kind() == io::ErrorKind::Unsupported
-        || error.raw_os_error() == Some(38) // ENOSYS on x86-64 and arm64
+    error.kind() == io::ErrorKind::Unsupported || error.raw_os_error() == Some(38)
+}
+
+/// Some filesystems return EINVAL for the flag. A regular file can still
+/// try an exclusive hard link. Preserve the ambiguous rename error if the
+/// link also fails, except when it establishes a collision or device boundary.
+/// A CString conversion error has no kernel errno and never takes this path.
+/// https://man7.org/linux/man-pages/man2/rename.2.html
+/// https://man7.org/linux/man-pages/man2/link.2.html
+/// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h
+pub fn may_link(error: &io::Error) -> bool {
+    unavailable(error) || error.raw_os_error() == Some(22)
+}
+
+pub fn link_error(rename: io::Error, link: io::Error) -> io::Error {
+    if rename.raw_os_error() == Some(22)
+        && !matches!(
+            link.kind(),
+            io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices
+        )
+    {
+        rename
+    } else {
+        link
+    }
 }
 
 // glibc added the wrapper in 2.28. musl 1.2.5 declares only renameat.

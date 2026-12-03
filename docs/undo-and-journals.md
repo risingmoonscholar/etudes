@@ -21,6 +21,14 @@ folder that unpack extracted, or the archive (and the `--manifest` file) that
 pack wrote. The archive you unpacked and the folder you packed are never
 touched.
 
+On Linux, moving a regular file between filesystems copies its logical bytes.
+A sparse file can therefore need space for its full length at the destination.
+Sweep and stash refuse the move if the source has an extended access ACL, the
+copy inherits one, or the copy would have a different SELinux label. They also
+check ownership and sync the destination file and its directory before
+removing the source. A destination directory that permits writing and searching
+but denies reading cannot be used for this kind of move.
+
 Undo deletes only what it can show is unchanged. When unpack or pack
 publishes, it records each file it made: the device, the inode, the size, the
 modified time and the SHA-256 of the whole file. Undo then checks every

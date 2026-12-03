@@ -2991,7 +2991,16 @@ fn staging_names(dest: &Path) -> Option<Vec<std::ffi::OsString>> {
 // https://man7.org/linux/man-pages/man2/rename.2.html
 #[cfg(target_os = "linux")]
 fn publish_staging(staging: &Path, dest: &Path) -> Result<(), String> {
-    etude_core::linux_rename::no_replace(staging, dest).map_err(|error| {
+    publish_linux(staging, dest, etude_core::linux_rename::no_replace)
+}
+
+#[cfg(target_os = "linux")]
+fn publish_linux(
+    staging: &Path,
+    dest: &Path,
+    rename: impl FnOnce(&Path, &Path) -> std::io::Result<()>,
+) -> Result<(), String> {
+    rename(staging, dest).map_err(|error| {
         let reason = if etude_core::linux_rename::unavailable(&error) {
             "this filesystem cannot publish a folder exclusively".to_owned()
         } else {
@@ -3006,7 +3015,7 @@ fn publish_staging(staging: &Path, dest: &Path) -> Result<(), String> {
     publish_staging_with(staging, dest, rename_no_replace, || {})
 }
 
-#[cfg(any(test, not(target_os = "linux")))]
+#[cfg(not(target_os = "linux"))]
 fn publish_staging_with(
     staging: &Path,
     dest: &Path,
@@ -3844,6 +3853,42 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn linux_publication_reports_the_rename_result_and_refuses_an_unavailable_flag() {
+        let fixture = AuditFixture::new();
+        let staging = fixture.0.join("stage");
+        let dest = fixture.0.join("out");
+        std::fs::create_dir(&staging).unwrap();
+        // Even with a free name, unavailability must leave both paths alone.
+        // https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h
+        let error = publish_linux(&staging, &dest, |_, _| {
+            Err(std::io::Error::from_raw_os_error(38))
+        })
+        .unwrap_err();
+        assert!(error.starts_with("this filesystem cannot publish a folder exclusively"));
+        assert!(!dest.exists());
+        assert!(staging.exists());
+        // Moving a directory into itself gives EINVAL. The old mkdir-claim
+        // fallback creates the child first and returns a different diagnostic.
+        // https://man7.org/linux/man-pages/man2/rename.2.html
+        let child = staging.join("child");
+        let error = publish_staging(&staging, &child).unwrap_err();
+        assert!(
+            error.starts_with(&plain_io_error(&std::io::Error::from_raw_os_error(22))),
+            "{error}"
+        );
+        assert!(!child.exists());
+        let error = publish_staging(&staging, &fixture.0.join("bad\0name")).unwrap_err();
+        assert!(!error.contains("cannot publish a folder exclusively"));
+        publish_staging(&staging, &dest).unwrap();
+        assert!(dest.is_dir());
+        assert!(!staging.exists());
+    }
+
     #[test]
     #[cfg(target_os = "macos")]
     fn enotsup_exclusive_rename_claims_and_publishes() {
@@ -3865,6 +3910,7 @@ mod tests {
         assert!(!staging.exists());
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn unsupported_exclusive_rename_refuses_existing_folders() {
         for nonempty in [false, true] {
@@ -3894,6 +3940,7 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn unsupported_exclusive_rename_preserves_files_added_after_claim() {
         let fixture = AuditFixture::new();
