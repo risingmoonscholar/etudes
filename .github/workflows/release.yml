@@ -1,0 +1,482 @@
+name: release
+
+# Builds, tests, signs, notarizes, checksums and attests the etudes binary for
+# four targets, then makes the five 0.x.y GitHub Releases as drafts.
+#
+#   - Pushing an etudes-v* tag runs all of it. The four tool tags (sweep-v*,
+#     stash-v*, unpack-v*, pack-v*) must be pushed with it, annotated, on the
+#     same commit (RELEASING.md pushes all five with one --atomic push).
+#   - Run by hand (workflow_dispatch) it is a dry run: it builds, tests, signs
+#     and notarizes when the signing secrets are there, and checks everything,
+#     but it attests nothing and creates no release.
+#
+# Why drafts. pages.yml deploys the site on `release: published`, and a release
+# published with this workflow's GITHUB_TOKEN would start no workflow at all:
+# "events triggered by the GITHUB_TOKEN will not create a new workflow run"
+# (https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/trigger-a-workflow#triggering-a-workflow-from-a-workflow).
+# So this workflow attaches everything to drafts, and a person publishes them
+# (RELEASING.md), which is the event pages.yml waits for. It is also the
+# publication step RELEASING.md already requires after review.
+#
+# Every action is pinned to a full commit SHA, with its version in a comment:
+# https://docs.github.com/en/actions/reference/security/secure-use#using-third-party-actions
+# Each job asks only for the permissions it uses:
+# https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idpermissions
+
+on:
+  push:
+    tags:
+      - 'etudes-v*'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  prepare:
+    name: version and tags
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # On a tag push, actions/checkout stores an annotated tag as a
+      # lightweight one locally (actions/checkout#290); fetch the tags as they
+      # are on the remote before reading their type. The repository is public,
+      # so this needs no credentials.
+      - name: Restore the tags as they are on the remote
+        run: git fetch --force origin 'refs/tags/*:refs/tags/*'
+      - name: The version, and on a tag push the five annotated tags on this commit
+        id: version
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          version=$(python3 -c 'import tomllib; print(tomllib.load(open("crates/etudes-cli/Cargo.toml", "rb"))["package"]["version"])')
+          for tool in sweep stash unpack pack etudes; do
+            v=$(python3 -c "import tomllib; print(tomllib.load(open('crates/$tool-cli/Cargo.toml', 'rb'))['package']['version'])")
+            [ "$v" = "$version" ] || { echo "::error::crates/$tool-cli is $v, etudes-cli is $version"; exit 1; }
+          done
+          if [ "$EVENT" = push ]; then
+            [ "$GITHUB_REF" = "refs/tags/etudes-v$version" ] || {
+              echo "::error::pushed $GITHUB_REF, but crates/etudes-cli/Cargo.toml is $version"; exit 1; }
+            for tool in sweep stash unpack pack etudes; do
+              tag="$tool-v$version"
+              [ "$(git cat-file -t "refs/tags/$tag" 2>/dev/null)" = tag ] || {
+                echo "::error::$tag is missing or lightweight; push all five annotated tags together (RELEASING.md)"; exit 1; }
+              [ "$(git rev-parse "$tag^{commit}")" = "$GITHUB_SHA" ] || {
+                echo "::error::$tag is not on $GITHUB_SHA"; exit 1; }
+            done
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::workflow_dispatch: a dry run. Nothing is attested or released."
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: test and build (${{ matrix.target }})
+    needs: prepare
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # Runner labels: https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+          # Each target builds and tests on its own CPU; nothing is emulated.
+          - target: aarch64-apple-darwin
+            runner: macos-15
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rustup is on GitHub's macOS and Ubuntu images. No build cache: a
+      # release is built from nothing but the tagged tree and the lockfile.
+      - name: Rust stable for ${{ matrix.target }}
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          rustc --version
+      # The same suites CI runs on every push. On Linux the tests are built
+      # for the musl target that ships; a static test binary runs natively.
+      - name: Test suite (Linux, as ci.yml runs it)
+        if: runner.os == 'Linux'
+        run: bash scripts/linux-test-suite.sh --target "$TARGET" --second-fs
+      - name: Test suite (macOS, inside the keychain fence, as ci.yml runs it)
+        if: runner.os == 'macOS'
+        run: bash scripts/check-temp-leak.sh -- bash scripts/keychain-fenced-test.sh
+      - name: Build etudes
+        run: |
+          cargo build --locked --release --target "$TARGET" -p etudes-cli
+          reported=$("target/$TARGET/release/etudes" --version)
+          [ "$reported" = "etudes $VERSION" ] || { echo "::error::built $reported, expected etudes $VERSION"; exit 1; }
+      # The binary that ships links nothing that opens a network socket.
+      # Mach-O: its imports (nm -u). Static musl ELF: the musl functions it
+      # defines (scripts/check-tool-contracts.py cites the musl source). A
+      # control program that does connect must be refused, or the witness is
+      # not working on this runner.
+      - name: No-network witness on the binary, with a networking control
+        run: |
+          set -euo pipefail
+          verdict=$(python3 scripts/check-tool-contracts.py --network-symbols "target/$TARGET/release/etudes")
+          echo "$verdict"
+          case "$TARGET:$verdict" in
+            *-linux-musl:*"static ELF"*|*-apple-darwin:*"macho"*) ;;
+            *) echo "::error::$TARGET did not build as the expected kind of binary"; exit 1 ;;
+          esac
+          control="$RUNNER_TEMP/netctl"
+          mkdir -p "$control/src"
+          printf '[package]\nname = "netctl"\nversion = "0.0.0"\nedition = "2021"\n\n[workspace]\n' > "$control/Cargo.toml"
+          printf 'fn main() {\n    let _ = std::net::TcpStream::connect("127.0.0.1:9");\n}\n' > "$control/src/main.rs"
+          cargo build --release --manifest-path "$control/Cargo.toml" --target "$TARGET" --target-dir "$control/target"
+          python3 scripts/check-tool-contracts.py --expect-network \
+            --network-symbols "$control/target/$TARGET/release/netctl"
+      - name: Package (Linux)
+        if: runner.os == 'Linux'
+        run: sh scripts/package-release.sh "$VERSION" "$TARGET" "target/$TARGET/release/etudes" dist
+      - name: Keep the Linux tarball
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tar-${{ matrix.target }}
+          path: dist/etudes-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+      # Signed and packaged by sign-macos, which alone sees the signing secrets.
+      - name: Keep the unsigned macOS binary for signing
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: unsigned-${{ matrix.target }}
+          path: target/${{ matrix.target }}/release/etudes
+          if-no-files-found: error
+          retention-days: 1
+
+  sign-macos:
+    name: sign and notarize (macOS)
+    needs: [prepare, build]
+    runs-on: macos-15
+    # Holds the signing secrets. Give the environment required reviewers to
+    # make a person approve each signing run (RELEASING.md).
+    environment: release
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      PUBLISH: ${{ needs.prepare.outputs.publish }}
+      # Secrets cannot be read in `if:`; a job env var can, and is empty when
+      # the secret is not set:
+      # https://docs.github.com/en/actions/how-tos/write-workflows/choose-what-workflows-do/use-secrets#using-secrets-in-a-workflow
+      MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+      MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+      APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+      APP_STORE_CONNECT_API_KEY_P8_BASE64: ${{ secrets.APP_STORE_CONNECT_API_KEY_P8_BASE64 }}
+      APP_STORE_CONNECT_API_KEY_ID: ${{ secrets.APP_STORE_CONNECT_API_KEY_ID }}
+      APP_STORE_CONNECT_API_ISSUER_ID: ${{ secrets.APP_STORE_CONNECT_API_ISSUER_ID }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: unsigned-*
+          path: unsigned
+      - name: Are the signing secrets set
+        id: secrets
+        run: |
+          missing=""
+          for name in MACOS_CERTIFICATE_P12_BASE64 MACOS_CERTIFICATE_PASSWORD APPLE_TEAM_ID \
+                      APP_STORE_CONNECT_API_KEY_P8_BASE64 APP_STORE_CONNECT_API_KEY_ID APP_STORE_CONNECT_API_ISSUER_ID; do
+            [ -n "$(printenv "$name")" ] || missing="$missing $name"
+          done
+          if [ -z "$missing" ]; then
+            echo "sign=true" >> "$GITHUB_OUTPUT"
+          elif [ "$PUBLISH" = true ]; then
+            echo "::error::a tag push needs every signing secret; missing:$missing. An unsigned macOS binary is never released."
+            exit 1
+          else
+            echo "sign=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::dry run without signing secrets (missing:$missing): signing and notarization skipped, and the macOS tarballs are unsigned. They are never released."
+          fi
+
+      # A throwaway keychain for this job only, as GitHub's guide for signing
+      # on macOS runners does:
+      # https://docs.github.com/en/actions/how-tos/deploy/deploy-to-third-party-platforms/sign-xcode-applications
+      - name: Import the Developer ID Application certificate into a temporary keychain
+        if: steps.secrets.outputs.sign == 'true'
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/etudes-signing.keychain-db"
+          password=$(openssl rand -hex 32)
+          printf '%s' "$MACOS_CERTIFICATE_P12_BASE64" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$MACOS_CERTIFICATE_PASSWORD" \
+            -A -t cert -f pkcs12 -k "$keychain"
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          security set-key-partition-list -S apple-tool:,apple: -k "$password" "$keychain" >/dev/null
+          security list-keychain -d user -s "$keychain"
+          identity=$(security find-identity -v -p codesigning "$keychain" \
+            | sed -n "s/.*\"\(Developer ID Application: .* ($APPLE_TEAM_ID)\)\"$/\1/p" | head -n 1)
+          [ -n "$identity" ] || { echo "::error::no Developer ID Application identity for team $APPLE_TEAM_ID in the certificate"; exit 1; }
+          echo "IDENTITY=$identity" >> "$GITHUB_ENV"
+          echo "KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+
+      # Notarization requires the hardened runtime and a secure timestamp:
+      # https://developer.apple.com/documentation/security/notarizing-macos-software-before-distribution
+      # https://developer.apple.com/documentation/security/resolving-common-notarization-issues#Include-a-secure-timestamp
+      - name: Sign with the hardened runtime and a secure timestamp
+        if: steps.secrets.outputs.sign == 'true'
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            binary="unsigned/unsigned-$target/etudes"
+            chmod 755 "$binary"
+            codesign --force --options runtime --timestamp --keychain "$KEYCHAIN" \
+              --sign "$IDENTITY" "$binary"
+            codesign --verify --strict --verbose=2 "$binary"
+            details=$(codesign -dvv "$binary" 2>&1)
+            echo "$details"
+            for want in "(runtime)" "Timestamp=" "Authority=Developer ID Application:" "TeamIdentifier=$APPLE_TEAM_ID"; do
+              case "$details" in *"$want"*) ;; *) echo "::error::$target signature lacks $want"; exit 1 ;; esac
+            done
+          done
+
+      # notarytool takes a ZIP, disk image or flat package, so the two bare
+      # binaries go up in one ZIP made with ditto; the service makes a ticket
+      # for each binary inside:
+      # https://developer.apple.com/documentation/security/customizing-the-notarization-workflow
+      # A ticket cannot be stapled to a bare executable ("Although tickets are
+      # created for standalone binaries, it's not currently possible to staple
+      # tickets to them", same page, "Staple the ticket to your
+      # distribution"). Gatekeeper finds the ticket online instead.
+      - name: Notarize with the App Store Connect API key
+        if: steps.secrets.outputs.sign == 'true'
+        run: |
+          set -euo pipefail
+          key="$RUNNER_TEMP/AuthKey.p8"
+          printf '%s' "$APP_STORE_CONNECT_API_KEY_P8_BASE64" | base64 --decode > "$key"
+          mkdir -p "$RUNNER_TEMP/notarize"
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            cp "unsigned/unsigned-$target/etudes" "$RUNNER_TEMP/notarize/etudes-$target"
+          done
+          ditto -c -k --keepParent "$RUNNER_TEMP/notarize" "$RUNNER_TEMP/etudes-$VERSION-macos.zip"
+          auth=(--key "$key" --key-id "$APP_STORE_CONNECT_API_KEY_ID" --issuer "$APP_STORE_CONNECT_API_ISSUER_ID")
+          result=$(xcrun notarytool submit "$RUNNER_TEMP/etudes-$VERSION-macos.zip" "${auth[@]}" \
+            --wait --timeout 1h --output-format json)
+          echo "$result"
+          id=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["id"])')
+          status=$(printf '%s' "$result" | python3 -c 'import json,sys; print(json.load(sys.stdin)["status"])')
+          # Apple: always check the log, even when notarization succeeds.
+          xcrun notarytool log "$id" "${auth[@]}" "$RUNNER_TEMP/notary-log.json"
+          cat "$RUNNER_TEMP/notary-log.json"
+          rm -f "$key"
+          [ "$status" = Accepted ] || { echo "::error::notarization status: $status"; exit 1; }
+          python3 - "$RUNNER_TEMP/notary-log.json" <<'PY'
+          import json, sys
+          log = json.load(open(sys.argv[1]))
+          errors = [i for i in (log.get("issues") or []) if i.get("severity") == "error"]
+          if errors:
+              sys.exit(f"notary log has errors: {errors}")
+          PY
+
+      # Gatekeeper's verdict on the online ticket. `spctl --assess --type
+      # execute` judges apps, and refuses any bare tool with "the code is valid
+      # but does not seem to be an app", so it is not used. Apple's DTS
+      # "Testing a Notarised Product" gives codesign's notarized requirement
+      # for code that is not an app, disk image or package:
+      # https://developer.apple.com/forums/thread/130560
+      # The same post's primary-signature assessment answers
+      # "source=Notarized Developer ID" for a notarized tool.
+      - name: Verify the notarization online
+        if: steps.secrets.outputs.sign == 'true'
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            binary="unsigned/unsigned-$target/etudes"
+            for attempt in 1 2 3 4 5 6; do
+              if codesign -vvvv -R="notarized" --check-notarization "$binary"; then break; fi
+              [ "$attempt" = 6 ] && { echo "::error::$target: no notarization ticket found online"; exit 1; }
+              sleep 20
+            done
+            spctl --assess --type open --context context:primary-signature -vv "$binary" 2>&1 | tee "$RUNNER_TEMP/spctl.txt"
+            grep -q "source=Notarized Developer ID" "$RUNNER_TEMP/spctl.txt" || {
+              echo "::error::$target: Gatekeeper does not see a notarized Developer ID signature"; exit 1; }
+          done
+
+      - name: The signed binaries still run and still link no networking
+        run: |
+          set -euo pipefail
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            binary="unsigned/unsigned-$target/etudes"
+            chmod 755 "$binary"
+            python3 scripts/check-tool-contracts.py --network-symbols "$binary"
+          done
+          reported=$(unsigned/unsigned-aarch64-apple-darwin/etudes --version)
+          [ "$reported" = "etudes $VERSION" ] || { echo "::error::signed binary reports $reported"; exit 1; }
+      - name: Package (macOS)
+        run: |
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            sh scripts/package-release.sh "$VERSION" "$target" "unsigned/unsigned-$target/etudes" dist
+          done
+      - name: Remove the temporary keychain
+        if: always()
+        run: |
+          if [ -n "${KEYCHAIN:-}" ]; then security delete-keychain "$KEYCHAIN"; fi
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/AuthKey.p8"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tar-macos
+          path: dist/etudes-*.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  checksums:
+    name: checksums, witness, formula and attestations
+    needs: [prepare, build, sign-macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      # attest-build-provenance mints an OIDC token and stores the attestation:
+      # https://github.com/actions/attest-build-provenance
+      id-token: write # an OIDC token for the Sigstore signing certificate
+      attestations: write # store the attestation
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tar-*
+          path: dist
+          merge-multiple: true
+      - name: Four tarballs, each holding etudes, LICENSE, NOTICE and README.md
+        run: |
+          set -euo pipefail
+          cd dist
+          for target in aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            name="etudes-$VERSION-$target"
+            listing=$(tar -tzf "$name.tar.gz" | sort | tr '\n' ' ')
+            want="$name/ $name/LICENSE $name/NOTICE $name/README.md $name/etudes "
+            [ "$listing" = "$want" ] || { echo "::error::$name.tar.gz holds: $listing"; exit 1; }
+          done
+          [ "$(find . -type f | wc -l)" = 4 ] || { find . -type f; echo "::error::expected exactly four tarballs"; exit 1; }
+      # The Linux binaries exactly as they ship, judged again from the tarball.
+      - name: No-network witness on the shipped Linux binaries
+        run: |
+          set -euo pipefail
+          for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
+            mkdir -p "$RUNNER_TEMP/$target"
+            tar -xzf "dist/etudes-$VERSION-$target.tar.gz" -C "$RUNNER_TEMP/$target"
+            python3 scripts/check-tool-contracts.py --network-symbols \
+              "$RUNNER_TEMP/$target/etudes-$VERSION-$target/etudes"
+          done
+      - name: SHA256SUMS, the install script and the Homebrew formula
+        run: |
+          set -euo pipefail
+          (cd dist && sha256sum etudes-*.tar.gz > "etudes-$VERSION-SHA256SUMS" && sha256sum --check "etudes-$VERSION-SHA256SUMS")
+          cp scripts/install.sh dist/install.sh
+          mkdir -p formula
+          python3 scripts/homebrew-formula.py "$VERSION" "dist/etudes-$VERSION-SHA256SUMS" --out formula/etudes.rb
+          cat "dist/etudes-$VERSION-SHA256SUMS"
+      - name: Attest build provenance
+        if: needs.prepare.outputs.publish == 'true'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/etudes-*.tar.gz
+            dist/install.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+      # For the tap: copy it to Formula/etudes.rb in risingmoonscholar/homebrew-etudes.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: homebrew-formula
+          path: formula/etudes.rb
+          if-no-files-found: error
+
+  publish:
+    name: draft releases
+    needs: [prepare, checksums]
+    if: needs.prepare.outputs.publish == 'true'
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: write # create draft releases and upload their assets
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      # A draft is created, or its assets replaced on a rerun. A release that
+      # is already published is never touched.
+      - name: Draft the five releases; the etudes release carries the assets
+        run: |
+          set -euo pipefail
+          draft() { # TAG TOOL [ASSET...]
+            local tag=$1 tool=$2; shift 2
+            python3 scripts/release-notes.py "$tool" "$VERSION" > "$RUNNER_TEMP/$tool.md"
+            title=$(python3 scripts/release-notes.py "$tool" "$VERSION" --title)
+            if is_draft=$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null); then
+              [ "$is_draft" = true ] || { echo "::error::$tag is already published; not changing it"; exit 1; }
+              gh release edit "$tag" --title "$title" --notes-file "$RUNNER_TEMP/$tool.md"
+              if [ $# -gt 0 ]; then gh release upload "$tag" --clobber "$@"; fi
+            else
+              gh release create "$tag" --draft --verify-tag --title "$title" \
+                --notes-file "$RUNNER_TEMP/$tool.md" "$@"
+            fi
+          }
+          for tool in sweep stash unpack pack; do
+            draft "$tool-v$VERSION" "$tool"
+          done
+          draft "etudes-v$VERSION" etudes dist/etudes-*.tar.gz "dist/etudes-$VERSION-SHA256SUMS" dist/install.sh
+          {
+            echo "## Five draft releases for $VERSION"
+            echo
+            echo "Publish them after review, the four tools first, with your own gh login"
+            echo "(RELEASING.md). pages.yml deploys on the publish event."
+            echo
+            echo '```sh'
+            for tool in sweep stash unpack pack; do
+              echo "gh release edit $tool-v$VERSION --draft=false --latest=false"
+            done
+            echo "gh release edit etudes-v$VERSION --draft=false --latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

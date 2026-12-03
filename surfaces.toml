@@ -82,9 +82,18 @@ what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/jou
 watched_by = ["cargo test --all", "check-keep-mutation.sh"]
 
 [surface.homebrew-formula]
-what = "packaging/homebrew/etudes.rb: installs etudes and symlinks sweep, stash, unpack and pack to it"
+what = "the tap formula scripts/homebrew-formula.py writes from an etudes release's SHA256SUMS: the prebuilt tarball and sha256 for the machine, etudes installed with sweep, stash, unpack and pack symlinks to it"
 watched_by = []
-unwatched = "a scaffold with a placeholder revision, not yet published to a tap; brew audit and brew test run by hand before it is"
+unwatched = "release.yml generates it, and the tap commit is a manual step; brew style, brew audit --strict, brew install and brew test were run by hand against local tarballs, and no CI job runs brew on it"
+
+[surface.install-script]
+what = "scripts/install.sh, served as /install.sh on the site and attached to each etudes release: machine detection, SHA-256 refusal, gh attestation verification when gh is signed in, install without sudo"
+watched_by = []
+unwatched = "check-site.py holds the published copy byte-identical to scripts/install.sh, but no check runs it; it was run by hand on macOS, Debian and Alpine against a local copy of a release, including a tampered tarball"
+
+[surface.release-artifacts]
+what = "the four etudes tarballs, their SHA256SUMS, the macOS Developer ID signature and notarization, and the build-provenance attestations that .github/workflows/release.yml makes"
+watched_by = ["release.yml"]
 
 [surface.output-truthfulness]
 what = "whether what the tools print is true of what they did"
@@ -200,6 +209,10 @@ failable = "verified by tampering with each asserted count and the exit code"
 [check."check-release.py"]
 guards = "candidate installation in CI; public tag existence and tagged installation when --published is run; release prose still requires review"
 failable = "test_check_release.py rejects a missing tag, similarly named tags, an incorrect installed version and success without filesystem effects"
+
+[check."release.yml"]
+guards = "each target's test suite on its own CPU; a tag push without every signing secret fails; codesign --verify --strict, the hardened runtime, a secure timestamp and the team id; notarization Accepted with no error in its log and the ticket found online; the no-network symbol witness on every binary that ships; the tarball layout; SHA256SUMS"
+failable = "before judging a binary, the no-network witness must refuse a control program that opens a TCP connection; a stripped static binary is refused as unjudgeable; the workflow is linted by actionlint and zizmor. It has not yet run on GitHub"
 
 [check."check-test-keys.py"]
 guards = "every test that runs a tool gives it a journal key through the shared helper, or runs it fenced"

@@ -78,27 +78,23 @@ pub(super) fn identity_at(folder: &File, leaf: &OsStr) -> io::Result<(u64, u64)>
 }
 
 pub(super) fn open_checked_folder(path: &Path, expected: Option<(u64, u64)>) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
     // O_PATH works on search-only directories and pins the base of *at calls.
     // https://man7.org/linux/man-pages/man2/open.2.html
-    let flags = O_PATH | O_DIRECTORY | if expected.is_some() { O_NOFOLLOW } else { 0 };
-    let folder = fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(flags)
-        .open(path)
-        .map_err(|e| {
-            if expected.is_some()
-                && (e.raw_os_error() == Some(ELOOP)
-                    || matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                    ))
-            {
-                folder_changed()
-            } else {
-                e
-            }
-        })?;
+    // open_path, not OpenOptions: see open_flags::open_path for why.
+    let flags = O_DIRECTORY | if expected.is_some() { O_NOFOLLOW } else { 0 };
+    let folder = crate::open_flags::open_path(path, flags).map_err(|e| {
+        if expected.is_some()
+            && (e.raw_os_error() == Some(ELOOP)
+                || matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ))
+        {
+            folder_changed()
+        } else {
+            e
+        }
+    })?;
     let md = folder.metadata()?;
     if expected.is_some_and(|id| id != identity(&md)) {
         return Err(folder_changed());
@@ -218,14 +214,9 @@ fn has_mount_permissions(file: &File) -> io::Result<bool> {
 // https://github.com/torvalds/linux/blob/v6.14/fs/fat/inode.c (s_time_min/max)
 // https://github.com/torvalds/linux/blob/v6.14/fs/exfat/exfat_raw.h (timestamp limits)
 pub(super) fn copy_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
     const MIN: i64 = 315_532_800;
     const MAX: i64 = 4_354_819_199;
-    let Ok(file) = File::options()
-        .read(true)
-        .custom_flags(O_PATH | O_NOFOLLOW)
-        .open(path)
-    else {
+    let Ok(file) = crate::open_flags::open_path(path, O_NOFOLLOW) else {
         return false;
     };
     match crate::linux_iflags::fstatfs_type(file.as_raw_fd()) {

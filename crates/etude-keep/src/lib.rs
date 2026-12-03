@@ -721,8 +721,14 @@ mod tests {
 
     #[test]
     fn a_keychain_failure_has_no_system_error_number() {
+        // The words are the C library's strerror(EMFILE). musl's differ:
+        // E(EMFILE, "No file descriptors available") in src/errno/__strerror.h
+        // (https://git.musl-libc.org/cgit/musl/tree/src/errno/__strerror.h?h=v1.2.5).
         let error = std::io::Error::from_raw_os_error(24);
+        #[cfg(not(target_env = "musl"))]
         assert_eq!(plain(&error), "too many open files");
+        #[cfg(target_env = "musl")]
+        assert_eq!(plain(&error), "no file descriptors available");
     }
 
     #[test]

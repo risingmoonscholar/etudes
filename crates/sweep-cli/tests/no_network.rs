@@ -64,6 +64,12 @@ fn the_shipped_binary_links_no_networking_symbols() {
         return;
     };
 
+    let bytes = std::fs::read(&bin).expect("read the sweep binary");
+    if is_static_elf(&bytes) {
+        static_binary_links_no_networking(&bin);
+        return;
+    }
+
     let out = Command::new("nm")
         .args(["-u", bin.to_str().unwrap()])
         .output();
@@ -101,6 +107,90 @@ fn the_shipped_binary_links_no_networking_symbols() {
         found.is_empty(),
         "the shipped binary links networking symbols: {found:?}\n\
          sweep is supposed to be structurally incapable of network access."
+    );
+}
+
+/// True for an ELF file with no program interpreter (no `PT_INTERP`, type 3
+/// in elf(5)): a static binary, such as a `*-linux-musl` build. It imports
+/// nothing, so `nm -u` is empty and proves nothing about it.
+fn is_static_elf(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 || &bytes[..4] != b"\x7fELF" || bytes[4] != 2 {
+        return false;
+    }
+    let little = bytes[5] == 1;
+    let word = |at: usize, len: usize| -> usize {
+        let mut value = 0usize;
+        for i in 0..len {
+            let byte = bytes[if little { at + len - 1 - i } else { at + i }] as usize;
+            value = (value << 8) | byte;
+        }
+        value
+    };
+    let (phoff, phentsize, phnum) = (word(0x20, 8), word(0x36, 2), word(0x38, 2));
+    !(0..phnum).any(|i| {
+        let at = phoff + i * phentsize;
+        at + 4 <= bytes.len() && word(at, 4) == 3
+    })
+}
+
+/// A static musl binary carries libc's code, each function under its own
+/// name, so the scan reads the symbols it defines. The names are the musl
+/// v1.2.5 functions that make a network socket or resolve a name, each in its
+/// own file under src/network/
+/// (<https://git.musl-libc.org/cgit/musl/tree/src/network?h=v1.2.5>); a static
+/// link pulls a file in only when something calls into it. The same list is
+/// in scripts/check-tool-contracts.py, which says what is left out and why.
+fn static_binary_links_no_networking(bin: &std::path::Path) {
+    const STATIC_FORBIDDEN: &[&str] = &[
+        "socket",
+        "connect",
+        "bind",
+        "listen",
+        "accept",
+        "accept4",
+        "getaddrinfo",
+        "gethostbyname",
+        "gethostbyname2",
+        "gethostbyname_r",
+        "getnameinfo",
+        "res_query",
+        "res_send",
+        "__res_msend",
+        "__lookup_name",
+        "__dns_parse",
+        "SSL_connect",
+        "SSL_new",
+    ];
+    // Every Rust program on musl defines these; without them the symbol
+    // table was stripped, and an absence would prove nothing.
+    const ANCHORS: &[&str] = &["__libc_start_main", "write", "read", "close", "mmap"];
+    let out = Command::new("nm")
+        .args(["--defined-only", bin.to_str().unwrap()])
+        .output()
+        .expect("nm is needed to scan a static binary");
+    assert!(out.status.success(), "nm failed on the sweep binary");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let names: std::collections::BTreeSet<&str> = text
+        .lines()
+        .filter_map(|line| line.split_whitespace().last())
+        .collect();
+    assert!(
+        names.len() > 1000,
+        "nm saw {} defined symbols in a static binary; it may be stripped",
+        names.len()
+    );
+    let missing: Vec<&&str> = ANCHORS.iter().filter(|a| !names.contains(**a)).collect();
+    assert!(
+        missing.is_empty(),
+        "a static binary without musl's own symbols {missing:?}; the scan cannot judge it"
+    );
+    let found: Vec<&&str> = STATIC_FORBIDDEN
+        .iter()
+        .filter(|f| names.contains(**f))
+        .collect();
+    assert!(
+        found.is_empty(),
+        "the shipped static binary links networking code: {found:?}"
     );
 }
 
