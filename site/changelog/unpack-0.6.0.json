@@ -1,0 +1,130 @@
+{
+  "_about": "One release entry in the release format, written by scripts/release-runs.py from real runs of two builds. The commands, output lines, exit codes, result files and builds come from the raw record in site/changelog/logs/; whole lines are cut to fit by the fixture, no line is edited. Only label, headline, lead, next.note and film are written by hand. Whether the release is tagged, and its date, come from git when the site is built.",
+  "tool": "unpack",
+  "version": "0.6.0",
+  "release": "etudes-0.6.0",
+  "label": "New feature",
+  "headline": "unpack now prints an undo step, and can extract part of an archive",
+  "lead": [
+    {
+      "text": "unpack 0.6.0 keeps an encrypted record of what it extracted and prints the step that takes it back: "
+    },
+    {
+      "code": "etudes undo"
+    },
+    {
+      "text": " with the record's id. Undo removes the folder only while everything in it is unchanged. "
+    },
+    {
+      "code": "--only"
+    },
+    {
+      "text": " extracts the members that match a pattern; here it takes 1 of 5 entries. Version 0.5.5 kept no record, and refused "
+    },
+    {
+      "code": "--only"
+    },
+    {
+      "text": " with exit code 2."
+    }
+  ],
+  "folder": "photos.zip",
+  "before": {
+    "build": "unpack 0.5.5",
+    "runs": [
+      {
+        "command": "unpack photos.zip",
+        "output": [
+          "  Extracted to photos/",
+          "  5 entries"
+        ],
+        "exit": 0
+      },
+      {
+        "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
+        "output": [
+          "unpack: unknown option --only. It handles --list, --json, --progress-json, --into DIR and --max-size SIZE. Run `unpack help`."
+        ],
+        "exit": 2
+      }
+    ],
+    "result": {
+      "label": "In photos",
+      "files": [
+        "img1.jpg",
+        "img2.jpg",
+        "img3.jpg",
+        "notes.txt"
+      ]
+    },
+    "exit": 0
+  },
+  "after": {
+    "build": "unpack 0.6.0",
+    "runs": [
+      {
+        "command": "unpack photos.zip",
+        "output": [
+          "  Extracted to photos/",
+          "  5 entries",
+          "  Take it back while it is unchanged: etudes undo 1796254480222428000-79776-0-ace442d66e374224"
+        ],
+        "exit": 0
+      },
+      {
+        "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
+        "output": [
+          "  Extracted to notes-only/",
+          "  1 of 5 entries, chosen by \"photos/*.txt\""
+        ],
+        "exit": 0
+      }
+    ],
+    "result": {
+      "label": "In photos",
+      "files": [
+        "img1.jpg",
+        "img2.jpg",
+        "img3.jpg",
+        "notes.txt"
+      ]
+    },
+    "exit": 0
+  },
+  "next": {
+    "note": [
+      {
+        "text": "To see which members a pattern matches before extracting, run "
+      },
+      {
+        "code": "unpack photos.zip --list --glob 'photos/*.jpg'"
+      },
+      {
+        "text": "."
+      }
+    ],
+    "command": "unpack photos.zip --list --glob 'photos/*.jpg'",
+    "output": [
+      "3 of 5 entries in photos match \"photos/*.jpg\"",
+      "  photos/img3.jpg",
+      "  photos/img2.jpg",
+      "  photos/img1.jpg"
+    ],
+    "exit": 0
+  },
+  "builds": {
+    "before": {
+      "name": "tag unpack-v0.5.5",
+      "tag": "unpack-v0.5.5",
+      "commit": "1515e95",
+      "rev": "1515e95f02ceec88776cb28b7bc77b69d093e835",
+      "sha256": "f3e8f24e3c975f3279678809c6ea0aad35138007fc15da17fc81d4387fcde150"
+    },
+    "after": {
+      "commit": "31c1a1c",
+      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
+      "sha256": "c8b5ff7e6bef6acc9c5039539c0b52fa583fde29a864e6711d1b7192054632d7"
+    }
+  },
+  "runs_note": "Each ran the same commands on a fresh copy of one synthetic archive, photos.zip: a ZIP holding one folder, photos, with 3 small image files and a text file. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
+}

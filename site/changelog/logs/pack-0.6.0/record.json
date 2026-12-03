@@ -1,0 +1,79 @@
+{
+  "tool": "pack",
+  "version": "0.6.0",
+  "fixture": "pack-0.6.0.fixture",
+  "runs_sha256": "47c1d2194be646c318d02c5de34c184e98c501342c7ae633b7a643a1eb080744",
+  "env": [
+    "PATH=<scratch>/bin:/usr/bin:/bin:/usr/sbin:/sbin (bin holds a security that only refuses)",
+    "HOME=<scratch>/home",
+    "ETUDE_STATE_DIR=<scratch>/state",
+    "ETUDE_JOURNAL_KEY=<64 random hex, not recorded>",
+    "TMPDIR=<scratch>/tmp/",
+    "LANG=en_US.UTF-8",
+    "stdin closed",
+    "sandbox-exec: no file writes outside the scratch folder, no exec of /usr/bin/security"
+  ],
+  "logs": "each log is the command's output with the scratch folder's path written as <scratch>",
+  "builds": {
+    "after": {
+      "ref": "HEAD",
+      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
+      "commit": "31c1a1c",
+      "tag": null,
+      "build": "cargo build --release --locked -p pack-cli",
+      "version_output": "pack 0.6.0",
+      "sha256": "7dc92eda932a9b1cb27d9d235f850c3547758ae83d3de3b890fae29fa4d58573"
+    }
+  },
+  "sides": {
+    "after": {
+      "listing_before": [
+        "project/",
+        "project/.env",
+        "project/.gitignore",
+        "project/README.md",
+        "project/src/",
+        "project/src/main.rs",
+        "project/target/",
+        "project/target/debug/",
+        "project/target/debug/app"
+      ],
+      "runs": [
+        {
+          "command": "pack project --exclude .env",
+          "exit": 0,
+          "log": "after-1.txt",
+          "sha256": "008bda8c2f691e637e528197ca40e6e7b9a2db261cde8185049ad5c12857dd18"
+        },
+        {
+          "command": "pack project -o everything.tar.gz",
+          "exit": 2,
+          "log": "after-2.txt",
+          "sha256": "64d864cd93d980e4f335f9ce5e0093dfa0a584bcd9eab6d03c9b00c406cd38ea"
+        }
+      ],
+      "result_files": [
+        "project.tar.gz"
+      ],
+      "listing_after": [
+        "again.tar.gz",
+        "project.tar.gz",
+        "project/",
+        "project/.env",
+        "project/.gitignore",
+        "project/README.md",
+        "project/src/",
+        "project/src/main.rs",
+        "project/target/",
+        "project/target/debug/",
+        "project/target/debug/app"
+      ]
+    }
+  },
+  "next": {
+    "command": "pack project --exclude .env -o again.tar.gz",
+    "exit": 0,
+    "log": "next.txt",
+    "sha256": "cd7e13cd19883719102a0d5ffad5e63b7768843c4f53b5102fe535992246438b"
+  }
+}

@@ -1,0 +1,1 @@
+unpack: unknown option --only. It handles --list, --json, --progress-json, --into DIR and --max-size SIZE. Run `unpack help`.

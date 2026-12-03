@@ -1,0 +1,63 @@
+{
+  "_about": "The test folder and commands for the unpack 0.6.0 entry. scripts/release-runs.py runs setup with /bin/sh -eu inside an empty scratch folder, once per build, then each command in that folder in order. show lists, per build, the whole lines of the output the page shows: each regular expression picks the next line it matches. result names the files listed under each side after its commands; new means only files that were not there before the commands ran. next runs on the after build only, after its commands. release names the entry this one is part of.",
+  "release": "etudes-0.6.0",
+  "folder": "photos.zip",
+  "kind": "synthetic archive",
+  "describe": "a ZIP holding one folder, photos, with 3 small image files and a text file",
+  "setup": [
+    "# photos.zip: one folder, photos, with img1.jpg to img3.jpg and notes.txt.",
+    "mkdir -p src/photos",
+    "for n in 1 2 3; do printf 'image %s\\n' \"$n\" > \"src/photos/img$n.jpg\"; done",
+    "printf 'notes\\n' > src/photos/notes.txt",
+    "touch -t 202610010900 src/photos src/photos/*",
+    "(cd src && /usr/bin/zip -qrX ../photos.zip photos)",
+    "rm -rf src"
+  ],
+  "runs": [
+    {
+      "command": "unpack photos.zip",
+      "show": {
+        "before": [
+          "^  Extracted to photos/",
+          "^  5 entries"
+        ],
+        "after": [
+          "^  Extracted to photos/",
+          "^  5 entries",
+          "^  Take it back"
+        ]
+      }
+    },
+    {
+      "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
+      "show": {
+        "before": [
+          "^unpack: "
+        ],
+        "after": [
+          "^  Extracted to notes-only/",
+          "^  1 of 5 entries"
+        ]
+      }
+    }
+  ],
+  "result": {
+    "before": {
+      "label": "In photos",
+      "glob": "photos/*"
+    },
+    "after": {
+      "label": "In photos",
+      "glob": "photos/*"
+    }
+  },
+  "next": {
+    "command": "unpack photos.zip --list --glob 'photos/*.jpg'",
+    "show": [
+      "^3 of 5 entries",
+      "^  photos/",
+      "^  photos/",
+      "^  photos/"
+    ]
+  }
+}

@@ -66,7 +66,40 @@ tag shows “Tagged” without a date and fails the release checks for a current
    scripts/release-runs.py sweep 0.6.0 --before sweep-v0.5.5 --after sweep-v0.6.0
    ```
 
-4. Render the entry image for sharing.
+4. A tool's first release has no build before it. Put `"intro": true` in its
+   fixture, name only the `after` side under `show` and `result`, and run it
+   with `--after` alone. The page shows one panel, headed “First release”.
+   `site/changelog/pack-0.6.0.fixture` is an example.
+
+   ```sh
+   scripts/release-runs.py pack 0.6.0 --after HEAD
+   ```
+
+5. A command can use a value an earlier run printed, such as an ID that
+   differs on every run. Give the earlier run a `capture` with a name and a
+   regular expression with one group, and write `<name>` in the later
+   command. `site/changelog/sweep-0.6.0.fixture` takes a plan ID this way.
+6. A release of several tools has one entry for the release and one for each
+   tool. The release entry is the combined binary's, such as
+   `etudes-0.6.0`. Each tool's fixture says `"release": "etudes-0.6.0"`, and
+   its entry is then shown under the release: on the home page, on the
+   changelog page and on the release's own page. The release entry is the
+   one What's new shows.
+7. Render the release film. It shows the brand slate, the release entry's
+   headline and runs with one caption each, then each tool's entry: its
+   transition slate, headline and runs. Write the captions in the release
+   entry's `film.captions`, one for each run and one for `next`. Every other
+   word and line in the film comes from the entries.
+
+   ```sh
+   scripts/render-release-film etudes-0.6.0
+   ```
+
+   It writes `site/films/etudes-0.6.0.mp4` and a poster JPEG, which the
+   entry's `film.mov` and `film.still` name. It needs `swiftc` and `ffmpeg`,
+   runs locally only, and opens no window. Render it again after the entries
+   change.
+8. Render the entry image for sharing.
 
    ```sh
    scripts/render-entry-image sweep-0.6.0 ~/Desktop/sweep-0.6.0-entry.jpg

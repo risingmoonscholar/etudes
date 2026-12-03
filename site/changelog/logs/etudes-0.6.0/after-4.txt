@@ -1,0 +1,3 @@
+1796254471151796000-79533-0-affb64d65e01dcb6  pack    completed        planned=0 moved=1 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)
+1796254471110068000-79532-0-8a202a3870ed854e  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)
+1796254471077720000-79525-0-2db9407b4e0974b2  unpack  completed        planned=0 moved=4 reversed=0  reversible  2026-12-02T23:34:31Z (0s ago)

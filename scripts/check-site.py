@@ -212,6 +212,8 @@ def check_home(out):
         build = load_build()
         entries = [json.loads(p.read_text(encoding="utf-8"))
                    for p in sorted((ROOT / "site/changelog").glob("*.json"))]
+        # A part of a release is shown under that release, never on its own.
+        entries = [e for e in entries if not e.get("release")]
 
         def order(e):
             state = build.release_state(e)
@@ -246,7 +248,8 @@ def check_home(out):
 def check_builds(entry):
     """Problems with the commits an entry names, as git sees them here.
 
-    The before build's tag must name its commit. The release's own tag state
+    The before build's tag must name its commit, or one with the same tool
+    source. An introduction has no before build. The release's own tag state
     is not stored in the entry; scripts/build-site.py reads it from git. Here:
     with no tag, the after build is a candidate and must be an ancestor of
     HEAD; with a tag, the tag must name that commit or one with the same tool
@@ -259,9 +262,17 @@ def check_builds(entry):
     if before.get("tag"):
         before_tag = before["tag"]
         rev = tag_rev(before_tag)
-        if rev and rev != before.get("rev"):
+        same = bool(rev) and rev == before.get("rev")
+        if rev and not same:
+            # The tag may sit on another commit with the same tool source, as
+            # the release's own tag may (build-site.py's release_state).
+            try:
+                same = load_build().same_tool_source(entry["tool"], before["rev"], rev)
+            except Exception:
+                same = False
+        if rev and not same:
             problems.append(f"{name}: the before build is {before_tag}, which names {rev[:7]}, "
-                            f"not {before.get('commit')}")
+                            f"not {before.get('commit')} or a commit with the same {entry['tool']} source")
         elif not rev and not shallow():
             problems.append(f"{name}: the before build is {before_tag}, and this repository has no such tag")
     try:
@@ -329,7 +340,7 @@ def check_entries(folder=None):
             problems.append(f"{name}: {error}")
             continue
         bad_logs = []
-        for run in [r for s in runs.SIDES for r in record["sides"][s]["runs"]] + [record["next"]]:
+        for run in [r for s in record["sides"] for r in record["sides"][s]["runs"]] + [record["next"]]:
             log = logs / run["log"]
             if not log.is_file() or runs.sha256_file(log) != run["sha256"]:
                 bad_logs.append(run["log"])

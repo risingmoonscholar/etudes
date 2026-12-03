@@ -3,7 +3,12 @@
 
     scripts/release-runs.py TOOL VERSION --before REF --after REF
                             [--logs DIR] [--target-dir DIR]
+    scripts/release-runs.py TOOL VERSION --after REF      (an introduction)
     scripts/release-runs.py TOOL VERSION --cuts-only
+
+A tool's first release has no build before it. Its fixture says
+"intro": true, names only the after side in show and result, and is run with
+--after alone. The entry then has one side and "intro": true.
 
 Example, at tag time:
 
@@ -76,6 +81,12 @@ CHANGELOG = ROOT / "site" / "changelog"
 LOGS = CHANGELOG / "logs"
 SIDES = ("before", "after")
 HAND = ("label", "headline", "lead")
+INTRO_ABOUT = ("One release entry in the release format, for a tool's first release, written by "
+               "scripts/release-runs.py from real runs of one build. The commands, output lines, "
+               "exit codes, result files and build come from the raw record in "
+               "site/changelog/logs/; whole lines are cut to fit by the fixture, no line is "
+               "edited. Only label, headline, lead, next.note and film are written by hand. "
+               "Whether the release is tagged, and its date, come from git when the site is built.")
 ABOUT = ("One release entry in the release format, written by scripts/release-runs.py from "
          "real runs of two builds. The commands, output lines, exit codes, result files and "
          "builds come from the raw record in site/changelog/logs/; whole lines are cut to fit "
@@ -85,7 +96,7 @@ ABOUT = ("One release entry in the release format, written by scripts/release-ru
 PATH = "/usr/bin:/bin:/usr/sbin:/sbin"
 # The tools that keep an encrypted journal. Without ETUDE_JOURNAL_KEY support
 # their builds call /usr/bin/security for a key in the login keychain.
-KEY_TOOLS = ("sweep", "stash")
+KEY_TOOLS = ("sweep", "stash", "etudes")
 SECURITY = "/usr/bin/security"
 SCRATCH = "<scratch>"
 # A log or record that still holds one of these names a machine's own folder.
@@ -104,6 +115,11 @@ def fixture_path(tool, version):
     return CHANGELOG / f"{tool}-{version}.fixture"
 
 
+def sides_of(fixture):
+    """The builds an entry shows: both, or only the new one for a tool's first release."""
+    return ("after",) if fixture.get("intro") else SIDES
+
+
 def load_fixture(path):
     try:
         fixture = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -112,10 +128,17 @@ def load_fixture(path):
     for key in ("folder", "describe", "setup", "runs", "result", "next"):
         if key not in fixture:
             raise RunError(f"{path} has no {key}")
+    if fixture.get("release") is not None and not re.fullmatch(r"[a-z]+-\d+\.\d+\.\d+", str(fixture["release"])):
+        raise RunError(f"{path}: release names an entry as TOOL-VERSION, such as etudes-0.6.0")
+    if fixture.get("intro") not in (None, True):
+        raise RunError(f"{path}: intro is true or left out")
+    sides = sides_of(fixture)
     for run in fixture["runs"]:
-        for side in SIDES:
-            if side not in run.get("show", {}):
-                raise RunError(f"{path}: the run {run.get('command')!r} has no show.{side}")
+        if sorted(run.get("show", {})) != sorted(sides):
+            raise RunError(f"{path}: the run {run.get('command')!r} needs show for "
+                           f"{' and '.join(sides)}, and nothing else")
+    if sorted(fixture["result"]) != sorted(sides):
+        raise RunError(f"{path}: result needs {' and '.join(sides)}, and nothing else")
     return fixture
 
 
@@ -127,7 +150,11 @@ def runs_digest(fixture):
              "commands": [[r["command"], bool(r.get("fresh"))] for r in fixture["runs"]],
              "next": fixture["next"]["command"],
              "result": {side: {"glob": fixture["result"][side]["glob"],
-                               "new": bool(fixture["result"][side].get("new"))} for side in SIDES}}
+                               "new": bool(fixture["result"][side].get("new"))}
+                        for side in sides_of(fixture)}}
+    captures = [r.get("capture", {}) for r in fixture["runs"]]
+    if any(captures):
+        basis["capture"] = captures
     return hashlib.sha256(json.dumps(basis, sort_keys=True).encode()).hexdigest()
 
 
@@ -205,11 +232,17 @@ def entry_from_record(record, fixture, hand, read_log):
             out["fields"] = fields
         return out
 
-    entry = {"_about": ABOUT, "tool": tool, "version": version}
+    intro = bool(fixture.get("intro"))
+    entry = {"_about": INTRO_ABOUT if intro else ABOUT, "tool": tool, "version": version}
+    if intro:
+        entry["intro"] = True
+    if fixture.get("release"):
+        # The entry this one is part of: etudes-0.6.0 for each tool's 0.6.0.
+        entry["release"] = fixture["release"]
     for key in HAND:
         entry[key] = hand.get(key, "" if key != "lead" else [])
     entry["folder"] = fixture["folder"]
-    for side in SIDES:
+    for side in sides_of(fixture):
         data = record["sides"][side]
         runs = [shown(run, spec["show"][side], spec.get("json"), f"{side} run {n + 1} ({run['command']})")
                 for n, (run, spec) in enumerate(zip(data["runs"], fixture["runs"]))]
@@ -224,16 +257,19 @@ def entry_from_record(record, fixture, hand, read_log):
     entry["next"] = {"note": hand.get("next_note", []), **nxt}
     if hand.get("film"):
         entry["film"] = hand["film"]
-    before, after = record["builds"]["before"], record["builds"]["after"]
-    entry["builds"] = {
-        "before": {"name": build_name(before), "tag": before.get("tag"), "commit": before["commit"],
-                   "rev": before["rev"], "sha256": before["sha256"]},
-        "after": {"commit": after["commit"], "rev": after["rev"], "sha256": after["sha256"]},
-    }
+    after = record["builds"]["after"]
+    entry["builds"] = {}
+    if not intro:
+        before = record["builds"]["before"]
+        entry["builds"]["before"] = {"name": build_name(before), "tag": before.get("tag"),
+                                     "commit": before["commit"], "rev": before["rev"],
+                                     "sha256": before["sha256"]}
+    entry["builds"]["after"] = {"commit": after["commit"], "rev": after["rev"], "sha256": after["sha256"]}
     # The part of the footer that does not depend on the tag. build-site.py
-    # puts the two builds in front of it.
+    # puts the build or builds in front of it.
     entry["runs_note"] = (
-        f"Each ran the same commands on a fresh copy of one {fixture.get('kind', 'synthetic folder')}, "
+        ("The commands ran on" if intro else "Each ran the same commands on")
+        + f" a fresh copy of one {fixture.get('kind', 'synthetic folder')}, "
         f"{fixture['folder']}: {fixture['describe']}. "
         + ("Output is shortened to fit by cutting whole lines. " if any_cut else "")
         + SANDBOX_NOTE)
@@ -454,18 +490,34 @@ def run_side(tool, side, binary, fixture, base, logs):
     main.setup(fixture)
     before = listing(main.work)
     runs = []
+    # A run may capture a value its output prints (an id that differs on every
+    # run) for a later command to use, written there as <name>. A build that
+    # does not print it runs the later command with <name> as written.
+    found = {}
+
+    def filled(command):
+        for name, value in found.items():
+            command = command.replace(f"<{name}>", value)
+        return command
+
     for n, spec in enumerate(fixture["runs"]):
         place = main
         if spec.get("fresh"):
             place = Scratch(base, f"{side}-{n + 1}", key)
             place.setup(fixture)
-        runs.append(place.run(tool, binary, spec["command"], logs, f"{side}-{n + 1}.txt"))
+        log = f"{side}-{n + 1}.txt"
+        runs.append(place.run(tool, binary, filled(spec["command"]), logs, log))
+        text = (logs / log).read_text(encoding="utf-8")
+        for name, pattern in spec.get("capture", {}).items():
+            match = re.search(pattern, text, re.M)
+            if match:
+                found[name] = match.group(1)
     data = {"listing_before": before, "runs": runs,
             "result_files": result_files(main.work, fixture["result"][side],
                                          {p.split(" -> ")[0].split("/ ")[0].rstrip("/") for p in before})}
     nxt = None
     if side == "after":
-        nxt = main.run(tool, binary, fixture["next"]["command"], logs, "next.txt")
+        nxt = main.run(tool, binary, filled(fixture["next"]["command"]), logs, "next.txt")
     data["listing_after"] = listing(main.work)
     return data, nxt
 
@@ -489,7 +541,7 @@ def cuts_only(tool, version, entry_path, logs):
         if record.get("runs_sha256") != runs_digest(fixture):
             raise RunError("the fixture's setup, commands or result globs changed since the runs; "
                            "run the builds again with --before and --after")
-        for run in [r for side in SIDES for r in record["sides"][side]["runs"]] + [record["next"]]:
+        for run in [r for side in record["sides"] for r in record["sides"][side]["runs"]] + [record["next"]]:
             if sha256_file(logs / run["log"]) != run["sha256"]:
                 raise RunError(f"{logs / run['log']} differs from its sha256 in record.json")
         old = json.loads(entry_path.read_text(encoding="utf-8")) if entry_path.is_file() else {}
@@ -511,7 +563,8 @@ def stop_on_term(signum, frame):
 
 def main(argv):
     parser = argparse.ArgumentParser(
-        description="Build two refs, run a release fixture on each, write the changelog entry.")
+        description="Build two refs (one for a tool's first release), run a release fixture "
+                    "on each, write the changelog entry.")
     parser.add_argument("tool")
     parser.add_argument("version")
     parser.add_argument("--before", help="ref of the previous release (a tag)")
@@ -530,17 +583,25 @@ def main(argv):
     logs = Path(args.logs).resolve() if args.logs else LOGS / name
     if args.cuts_only:
         return cuts_only(args.tool, args.version, entry_path, logs)
-    if not args.before or not args.after:
-        parser.error("--before and --after are required (or --cuts-only)")
+    if not args.after:
+        parser.error("--after is required (or --cuts-only)")
     signal.signal(signal.SIGTERM, stop_on_term)
 
     try:
-        # The keychain guard comes first, before anything else is read or made.
-        refs = {"before": args.before, "after": args.after}
-        revs = {side: resolve(refs[side]) for side in SIDES}
-        for side in SIDES:
-            key_guard(args.tool, refs[side], revs[side])
+        # The fixture says how many builds there are. The keychain guard comes
+        # next, before anything is built, made or run.
         fixture = load_fixture(fixture_path(args.tool, args.version))
+        sides = sides_of(fixture)
+        if "before" in sides and not args.before:
+            raise RunError("--before is required: this fixture compares two builds. "
+                           "Nothing was built or run.")
+        if "before" not in sides and args.before:
+            raise RunError("this fixture is an introduction (\"intro\": true) and has no build "
+                           "before it; leave out --before. Nothing was built or run.")
+        refs = {"before": args.before, "after": args.after}
+        revs = {side: resolve(refs[side]) for side in sides}
+        for side in sides:
+            key_guard(args.tool, refs[side], revs[side])
         old = json.loads(entry_path.read_text(encoding="utf-8")) if entry_path.is_file() else {}
         if not os.access("/usr/bin/sandbox-exec", os.X_OK):
             raise RunError("/usr/bin/sandbox-exec is missing; the runs need it. Nothing was built or run.")
@@ -561,7 +622,7 @@ def main(argv):
                       "logs": f"each log is the command's output with the scratch folder's path "
                               f"written as {SCRATCH}",
                       "builds": {}, "sides": {}}
-            for side in SIDES:
+            for side in sides:
                 binary = build(args.tool, refs[side], revs[side], tmp, target, side)
                 version_line = version_of(binary, tmp, side)
                 tag = (tag_at(args.before, revs[side]) if side == "before"
@@ -601,7 +662,7 @@ def main(argv):
     if not entry["next"]["note"]:
         missing.append("next.note")
     print(f"ok   wrote {entry_path.relative_to(ROOT)} and the raw logs in {logs}")
-    for side in SIDES:
+    for side in sides:
         b = record["builds"][side]
         print(f"ok   {side}: {b['version_output']} at {b['commit']}"
               f"{' (tag ' + b['tag'] + ')' if b['tag'] else ', not tagged'}, "

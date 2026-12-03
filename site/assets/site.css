@@ -403,6 +403,16 @@ th { font-weight: 600; background: var(--code-bg); }
 .cl-item h2 a { color: var(--fg); text-decoration: none; }
 .cl-item h2 a:hover { text-decoration: underline; text-decoration-color: var(--border-strong); }
 .cl-item .entry-lead { margin: 0; color: var(--muted); }
+.parts { margin: 0 0 24px; }
+.parts-title { font-size: 12px; line-height: 16px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; margin: 24px 0 8px; }
+.parts ul { list-style: none; margin: 0; padding: 0; }
+.parts .part { padding: 16px 0; border-top: 1px solid var(--border); }
+.parts .part .entry-meta { margin: 0 0 8px; }
+.parts .part h3, .parts .part h4 { font-family: var(--serif); font-weight: 400; font-size: 22px; line-height: 28px; margin: 0 0 8px; padding: 0; }
+.parts .part h3 a, .parts .part h4 a { color: var(--fg); text-decoration: none; }
+.parts .part h3 a:hover, .parts .part h4 a:hover { text-decoration: underline; text-decoration-color: var(--border-strong); }
+.parts .part .entry-lead { margin: 0; font-size: 16px; line-height: 24px; color: var(--muted); }
+.entry-lead code { white-space: nowrap; }
 .film { margin: 0 0 24px; }
 .film video { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 12px; }
 .film figcaption:empty { display: none; }

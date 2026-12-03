@@ -1,0 +1,3 @@
+pack: refused. 1 file looks like a secret and would be packed:
+  .env (environment file)
+Nothing was written. Leave them out with --exclude (pack 'project' --exclude .env), or add them to .gitignore.

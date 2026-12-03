@@ -1,0 +1,5 @@
+3 items in 1 operation stashed from the selected folder.
+    1796254487492544000-79890-0-6789420357adb6e4: 18 bytes held, stashed 0s ago
+    1796254487492544000-79890-0-6789420357adb6e4: reason: clearing the desk
+    1796254487492544000-79890-0-6789420357adb6e4: expires 2026-12-09T23:34:47Z; after that `stash gc` deletes what it holds
+  1796254487492544000-79890-0-6789420357adb6e4: restore with stash pop --id 1796254487492544000-79890-0-6789420357adb6e4

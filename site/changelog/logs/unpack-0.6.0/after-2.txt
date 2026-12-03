@@ -1,0 +1,7 @@
+
+  Extracted to notes-only/
+  1 of 5 entries, chosen by "photos/*.txt"
+  Removed a duplicate wrapper folder
+  Checked 5 paths before writing anything
+  Audited 1 extracted path before moving anything into place
+  Take it back while it is unchanged: etudes undo 1796254480356820000-79783-0-54e7e20ff22c8a3

@@ -1,0 +1,96 @@
+{
+  "_about": "One release entry in the release format, for a tool's first release, written by scripts/release-runs.py from real runs of one build. The commands, output lines, exit codes, result files and build come from the raw record in site/changelog/logs/; whole lines are cut to fit by the fixture, no line is edited. Only label, headline, lead, next.note and film are written by hand. Whether the release is tagged, and its date, come from git when the site is built.",
+  "tool": "pack",
+  "version": "0.6.0",
+  "intro": true,
+  "release": "etudes-0.6.0",
+  "label": "New tool",
+  "headline": "pack writes a folder into one archive that is the same every time",
+  "lead": [
+    {
+      "text": "pack is new in 0.6.0. "
+    },
+    {
+      "code": "pack project --exclude .env"
+    },
+    {
+      "text": " writes "
+    },
+    {
+      "code": "project.tar.gz"
+    },
+    {
+      "text": " beside the folder, leaves out what "
+    },
+    {
+      "code": ".gitignore"
+    },
+    {
+      "text": " excludes, and prints the archive's SHA-256. Without the exclusion it refuses, because "
+    },
+    {
+      "code": ".env"
+    },
+    {
+      "text": " looks like a secret, and writes nothing."
+    }
+  ],
+  "folder": "project",
+  "after": {
+    "build": "pack 0.6.0",
+    "runs": [
+      {
+        "command": "pack project --exclude .env",
+        "output": [
+          "pack: packed 3 files (1 folder) into <scratch>/work/project.tar.gz",
+          "  211 bytes, sha256 d1e4d105b5dc95ef2314ec5d70d8b0e712e3bc361fda49eab969c484a10bc724",
+          "  left out: 1 entry by .gitignore, 1 entry by --exclude"
+        ],
+        "exit": 0
+      },
+      {
+        "command": "pack project -o everything.tar.gz",
+        "output": [
+          "pack: refused. 1 file looks like a secret and would be packed:",
+          "  .env (environment file)",
+          "Nothing was written. Leave them out with --exclude (pack 'project' --exclude .env), or add them to .gitignore."
+        ],
+        "exit": 2
+      }
+    ],
+    "result": {
+      "label": "New beside project",
+      "files": [
+        "project.tar.gz"
+      ]
+    },
+    "exit": 0
+  },
+  "next": {
+    "note": [
+      {
+        "text": "Pack the same folder again under another name and the SHA-256 is the same. To take an archive back, run the "
+      },
+      {
+        "code": "etudes undo"
+      },
+      {
+        "text": " step that pack prints."
+      }
+    ],
+    "command": "pack project --exclude .env -o again.tar.gz",
+    "output": [
+      "pack: packed 3 files (1 folder) into <scratch>/work/again.tar.gz",
+      "  211 bytes, sha256 d1e4d105b5dc95ef2314ec5d70d8b0e712e3bc361fda49eab969c484a10bc724"
+    ],
+    "exit": 0
+  },
+  "builds": {
+    "after": {
+      "commit": "31c1a1c",
+      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
+      "sha256": "7dc92eda932a9b1cb27d9d235f850c3547758ae83d3de3b890fae29fa4d58573"
+    }
+  },
+  "runs_note": "The commands ran on a fresh copy of one synthetic folder, project: a small source folder with a .gitignore that leaves out target/, a built file under target/, and a .env file. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
+}

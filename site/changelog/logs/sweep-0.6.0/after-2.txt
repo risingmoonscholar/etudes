@@ -1,0 +1,7 @@
+
+Moved 4 files.
+Undo with: sweep undo '<scratch>/work/inbox'
+Undo record id: 1796254496103193000-80011-0-1c77b5cfcf2deaac
+Encrypted journal: <scratch>/state/sweep-1796254496103193000-80011-0-1c77b5cfcf2deaac.journal
+
+Nothing left this machine.

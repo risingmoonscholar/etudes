@@ -844,9 +844,7 @@ def release_state(entry):
 
 def footer(entry):
     state = release_state(entry)
-    before, after = entry["builds"]["before"], entry["builds"]["after"]
-    before_label = (f"tag {before['tag']} (commit {before['commit']})" if before.get("tag")
-                    else f"commit {before['commit']}")
+    after = entry["builds"]["after"]
     if not state["tagged"]:
         after_label = f"the {entry['version']} release candidate at commit {after['commit']}, not tagged yet"
     elif state["same_rev"]:
@@ -854,6 +852,11 @@ def footer(entry):
     else:
         after_label = (f"tag {state['tag']} (commit {state['tag_commit']}), built and run at commit "
                        f"{after['commit']}, which has the same {entry['tool']} source")
+    if entry.get("intro"):
+        return f"The output comes from real runs of one build: {after_label}. {entry['runs_note']}"
+    before = entry["builds"]["before"]
+    before_label = (f"tag {before['tag']} (commit {before['commit']})" if before.get("tag")
+                    else f"commit {before['commit']}")
     return f"Both outputs come from real runs of two builds: {before_label} and {after_label}. {entry['runs_note']}"
 
 
@@ -882,10 +885,18 @@ def changelog_entries():
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             raise BuildError(f"site/changelog/{path.name} cannot be read: {error}") from error
+        # A tool's first release has no build before it: "intro": true, one side.
+        if entry.get("intro") not in (None, True):
+            raise BuildError(f"site/changelog/{path.name}: intro is true or left out")
+        sides = ("after",) if entry.get("intro") else ("before", "after")
         for key in ("tool", "version", "label", "headline", "lead",
-                    "before", "after", "next", "builds", "runs_note"):
+                    *sides, "next", "builds", "runs_note"):
             if key not in entry:
                 raise BuildError(f"site/changelog/{path.name} has no {key}")
+        if entry.get("intro") and ("before" in entry or "before" in entry["builds"]):
+            raise BuildError(f"site/changelog/{path.name} is an introduction and names a build before it")
+        if "release" in entry and not re.fullmatch(r"[a-z]+-\d+\.\d+\.\d+", str(entry["release"])):
+            raise BuildError(f"site/changelog/{path.name}: release names an entry as TOOL-VERSION")
         # Written by hand after scripts/release-runs.py made the entry.
         for key in ("label", "headline", "lead"):
             if not entry[key]:
@@ -898,11 +909,53 @@ def changelog_entries():
         entries.append(entry)
     if not entries:
         raise BuildError("site/changelog/ holds no release entry for What's new")
-    return sorted(entries, key=entry_order, reverse=True)
+    # A release can have parts: each tool's entry names the combined release
+    # it belongs to under "release". The parts follow their release, by tool.
+    by_slug = {entry_slug(e): e for e in entries}
+    for entry in entries:
+        name = entry.get("release")
+        if name is None:
+            continue
+        parent = by_slug.get(name)
+        if parent is None:
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"and site/changelog/ has no {name}.json")
+        if parent.get("release"):
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"which is itself part of {parent['release']}; a release has one level of parts")
+        if parent["version"] != entry["version"]:
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"a different version")
+    ordered = []
+    for entry in sorted((e for e in entries if not e.get("release")), key=entry_order, reverse=True):
+        ordered.append(entry)
+        ordered += parts(entry, entries)
+    return ordered
+
+
+def parts(entry, entries):
+    """The entries that are part of ENTRY's release, by tool name."""
+    return sorted((e for e in entries if e.get("release") == entry_slug(entry)),
+                  key=lambda e: e["tool"])
+
+
+def parts_block(entry, entries, root, level=3):
+    """The parts of a release, each as its headline and lead with a link."""
+    found = parts(entry, entries)
+    if not found:
+        return ""
+    items = "".join(
+        f'<li class="part"><p class="entry-meta"><span class="entry-ver">{esc(p["tool"])} {esc(p["version"])}</span>'
+        f'<span class="pill">{esc(p["label"])}</span></p>'
+        f'<h{level + 1}><a href="{root}changelog/{entry_slug(p)}/">{esc(p["headline"])}</a></h{level + 1}>'
+        f'<p class="entry-lead">{rich(p["lead"])}</p></li>'
+        for p in found)
+    return (f'<section class="parts" aria-label="In this release">'
+            f'<h{level} class="parts-title">In this release</h{level}><ul>{items}</ul></section>')
 
 
 def latest_entry():
-    """The newest release entry: the one What's new shows."""
+    """The newest release entry that is not part of another: the one What's new shows."""
     return changelog_entries()[0]
 
 
@@ -947,8 +1000,8 @@ def terminal(runs):
     return '<pre class="term"><code>' + "\n\n".join(blocks) + "</code></pre>"
 
 
-def entry_side(side, data):
-    title = "Before" if side == "before" else "After"
+def entry_side(side, data, title=None):
+    title = title or ("Before" if side == "before" else "After")
     files = "".join(f"<li><code>{esc(name)}</code></li>" for name in data["result"]["files"])
     files = f"<ul>{files}</ul>" if files else ""
     return (f'<div class="side {side}">'
@@ -963,12 +1016,17 @@ def entry_side(side, data):
 
 def render_entry(entry, level=3):
     nxt = entry["next"]
+    if entry.get("intro"):
+        compare = f'<div class="compare">{entry_side("after", entry["after"], "First release")}</div>'
+    else:
+        compare = (f'<div class="compare">{entry_side("before", entry["before"])}'
+                   f'{entry_side("after", entry["after"])}</div>')
     return (f'<article class="entry" aria-labelledby="entry-title">'
             f'<p class="entry-meta"><span class="entry-ver">{esc(entry["tool"])} {esc(entry["version"])}</span>'
             f'<span class="pill">{esc(entry["label"])}</span>{release_meta(entry)}</p>'
             f'<h{level} id="entry-title" class="entry-title">{esc(entry["headline"])}</h{level}>'
             f'<p class="entry-lead">{rich(entry["lead"])}</p>'
-            f'<div class="compare">{entry_side("before", entry["before"])}{entry_side("after", entry["after"])}</div>'
+            f'{compare}'
             f'<p class="entry-note">{rich(nxt["note"])}</p>'
             f'{terminal([nxt])}'
             f'<p class="entry-foot">{esc(footer(entry))}</p>'
@@ -1112,7 +1170,8 @@ def build_home(pages):
     tools = load_json("tools.json")["tools"]
     versions = tool_versions(tools)
     captured = {t["label"]: t for t in load_json("transcripts.json").get("transcripts", [])}
-    entry = latest_entry()
+    all_entries = changelog_entries()
+    entry = all_entries[0]
     root = "./"
     count = NUMBER_WORDS.get(len(tools), str(len(tools)))
     cards = "".join(
@@ -1183,7 +1242,9 @@ def build_home(pages):
 
 <section class="band" id="whats-new" aria-labelledby="whats-new-title">
 <h2 id="whats-new-title">What's new</h2>
+{film(entry, root)}
 {render_entry(entry)}
+{parts_block(entry, all_entries, root)}
 {release_link}
 </section>
 
@@ -1622,7 +1683,8 @@ def plain_parts(parts):
 
 def changelog_nav(entries):
     return [("Changelog", [("changelog", "All releases")]
-             + [(f"changelog/{entry_slug(e)}", f"{e['tool']} {e['version']}") for e in entries])]
+             + [(f"changelog/{entry_slug(e)}",
+                 ("\u2003" if e.get("release") else "") + f"{e['tool']} {e['version']}") for e in entries])]
 
 
 def film(entry, root):
@@ -1641,11 +1703,15 @@ def build_entry_page(entry, pages, entries):
     page_dir = f"changelog/{slug}"
     root = rel_dir(page_dir, "")
     links = [f'<a href="../">All releases</a>']
+    if entry.get("release"):
+        links.insert(0, f'<a href="../{esc_attr(entry["release"])}/">Part of '
+                        f'{esc(entry["release"].replace("-", " "))}</a>')
     tag = f'{entry["tool"]}-v{entry["version"]}'
     if (SITE / "releases" / f"{tag}.html").is_file():
         links.append(f'<a href="{root}releases/{tag}.html">Release notes for '
                      f'{esc(entry["tool"])} {esc(entry["version"])}</a>')
     content = (f'{film(entry, root)}\n{render_entry(entry, level=1)}\n'
+               f'{parts_block(entry, entries, root, level=2)}\n'
                f'<p class="entry-more">{" · ".join(links)}</p>')
     return layout(title=f'{entry["tool"]} {entry["version"]}', description=summary(plain_parts(entry["lead"])),
                   page_dir=page_dir, pages=pages, content=content, headings=[], current="changelog",
@@ -1657,6 +1723,9 @@ def build_changelog_index(pages, entries):
     ids.make("changelog")
     items, headings = [], []
     for entry in entries:
+        if entry.get("release"):
+            # Listed under its release, by parts_block.
+            continue
         slug = entry_slug(entry)
         hid = ids.make(slug)
         name = f'{entry["tool"]} {entry["version"]}'
@@ -1665,7 +1734,8 @@ def build_changelog_index(pages, entries):
             f'<p class="entry-meta"><span class="entry-ver">{esc(name)}</span>'
             f'<span class="pill">{esc(entry["label"])}</span>{release_meta(entry)}</p>'
             f'<h2 id="{hid}"><a href="{slug}/">{esc(entry["headline"])}</a></h2>'
-            f'<p class="entry-lead">{rich(entry["lead"])}</p></section>')
+            f'<p class="entry-lead">{rich(entry["lead"])}</p>'
+            f'{parts_block(entry, entries, "../", level=3)}</section>')
         headings.append((2, hid, esc(name)))
     with_entry = {entry_slug(e) for e in entries}
     others = [(tool, version, name) for tool, version, name in release_pages()
@@ -1681,7 +1751,7 @@ def build_changelog_index(pages, entries):
         headings.append((2, rid, "Release notes"))
     content = ('<h1 id="changelog">Changelog</h1>\n'
                '<p class="lead">What changed in each release, shown with real runs of the build before '
-               f'and the build after. Every change is also in <a href="{CHANGELOG_FILE_URL}">CHANGELOG.md</a>.</p>\n'
+               f'and the build after. A tool\'s first release is shown with runs of that build alone. Every change is also in <a href="{CHANGELOG_FILE_URL}">CHANGELOG.md</a>.</p>\n'
                + "\n".join(items) + "\n" + rest)
     return layout(title="Changelog", description="What changed in each Études release, with real before and after runs.",
                   page_dir="changelog", pages=pages, content=content, headings=headings,

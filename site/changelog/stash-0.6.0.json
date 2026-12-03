@@ -1,0 +1,140 @@
+{
+  "_about": "One release entry in the release format, written by scripts/release-runs.py from real runs of two builds. The commands, output lines, exit codes, result files and builds come from the raw record in site/changelog/logs/; whole lines are cut to fit by the fixture, no line is edited. Only label, headline, lead, next.note and film are written by hand. Whether the release is tagged, and its date, come from git when the site is built.",
+  "tool": "stash",
+  "version": "0.6.0",
+  "release": "etudes-0.6.0",
+  "label": "New feature",
+  "headline": "stash can now give a stash an expiry and a reason",
+  "lead": [
+    {
+      "text": "In 0.6.0, "
+    },
+    {
+      "code": "--ttl 7d"
+    },
+    {
+      "text": " sets a stash to expire in 7 days and "
+    },
+    {
+      "code": "--reason"
+    },
+    {
+      "text": " records why it was made. "
+    },
+    {
+      "code": "stash status"
+    },
+    {
+      "text": " shows both, with the bytes the stash holds and its age. After the expiry, "
+    },
+    {
+      "code": "stash gc"
+    },
+    {
+      "text": " or the next successful stash permanently deletes what the stash holds. A stash made without "
+    },
+    {
+      "code": "--ttl"
+    },
+    {
+      "text": " never expires. Version 0.5.5 refused "
+    },
+    {
+      "code": "--ttl"
+    },
+    {
+      "text": " with exit code 2 and stashed nothing."
+    }
+  ],
+  "folder": "desk",
+  "before": {
+    "build": "stash 0.5.5",
+    "runs": [
+      {
+        "command": "stash desk --ttl 7d --reason 'clearing the desk'",
+        "output": [
+          "stash: unknown option --ttl for this command. Run `stash help`."
+        ],
+        "exit": 2
+      },
+      {
+        "command": "stash status desk",
+        "output": [
+          "Nothing stashed in <scratch>/work/desk."
+        ],
+        "exit": 1
+      }
+    ],
+    "result": {
+      "label": "In the holding folder",
+      "files": []
+    },
+    "exit": 2
+  },
+  "after": {
+    "build": "stash 0.6.0",
+    "runs": [
+      {
+        "command": "stash desk --ttl 7d --reason 'clearing the desk'",
+        "output": [
+          "Stashed 3 items.",
+          "  Reason: clearing the desk",
+          "  Expires in 7 days. After that, `stash gc` deletes what this stash holds."
+        ],
+        "exit": 0
+      },
+      {
+        "command": "stash status desk",
+        "output": [
+          "3 items in 1 operation stashed from the selected folder.",
+          "    1796254487492544000-79890-0-6789420357adb6e4: 18 bytes held, stashed 0s ago",
+          "    1796254487492544000-79890-0-6789420357adb6e4: reason: clearing the desk",
+          "    1796254487492544000-79890-0-6789420357adb6e4: expires 2026-12-09T23:34:47Z; after that `stash gc` deletes what it holds"
+        ],
+        "exit": 0
+      }
+    ],
+    "result": {
+      "label": "In the holding folder",
+      "files": [
+        "doc1.txt",
+        "doc2.txt",
+        "doc3.txt"
+      ]
+    },
+    "exit": 0
+  },
+  "next": {
+    "note": [
+      {
+        "text": "Nothing is deleted before the expiry. To put the 3 files back, run "
+      },
+      {
+        "code": "stash pop desk"
+      },
+      {
+        "text": "."
+      }
+    ],
+    "command": "stash pop desk",
+    "output": [
+      "Restored 3 items."
+    ],
+    "exit": 0
+  },
+  "builds": {
+    "before": {
+      "name": "tag stash-v0.5.5",
+      "tag": "stash-v0.5.5",
+      "commit": "1515e95",
+      "rev": "1515e95f02ceec88776cb28b7bc77b69d093e835",
+      "sha256": "6b5254d7e1bac49b90218d57365aed78000bf2f5e0b0877b5da65b0f0065ee98"
+    },
+    "after": {
+      "commit": "31c1a1c",
+      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
+      "sha256": "4a7b33112ae8e604d09dd37844fd970cf530c5cfdd51fa5adaabceb7738720c5"
+    }
+  },
+  "runs_note": "Each ran the same commands on a fresh copy of one synthetic folder, desk: 3 small text files. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
+}

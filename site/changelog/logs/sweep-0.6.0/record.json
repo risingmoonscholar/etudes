@@ -1,0 +1,117 @@
+{
+  "tool": "sweep",
+  "version": "0.6.0",
+  "fixture": "sweep-0.6.0.fixture",
+  "runs_sha256": "7f60c86f29e6cff551220a86393c64b9002a5c9e09f908fae2175ff814e2f6ef",
+  "env": [
+    "PATH=<scratch>/bin:/usr/bin:/bin:/usr/sbin:/sbin (bin holds a security that only refuses)",
+    "HOME=<scratch>/home",
+    "ETUDE_STATE_DIR=<scratch>/state",
+    "ETUDE_JOURNAL_KEY=<64 random hex, not recorded>",
+    "TMPDIR=<scratch>/tmp/",
+    "LANG=en_US.UTF-8",
+    "stdin closed",
+    "sandbox-exec: no file writes outside the scratch folder, no exec of /usr/bin/security"
+  ],
+  "logs": "each log is the command's output with the scratch folder's path written as <scratch>",
+  "builds": {
+    "before": {
+      "ref": "sweep-v0.5.5",
+      "rev": "1515e95f02ceec88776cb28b7bc77b69d093e835",
+      "commit": "1515e95",
+      "tag": "sweep-v0.5.5",
+      "build": "cargo build --release --locked -p sweep-cli",
+      "version_output": "sweep 0.5.5",
+      "sha256": "006ca4bca79891d3d14ecdb8b8e72f21429aab5b3762ba11a876489a4bf6d6d8"
+    },
+    "after": {
+      "ref": "HEAD",
+      "rev": "31c1a1c92bbc2d9cb86cf2684222804054acd21f",
+      "commit": "31c1a1c",
+      "tag": null,
+      "build": "cargo build --release --locked -p sweep-cli",
+      "version_output": "sweep 0.6.0",
+      "sha256": "93e59aba5aff264e6195a998d7873fd05b41e0fa6a57a839efd3f44af878254c"
+    }
+  },
+  "sides": {
+    "before": {
+      "listing_before": [
+        "inbox/",
+        "inbox/Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ],
+      "runs": [
+        {
+          "command": "sweep inbox --plan",
+          "exit": 2,
+          "log": "before-1.txt",
+          "sha256": "aa416df8e861dbfa765c72e69cbf3f66c7e8307cafa297765f3cdaec1d6f6ff2"
+        },
+        {
+          "command": "sweep apply --plan-id <plan-id> --yes",
+          "exit": 2,
+          "log": "before-2.txt",
+          "sha256": "b80d0e71241547f1660b515add77677b72eb8a8d89d3127fc19268290b4f12b2"
+        }
+      ],
+      "result_files": [
+        "Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ],
+      "listing_after": [
+        "inbox/",
+        "inbox/Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ]
+    },
+    "after": {
+      "listing_before": [
+        "inbox/",
+        "inbox/Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ],
+      "runs": [
+        {
+          "command": "sweep inbox --plan",
+          "exit": 0,
+          "log": "after-1.txt",
+          "sha256": "6b57aaf717688ee1d80504daee8142206746440b44514df3c0d479d362008ac6"
+        },
+        {
+          "command": "sweep apply --plan-id p-e2ac046229fd2f00 --yes",
+          "exit": 0,
+          "log": "after-2.txt",
+          "sha256": "dc9cdd10f2f5b9f0368fce146ccd93ba1090113e2e655c8d3298d57492973ae8"
+        }
+      ],
+      "result_files": [
+        "Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ],
+      "listing_after": [
+        "inbox/",
+        "inbox/Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "inbox/Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ]
+    }
+  },
+  "next": {
+    "command": "sweep undo inbox",
+    "exit": 0,
+    "log": "next.txt",
+    "sha256": "ad8e70f4a5397698fb3f88329e09a0cf87ea7d7842956b8208190a50bd88fb2d"
+  }
+}

@@ -1,0 +1,59 @@
+{
+  "_about": "The test folder and commands for the sweep 0.6.0 entry. scripts/release-runs.py runs setup with /bin/sh -eu inside an empty scratch folder, once per build, then each command in that folder in order. show lists, per build, the whole lines of the output the page shows: each regular expression picks the next line it matches. result names the files listed under each side after its commands; new means only files that were not there before the commands ran. next runs on the after build only, after its commands. capture takes a value a run prints, here the plan id, for a later command that names it as <plan-id>. release names the entry this one is part of.",
+  "release": "etudes-0.6.0",
+  "folder": "inbox",
+  "describe": "4 screenshots, loose",
+  "setup": [
+    "# inbox: 4 loose screenshots.",
+    "mkdir inbox",
+    "for n in 1 2 3 4; do printf 'image %s\\n' \"$n\" > \"inbox/Screenshot 2026-01-0$n at 10.00.00 AM.png\"; done",
+    "# old enough that the default --since 1d window does not hold them back",
+    "find inbox -exec touch -t 202610010900 {} +"
+  ],
+  "runs": [
+    {
+      "command": "sweep inbox --plan",
+      "capture": {
+        "plan-id": "^Apply: sweep apply --plan-id (\\S+) --yes$"
+      },
+      "show": {
+        "before": [
+          "^sweep: "
+        ],
+        "after": [
+          "^  Screenshots +4 files",
+          "^Nothing has been moved\\.",
+          "^Apply: sweep apply --plan-id"
+        ]
+      }
+    },
+    {
+      "command": "sweep apply --plan-id <plan-id> --yes",
+      "show": {
+        "before": [
+          "^sweep: "
+        ],
+        "after": [
+          "^Moved 4 files\\.$"
+        ]
+      }
+    }
+  ],
+  "result": {
+    "before": {
+      "label": "Still loose in inbox",
+      "glob": "inbox/*.png"
+    },
+    "after": {
+      "label": "Now in Screenshots",
+      "glob": "inbox/Screenshots/*",
+      "new": true
+    }
+  },
+  "next": {
+    "command": "sweep undo inbox",
+    "show": [
+      "^Restored "
+    ]
+  }
+}

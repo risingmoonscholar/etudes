@@ -1,0 +1,4 @@
+pack: packed 3 files (1 folder) into <scratch>/work/project.tar.gz
+  211 bytes, sha256 d1e4d105b5dc95ef2314ec5d70d8b0e712e3bc361fda49eab969c484a10bc724
+  left out: 1 entry by .gitignore, 1 entry by --exclude
+  take it back while it is unchanged: etudes undo 1796254473732538000-79584-0-f72a03164fef3d
