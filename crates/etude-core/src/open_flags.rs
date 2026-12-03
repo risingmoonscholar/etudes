@@ -149,6 +149,36 @@ pub const ELOOP: i32 = 62;
 #[cfg(target_os = "linux")]
 pub const ELOOP: i32 = 40;
 
+/// Open `path` with `O_PATH | flags | O_CLOEXEC`, by calling openat(2) itself.
+///
+/// Not through `std::fs::OpenOptions::custom_flags`. The standard library
+/// passes custom flags as `custom_flags & !libc::O_ACCMODE`
+/// (https://github.com/rust-lang/rust/blob/1.93.0/library/std/src/sys/fs/unix.rs),
+/// and musl defines `O_ACCMODE` as `(03|O_SEARCH)` with `O_SEARCH` equal to
+/// `O_PATH` (https://git.musl-libc.org/cgit/musl/tree/include/fcntl.h?h=v1.2.5).
+/// glibc's `O_ACCMODE` is 3. So a musl build silently dropped `O_PATH` and
+/// opened for reading instead: a search-only folder and a mode 000 file were
+/// refused with EACCES, and a FIFO could block. openat(2) passes the flags
+/// through (musl src/fcntl/openat.c adds only O_LARGEFILE).
+#[cfg(target_os = "linux")]
+pub(crate) fn open_path(path: &std::path::Path, flags: i32) -> std::io::Result<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    // include/uapi/linux/fcntl.h: #define AT_FDCWD -100
+    const AT_FDCWD: i32 = -100;
+    unsafe extern "C" {
+        fn openat(dirfd: i32, path: *const core::ffi::c_char, flags: i32, ...) -> i32;
+    }
+    let name = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: a NUL-terminated path; O_CREAT is never set, so no mode is read.
+    let fd = unsafe { openat(AT_FDCWD, name.as_ptr(), O_PATH | flags | O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: openat returned a fresh descriptor that nothing else owns.
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
 #[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 mod tests {
     use super::*;
@@ -253,22 +283,52 @@ mod tests {
         let dir = scratch("dir");
         let file = dir.join("regular");
         std::fs::write(&file, b"x").unwrap();
-        let opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_DIRECTORY | O_CLOEXEC)
-            .open(&file);
-        match opened {
+        match open_path(&file, O_DIRECTORY) {
             Ok(_) => panic!("O_DIRECTORY ({O_DIRECTORY:#o}) opened a regular file"),
             Err(e) => assert_eq!(e.raw_os_error(), Some(ENOTDIR), "{e}"),
         }
-        let dir_opened = std::fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_DIRECTORY | O_CLOEXEC)
-            .open(&dir);
+        let dir_opened = open_path(&dir, O_DIRECTORY);
         assert!(
             dir_opened.is_ok(),
             "O_PATH | O_DIRECTORY must open a directory: {dir_opened:?}"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// O_PATH opens what reading cannot: a search-only folder, a mode 000
+    /// file and a FIFO with no writer, without blocking. A musl build that
+    /// went through std's custom_flags lost O_PATH and failed all three.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn o_path_reaches_what_reading_cannot_on_this_machine() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = scratch("o-path");
+        let search_only = dir.join("search-only");
+        std::fs::create_dir(&search_only).unwrap();
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let unreadable = dir.join("unreadable");
+        std::fs::write(&unreadable, b"x").unwrap();
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let fifo = dir.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo runs");
+        assert!(made.success(), "mkfifo failed");
+        let folder = open_path(&search_only, O_DIRECTORY | O_NOFOLLOW);
+        let file = open_path(&unreadable, O_NOFOLLOW);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_path(&path, O_NOFOLLOW).map(|_| ()));
+        });
+        let piped = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("opening a FIFO with O_PATH blocked: O_PATH was not passed");
+        std::fs::set_permissions(&search_only, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(folder.is_ok(), "a search-only folder: {folder:?}");
+        assert!(file.is_ok(), "a mode 000 file: {file:?}");
+        assert!(piped.is_ok(), "a FIFO: {piped:?}");
     }
 }

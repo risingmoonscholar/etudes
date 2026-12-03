@@ -230,12 +230,8 @@ fn reading<T>(path: &Path, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
     }
     #[cfg(target_os = "linux")]
     {
-        use crate::open_flags::{O_NOFOLLOW, O_PATH};
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | O_NOFOLLOW)
-            .open(path)?;
+        use crate::open_flags::{O_NOFOLLOW, open_path};
+        let file = open_path(path, O_NOFOLLOW)?;
         let before = file.metadata()?;
         let original = before.mode() & 0o7777;
         if !before.is_file() || original & 0o400 != 0 {
