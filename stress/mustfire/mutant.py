@@ -853,6 +853,16 @@ def unpack_leaves_unreadable_files_readable(tool, args, rs):
     return p.returncode
 
 
+def save_routes_leaves_stale_pending(tool, args, rs):
+    """sweep apply --save-routes fails to clean up a stale pending profile file."""
+    p = run(tool, args)
+    state = os.environ.get("ETUDE_STATE_DIR")
+    if p.returncode == 0 and "--save-routes" in args and state:
+        Path(state, ".sweep-existing-profile.pending").write_text("stale\n")
+    emit(p)
+    return p.returncode
+
+
 MUTANTS = {
     "apply_noop": ("sweep", "apply", apply_noop),
     "apply_returns_odd_name": ("sweep", "apply", apply_returns_odd_name),
@@ -912,6 +922,7 @@ MUTANTS = {
     "pack_unsaved_record_exits_zero": ("pack", "", pack_unsaved_record_exits_zero),
     "pack_unsaved_record_removes_archive": ("pack", "", pack_unsaved_record_removes_archive),
     "unpack_leaves_unreadable_files_readable": ("unpack", "*", unpack_leaves_unreadable_files_readable),
+    "save_routes_leaves_stale_pending": ("sweep", "apply", save_routes_leaves_stale_pending),
 }
 
 

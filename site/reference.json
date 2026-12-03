@@ -92,8 +92,8 @@
           ]
         },
         {
-          "title": "Finder tags",
-          "says": "Plans Finder tags to add, by extension. Nothing moves.",
+          "title": "Finder tags (macOS only)",
+          "says": "Plans Finder tags to add, by extension (macOS only). Nothing moves.",
           "claims": [
             "sweep PATH --scheme tags --map EXT=TAG --export-plan F",
             "--scheme tags",

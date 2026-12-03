@@ -349,67 +349,124 @@ impl std::fmt::Display for JournalError {
 
 /// Where journals live.
 ///
-/// Source: Apple's own documentation for
-/// `FileManager.SearchPathDirectory.applicationSupportDirectory`
-/// (developer.apple.com), read directly rather than assumed -- per-user
-/// application files belong at `~/Library/Application Support/<AppName>/`,
-/// retrieved via `NSApplicationSupportDirectory` + `NSUserDomainMask`.
-///
-/// The previous default, `~/.local/state/etudes`, was an XDG (Linux)
-/// convention on a macOS-only tool. Its own comment justified that as
-/// "outside the default sync roots of iCloud Drive, Dropbox and OneDrive" --
-/// true, but `~/Library` is equally outside those roots (iCloud
-/// Desktop/Documents syncs `~/Desktop` and `~/Documents`, not `~/Library`),
-/// so the reasoning never actually required an XDG path. Issue #23.
-///
-/// `XDG_STATE_HOME` is gone as a fallback: it was a second override doing
-/// the same job as `ETUDE_STATE_DIR` while also being the Linux convention
-/// this fix removes. `ETUDE_STATE_DIR` stays -- it is the primary
-/// test-isolation mechanism across the suite, unrelated to which OS
-/// convention the un-overridden default follows.
+/// - On macOS: `~/Library/Application Support/etudes` per Apple's
+///   `FileManager.SearchPathDirectory.applicationSupportDirectory`
+///   (`NSApplicationSupportDirectory` + `NSUserDomainMask`, developer.apple.com).
+///   `XDG_STATE_HOME` is ignored on macOS (issue #23).
+/// - On Linux: `$XDG_STATE_HOME/etudes`, defaulting to `$HOME/.local/state/etudes`
+///   when `XDG_STATE_HOME` is unset, empty, or relative, per the XDG Base
+///   Directory Specification v0.8
+///   (<https://specifications.freedesktop.org/basedir/0.8/>). The spec places
+///   persistent per-machine application state including "actions history" and
+///   "undo history" under `$XDG_STATE_HOME` rather than `$XDG_DATA_HOME`.
+///   If a prior Linux build left state at `~/Library/Application Support/etudes`
+///   and the XDG location does not exist yet, that existing folder is kept so
+///   undo history is never silently orphaned, and a one-time notice prints the
+///   command to move it.
+/// - On every platform, `ETUDE_STATE_DIR` overrides everything.
 pub fn state_dir() -> PathBuf {
     if let Ok(x) = std::env::var("ETUDE_STATE_DIR") {
         return PathBuf::from(x);
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
-    PathBuf::from(home).join("Library/Application Support/etudes")
+    #[cfg(target_os = "linux")]
+    {
+        let xdg_env = std::env::var("XDG_STATE_HOME").ok();
+        let (chosen, legacy) = resolve_linux_state_dir(&home, xdg_env.as_deref());
+        if let Some((old, new)) = legacy {
+            static NOTICED: std::sync::Once = std::sync::Once::new();
+            NOTICED.call_once(|| {
+                eprintln!("{}", legacy_linux_state_notice(&old, &new));
+            });
+        }
+        chosen
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        PathBuf::from(home).join("Library/Application Support/etudes")
+    }
 }
 
-/// Where journals lived before issue #23. Only ever read by
+/// Resolve the Linux state directory per the XDG Base Directory Specification
+/// v0.8 (<https://specifications.freedesktop.org/basedir/0.8/>):
+/// - `$XDG_STATE_HOME` is used only when set, non-empty, and an absolute path
+///   ("All paths set in these environment variables must be absolute. If an
+///   implementation encounters a relative path in any of these variables it
+///   should consider the path invalid and ignore it.").
+/// - Otherwise `$HOME/.local/state` is used.
+/// - If the old Linux source-build path `$HOME/Library/Application Support/etudes`
+///   exists and the XDG path does not, keep using the old path and return
+///   `Some((old, new))` so the caller can tell the user once how to move it.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn resolve_linux_state_dir(
+    home: &str,
+    xdg_state_home: Option<&str>,
+) -> (PathBuf, Option<(PathBuf, PathBuf)>) {
+    let base = xdg_state_home
+        .filter(|v| !v.is_empty() && Path::new(v).is_absolute())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(home).join(".local/state"));
+    let xdg = base.join("etudes");
+    let legacy = PathBuf::from(home).join("Library/Application Support/etudes");
+    if legacy != xdg && !xdg.exists() && legacy.exists() {
+        (legacy.clone(), Some((legacy, xdg)))
+    } else {
+        (xdg, None)
+    }
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn shell_quote_path(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn legacy_linux_state_notice(old: &Path, new: &Path) -> String {
+    let parent = new.parent().unwrap_or(new);
+    format!(
+        "etudes: using existing state folder {} (Linux default is now {}).\n\
+         \x20       To move it: mkdir -p -- {} && mv -- {} {}",
+        old.display(),
+        new.display(),
+        shell_quote_path(parent),
+        shell_quote_path(old),
+        shell_quote_path(new),
+    )
+}
+
+/// Where journals lived on macOS before issue #23. Only ever read by
 /// `migrate_legacy_state_dir`, and only to move what is there forward once.
+#[cfg(not(target_os = "linux"))]
 fn legacy_state_dir() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".into());
     PathBuf::from(home).join(".local/state/etudes")
 }
 
-/// One-time migration from the old XDG-style location to the new
-/// Application Support one. A user's undo history is not something to
-/// silently orphan by moving where the tool looks for it -- the same
-/// principle behind the 30-day TTL being visible rather than quietly
-/// dropping journals.
+/// One-time macOS migration from the old XDG-style location to Application
+/// Support (issue #23). On Linux, `~/.local/state/etudes` is the standard XDG
+/// location and any prior `~/Library/Application Support/etudes` folder is
+/// kept in place by `state_dir()` with a one-time notice instead of being
+/// moved automatically (which could fail across mounts or mutate state during
+/// read-only commands).
 ///
-/// Only runs when nothing has already overridden `state_dir()`: an explicit
-/// `ETUDE_STATE_DIR` means the caller has their own idea of where state
-/// lives, and migrating a directory it never asked about would be a
-/// surprise in the other direction.
-///
-/// Safe to call every time: it is a no-op unless the new location has never
-/// been used and the old one has something in it, and it moves the whole
-/// directory in one `fs::rename` rather than merging file-by-file, so there
-/// is no partial-migration state to reason about.
+/// Only runs on macOS when nothing has already overridden `state_dir()`.
 pub fn migrate_legacy_state_dir() {
-    if std::env::var("ETUDE_STATE_DIR").is_ok() {
-        return;
+    #[cfg(not(target_os = "linux"))]
+    {
+        if std::env::var("ETUDE_STATE_DIR").is_ok() {
+            return;
+        }
+        let new = state_dir();
+        let old = legacy_state_dir();
+        if new.exists() || !old.exists() {
+            return;
+        }
+        if let Some(parent) = new.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::rename(&old, &new);
     }
-    let new = state_dir();
-    let old = legacy_state_dir();
-    if new.exists() || !old.exists() {
-        return;
-    }
-    if let Some(parent) = new.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let _ = fs::rename(&old, &new);
 }
 
 fn esc(p: &Path) -> String {
@@ -3576,6 +3633,11 @@ mod tests {
             unsafe { std::env::set_var(name, value) };
             Self { name, prior }
         }
+        fn unset(name: &'static str) -> Self {
+            let prior = std::env::var_os(name);
+            unsafe { std::env::remove_var(name) };
+            Self { name, prior }
+        }
     }
     impl Drop for RestoreEnvVar {
         fn drop(&mut self) {
@@ -3586,10 +3648,11 @@ mod tests {
         }
     }
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_default_state_dir_is_application_support_not_xdg() {
         let _guard = STATE_DIR_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home = std::env::temp_dir().join(format!("etudes_home_{}", std::process::id()));
         let _home = RestoreEnvVar::set("HOME", &fake_home);
 
@@ -3602,13 +3665,13 @@ mod tests {
         );
     }
 
-    /// XDG_STATE_HOME is gone as a fallback, not merely deprioritised. If a
-    /// test or a user's shell profile still sets it out of habit, it must be
-    /// silently ignored rather than silently honoured.
+    /// On macOS, XDG_STATE_HOME is ignored so a shell profile setting it
+    /// does not move journals away from ~/Library/Application Support/etudes.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn xdg_state_home_is_no_longer_read() {
         let _guard = STATE_DIR_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home =
             std::env::temp_dir().join(format!("etudes_home_xdg_{}", std::process::id()));
         let _home = RestoreEnvVar::set("HOME", &fake_home);
@@ -3619,8 +3682,91 @@ mod tests {
         assert_eq!(
             got,
             fake_home.join("Library/Application Support/etudes"),
-            "XDG_STATE_HOME must not affect the default any more, got {got:?}"
+            "XDG_STATE_HOME must not affect the macOS default, got {got:?}"
         );
+    }
+
+    #[test]
+    fn linux_xdg_state_home_rules_and_legacy_fallback() {
+        let fake_home =
+            std::env::temp_dir().join(format!("etudes_linux_xdg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+        fs::create_dir_all(&fake_home).unwrap();
+        let home_str = fake_home.to_string_lossy().into_owned();
+
+        // Unset, empty, or relative XDG_STATE_HOME falls back to $HOME/.local/state/etudes.
+        let default_expected = fake_home.join(".local/state/etudes");
+        for value in [None, Some(""), Some("relative/state"), Some("./state")] {
+            let (chosen, notice) = resolve_linux_state_dir(&home_str, value);
+            assert_eq!(chosen, default_expected, "value={value:?}");
+            assert!(notice.is_none(), "value={value:?}");
+        }
+
+        // Absolute XDG_STATE_HOME is honored.
+        let custom_xdg = fake_home.join("custom-state");
+        let custom_str = custom_xdg.to_string_lossy().into_owned();
+        let (chosen, notice) = resolve_linux_state_dir(&home_str, Some(&custom_str));
+        assert_eq!(chosen, custom_xdg.join("etudes"));
+        assert!(notice.is_none());
+
+        // Existing legacy ~/Library/Application Support/etudes is kept when XDG does not exist.
+        let legacy = fake_home.join("Library/Application Support/etudes");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("sweep-old.journal"), b"legacy").unwrap();
+        let (chosen, notice) = resolve_linux_state_dir(&home_str, None);
+        assert_eq!(chosen, legacy);
+        let (old, new) = notice.expect("fallback must produce a move notice");
+        assert_eq!(old, legacy);
+        assert_eq!(new, default_expected);
+        let msg = legacy_linux_state_notice(&old, &new);
+        assert!(msg.contains("mkdir -p -- "), "{msg}");
+        assert!(msg.contains("mv -- "), "{msg}");
+        assert!(msg.contains("Library/Application Support/etudes"), "{msg}");
+
+        // Once the new XDG directory exists, the XDG path wins with no notice.
+        fs::create_dir_all(&default_expected).unwrap();
+        let (chosen, notice) = resolve_linux_state_dir(&home_str, None);
+        assert_eq!(chosen, default_expected);
+        assert!(notice.is_none());
+
+        let _ = fs::remove_dir_all(&fake_home);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_state_dir_uses_xdg_and_keeps_existing_legacy_state() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
+        let fake_home =
+            std::env::temp_dir().join(format!("etudes_linux_home_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&fake_home);
+        fs::create_dir_all(&fake_home).unwrap();
+        let _home = RestoreEnvVar::set("HOME", &fake_home);
+
+        // Default: $HOME/.local/state/etudes when XDG_STATE_HOME is unset.
+        let _xdg = RestoreEnvVar::unset("XDG_STATE_HOME");
+        assert_eq!(state_dir(), fake_home.join(".local/state/etudes"));
+
+        // Explicit absolute XDG_STATE_HOME wins over default.
+        let xdg_dir = fake_home.join("xdg");
+        let _xdg2 = RestoreEnvVar::set("XDG_STATE_HOME", &xdg_dir);
+        assert_eq!(state_dir(), xdg_dir.join("etudes"));
+
+        // Relative XDG_STATE_HOME is ignored per XDG Base Directory Spec.
+        let _xdg3 = RestoreEnvVar::set("XDG_STATE_HOME", "not/absolute");
+        assert_eq!(state_dir(), fake_home.join(".local/state/etudes"));
+        drop(_xdg3);
+        drop(_xdg2);
+
+        // Existing legacy ~/Library/Application Support/etudes is kept and not migrated.
+        let legacy = fake_home.join("Library/Application Support/etudes");
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("sweep-keep.journal"), b"keep").unwrap();
+        migrate_legacy_state_dir();
+        assert_eq!(state_dir(), legacy);
+        assert!(legacy.join("sweep-keep.journal").exists());
+
+        let _ = fs::remove_dir_all(&fake_home);
     }
 
     /// ETUDE_STATE_DIR still wins over everything -- the override this test
@@ -3637,16 +3783,17 @@ mod tests {
         assert_eq!(got, explicit, "an explicit override must still win");
     }
 
-    /// The migration itself: an old journal at the legacy path must still be
+    /// The macOS migration itself: an old journal at the legacy path must still be
     /// reachable after the default moves, not silently orphaned. One
     /// fs::rename of the whole directory, checked by reading the journal
     /// back from its NEW location afterward -- not just checking that a
     /// path no longer exists, which would pass even if the migration lost
     /// the file rather than moving it.
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_legacy_journal_is_migrated_forward_and_still_readable() {
         let _guard = STATE_DIR_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home = std::env::temp_dir().join(format!("etudes_migrate_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
         let legacy = fake_home.join(".local/state/etudes");

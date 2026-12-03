@@ -32,12 +32,14 @@ use std::process::{Command, Stdio};
 
 /// The name the journal key has in the login keychain, as Keychain Access shows it.
 pub const SERVICE: &str = "sweep-journal-key";
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const ACCOUNT: &str = "sweep";
 const MAGIC: &[u8] = b"SWEEPJ1\0";
 const PAD_TO: usize = 4096;
 // Absolute path on purpose. A bare `security` resolves via PATH; an
 // attacker-controlled binary earlier on PATH would then receive the 256-bit
 // journal key on stdin from store_key. Do not tidy this back to a PATH lookup.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const SECURITY_BIN: &str = "/usr/bin/security";
 /// The local key file's name inside the state directory.
 pub const KEY_FILE: &str = "journal.key";
@@ -74,6 +76,14 @@ impl std::fmt::Display for KeepError {
             KeepError::Crypto(m) => write!(f, "cannot decrypt journal: {m}"),
             KeepError::Malformed(m) => write!(f, "journal malformed: {m}"),
             KeepError::KeyFile(m) => write!(f, "{m}"),
+            KeepError::SplitBrain { dir, keychain } if keychain.is_empty() => write!(
+                f,
+                "{} already holds undo records, but {} is missing; a new key would strand them, \
+                 so none was made. Restore {} (mode 0600, readable only by you) or set ETUDE_JOURNAL_KEY",
+                dir.display(),
+                dir.join(KEY_FILE).display(),
+                dir.join(KEY_FILE).display()
+            ),
             KeepError::SplitBrain { dir, keychain } => write!(
                 f,
                 "the login keychain {keychain}, and {} already holds undo records sealed with a key \
@@ -134,15 +144,37 @@ pub fn key() -> Result<[u8; 32], KeepError> {
 /// made. The stderr line is printed either way; `created` lets a tool put
 /// the same fact in its structured result.
 pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
-    key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
-        stored_key(&state_dir(), keychain_key, |path| {
-            eprintln!(
-                "etudes: created local journal key at {} (0600)",
-                path.display()
-            );
-            created(path);
+    #[cfg(target_os = "macos")]
+    {
+        key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
+            stored_key(&state_dir(), keychain_key, |path| {
+                eprintln!(
+                    "etudes: created local journal key at {} (0600)",
+                    path.display()
+                );
+                created(path);
+            })
         })
-    })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // On Linux there is no macOS login keychain; keys live in the mode-0600
+        // journal.key file in the state directory (or ETUDE_JOURNAL_KEY). Never
+        // attempt to execute /usr/bin/security here.
+        key_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
+            stored_key(
+                &state_dir(),
+                || Err(KeepError::Keychain(String::new())),
+                |path| {
+                    eprintln!(
+                        "etudes: created journal key at {} (mode 0600, readable only by you)",
+                        path.display()
+                    );
+                    created(path);
+                },
+            )
+        })
+    }
 }
 
 /// Read a supplied or existing key without creating a key file or keychain item.
@@ -150,9 +182,18 @@ pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
 /// Read-only journal lookups must use this path rather than `key()`: an
 /// absent key is reported as `Ok(None)` and leaves both stores untouched.
 pub fn key_if_present() -> Result<Option<[u8; 32]>, KeepError> {
-    key_if_present_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
-        existing_key(&state_dir(), read_key)
-    })
+    #[cfg(target_os = "macos")]
+    {
+        key_if_present_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
+            existing_key(&state_dir(), read_key)
+        })
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        key_if_present_from(std::env::var("ETUDE_JOURNAL_KEY"), || {
+            existing_key(&state_dir(), || Ok(None))
+        })
+    }
 }
 
 /// The local key file, if there is one, else whatever the keychain holds.
@@ -381,6 +422,7 @@ fn key_from(
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn keychain_key() -> Result<[u8; 32], KeepError> {
     if let Some(k) = read_key()? {
         return Ok(k);
@@ -424,6 +466,7 @@ pub const TEST_KEYCHAIN_REFUSAL: &str =
 /// a debug build run with ETUDE_TEST_NO_KEYCHAIN set to anything non-empty
 /// (.cargo/config.toml sets it for every `cargo test` and `cargo run` here).
 /// A release build never compiles the check in, so its behaviour is unchanged.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn keychain_off_limits(flag: Option<std::ffi::OsString>) -> bool {
     #[cfg(debug_assertions)]
     {
@@ -436,6 +479,7 @@ fn keychain_off_limits(flag: Option<std::ffi::OsString>) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn security() -> Result<Command, KeepError> {
     // Every keychain call goes through here. In a test build the keychain is
     // off-limits: stop with a distinct failure (exit 101, like a panic) that
@@ -464,6 +508,7 @@ fn plain(error: &std::io::Error) -> String {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn read_key() -> Result<Option<[u8; 32]>, KeepError> {
     let out = security()?
         .args(["find-generic-password", "-a", ACCOUNT, "-s", SERVICE, "-w"])
@@ -485,6 +530,7 @@ fn read_key() -> Result<Option<[u8; 32]>, KeepError> {
 // Only "not found" means first run. Any other failure, such as a locked keychain,
 // says nothing about the key: treating it as absent would make a fresh key, and
 // the `-U` in store_key would overwrite the real one and strand every journal.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn read_failure(code: Option<i32>) -> Result<Option<[u8; 32]>, KeepError> {
     const ITEM_NOT_FOUND: i32 = 44;
     if code == Some(ITEM_NOT_FOUND) {
@@ -495,6 +541,7 @@ fn read_failure(code: Option<i32>) -> Result<Option<[u8; 32]>, KeepError> {
     ))
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn store_key(k: &[u8; 32]) -> Result<(), KeepError> {
     // The secret goes over stdin. `security` prompts for the value and then for
     // a confirmation, so it is written twice. It must never be an argument:
@@ -546,7 +593,15 @@ pub fn destroy_key() -> bool {
     if std::env::var_os("ETUDE_JOURNAL_KEY").is_some() {
         return false;
     }
-    destroy_stored_key(&state_dir(), destroy_keychain_key)
+    #[cfg(target_os = "macos")]
+    {
+        destroy_stored_key(&state_dir(), destroy_keychain_key)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        // On Linux there is no keychain store; an already-absent key file is gone.
+        destroy_stored_key(&state_dir(), || true)
+    }
 }
 
 /// Remove the local key file when there is one, else the keychain item.
@@ -570,6 +625,7 @@ fn destroy_stored_key(dir: &Path, keychain: impl FnOnce() -> bool) -> bool {
     }
 }
 
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn destroy_keychain_key() -> bool {
     // A missing /usr/bin/security cannot have deleted anything, so report
     // failure rather than claiming a destroy that never happened.
@@ -1134,5 +1190,63 @@ mod key_file_tests {
     #[test]
     fn the_key_file_lives_beside_the_journals() {
         assert_eq!(state_dir(), etude_core::journal::state_dir());
+    }
+
+    #[test]
+    fn linux_split_brain_error_names_key_file_not_keychain() {
+        let dir = Dir::new("linux-split");
+        std::fs::write(dir.0.join("sweep-1.journal"), b"SWEEPJ1\0sealed").unwrap();
+        let err = stored_key(
+            &dir.0,
+            || Err(KeepError::Keychain(String::new())),
+            no_notice,
+        )
+        .unwrap_err();
+        let text = err.to_string();
+        assert!(!text.to_lowercase().contains("keychain"), "{text}");
+        assert!(text.contains(KEY_FILE), "{text}");
+        assert!(text.contains("readable only by you"), "{text}");
+        assert!(text.contains("ETUDE_JOURNAL_KEY"), "{text}");
+        assert!(!dir.key().exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_key_lifecycle_mints_reads_and_destroys_without_keychain() {
+        let dir = Dir::new("linux-lifecycle");
+        let prior_state = std::env::var_os("ETUDE_STATE_DIR");
+        let prior_key = std::env::var_os("ETUDE_JOURNAL_KEY");
+        unsafe {
+            std::env::set_var("ETUDE_STATE_DIR", &dir.0);
+            std::env::remove_var("ETUDE_JOURNAL_KEY");
+        }
+        // Read-only lookup on a fresh Linux machine returns Ok(None), not a keychain error.
+        assert_eq!(key_if_present().expect("read-only lookup"), None);
+        assert!(!dir.key().exists());
+
+        // First journalled run mints 0600 journal.key.
+        let mut created_path = None;
+        let k = key_noting(|p| created_path = Some(p.to_path_buf())).expect("mint key");
+        assert_eq!(created_path, Some(dir.key()));
+        let mode = std::fs::symlink_metadata(dir.key()).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+
+        // Subsequent read-only lookup reads that exact key.
+        assert_eq!(key_if_present().expect("read back"), Some(k));
+
+        // Destroying removes it and returns true; destroying again when absent also returns true.
+        assert!(destroy_key());
+        assert!(!dir.key().exists());
+        assert!(destroy_key());
+        assert_eq!(key_if_present().expect("after destroy"), None);
+
+        match prior_state {
+            Some(v) => unsafe { std::env::set_var("ETUDE_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("ETUDE_STATE_DIR") },
+        }
+        match prior_key {
+            Some(v) => unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", v) },
+            None => unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") },
+        }
     }
 }

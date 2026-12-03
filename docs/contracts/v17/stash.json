@@ -227,7 +227,7 @@
           "select",
           "gc"
         ],
-        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain."
+        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY, unlock the login keychain (macOS), or check journal.key (Linux)."
       },
       {
         "code": "journal_write_failed",
@@ -327,6 +327,7 @@
         "HOME",
         "TMPDIR",
         "ETUDE_STATE_DIR",
+        "XDG_STATE_HOME",
         "ETUDE_JOURNAL_KEY"
       ],
       "subprocess_environment": "inherited"
@@ -468,7 +469,7 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin/security"
+        "/usr/bin/security_(macos_only)"
       ],
       "subprocess_network_verified": false
     },
@@ -502,10 +503,10 @@
       ]
     },
     "persistent_state": {
-      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_store": "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved)",
       "journal_namespace": "stash",
       "journal_ttl_days": 30,
-      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
+      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_macos_shared_login_keychain;_on_linux_or_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
       "result_artifacts": [
         "holding_directory_deadline_in_name"
       ]
@@ -530,7 +531,7 @@
       }
     },
     "limits": {
-      "platform": "macos",
+      "platform": "macos_and_linux",
       "inspection_max_bytes": null,
       "extraction_budget": "not_applicable"
     },

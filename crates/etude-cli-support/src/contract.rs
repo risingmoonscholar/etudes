@@ -24,7 +24,7 @@ pub const PACK_SUFFIXES: &[(&str, &str)] =
     &[(".tar.gz", "tar.gz"), (".tgz", "tar.gz"), (".tar", "tar")];
 
 /// The schema version of pack's declaration.
-pub const PACK_SCHEMA_VERSION: u32 = 3;
+pub const PACK_SCHEMA_VERSION: u32 = 4;
 
 /// This table is also the unpack dispatch table. Aliases are real formats on
 /// the command surface and must be enumerated, not hidden behind a family name.
@@ -156,9 +156,9 @@ pub fn declaration(
             j::num(match tool {
                 Tool::Sweep => SCHEMA_VERSION + 18,
                 Tool::Stash => 17,
-                Tool::Unpack => SCHEMA_VERSION + 8,
+                Tool::Unpack => SCHEMA_VERSION + 9,
                 // Pack's own declaration states PACK_SCHEMA_VERSION.
-                Tool::Pack => SCHEMA_VERSION + 8,
+                Tool::Pack => SCHEMA_VERSION + 9,
             }),
         ),
         ("tool_version", j::str(version)),
@@ -216,13 +216,24 @@ pub fn declaration(
                             "HOME",
                             "TMPDIR",
                             "ETUDE_STATE_DIR",
+                            "XDG_STATE_HOME",
                             "ETUDE_JOURNAL_KEY",
                             "SWEEP_GRACE_SECS",
                         ],
-                        Tool::Stash => &["HOME", "TMPDIR", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"],
-                        Tool::Unpack | Tool::Pack => {
-                            &["HOME", "TMPDIR", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"]
-                        }
+                        Tool::Stash => &[
+                            "HOME",
+                            "TMPDIR",
+                            "ETUDE_STATE_DIR",
+                            "XDG_STATE_HOME",
+                            "ETUDE_JOURNAL_KEY",
+                        ],
+                        Tool::Unpack | Tool::Pack => &[
+                            "HOME",
+                            "TMPDIR",
+                            "ETUDE_STATE_DIR",
+                            "XDG_STATE_HOME",
+                            "ETUDE_JOURNAL_KEY",
+                        ],
                     }),
                 ),
                 ("subprocess_environment", j::str("inherited")),
@@ -240,15 +251,18 @@ pub fn declaration(
                 (
                     "subprocesses",
                     strings(if matches!(tool, Tool::Sweep) {
-                        &["/usr/bin/security", "caller_named_proposer_if_--proposer"]
+                        &[
+                            "/usr/bin/security_(macos_only)",
+                            "caller_named_proposer_if_--proposer",
+                        ]
                     } else if custody {
-                        &["/usr/bin/security"]
+                        &["/usr/bin/security_(macos_only)"]
                     } else {
                         &[
                             "/usr/bin/unzip",
                             "/usr/bin/tar",
                             "/usr/bin/gunzip",
-                            "/usr/bin/security_for_the_journal_key_unless_--no-journal",
+                            "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                         ]
                     }),
                 ),
@@ -382,7 +396,7 @@ pub fn declaration(
                 (
                     "journal_store",
                     j::str(if journals {
-                        "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes"
+                        "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved)"
                     } else {
                         "none"
                     }),
@@ -402,7 +416,7 @@ pub fn declaration(
                 (
                     "key",
                     j::str(if journals {
-                        "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise"
+                        "supplied_environment,_else_journal.key_in_the_journal_store,_else_macos_shared_login_keychain;_on_linux_or_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise"
                     } else {
                         "none"
                     }),
@@ -437,7 +451,7 @@ pub fn declaration(
         (
             "limits",
             j::obj(&[
-                ("platform", j::str("macos")),
+                ("platform", j::str("macos_and_linux")),
                 (
                     "inspection_max_bytes",
                     text_max_bytes.map(j::num).unwrap_or_else(|| "null".into()),
@@ -539,7 +553,7 @@ pub fn declaration(
             ("save_routes", j::str("sweep apply PATH --map EXT=Folder --save-routes --yes; journal required; incompatible with tags")),
             ("existing", j::str("--scheme existing; a saved route moves any number of matching files, with no three-file floor; a saved route whose direct visible folder is missing has it created by apply only when at least one file moves into it, listed in the plan first and recorded in the journal; undo removes it when empty; a route with no files here is ignored and creates nothing; a file or link holding the name refuses before moves; routed files never fall to built-in groups")),
             ("saved_route_plans", j::str("an exported plan marks a saved-route group with plan signal tag 8; plans written by earlier versions read unchanged; a plan that holds a saved-route group needs declaration 17 or later, and an earlier version refuses it as an invalid or unsupported plan binding; artifact_schema_version stays 1")),
-            ("profile_path", j::str("ETUDE_STATE_DIR/sweep-existing-profile.toml; default HOME/Library/Application Support/etudes/sweep-existing-profile.toml")),
+            ("profile_path", j::str("ETUDE_STATE_DIR/sweep-existing-profile.toml; default macos:HOME/Library/Application Support/etudes/sweep-existing-profile.toml, linux:XDG_STATE_HOME/etudes/sweep-existing-profile.toml or HOME/.local/state/etudes/sweep-existing-profile.toml")),
             ("profile_schema", j::str("schema_version = 1; [[routes]] extension = quoted string, folder = quoted string")),
             ("save_policy", j::str("validated existing direct visible destinations only, checked against this tree for added routes only; conflicts refuse before moves; complete apply only; nothing new writes nothing; new routes are appended so existing text and comments stay; mode 0600 same-folder per-writer locked temporary file, fsync, rename; stale temporary files of dead writers are removed; undo keeps saved routes")),
             ("save_result", j::str("details.routes_saved: state saved|not_saved, reason null|refused_before_moves|apply_incomplete|profile_changed|write_failed, added and requested [{extension, folder}], profile, written, folder_synced; a failed save after moves is incomplete with profile_write_failed naming the profile")),
@@ -570,7 +584,7 @@ pub fn declaration(
             ("refusals", j::str("a non-zero exit, a signal, more than 1 MiB, no answer within 120 seconds or a start failure is unsafe_input; malformed JSON is invalid_arguments; an item outside the eligible list (every personal record, project file, download in progress, recent file, symlink and hidden item is outside it) is unknown_item; nothing is moved or saved")),
         ])));
         fields.push(("preferences", j::obj(&[
-            ("path", j::str("ETUDE_STATE_DIR/sweep-preferences.toml; default HOME/Library/Application Support/etudes/sweep-preferences.toml")),
+            ("path", j::str("ETUDE_STATE_DIR/sweep-preferences.toml; default macos:HOME/Library/Application Support/etudes/sweep-preferences.toml, linux:XDG_STATE_HOME/etudes/sweep-preferences.toml or HOME/.local/state/etudes/sweep-preferences.toml")),
             ("schema", j::str("schema_version = 1; [[rules]] extension = quoted string (optional), name_contains = quoted case-insensitive substring (optional; one of the two is required), action = \"move\" or \"skip\", folder = quoted plain visible folder name (required for move, refused for skip)")),
             ("planning", j::str("--scheme folders only, unless --no-memory: regular files every safety hold let through are matched, first matching rule wins, before built-in grouping; skip leaves the file in place (reported with no group, still eligible for a proposal); move places it in the folder with no three-file floor, created by apply when missing; a move rule whose folder name a file or link holds is set aside; plan signal tag 9; details.memory: used, file, rules, set_aside, moved, skipped")),
             ("precedence", j::str("safety holds (personal records, project folders and documents, packages, downloads in progress, recent files, symlinks, hidden items) always win over saved preferences and proposers")),
@@ -713,6 +727,7 @@ pub fn declaration(
             ("no_match", j::str("nothing_to_do_exit_1_before_any_destination_or_staging_is_created")),
         ])));
         fields.push(("quarantine", j::obj(&[
+            ("platform", j::str("macos_only;_reported_as_not_applicable_on_linux")),
             ("source", j::str("captured_from_same_nofollow_descriptor_as_archive_bytes")),
             ("changed_during_copy", j::str("refused_before_extraction")),
             ("output", j::str("captured_attribute_applied_to_every_final_file_and_directory_and_readback_verified_before_publication")),
@@ -759,11 +774,16 @@ fn pack_declaration(version: &str) -> String {
                 ("symlinks", j::str("skipped_and_counted_never_followed")),
                 (
                     "environment",
-                    strings(&["HOME", "ETUDE_STATE_DIR", "ETUDE_JOURNAL_KEY"]),
+                    strings(&[
+                        "HOME",
+                        "ETUDE_STATE_DIR",
+                        "XDG_STATE_HOME",
+                        "ETUDE_JOURNAL_KEY",
+                    ]),
                 ),
                 (
                     "subprocess_environment",
-                    j::str("cleared_for_gzip;_inherited_by_/usr/bin/security"),
+                    j::str("cleared_for_gzip;_inherited_by_/usr/bin/security_(macos_only)"),
                 ),
             ]),
         ),
@@ -783,7 +803,7 @@ fn pack_declaration(version: &str) -> String {
                     "subprocesses",
                     strings(&[
                         "/usr/bin/gzip_for_tar.gz_and_tgz_only",
-                        "/usr/bin/security_for_the_journal_key_unless_--no-journal",
+                        "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                     ]),
                 ),
                 ("subprocess_network_verified", j::bool(false)),
@@ -844,14 +864,16 @@ fn pack_declaration(version: &str) -> String {
             j::obj(&[
                 (
                     "journal_store",
-                    j::str("ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes"),
+                    j::str(
+                        "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved)",
+                    ),
                 ),
                 ("journal_namespace", j::str("pack")),
                 ("journal_ttl_days", j::num(etude_core::journal::TTL_DAYS)),
                 (
                     "key",
                     j::str(
-                        "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
+                        "supplied_environment,_else_journal.key_in_the_journal_store,_else_macos_shared_login_keychain;_on_linux_or_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
                     ),
                 ),
                 (
@@ -881,7 +903,7 @@ fn pack_declaration(version: &str) -> String {
         (
             "limits",
             j::obj(&[
-                ("platform", j::str("macos")),
+                ("platform", j::str("macos_and_linux")),
                 ("inspection_max_bytes", j::num(64)),
                 ("extraction_budget", j::str("not_applicable")),
             ]),

@@ -1505,6 +1505,12 @@ mod macos_package {
     }
 }
 
+/// Linux has no OS-level directory-package registry analogous to macOS
+/// LaunchServices (`kCFURLIsPackageKey` / `com.apple.package`): desktop apps
+/// and document containers are single files (ELF, AppImage, OpenDocument ZIP)
+/// rather than opaque directory bundles. `mdls` is never compiled or spawned
+/// on Linux. Suffix rules (`PACKAGE_SUFFIXES`, `BUNDLE_MARKERS`) still hold
+/// copied macOS bundles (e.g. `Foo.app`, `Track.logicx`) whole.
 #[cfg(not(target_os = "macos"))]
 fn os_says_package(_path: &Path) -> bool {
     false
@@ -2546,6 +2552,75 @@ mod tests {
         assert!(!os_says_package(&plain));
         assert_ne!(macos_package::is_package(&file), Some(true));
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Package and bundle suffix rules hold copied macOS bundles (e.g. `Foo.app`,
+    /// `Track.logicx`) whole on Linux as well as macOS, without entering them even
+    /// at depth 2, and refuse them as sweep roots. On Linux `os_says_package` is a
+    /// cheap `false` and never spawns `mdls`.
+    #[test]
+    fn copied_mac_packages_and_bundles_stay_whole_on_every_platform() {
+        let root = std::env::temp_dir().join(format!("etude-package-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("Foo.app");
+        let app_contents = app.join("Contents/MacOS");
+        fs::create_dir_all(&app_contents).unwrap();
+        for i in 1..=4 {
+            fs::write(app_contents.join(format!("img{i}.png")), b"png").unwrap();
+            fs::write(app.join(format!("shot{i}.png")), b"png").unwrap();
+        }
+        let logic = root.join("Track.logicx");
+        fs::create_dir_all(&logic).unwrap();
+        for i in 1..=4 {
+            fs::write(logic.join(format!("bounce{i}.wav")), b"wav").unwrap();
+        }
+        for i in 1..=3 {
+            fs::write(root.join(format!("doc{i}.pdf")), b"pdf").unwrap();
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!os_says_package(&app));
+            assert!(!os_says_package(&logic));
+        }
+
+        // Depth 2 scan must NOT descend into Foo.app or Track.logicx.
+        let cfg = ScanConfig {
+            depth: 2,
+            grace: None,
+            ..Default::default()
+        };
+        let out = scan(&root, &cfg).expect("scan root");
+        let names: Vec<String> = out.entries.iter().map(|e| e.name.clone()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.ends_with(".png") || n.ends_with(".wav")),
+            "internals of Foo.app or Track.logicx leaked into entries: {names:?}"
+        );
+        let app_entry = out
+            .entries
+            .iter()
+            .find(|e| e.name == "Foo.app")
+            .expect("Foo.app appears as one package entry");
+        assert!(app_entry.is_package);
+        assert!(app_entry.is_dir);
+        assert_eq!(
+            out.skipped_package, 1,
+            "Track.logicx counted as skipped package"
+        );
+
+        // Sweeping inside Foo.app or Track.logicx as the root must refuse.
+        assert!(matches!(
+            scan(&app, &cfg),
+            Err(ScanError::RefusedProjectRoot { .. })
+        ));
+        assert!(matches!(
+            scan(&logic, &cfg),
+            Err(ScanError::RefusedProjectRoot { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

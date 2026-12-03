@@ -457,9 +457,13 @@ pub(crate) fn save_at(path: &Path, new: &[MemoryRule]) -> Result<Saved, String> 
     ));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
-    #[cfg(target_os = "macos")]
-    options.custom_flags(crate::existing_profile::O_NOFOLLOW | crate::existing_profile::O_EXLOCK);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    options.custom_flags(etude_core::open_flags::O_NOFOLLOW);
     let mut file = options.open(&temp).map_err(io)?;
+    if let Err(error) = crate::existing_profile::try_lock_exclusive(&file) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(io(error));
+    }
     let written = file
         .set_permissions(std::fs::Permissions::from_mode(0o600))
         .and_then(|_| file.write_all(merged.source.as_bytes()))

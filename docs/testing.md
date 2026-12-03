@@ -8,7 +8,7 @@ The workspace tests cover sweep, stash, unpack, pack and the multi-call
 `etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 1143 tests
+cargo test --all                # 1169 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -97,12 +97,12 @@ named `.ssh/id_rsa` and a PEM private-key header in `notes-d.txt`.
 
 ## Filesystem stress tests
 
-The stress harness runs 102 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
+The stress harness runs 103 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
 apply, exact item-cap boundaries, and real disk images for full, read-only and
 case-sensitive volumes.
 
 ```sh
-bash stress/run.sh        # 102 scenarios
+bash stress/run.sh        # 103 scenarios
 ```
 
 Every failed assertion is actionable. Timing is recorded as a measurement, but

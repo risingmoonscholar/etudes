@@ -1,6 +1,6 @@
 # Études
 
-Études has four command-line tools for files on macOS. Install one tool on its
+Études has four command-line tools for files on macOS and Linux. Install one tool on its
 own, or install `etudes` to run all four as subcommands.
 
 - **sweep** shows how it would group files in a folder. Apply the plan to move
@@ -83,15 +83,19 @@ To see all the commands and options of a tool, run `sweep help`, `stash help`,
 **Default sweep behavior.** Sweep decides from
 filesystem and Finder organization metadata only; it never reads file contents
 to decide. When it moves a file it reads the first and last 4 KiB, so undo can
-tell if that file changed. With `--plan --intent TEXT`, the built-in proposer
+tell if that file changed. (On Linux, it decides from filesystem metadata only.)
+With `--plan --intent TEXT`, the built-in proposer
 can also read the first 4 KiB of eligible text files to choose a folder.
 `--proposer none` disables it. The combined binary also exposes it as
 `etudes proposer`. [Sweep guide](docs/sweep.md)
 
 - **Existing folders.** The profile for `sweep --scheme existing` maps
   extensions to folder names. [Profile format](docs/sweep.md#use-folders-you-already-have)
-- **Journal key.** Supply the same `ETUDE_JOURNAL_KEY` for the operation and
-  its undo to use encrypted journals without a login keychain.
+- **Journal key.** On macOS the tools use the login keychain; on Linux they
+  store a random 256-bit key in `journal.key` (mode `0600`, readable only by
+  you) inside `$XDG_STATE_HOME/etudes` (default `~/.local/state/etudes`).
+  Supply `ETUDE_JOURNAL_KEY` on either platform to keep the key outside the
+  state folder.
   [Key setup](docs/undo-and-journals.md#encrypted-undo-without-a-login-keychain)
 - **Unpack size limit.** Unpack can exceed its limit between checks. The
   measured overshoot on the documented fixture reached 16,777,215 bytes.

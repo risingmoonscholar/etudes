@@ -72,6 +72,7 @@ fn install_sigterm_handler() {
 #[cfg(not(unix))]
 fn install_sigterm_handler() {}
 
+#[cfg(target_os = "macos")]
 const USAGE: &str = "\
 unpack: stop thinking about archive formats
 
@@ -99,6 +100,53 @@ on this machine. Nothing is parsed here.
 means asking the kernel to mount a stranger's filesystem image, which is a
 much larger thing than running unzip against a stream, and no size check
 covers it. `hdiutil attach` does it if you decide to.
+
+Every archive is listed and judged BEFORE anything is written. Paths that
+escape the target, absolute paths and drive paths are refused outright.
+
+Extraction uses a private folder beside the destination. Every extracted path
+and member type is checked before the complete folder moves into place with one
+rename. Failed runs remove that folder, or say where it is if they cannot.
+
+The size limit defaults to half the free space on the target disk, kept between
+1 GB and 64 GB. Bytes on disk are checked every 100 ms and after exit,
+independently of archive headers. This is a soft limit, not a hard write cap:
+extraction can go over between checks and while stopping. Refusals report the
+final measured bytes and how far they went over. --max-size changes this limit;
+README.md records how far over it has been measured to go.
+
+An extraction is recorded, encrypted, so `etudes undo` can take it back: it
+removes the folder only while every extracted file is unchanged and nothing
+has been added to it. --no-journal keeps no record.";
+
+#[cfg(not(target_os = "macos"))]
+const USAGE: &str = "\
+unpack: stop thinking about archive formats
+
+USAGE
+    unpack ARCHIVE [--into DIR]    extract safely into its own directory
+    unpack ARCHIVE --list          show what is inside, extract nothing
+    --glob PATTERN                 with --list: show only members matching it
+                                   (repeatable; * ? ** [abc] [!a-z])
+    --only PATTERN                 extract only members matching it, or inside a
+                                   folder matching it (repeatable). The whole
+                                   archive is still judged first
+                                   options may also come before ARCHIVE
+    unpack contract --json         print the versioned capability contract
+    --max-size N[G|M]              set the size limit: a whole number above 0
+    --json                         machine-readable output (for agents)
+    --no-journal                   keep no undo record of the extraction
+    --progress-json                bounded versioned progress on stderr
+    --version                      print the version and exit
+    unpack help
+
+Handles .zip .jar .tar .tar.gz .tgz .tar.bz2 .tbz .tar.xz .txz .gz using the tools already
+on this machine. Nothing is parsed here.
+
+.dmg is a macOS disk image and is recognised and refused, by design rather than
+pending. Opening a disk image means asking the kernel to mount a stranger's
+filesystem image, which is a much larger thing than running unzip against a
+stream, and no size check covers it.
 
 Every archive is listed and judged BEFORE anything is written. Paths that
 escape the target, absolute paths and drive paths are refused outright.
@@ -1106,6 +1154,7 @@ fn run(archive: &Path, args: &[String]) -> ExitCode {
         // will helpfully fill in later.
         //
         // Exit 2, refused, not 3. This is a decision, not a failure.
+        #[cfg(target_os = "macos")]
         eprintln!(
             "unpack: .dmg is refused, on purpose and permanently.\n\n\
              Every other format here is handed to a decompressor as a stream.\n\
@@ -1116,6 +1165,13 @@ fn run(archive: &Path, args: &[String]) -> ExitCode {
              That is the same command unpack would run. Running it yourself\n\
              means the decision is yours rather than one this tool made\n\
              quietly on your behalf."
+        );
+        #[cfg(not(target_os = "macos"))]
+        eprintln!(
+            "unpack: .dmg is refused, on purpose and permanently.\n\n\
+             .dmg is a macOS disk image. Every format unpack accepts is handed\n\
+             to a decompressor as a stream; mounting a disk image is a much\n\
+             larger trust boundary, and no size check covers it."
         );
         return refusal(ReasonCode::UnsupportedFormat, None);
     }
@@ -1839,11 +1895,13 @@ fn unpack_checked(
                 ("paths_audited", j::num(audited)),
                 (
                     "quarantine",
-                    j::str(if pinned.quarantine.is_some() {
+                    j::str(if cfg!(not(target_os = "macos")) {
+                        "not_applicable"
+                    } else if pinned.quarantine.is_some() {
                         "preserved_and_readback_verified"
                     } else {
                         "absent_on_captured_archive"
-                    })
+                    }),
                 ),
                 ("undo", undo.json()),
             ])

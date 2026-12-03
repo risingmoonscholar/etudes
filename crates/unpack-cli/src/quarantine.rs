@@ -109,7 +109,17 @@ pub fn open_archive(path: &Path) -> io::Result<File> {
     {
         platform::open(path)
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Refuse a symlink swapped in after the metadata check: open(2) O_NOFOLLOW.
+        // https://man7.org/linux/man-pages/man2/open.2.html
+        File::options()
+            .read(true)
+            .custom_flags(etude_core::open_flags::O_NOFOLLOW)
+            .open(path)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         File::open(path)
     }

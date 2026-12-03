@@ -230,9 +230,21 @@ fn a_disk_image_is_refused_by_design_and_says_why() {
         !stderr.contains("not implemented"),
         "the message still reads as a gap someone should fill: {stderr}"
     );
+    #[cfg(target_os = "macos")]
     assert!(
         stderr.contains("hdiutil"),
         "a refusal should name what the user can run themselves, or it is just \
          a closed door: {stderr}"
     );
+    #[cfg(not(target_os = "macos"))]
+    {
+        assert!(
+            !stderr.contains("hdiutil"),
+            "non-macOS refusal must not tell the user to run hdiutil: {stderr}"
+        );
+        assert!(
+            stderr.contains("disk image"),
+            "non-macOS refusal should explain why .dmg is refused: {stderr}"
+        );
+    }
 }

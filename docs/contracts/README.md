@@ -85,7 +85,7 @@ including `.jar`, `.tbz` and `.txz`. `.dmg` is explicitly unsupported by design.
 Each format domain includes a named unsupported list and an `unlisted:
 "unsupported"` policy; `unsupported: ["all"]` means that entire domain is
 unavailable. Archive support is still subject to member safety gates, extractor
-availability and the monitored soft size budget. The supported platform is macOS.
+availability and the monitored soft size budget. The supported platforms are macOS and Linux.
 
 Stash's `home_folder` says it refuses the caller's home folder unless the named
 flag is passed.
@@ -131,8 +131,8 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v22/sweep.json`, `v17/stash.json` and `v12/unpack.json` are the
-current pins. Pack's current pin is `v3/pack.json`.
+later declaration: `v22/sweep.json`, `v17/stash.json` and `v13/unpack.json` are the
+current pins. Pack's current pin is `v4/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
 links; trust `schema_version`, not a fixture directory name. Only the per-run
@@ -342,14 +342,15 @@ journal entries. Recovery verification remains unproven by the envelope. Unpack 
 
 ## Unpack quarantine declaration (introduced in version 3)
 
-Unpack's capability declaration under `details.schema_version` is version 12;
-its surrounding result envelope is version 4. `v12/unpack.json` pins the
+Unpack's capability declaration under `details.schema_version` is version 13;
+its surrounding result envelope is version 4. `v13/unpack.json` pins the
 current declaration and `v1/unpack.json` mirrors that current fixture. Earlier
 unpack pins stay unchanged. Sweep and stash use their own declaration
 versions, while the shared result envelope uses version 4.
 The declaration names captured archive quarantine metadata, staging attribute
 reads and writes, exact readback before publication, and refusal if preservation
-fails. On exFAT, macOS-generated AppleDouble companions are retained when they
+fails (macOS only; on Linux `com.apple.quarantine` does not exist and unpack
+reports `"quarantine": "not_applicable"`). On exFAT, macOS-generated AppleDouble companions are retained when they
 provide the attribute representation. Raw values are never disclosed.
 
 
@@ -378,7 +379,7 @@ integrity or complete access coverage. See [plan binding](../plan-binding.md).
 ## Stash explicit selection introduced in declaration version 3
 
 Explicit selection was introduced in stash declaration version 3; the current
-declaration is version 16 and its surrounding result envelope is version 4.
+declaration is version 17 and its surrounding result envelope is version 4.
 `v3/stash.json` pins declaration version 3; `v1/stash.json`
 tracks the current declaration. The preceding `v2/stash.json` stays unchanged. The `stash` operation scope declares
 conditional legacy folder scanning and explicit selection access separately.
@@ -409,7 +410,7 @@ retained.
 ## Stash batch declaration version 5
 
 Stash's batch capability was introduced in declaration version 5. The current
-declaration is version 16 in `v16/stash.json`; `v1/stash.json` mirrors it, while
+declaration is version 17 in `v17/stash.json`; `v1/stash.json` mirrors it, while
 earlier versions remain pinned.
 Every journalled stash has a persistent `stash_id`, separate
 from the per-invocation result `operation_id`. Exact-ID restore refuses missing,
@@ -770,12 +771,24 @@ disk fills, or an extracted file cannot be read to be hashed) leaves the
 extraction in place and ends with status `incomplete`, exit 3 and
 `journal_write_failed`; `details.undo.recorded` is `false`. `refusal_codes`
 gains both codes for `extract`, and `undo` gains `key` and `store`. This is breaking for a
-caller that relied on exit 0 with an unusable key. `v12/unpack.json` pins this
-declaration and `v1/unpack.json` mirrors it.
+caller that relied on exit 0 with an unusable key. `v12/unpack.json` retains this
+declaration.
+
+**Unpack version 13** declares Linux parity alongside macOS: `limits.platform` is
+`macos_and_linux`; `observation_scope.environment` adds `XDG_STATE_HOME`;
+`persistent_state.journal_store` and `persistent_state.key` state the Linux XDG
+state folder (`$XDG_STATE_HOME/etudes` or `$HOME/.local/state/etudes`, keeping
+an existing `$HOME/Library/Application Support/etudes` until moved) and
+mode-0600 `journal.key` model; `network.subprocesses` marks `/usr/bin/security`
+as macOS only; `refusal_codes` for `journal_key_unavailable` names both macOS
+login keychain and Linux `journal.key`; and `quarantine` adds
+`platform: "macos_only;_reported_as_not_applicable_on_linux"`. `v13/unpack.json`
+pins this declaration and `v1/unpack.json` mirrors it; `v12/unpack.json` stays
+unchanged. The result envelope stays at version 4.
 
 ## pack
 
-`pack contract --json` declares schema version 3. Its operations are `pack`
+`pack contract --json` declares schema version 4. Its operations are `pack`
 and `dry_run` (`--dry-run`); a dry run reads the same tree and writes nothing.
 The source is never changed. `network.subprocesses` names `/usr/bin/gzip`,
 which runs only for `.tar.gz` and `.tgz` output, with an empty environment,
@@ -818,7 +831,19 @@ leaves the archive in place and ends with status `incomplete`, exit 3 and
 `journal_write_failed`; `details.undo.recorded` is `false`. `refusal_codes`
 gains both codes for `pack`, and `undo` gains `key` and `store`.
 This is breaking for a caller that relied on exit 0 with an unusable key.
-`v3/pack.json` pins this declaration and `v1/pack.json` mirrors it.
+`v3/pack.json` retains this declaration.
+
+**Pack version 4** declares Linux parity alongside macOS: `limits.platform` is
+`macos_and_linux`; `observation_scope.environment` adds `XDG_STATE_HOME`;
+`persistent_state.journal_store` and `persistent_state.key` state the Linux XDG
+state folder (`$XDG_STATE_HOME/etudes` or `$HOME/.local/state/etudes`, keeping
+an existing `$HOME/Library/Application Support/etudes` until moved) and
+mode-0600 `journal.key` model; `network.subprocesses` and
+`observation_scope.subprocess_environment` mark `/usr/bin/security` as macOS
+only; and `refusal_codes` for `journal_key_unavailable` names both macOS login
+keychain and Linux `journal.key`. `v4/pack.json` pins this declaration and
+`v1/pack.json` mirrors it; `v3/pack.json` stays unchanged. The result envelope
+stays at version 4.
 
 `formats.archive_creation` lists the output suffixes `.tar.gz`, `.tgz` and
 `.tar`; any other suffix is refused with `unsupported_format` before anything is

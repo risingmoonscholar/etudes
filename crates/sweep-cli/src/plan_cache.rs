@@ -194,8 +194,8 @@ fn write_private(dir: &Path, id: &str, name: &str, bytes: &[u8]) -> std::io::Res
     let temp = temp_name(dir, id, "meta");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true).mode(0o600);
-    #[cfg(target_os = "macos")]
-    options.custom_flags(crate::existing_profile::O_NOFOLLOW);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    options.custom_flags(etude_core::open_flags::O_NOFOLLOW);
     let result = options.open(&temp).and_then(|mut file| {
         file.write_all(bytes)?;
         file.sync_all()

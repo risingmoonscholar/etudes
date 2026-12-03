@@ -56,5 +56,6 @@
   {"scenario": "144-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_unsaved_record_exits_zero", "bug": "unpack whose undo record could not be written reports success with exit 0"},
   {"scenario": "144-unpack-pack-exit-zero-means-undoable", "mutant": "pack_unsaved_record_exits_zero", "bug": "pack whose undo record could not be written reports success with exit 0"},
   {"scenario": "144-unpack-pack-exit-zero-means-undoable", "mutant": "pack_unsaved_record_removes_archive", "bug": "pack whose undo record could not be written deletes the archive it published"},
-  {"scenario": "144-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_leaves_unreadable_files_readable", "bug": "unpack makes a file nobody could read readable to hash it and never puts the mode back"}
+  {"scenario": "144-unpack-pack-exit-zero-means-undoable", "mutant": "unpack_leaves_unreadable_files_readable", "bug": "unpack makes a file nobody could read readable to hash it and never puts the mode back"},
+  {"scenario": "145-platform-parity-state-key-and-bundles", "mutant": "save_routes_leaves_stale_pending", "bug": "sweep apply --save-routes leaves a stale pending profile file behind"}
 ]

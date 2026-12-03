@@ -89,7 +89,7 @@ const TOOLS: &[Tool] = &[
             Param {
                 name: "scheme",
                 kind: Kind::Enum(&["folders", "existing", "tags"]),
-                about: "plan/apply: how files are grouped (default folders). tags needs map.",
+                about: "plan/apply: how files are grouped (default folders). tags (macOS only) needs map.",
             },
             Param {
                 name: "depth",

@@ -44,12 +44,17 @@ and a fresh random 192-bit nonce. It chooses the key in this order.
 2. If the state directory contains `journal.key`, the reader checks the file
    type, permissions and identity. An invalid file stops key lookup. Anyone
    who obtains this file along with the journals can decrypt them.
-3. Otherwise the tools use the login keychain. Creating a key includes a
-   read-back check. If the keychain is unavailable and the state directory has
-   no undo records, the first write can create a random local `journal.key`
-   with mode 0600. That run reports the path on standard error and the
-   counter `journal_key_files_created` in its JSON result. Existing records
-   prevent this fallback from minting a second key.
+3. Otherwise, on **macOS**, the tools use the login keychain via
+   `/usr/bin/security`. Creating a key includes a read-back check. If the
+   keychain is unavailable and the state directory has no undo records, the
+   first write creates a random local `journal.key` with mode 0600. On
+   **Linux**, `/usr/bin/security` and D-Bus / Secret Service are not used; if
+   the state directory (`$XDG_STATE_HOME/etudes`, default
+   `~/.local/state/etudes`) has no undo records, the first journalled run
+   creates a random `journal.key` with mode 0600 (readable only by you) and
+   reads it back before use. In either case, creating `journal.key` reports
+   the path on standard error and the counter `journal_key_files_created` in
+   its JSON result. Existing records prevent minting a second key.
 
 There is no plaintext journal fallback. Where accepted, `--no-journal` skips
 the record and removes undo for that operation. Key loss also removes undo.
@@ -179,7 +184,7 @@ component, checks their identities on the open descriptors, and checks the
 source item's identity inside its open folder. Rename, the link-then-unlink
 fallback, and cross-volume copy and source removal operate relative to those
 descriptors. Replacing a folder path with a symlink cannot redirect these
-operations. Unless `--include-tagged` was given, apply checks for a Finder
+operations. On macOS, unless `--include-tagged` was given, apply checks for a Finder
 tag just after each move and uses the same checks to return a tagged file. A file it cannot return stays at its destination and is
 reported.
 
