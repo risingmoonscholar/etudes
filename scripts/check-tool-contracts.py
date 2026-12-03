@@ -133,6 +133,104 @@ def negative_controls(tool, binary):
                 raise AssertionError(f"witness accepted the {mutation} mutant")
 
 
+# --- the no-network symbol witness -------------------------------------------
+#
+# A dynamically linked binary (Mach-O, or an ELF with a program interpreter)
+# imports libc's socket functions by name, so `nm -u` lists them. A static
+# musl binary imports nothing: `nm -u` is empty, and the libc code it uses is
+# linked in, each function under its own name. So a static ELF is judged by its
+# defined symbols instead.
+#
+# The names are the functions that make a network socket or resolve a name.
+# In musl v1.2.5 each is defined in its own file under src/network/
+# (socket.c, connect.c, bind.c, listen.c, accept.c, accept4.c, getaddrinfo.c,
+# gethostbyname.c, gethostbyname2.c, gethostbyname_r.c, getnameinfo.c,
+# res_query.c, res_send.c, res_msend.c, lookup_name.c, dns_parse.c):
+#   https://git.musl-libc.org/cgit/musl/tree/src/network?h=v1.2.5
+# A static link pulls an archive member in only when something references a
+# symbol it defines, so these names are in the binary exactly when that code
+# is. Rust's *-linux-musl targets bundle musl 1.2.5 from Rust 1.93:
+#   https://blog.rust-lang.org/2025/12/05/Updating-musl-1.2.5/
+#
+# Calls that use a socket made elsewhere are not on the list. Rust's standard
+# library links socketpair, recv, recvmsg and sendmsg into every static musl
+# build of these tools (seen in the 0.6.0 aarch64 build), for the descriptors
+# it passes while starting a child process. musl's recv is
+# recvfrom(fd, buf, len, flags, 0, 0) (src/network/recv.c), so recvfrom is
+# linked too. socketpair(2) returns two sockets connected to each other, both
+# held by the caller, and on Linux supports only AF_UNIX and AF_TIPC
+# (https://man7.org/linux/man-pages/man2/socketpair.2.html). A socket that
+# reaches another host still needs socket(), and a host name the resolver.
+#
+# Not proven by any of this: a raw syscall(2) that opens a socket without
+# libc's wrapper, or networking done by a program the binary runs.
+NETWORK_IMPORTS = frozenset({
+    "socket", "connect", "bind", "listen", "accept", "accept4",
+    "getaddrinfo", "gethostbyname", "gethostbyname2", "gethostbyname_r", "getnameinfo",
+    "res_query", "res_send", "SSL_connect", "SSL_new",
+})
+MUSL_NETWORK_DEFINITIONS = NETWORK_IMPORTS | {"__res_msend", "__lookup_name", "__dns_parse"}
+# Every Rust program on musl calls these through libc, so a static binary whose
+# symbol table lacks them has been stripped or is not musl, and the absence of
+# a networking name in it would prove nothing.
+MUSL_ANCHORS = frozenset({"__libc_start_main", "write", "read", "close", "mmap"})
+PT_INTERP = 3
+
+
+def binary_kind(path):
+    """'macho', 'elf-dynamic' or 'elf-static', from the file's own headers."""
+    with open(path, "rb") as handle:
+        header = handle.read(64)
+        if header[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            return "macho"
+        require(header[:4] == b"\x7fELF", f"{path} is neither Mach-O nor ELF")
+        # ELF header and program headers: elf(5).
+        require(header[4] == 2, "only 64-bit ELF is shipped")
+        order = "<" if header[5] == 1 else ">"
+        phoff = int.from_bytes(header[0x20:0x28], "little" if order == "<" else "big")
+        phentsize = int.from_bytes(header[0x36:0x38], "little" if order == "<" else "big")
+        phnum = int.from_bytes(header[0x38:0x3a], "little" if order == "<" else "big")
+        handle.seek(phoff)
+        table = handle.read(phentsize * phnum)
+    for index in range(phnum):
+        entry = table[index * phentsize:index * phentsize + 4]
+        if int.from_bytes(entry, "little" if order == "<" else "big") == PT_INTERP:
+            return "elf-dynamic"
+    return "elf-static"
+
+
+def nm_names(binary, *flags):
+    result = subprocess.run(["nm", *flags, binary], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=60)
+    require(result.returncode == 0, "nm could not inspect the binary")
+    # A glibc import reads socket@GLIBC_2.17; the name is before the @.
+    return {line.split()[-1].split("@")[0]
+            for line in result.stdout.decode().splitlines() if line.strip()}
+
+
+def network_symbol_witness(binary):
+    """Fail if BINARY links a networking function by name; say how it was judged."""
+    kind = binary_kind(binary)
+    if kind == "elf-static":
+        names = nm_names(binary, "--defined-only")
+        require(len(names) > 1000, "nm saw too few defined symbols in a static binary; "
+                "it may be stripped, and the witness cannot judge it")
+        missing = sorted(MUSL_ANCHORS - names)
+        require(not missing, "a static binary without musl's own symbols (" + ", ".join(missing)
+                + "); the witness cannot judge it")
+        found = sorted(MUSL_NETWORK_DEFINITIONS & names)
+        require(not found, "binary links networking code: " + ", ".join(found))
+        return f"static ELF: {len(names)} defined symbols, no musl networking definitions"
+    names = nm_names(binary, "-u")
+    if kind == "macho":
+        # Mach-O prefixes C names with an underscore.
+        names = {name.removeprefix("_") for name in names}
+    require(len(names) > 20, "nm saw too few symbols; witness is broken")
+    found = sorted(NETWORK_IMPORTS & names)
+    require(not found, "binary links direct networking symbols: " + ", ".join(found))
+    return f"{kind}: {len(names)} imported symbols, none of them networking"
+
+
 class Probe:
     def __init__(self, tool, binary, directory):
         self.tool = tool
@@ -407,14 +505,7 @@ class Probe:
 
     def network(self):
         require(self.contract["network"]["policy"] == "none", "network policy drift")
-        result = subprocess.run(["nm", "-u", self.binary], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-        require(result.returncode == 0, "nm could not inspect the binary")
-        symbols = [line.split()[-1].split("@")[0].removeprefix("_")
-                   for line in result.stdout.decode().splitlines() if line.strip()]
-        require(len(symbols) > 20, "nm saw too few symbols; witness is broken")
-        forbidden = {"socket", "connect", "bind", "getaddrinfo", "gethostbyname",
-                     "SSL_connect", "SSL_new"}
-        require(not forbidden.intersection(symbols), "binary links direct networking symbols")
+        network_symbol_witness(self.binary)
         require(self.contract["network"]["subprocess_network_verified"] is False,
                 "a symbol scan does not verify subprocess network behaviour")
         require(self.contract["evidence"]["access_verified"] is False,
@@ -1549,7 +1640,29 @@ def main():
     parser.add_argument("--tool", choices=("sweep", "stash", "unpack", "pack"))
     parser.add_argument("--bin", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
+    parser.add_argument("--network-symbols", type=Path, nargs="+", metavar="BINARY",
+                        help="only the no-network symbol witness, for each BINARY "
+                             "(Mach-O, dynamic ELF or static musl ELF)")
+    parser.add_argument("--expect-network", action="store_true",
+                        help="with --network-symbols: a control; pass only if every BINARY "
+                             "is refused for linking networking code")
     arguments = parser.parse_args()
+    if arguments.network_symbols:
+        require(arguments.tool is None and arguments.bin is None,
+                "--network-symbols takes binaries, not --tool or --bin")
+        for binary in arguments.network_symbols:
+            try:
+                verdict = network_symbol_witness(str(binary))
+            except AssertionError as error:
+                require(arguments.expect_network and "links" in str(error),
+                        f"{binary}: {error}")
+                print(f"ok {binary}: control refused as expected: {error}")
+            else:
+                require(not arguments.expect_network,
+                        f"{binary}: the witness accepted a binary that links networking code")
+                print(f"ok {binary}: {verdict}")
+        return
+    require(not arguments.expect_network, "--expect-network requires --network-symbols")
     if arguments.tool is None:
         require(arguments.bin is None, "--bin requires --tool")
         for tool in ("sweep", "stash", "unpack", "pack"):
