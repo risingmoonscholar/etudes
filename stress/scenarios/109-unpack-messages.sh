@@ -181,9 +181,19 @@ has "good.gz --list: the expected name" "$OUT" "good.gz would extract to one fil
 has "good.gz --list: not verified" "$OUT" "not verified"
 "$UNPACK" "$A/good.gz" --list --json >"$W/out.json" 2>/dev/null
 assert_eq false "$(field details.contents_verified "$W/out.json")" "good.gz --list: json says not verified"
-# gunzip reads more than gzip, so a header it reads is not called unreadable.
+# Listing a bare .gz reads only its name, so bzip2 data named .gz lists on
+# every platform. Extracting depends on the system gzip: the macOS one also
+# decompresses bzip2 data, while GNU gzip refuses it as "not in gzip format",
+# and unpack then says the file may not be a gzip file and leaves nothing.
 assert_exit 0 "bzip2 data named .gz: --list" -- "$UNPACK" "$A/bzipped.gz" --list
-assert_exit 0 "bzip2 data named .gz: still extracts, as it did" -- "$UNPACK" "$A/bzipped.gz"
+if [ "$(uname -s)" = Darwin ]; then
+  assert_exit 0 "bzip2 data named .gz: still extracts, as it did" -- "$UNPACK" "$A/bzipped.gz"
+else
+  OUT=$("$UNPACK" "$A/bzipped.gz" 2>&1); rc=$?
+  assert_eq 3 "$rc" "bzip2 data named .gz: GNU gzip refuses it, exit"
+  has "bzip2 data named .gz: says it may not be gzip" "$OUT" "not a gzip file. Nothing was left behind."
+  [ ! -e "$A/bzipped" ]; assert_eq 0 "$?" "bzip2 data named .gz: nothing left on refusal"
+fi
 rm -rf "$A/bzipped"
 
 # --- unsafe members stay refused and are said plainly (rows 92, 93) -------------
