@@ -579,7 +579,7 @@ fn pin_parent(path: &Path) -> io::Result<(Option<OwnedFd>, CString)> {
     Ok((None, full))
 }
 
-fn fstatfs_type(fd: RawFd) -> io::Result<u64> {
+pub(crate) fn fstatfs_type(fd: RawFd) -> io::Result<u64> {
     let mut buf = StatfsBuf {
         f_type: 0,
         _rest: [0; 31],

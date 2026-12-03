@@ -4243,6 +4243,7 @@ fn run_apply_with_routes(
         },
     );
     progress.settle();
+    etude_cli_support::envelope::apply_notices(&result);
     let complete = result.as_ref().is_ok_and(|r| routes_complete(r, p.moves()));
     let mut code = report_apply(result, p, operation, sl.is_some());
     code = finish_saved_routes(pending, complete, code);
@@ -6458,6 +6459,7 @@ fn run_undo(
     let tag_journal = j.entries.iter().any(|entry| entry.tag.is_some());
     let r = etude_core::apply::undo_with_structured_progress(j, sl, |event| progress.update(event));
     progress.settle();
+    etude_cli_support::envelope::move_notices(&r.move_notices);
     let root = j.root.clone();
     let folder = etude_cli_support::shown(&root);
     let retry = if asked == UndoAsked::Id {

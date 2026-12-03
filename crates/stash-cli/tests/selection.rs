@@ -640,25 +640,20 @@ fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
 
 #[cfg(target_os = "linux")]
 #[test]
-fn apply_and_undo_report_a_possible_stage_and_leave_it_alone() {
+fn apply_and_pop_leave_unrelated_stage_names_outside_the_destinations_alone() {
     let f = Fixture::new();
     let source = f.file("a'b/original", b"original");
     let root = source.parent().unwrap();
     let stage = f.file("a'b/.etude-stage-123-45-0-abc-0", b"user file");
-    let opaque = f.file(
-        "a'b/selected-dir/.etude-stage-123-45-0-abc-1",
-        b"user file inside a directory",
-    );
-    let expected = format!("rm -- {}", etude_core::quoted_path(&stage));
+    let opaque = f.file("a'b/selected-dir/.etude-stage-123-45-0-abc-1", b"user file");
     let applied = f.command().arg(root).arg("--json").output().unwrap();
     let undone = f.pop(root);
     for output in [applied, undone] {
         let message = String::from_utf8(output.stderr).unwrap();
         assert!(output.status.success(), "{message}");
-        assert!(message.contains(&expected), "{message}");
-        assert!(!message.contains("abc-1"), "{message}");
+        assert!(!message.contains("rm --"), "{message}");
     }
-    assert_eq!(std::fs::read(&stage).unwrap(), b"user file");
+    assert_eq!(std::fs::read(stage).unwrap(), b"user file");
     assert!(opaque.exists());
     assert_eq!(std::fs::read(source).unwrap(), b"original");
 }

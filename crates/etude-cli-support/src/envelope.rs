@@ -29,6 +29,7 @@ struct ResultState {
     operation_id: String,
     recovery_operation: Option<String>,
     payloads: Vec<String>,
+    move_notices: Vec<String>,
     status: Option<&'static str>,
     scope: String,
     journal_enabled: bool,
@@ -117,6 +118,7 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
             ),
             recovery_operation: None,
             payloads: Vec::new(),
+            move_notices: Vec::new(),
             status: None,
             scope,
             journal_enabled: !args.iter().any(|arg| arg == "--no-journal"),
@@ -286,7 +288,42 @@ fn resolved_reason(
     Err("a refusal or error result has no classified reason")
 }
 
+pub fn move_notices(notices: &[etude_core::apply::MoveNotice]) {
+    for notice in notices {
+        let path = etude_core::redact::path(&notice.path);
+        eprintln!(
+            "Item {} ({}): {}",
+            notice.index + 1,
+            crate::shown_text(&path),
+            notice.message
+        );
+        RESULT.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.enabled {
+                state.move_notices.push(j::obj(&[
+                    ("entry_index", j::num(notice.index)),
+                    ("path", j::str(&path)),
+                    ("message", j::str(notice.message)),
+                ]));
+            }
+        });
+    }
+}
+
+pub fn apply_notices(
+    result: &Result<etude_core::apply::ApplyReport, etude_core::apply::ApplyFailure>,
+) {
+    move_notices(match result {
+        Ok(report) => &report.move_notices,
+        Err(failure) => &failure.move_notices,
+    });
+}
+
 pub fn finish(code: ExitCode) {
+    let notices = RESULT.with(|state| std::mem::take(&mut state.borrow_mut().move_notices));
+    if !notices.is_empty() {
+        detail_field("move_notices", j::arr(notices));
+    }
     RESULT.with(|state| {
         let state = state.borrow();
         if !state.enabled { return; }

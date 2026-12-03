@@ -1,8 +1,8 @@
 //! Move relative to the two checked directory descriptors.
 
 use super::{
-    COPY_MISMATCH, Method, SourceChanged, SourceCheck, copy_left_behind, folder_changed,
-    open_source, source_changed, split_path,
+    COPY_MISMATCH, Method, MoveOutcome, SourceChanged, SourceCheck, copy_left_behind,
+    folder_changed, open_source, source_changed, split_path,
 };
 use crate::open_flags::{ELOOP, NOFOLLOW_NONBLOCK, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_TMPFILE};
 use crate::{linux_rename, scan};
@@ -20,12 +20,14 @@ const O_CLOEXEC: c_int = 0o2000000;
 const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 const O_WRONLY: c_int = 1;
+const O_RDWR: c_int = 2;
 
 // https://man7.org/linux/man-pages/man2/open.2.html
 // https://man7.org/linux/man-pages/man2/link.2.html
 // https://man7.org/linux/man-pages/man2/unlink.2.html
 unsafe extern "C" {
     // https://man7.org/linux/man-pages/man2/getxattr.2.html
+    fn getxattr(path: *const c_char, name: *const c_char, value: *mut u8, size: usize) -> isize;
     fn fgetxattr(fd: c_int, name: *const c_char, value: *mut u8, size: usize) -> isize;
     // https://man7.org/linux/man-pages/man2/listxattr.2.html
     fn flistxattr(fd: c_int, list: *mut c_char, size: usize) -> isize;
@@ -109,7 +111,7 @@ pub(super) fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
     expected: Option<(u64, u64)>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     move_with(
         source,
         to,
@@ -124,7 +126,7 @@ pub(super) fn move_with_link(
     to: &Path,
     expected: Option<(u64, u64)>,
     after_link: impl FnOnce(),
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     move_with(
         source,
         to,
@@ -143,12 +145,12 @@ fn move_with(
     expected: Option<(u64, u64)>,
     rename: impl FnOnce(c_int, &OsStr, c_int, &OsStr) -> io::Result<()>,
     sync_link: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     let (src_dir, src) = open_source(source)?;
     let (parent, dst) = split_path(to)?;
     let dst_dir = open_checked_folder(parent, expected)?;
     let error = match rename(src_dir.as_raw_fd(), src, dst_dir.as_raw_fd(), dst) {
-        Ok(()) => return Ok(Method::Rename),
+        Ok(()) => return Ok(Method::Rename.into()),
         Err(e) if e.kind() == io::ErrorKind::CrossesDevices || linux_rename::may_link(&e) => e,
         Err(e) => return Err(e),
     };
@@ -169,8 +171,8 @@ fn move_with(
         // https://man7.org/linux/man-pages/man2/open.2.html
         // https://man7.org/linux/man-pages/man2/fsync.2.html
         let directory = open_at(&dst_dir, OsStr::new("."), O_DIRECTORY, 0)?;
-        check_unlink_directory(&src_dir, md.uid())?;
-        check_unlink_directory(&dst_dir, md.uid())?;
+        check_unlink_directory(&src_dir)?;
+        check_unlink_directory(&dst_dir)?;
         #[cfg(test)]
         tests::before_link();
         let e = match link_pinned(&pinned, &dst_dir, dst) {
@@ -178,7 +180,7 @@ fn move_with(
                 let id = identity(&md);
                 let result = sync_link(&directory)
                     .and_then(|()| remove_source(&src_dir, src, &pinned, &dst_dir, dst, id));
-                return result.map(|()| Method::Rename).map_err(|e| {
+                return result.map(|()| Method::Rename.into()).map_err(|e| {
                     let intact = pinned.metadata().is_ok_and(|md| md.nlink() > 1);
                     rollback_published(e, intact, &dst_dir, dst, &pinned)
                 });
@@ -200,58 +202,99 @@ fn move_with(
     )
 }
 
-// The POSIX ACL mask is the group mode field and bounds every named user
-// and group. A grant of write to another identity therefore sets 0020.
-// https://github.com/torvalds/linux/blob/v6.14/fs/posix_acl.c#L305-L345
-// https://man7.org/linux/man-pages/man5/acl.5.html
-// may_delete/check_sticky exempt the inode owner, directory owner and
-// CAP_FOWNER. A sticky directory owned by a third user is not safe.
-// https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3079-L3140
-// https://man7.org/linux/man-pages/man7/inode.7.html
-// https://man7.org/linux/man-pages/man2/unlink.2.html
-fn check_unlink_directory(directory: &File, entry_uid: u32) -> io::Result<()> {
-    let dir = directory.metadata()?;
-    let uid = filesystem_uid()?;
-    if (dir.uid() == uid || dir.uid() == 0)
-        && (dir.mode() & 0o022 == 0
-            || (dir.mode() & 0o1000 != 0 && (entry_uid == uid || entry_uid == 0)))
-    {
-        Ok(())
-    } else {
-        Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "cannot safely remove a file name in a directory writable by another user",
-        ))
-    }
+// These drivers synthesize ownership and mode from mount options.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h
+// https://github.com/torvalds/linux/blob/v6.14/fs/fat/inode.c
+// https://github.com/torvalds/linux/blob/v6.14/fs/exfat/inode.c
+fn has_mount_permissions(file: &File) -> io::Result<bool> {
+    Ok(matches!(
+        crate::linux_iflags::fstatfs_type(file.as_raw_fd())?,
+        0x4d44 | 0x2011_bab0
+    ))
 }
 
-fn filesystem_uid() -> io::Result<u32> {
-    // The invalid UID is a read-only fsuid query: the kernel returns the old
-    // value before any credential change. Keep direct linking independent
-    // of procfs. A denied syscall must not masquerade as a valid identity.
-    // https://github.com/torvalds/linux/blob/v6.14/kernel/sys.c#L874-L886
-    // https://github.com/bminor/glibc/blob/glibc-2.40/sysdeps/unix/sysv/linux/sys/fsuid.h
-    // https://man7.org/linux/man-pages/man2/setfsuid.2.html
-    unsafe extern "C" {
-        fn setfsuid(uid: c_uint) -> c_int;
+// A kill can precede the done frame that records the observed copy mtime.
+// FAT stores modification seconds rounded down to even, including in memory.
+// https://github.com/torvalds/linux/blob/v6.14/fs/fat/misc.c#L259-L286
+pub(super) fn fat_rounded_mtime(path: &Path, recorded: i64, actual: i64) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+    actual == (recorded & !1)
+        && File::options()
+            .read(true)
+            .custom_flags(O_PATH | O_NOFOLLOW)
+            .open(path)
+            .and_then(|f| crate::linux_iflags::fstatfs_type(f.as_raw_fd()))
+            .is_ok_and(|kind| kind == 0x4d44)
+}
+
+fn directory_has_named_writer(directory: &File) -> io::Result<bool> {
+    // getxattr follows this pinned directory, including an O_PATH descriptor.
+    // https://github.com/torvalds/linux/blob/v6.14/fs/proc/fd.c
+    // https://github.com/torvalds/linux/blob/v6.14/fs/xattr.c
+    let acl = match open_at(directory, OsStr::new("."), O_DIRECTORY, 0) {
+        Ok(readable) => attribute(&readable, c"system.posix_acl_access")?,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            let path = CString::new(format!("/proc/self/fd/{}", directory.as_raw_fd()))?;
+            read_attribute(|data, size| {
+                // SAFETY: both names live through the call and read_attribute provides the buffer.
+                unsafe {
+                    getxattr(
+                        path.as_ptr(),
+                        c"system.posix_acl_access".as_ptr(),
+                        data,
+                        size,
+                    )
+                }
+            })?
+        }
+        Err(e) => return Err(e),
+    };
+    let Some(acl) = acl else {
+        return Ok(false);
+    };
+    // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl_xattr.h
+    // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl.h
+    let Some(entries) = acl.strip_prefix(&2u32.to_le_bytes()[..]) else {
+        return Err(io::Error::other("unknown directory ACL version"));
+    };
+    let (entries, tail) = entries.as_chunks::<8>();
+    if !tail.is_empty() {
+        return Err(io::Error::other("incomplete directory ACL"));
     }
-    // SAFETY: one integer argument, no pointers.
-    let uid = unsafe { setfsuid(u32::MAX) } as u32;
-    if uid == u32::MAX {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(uid)
+    Ok(entries.iter().any(|e| {
+        u16::from_le_bytes([e[0], e[1]]) == 2 && u16::from_le_bytes([e[2], e[3]]) & 2 != 0
+    }))
+}
+
+fn check_unlink_directory(directory: &File) -> io::Result<()> {
+    let dir = directory.metadata()?;
+    // FAT permissions reflect the user's chosen mount policy in both directions.
+    if has_mount_permissions(directory)? {
+        return Ok(());
     }
+    // Sticky parents restrict unlink to the file owner, directory owner or
+    // CAP_FOWNER. The move trusts owners of directories the caller chooses.
+    // https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3079-L3140
+    // ACL_OTHER supplies the other bits. ACL_MASK supplies the group bits.
+    // https://github.com/torvalds/linux/blob/v6.14/fs/posix_acl.c#L305-L345
+    let other_can_replace = dir.mode() & 0o1002 == 0o002;
+    if other_can_replace || directory_has_named_writer(directory)? {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot safely remove a file name in a directory writable by another user",
+        ));
+    }
+    Ok(())
 }
 
 fn unlink_pinned(directory: &File, name: &OsStr, pinned: &File) -> io::Result<()> {
     let md = pinned.metadata()?;
-    check_unlink_directory(directory, md.uid())?;
+    check_unlink_directory(directory)?;
     if identity_at(directory, name)? != identity(&md) {
         return Err(source_changed(SourceChanged::Item));
     }
-    // unlinkat resolves a name. The parent check excludes other unprivileged
-    // users from the check/unlink interval. Same-UID writers can still race.
+    // unlinkat resolves a name. Writers trusted by the directory or mount
+    // policy can still race the final identity check.
     // https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L4553-L4605
     unlink_at(directory, name)
 }
@@ -281,7 +324,7 @@ fn remove_source(
     dst: &OsStr,
     made: (u64, u64),
 ) -> io::Result<()> {
-    check_unlink_directory(dst_dir, pinned.metadata()?.uid())?;
+    check_unlink_directory(dst_dir)?;
     if identity_at(dst_dir, dst)? != made {
         return Err(io::Error::other("the destination changed during the move"));
     }
@@ -306,11 +349,78 @@ pub(super) fn undo_interrupted_link(
         .find(|d| d.path == out)
         .map(|d| (d.device, d.inode));
     let directory = open_checked_folder(out, expected)?;
-    check_unlink_directory(&source_dir, md.uid())?;
+    check_unlink_directory(&source_dir)?;
     if identity_at(&source_dir, name)? != identity(&md) {
         return Err(source_changed(SourceChanged::Item));
     }
     unlink_pinned(&directory, leaf, &pinned)
+}
+
+pub(super) fn undo_interrupted_copy(
+    j: &crate::journal::Journal,
+    e: &crate::journal::Entry,
+) -> io::Result<()> {
+    let (parent, name) = split_path(&e.from)?;
+    let source_dir = open_checked_folder(parent, super::validated_identity(j, parent))?;
+    let (out, leaf) = split_path(&e.to)?;
+    let directory = open_checked_folder(
+        out,
+        j.created_directories
+            .iter()
+            .find(|d| d.path == out)
+            .map(|d| (d.device, d.inode))
+            .or_else(|| super::validated_identity(j, out)),
+    )?;
+    let source = open_at(&source_dir, name, NOFOLLOW_NONBLOCK, 0)?;
+    let copy = open_at(&directory, leaf, NOFOLLOW_NONBLOCK, 0)?;
+    let original = source.metadata()?;
+    let published = copy.metadata()?;
+    let conflict = || {
+        let from = crate::quoted_path(&e.from);
+        let to = crate::quoted_path(&e.to);
+        io::Error::other(format!(
+            "Kept both files at {from} and {to}. Compare them with Bash.\ncmp -- {from} {to}\nTo keep the destination separately if the new name is free, run\nmv -nT -- {to} {to}.set-aside\nBoth paths were retained"
+        ))
+    };
+    if !original.is_file()
+        || !published.is_file()
+        || original.len() != published.len()
+        || (e.inode != 0 && original.ino() != e.inode)
+    {
+        return Err(conflict());
+    }
+    check_unlink_directory(&source_dir)?;
+    let equal = scan::observe_read(
+        "interrupted_copy_comparison",
+        equal_contents(&source, &copy, original.len()),
+    )?;
+    if !equal
+        || !unchanged_since(&original, &source.metadata()?)
+        || !unchanged_since(&published, &copy.metadata()?)
+        || identity_at(&source_dir, name)? != identity(&original)
+    {
+        return Err(conflict());
+    }
+    let barrier = open_at(&directory, OsStr::new("."), O_DIRECTORY, 0)?;
+    unlink_pinned(&directory, leaf, &copy)?;
+    barrier.sync_all()
+}
+
+fn equal_contents(source: &File, copy: &File, length: u64) -> io::Result<bool> {
+    use std::os::unix::fs::FileExt;
+    let mut offset = 0;
+    let mut a = [0; 16384];
+    let mut b = [0; 16384];
+    while offset < length {
+        let n = (length - offset).min(a.len() as u64) as usize;
+        source.read_exact_at(&mut a[..n], offset)?;
+        copy.read_exact_at(&mut b[..n], offset)?;
+        if a[..n] != b[..n] {
+            return Ok(false);
+        }
+        offset += n as u64;
+    }
+    Ok(true)
 }
 
 // O_TMPFILE has no directory entry to recover after interruption. linkat
@@ -370,7 +480,10 @@ fn with_proc_fallback(
 // https://man7.org/linux/man-pages/man2/getxattr.2.html
 fn attribute_size(file: &File, name: &CStr) -> io::Result<Option<usize>> {
     // SAFETY: a live file and attribute name, zero size queries the length.
-    let length = unsafe { fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) };
+    attribute_length(unsafe { fgetxattr(file.as_raw_fd(), name.as_ptr(), std::ptr::null_mut(), 0) })
+}
+
+fn attribute_length(length: isize) -> io::Result<Option<usize>> {
     if length < 0 {
         let err = io::Error::last_os_error();
         // ENODATA (61) and EOPNOTSUPP (95) only. Rust maps ENOSYS (38) to
@@ -386,21 +499,18 @@ fn attribute_size(file: &File, name: &CStr) -> io::Result<Option<usize>> {
 }
 
 fn attribute(file: &File, name: &CStr) -> io::Result<Option<Vec<u8>>> {
-    let Some(length) = attribute_size(file, name)? else {
+    // SAFETY: the descriptor and name are live and the buffer is supplied by read_attribute.
+    read_attribute(|data, size| unsafe { fgetxattr(file.as_raw_fd(), name.as_ptr(), data, size) })
+}
+
+fn read_attribute(get: impl Fn(*mut u8, usize) -> isize) -> io::Result<Option<Vec<u8>>> {
+    let Some(length) = attribute_length(get(std::ptr::null_mut(), 0))? else {
         return Ok(None);
     };
     // A nonzero buffer also detects growth from an originally empty value.
     // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/limits.h
     let mut value = vec![0; length.clamp(1, 65536)];
-    // SAFETY: the kernel can fill at most value.len() bytes.
-    let length = unsafe {
-        fgetxattr(
-            file.as_raw_fd(),
-            name.as_ptr(),
-            value.as_mut_ptr(),
-            value.len(),
-        )
-    };
+    let length = get(value.as_mut_ptr(), value.len());
     if length < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -419,12 +529,7 @@ enum CopySide {
 // https://github.com/torvalds/linux/blob/v6.14/fs/fuse/xattr.c#L124-L152
 // https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/xattr.c#L363-L398
 // https://github.com/torvalds/linux/blob/v6.14/fs/xattr.c
-fn check_attribute_names(
-    file: &File,
-    selinux: Option<&[u8]>,
-    side: CopySide,
-    ntfs3: bool,
-) -> io::Result<()> {
+fn check_attribute_names(file: &File, side: CopySide, ntfs3: bool) -> io::Result<()> {
     let list = |buffer: &mut [u8]| {
         // SAFETY: size zero asks for the list length. Otherwise buffer is writable.
         let n = unsafe { flistxattr(file.as_raw_fd(), buffer.as_mut_ptr().cast(), buffer.len()) };
@@ -453,7 +558,7 @@ fn check_attribute_names(
         if ntfs3 && matches!(name, b"$LXUID" | b"$LXGID" | b"$LXMOD") {
             continue;
         }
-        if unsupported_attribute(name, selinux, side) {
+        if unsupported_attribute(name, side) {
             return Err(io::Error::other(
                 "cannot preserve the file's access attributes across filesystems",
             ));
@@ -462,10 +567,10 @@ fn check_attribute_names(
     Ok(())
 }
 
-fn unsupported_attribute(name: &[u8], selinux: Option<&[u8]>, side: CopySide) -> bool {
+fn unsupported_attribute(name: &[u8], side: CopySide) -> bool {
     // NFS lists system.nfs4_{acl,dacl,sacl} according to server support.
     // Only discard user metadata and source file capabilities. A listed
-    // ACL or unreadable SELinux context is grounds for refusal even if the
+    // ACL is grounds for refusal even if the
     // direct lookup returned ENODATA. Other visible namespaces may also
     // carry filesystem-specific access controls.
     // https://github.com/torvalds/linux/blob/v6.14/fs/nfs/nfs4proc.c#L7903-L7971
@@ -473,7 +578,7 @@ fn unsupported_attribute(name: &[u8], selinux: Option<&[u8]>, side: CopySide) ->
     // https://man7.org/linux/man-pages/man7/capabilities.7.html
     match name {
         b"" => false,
-        b"security.selinux" => selinux.is_none(),
+        b"security.selinux" => false,
         b"security.capability" => matches!(side, CopySide::Destination),
         _ => !name.starts_with(b"user."),
     }
@@ -525,21 +630,49 @@ fn checked_label(file: &File, side: CopySide, mount: Mount<'_>) -> io::Result<Op
     }
     // SELinux's getsecurity hook returns the inode context under current policy.
     // https://github.com/torvalds/linux/blob/v6.14/security/selinux/hooks.c (selinux_inode_getsecurity)
-    let label = attribute(file, c"security.selinux")?;
-    check_attribute_names(file, label.as_deref(), side, mount.kind == b"ntfs3")?;
+    let label = attribute(file, c"security.selinux").unwrap_or_else(|e| {
+        // GNU mv diagnoses a failed context lookup and still attempts the copy.
+        // https://github.com/coreutils/coreutils/blob/v9.7/src/copy.c#L1025-L1060
+        eprintln!("Could not read the SELinux context for the copy: {e}");
+        None
+    });
+    check_attribute_names(file, side, mount.kind == b"ntfs3")?;
     Ok(label)
 }
 
-fn verify_copy_access(
-    copy: &File,
-    source_label: Option<&[u8]>,
-    mount: Mount<'_>,
-) -> io::Result<()> {
-    if checked_label(copy, CopySide::Destination, mount)?.as_deref() != source_label {
-        return Err(io::Error::other(
-            "cannot preserve the SELinux label across filesystems",
-        ));
-    }
+// GNU mv requests the source context on creation by default and allows a
+// destination default when policy prevents that request. Use a short-lived
+// thread so its creation context cannot affect later journal or file writes.
+// https://github.com/coreutils/coreutils/blob/v9.7/src/mv.c#L121-L148
+// https://github.com/coreutils/coreutils/blob/v9.7/src/copy.c#L1012-L1075
+// https://github.com/SELinuxProject/selinux/blob/3.8/libselinux/src/procattr.c
+fn create_with_label<T: Send>(
+    label: &[u8],
+    create: impl FnOnce() -> io::Result<T> + Send,
+) -> io::Result<T> {
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .spawn_scoped(scope, || {
+                // proc_pid_attr_write accepts a raw context. Opening an existing
+                // attribute avoids accidentally creating a file on a missing procfs.
+                // https://github.com/torvalds/linux/blob/v6.14/fs/proc/base.c
+                use std::io::Write;
+                let set = File::options()
+                    .write(true)
+                    .open("/proc/thread-self/attr/fscreate")
+                    .and_then(|mut file| file.write_all(label));
+                if let Err(e) = set {
+                    eprintln!("Could not request the source SELinux context for the copy: {e}");
+                }
+                create()
+            })?
+            .join()
+            .map_err(|_| io::Error::other("copy creation thread stopped"))?
+    })
+}
+
+fn verify_copy_access(copy: &File, mount: Mount<'_>) -> io::Result<Option<Vec<u8>>> {
+    let label = checked_label(copy, CopySide::Destination, mount)?;
     // File capabilities live in security.capability. Leave source capabilities
     // behind and refuse unexpected capabilities on a newly created copy.
     // https://man7.org/linux/man-pages/man7/capabilities.7.html
@@ -549,7 +682,7 @@ fn verify_copy_access(
             "the destination assigned unexpected file capabilities",
         ));
     }
-    Ok(())
+    Ok(label)
 }
 
 // Match copyfile_stat's MNT_NOSUID filter. Identify the mount of the open
@@ -628,15 +761,16 @@ fn create_copy(
     dst: &OsStr,
     operation: &str,
     source: &Metadata,
-    mount: Mount<'_>,
+    access: c_int,
+    #[cfg(test)] force_named: bool,
 ) -> io::Result<(File, Option<OsString>)> {
     // vfs_tmpfile reports EOPNOTSUPP when there is no tmpfile operation.
     // All other errors, including seccomp ENOSYS, remain authoritative.
     // https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3869-L3886
-    let tmpfile = || open_at(directory, OsStr::new("."), O_WRONLY | O_TMPFILE, 0);
+    let tmpfile = || open_at(directory, OsStr::new("."), access | O_TMPFILE, 0);
     #[cfg(test)]
     let tmpfile = || {
-        if tests::NO_TMPFILE.get() {
+        if force_named {
             Err(io::Error::from_raw_os_error(95))
         } else {
             tmpfile()
@@ -648,39 +782,9 @@ fn create_copy(
         Err(e) => return Err(e),
     }
 
-    // FAT/exFAT assign the same owner and group to every inode. For other
-    // filesystems use the actual empty stage, never a disposable probe:
-    // setgid, grpid (including an on-disk default omitted from mountinfo),
-    // ID mapping and server-side assignment defeat a generic prediction.
-    // Only create it where we can safely remove even a foreign-owned inode.
-    // In a shared sticky parent an unknown server-assigned UID could leave an
-    // undeletable name. Restrict that case to a known local creation rule.
-    // https://github.com/torvalds/linux/blob/v6.14/fs/fat/inode.c#L517-L518
-    // https://github.com/torvalds/linux/blob/v6.14/fs/exfat/inode.c#L615-L616
-    // https://github.com/torvalds/linux/blob/v6.14/fs/ext4/super.c#L2951-L2966
-    // https://github.com/torvalds/linux/blob/v6.14/fs/inode.c#L2602-L2615
-    // https://github.com/torvalds/linux/blob/v6.14/fs/ntfs3/inode.c#L1319
-    // https://github.com/torvalds/linux/blob/v6.14/fs/ext2/ialloc.c#L540-L546
-    // https://github.com/torvalds/linux/blob/v6.14/fs/ext4/ialloc.c#L973-L978
-    // https://github.com/torvalds/linux/blob/v6.14/fs/btrfs/inode.c#L6642
-    // https://github.com/torvalds/linux/blob/v6.14/mm/shmem.c#L3065
-    // https://man7.org/linux/man-pages/man5/ext4.5.html
-    // https://man7.org/linux/man-pages/man5/xfs.5.html
-    // https://man7.org/linux/man-pages/man8/mount.8.html
-    let dir = directory.metadata()?;
-    let uid = filesystem_uid()?;
-    let owner_ok = match mount.kind {
-        b"vfat" | b"msdos" | b"exfat" => (dir.uid(), dir.gid()) == (source.uid(), source.gid()),
-        b"ext2" | b"ext3" | b"ext4" | b"xfs" | b"ntfs3" | b"tmpfs" | b"btrfs" => {
-            source.uid() == uid && (dir.mode() & 0o2000 == 0 || source.gid() == dir.gid())
-        }
-        _ => dir.uid() == uid && dir.mode() & 0o022 == 0,
-    };
-    if !owner_ok {
-        return Err(io::Error::other(
-            "cannot safely stage a copy with the source ownership on this mount",
-        ));
-    }
+    // Check the actual empty stage before writing. For a sticky parent,
+    // the filesystem decides whether the caller may create and remove it.
+    // https://github.com/torvalds/linux/blob/v6.14/fs/namei.c (may_delete)
     if !crate::journal::valid_journal_id(operation) {
         return Err(io::Error::other("invalid operation ID for copy staging"));
     }
@@ -692,7 +796,7 @@ fn create_copy(
         match open_at(
             directory,
             &name,
-            O_WRONLY | O_CREAT | O_EXCL,
+            access | O_CREAT | O_EXCL,
             source.mode() & 0o600,
         ) {
             Ok(file) => return Ok((file, Some(name))),
@@ -721,7 +825,7 @@ fn copy_unlink(
     dst: &OsStr,
     operation: &str,
     sync_directory: impl FnOnce(&File) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     // O_NONBLOCK avoids waiting for a FIFO substituted before open. O_EXCL
     // with O_CREAT also refuses dangling symlinks at the destination.
     // https://man7.org/linux/man-pages/man2/open.2.html
@@ -730,7 +834,7 @@ fn copy_unlink(
     if !before.is_file() || identity(&before) != original {
         return Err(source_changed(SourceChanged::Item));
     }
-    check_unlink_directory(src_dir, before.uid())?;
+    check_unlink_directory(src_dir)?;
     let mounts = fs::read("/proc/self/mountinfo")?;
     let src_mount = file_mount(&source, &mounts)?;
     let source_label = checked_label(&source, CopySide::Source, src_mount)?;
@@ -740,7 +844,7 @@ fn copy_unlink(
     // https://man7.org/linux/man-pages/man2/open.2.html
     // https://man7.org/linux/man-pages/man2/fsync.2.html
     let directory = open_at(dst_dir, OsStr::new("."), O_DIRECTORY, 0)?;
-    check_unlink_directory(&directory, before.uid())?;
+    check_unlink_directory(&directory)?;
     require_free(&directory, dst)?;
     let dst_mount = file_mount(&directory, &mounts)?;
     if matches!(dst_mount.kind, b"cifs" | b"smb3") {
@@ -748,7 +852,25 @@ fn copy_unlink(
             "cannot reproduce the server's SMB access controls across filesystems",
         ));
     }
-    let (mut copy, stage) = create_copy(&directory, dst, operation, &before, dst_mount)?;
+    let synthetic = has_mount_permissions(&directory)?;
+    #[cfg(test)]
+    let force_named = tests::NO_TMPFILE.get();
+    let create = || {
+        create_copy(
+            &directory,
+            dst,
+            operation,
+            &before,
+            if synthetic { O_RDWR } else { O_WRONLY },
+            #[cfg(test)]
+            force_named,
+        )
+    };
+    let (mut copy, stage) = if let Some(label) = source_label.as_deref() {
+        create_with_label(label, create)?
+    } else {
+        create()?
+    };
     let mut published = false;
     let result = (|| {
         let created = copy.metadata()?;
@@ -757,7 +879,7 @@ fn copy_unlink(
             // A synthetic filesystem can assign ownership or mask permissions.
             // Check the real empty stage before writing a single source byte.
             if (created.uid(), created.gid()) != (before.uid(), before.gid())
-                || created.mode() & 0o7777 & !before.mode() != 0
+                || (!synthetic && created.mode() & 0o7777 & !before.mode() != 0)
             {
                 return Err(io::Error::other(
                     "the named stage could not preserve file ownership or permissions",
@@ -766,7 +888,10 @@ fn copy_unlink(
             // Also exclude filesystem-generated aliases of the hidden name.
             require_free(&directory, dst)?;
         }
-        verify_copy_access(&copy, source_label.as_deref(), dst_mount)?;
+        let copy_label = verify_copy_access(&copy, dst_mount)?;
+        if source_label != copy_label {
+            eprintln!("The copy uses the destination SELinux context.");
+        }
         #[cfg(test)]
         tests::during_copy(&mut source, &mut copy)?;
         // Logical bytes are preserved. A filesystem can materialize holes
@@ -794,23 +919,28 @@ fn copy_unlink(
             mode &= !0o6000;
         }
         set_copy_permissions(&copy, &created, &before, mode)?;
-        // Sample length, mode and mtime before flushing the completed file.
-        // https://man7.org/linux/man-pages/man2/fsync.2.html
-        let copied = scan::observe_read("metadata", copy.metadata())?;
         copy.sync_all()?;
+        // FAT masks modes and rounds modification times. Baseline the finished
+        // inode after our own writes, set_times, permissions and sync.
+        // https://github.com/torvalds/linux/blob/v6.14/fs/fat/file.c#L421-L455
+        // https://github.com/torvalds/linux/blob/v6.14/fs/exfat/file.c#L107-L143
+        // https://github.com/torvalds/linux/blob/v6.14/fs/fat/misc.c (fat_truncate_mtime)
+        // https://github.com/torvalds/linux/blob/v6.14/fs/exfat/misc.c (exfat_set_entry_time)
+        let copied = scan::observe_read("metadata", copy.metadata())?;
         if bytes != before.len() || copied.len() != bytes {
             return Err(io::Error::other(COPY_MISMATCH));
         }
-        // Filesystems may round times or mask mode bits. Undo compares whole
-        // mtime seconds. Refuse a move whose copy would lose that fingerprint.
-        if copied.mode() & 0o7777 != mode || copied.mtime() != before.mtime() {
+        if !synthetic && (copied.mode() & 0o7777 != mode || copied.mtime() != before.mtime()) {
             return Err(io::Error::other(
                 "the destination could not preserve the file's permissions or modification time",
             ));
         }
         #[cfg(test)]
         tests::before_publish();
-        check_unlink_directory(&directory, before.uid())?;
+        if !unchanged_since(&copied, &copy.metadata()?) {
+            return Err(io::Error::other("the copy changed during the move"));
+        }
+        check_unlink_directory(&directory)?;
         if let Some(name) = &stage {
             if identity_at(&directory, name)? != made {
                 return Err(io::Error::other("the staging name changed during the move"));
@@ -820,7 +950,7 @@ fn copy_unlink(
             link_pinned(&copy, &directory, dst)?;
         }
         published = true;
-        // Both link and rename can update ctime. Keep the pre-fsync length
+        // Both link and rename can update ctime. Keep the post-sync length
         // and mtime, then sample ctime immediately after our own change.
         let linked = copy.metadata()?;
         let ctime_baseline = (linked.ctime(), linked.ctime_nsec());
@@ -830,11 +960,21 @@ fn copy_unlink(
         sync_directory(&directory)?;
         #[cfg(test)]
         tests::run_after_copy();
-        verify_copy_access(
-            &copy,
-            checked_label(&source, CopySide::Source, src_mount)?.as_deref(),
-            dst_mount,
-        )?;
+        if verify_copy_access(&copy, dst_mount)? != copy_label
+            || checked_label(&source, CopySide::Source, src_mount)? != source_label
+        {
+            return Err(io::Error::other(
+                "the SELinux context changed during the move",
+            ));
+        }
+        if synthetic
+            && !scan::observe_read(
+                "mount_masked_copy_comparison",
+                equal_contents(&source, &copy, bytes),
+            )?
+        {
+            return Err(io::Error::other(COPY_MISMATCH));
+        }
         if !unchanged_since(&before, &source.metadata()?) {
             return Err(source_changed(SourceChanged::Item));
         }
@@ -844,7 +984,7 @@ fn copy_unlink(
             final_copy.uid(),
             final_copy.gid(),
             final_copy.mode() & 0o7777,
-        ) != (before.uid(), before.gid(), mode)
+        ) != (before.uid(), before.gid(), copied.mode() & 0o7777)
             || final_copy.nlink() != 1
             || copied.len() != final_copy.len()
             || (copied.mtime(), copied.mtime_nsec())
@@ -853,9 +993,14 @@ fn copy_unlink(
         {
             return Err(io::Error::other("the copy changed during the move"));
         }
-        remove_source(src_dir, src, &source, dst_dir, dst, made)
+        remove_source(src_dir, src, &source, dst_dir, dst, made)?;
+        Ok(MoveOutcome {
+            method: Method::CopyUnlink,
+            widened: final_copy.mode() & !before.mode() & 0o044 != 0,
+            copied_mtime: (copied.mtime() != before.mtime()).then_some(copied.mtime().max(0)),
+        })
     })();
-    result.map(|()| Method::CopyUnlink).map_err(|e| {
+    result.map_err(|e| {
         // The open source pins its inode. A positive link count means it is
         // still reachable, including when its original name was moved aside.
         // https://man7.org/linux/man-pages/man2/unlink.2.html
@@ -956,6 +1101,7 @@ mod tests {
                 |_, _, _, _| Err(error.into()),
                 File::sync_all,
             )
+            .map(|outcome| outcome.method)
         }
     }
     impl Drop for Scratch {
@@ -1093,7 +1239,8 @@ mod tests {
                 rename,
                 File::sync_all
             )
-            .unwrap(),
+            .unwrap()
+            .method,
             Method::Rename
         );
         assert_eq!(to.metadata().unwrap().ino(), inode);
@@ -1110,40 +1257,29 @@ mod tests {
             b"security.SMACK64EXEC",
             b"security.unknown",
         ] {
-            assert!(unsupported_attribute(name, None, CopySide::Source));
+            assert!(unsupported_attribute(name, CopySide::Source));
         }
         for side in [CopySide::Source, CopySide::Destination] {
-            assert!(!unsupported_attribute(b"user.comment", None, side));
-            assert!(unsupported_attribute(
-                b"system.posix_acl_access",
-                None,
-                side
-            ));
-            assert!(unsupported_attribute(b"trusted.acl", None, side));
-            assert!(unsupported_attribute(b"security.selinux", None, side));
-            assert!(!unsupported_attribute(
-                b"security.selinux",
-                Some(b"context"),
-                side
-            ));
+            assert!(!unsupported_attribute(b"user.comment", side));
+            assert!(unsupported_attribute(b"system.posix_acl_access", side));
+            assert!(unsupported_attribute(b"trusted.acl", side));
+            assert!(!unsupported_attribute(b"security.selinux", side));
         }
         assert!(!unsupported_attribute(
             b"security.capability",
-            None,
             CopySide::Source
         ));
         assert!(unsupported_attribute(
             b"security.capability",
-            None,
             CopySide::Destination
         ));
     }
 
     fn set_acl(file: &File, name: &CStr) {
-        set_named_acl(file, name, 4);
+        set_named_acl(file, name, 2, 4);
     }
 
-    fn set_named_acl(file: &File, name: &CStr, perm: u16) {
+    fn set_named_acl(file: &File, name: &CStr, entry_tag: u16, perm: u16) {
         // The named user and mask receive perm; group and other receive none.
         // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl.h
         // https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl_xattr.h
@@ -1158,7 +1294,7 @@ mod tests {
             ) -> c_int;
         }
         let mut acl = 2u32.to_le_bytes().to_vec();
-        for (tag, perm, id) in [
+        let mut entries = [
             (
                 1u16,
                 if file.metadata().unwrap().is_dir() && name == c"system.posix_acl_access" {
@@ -1168,11 +1304,13 @@ mod tests {
                 },
                 u32::MAX,
             ),
-            (2, perm, 23456),
+            (entry_tag, perm, 23456),
             (4, 0, u32::MAX),
             (16, perm, u32::MAX),
             (32, 0, u32::MAX),
-        ] {
+        ];
+        entries.sort_by_key(|e| e.0);
+        for (tag, perm, id) in entries {
             acl.extend(tag.to_le_bytes());
             acl.extend(perm.to_le_bytes());
             acl.extend(id.to_le_bytes());
@@ -1327,7 +1465,9 @@ mod tests {
             assert_eq!(fs::read(&from).unwrap(), b"original");
         }
         assert_eq!(
-            move_into_validated(SourceCheck::unchecked(&from), &to, None).unwrap(),
+            move_into_validated(SourceCheck::unchecked(&from), &to, None)
+                .unwrap()
+                .method,
             Method::Rename
         );
         fs::set_permissions(&parent, fs::Permissions::from_mode(0o700)).unwrap();
@@ -1341,12 +1481,12 @@ mod tests {
         let dest = dir.0.join("dest");
         fs::write(&source, b"original").unwrap();
         let directory = File::open(&dir.0).unwrap();
-        for mode in [0o770, 0o707, 0o700] {
+        for mode in [0o707, 0o700] {
             directory
                 .set_permissions(fs::Permissions::from_mode(mode))
                 .unwrap();
             if mode == 0o700 {
-                set_named_acl(&directory, c"system.posix_acl_access", 3);
+                set_named_acl(&directory, c"system.posix_acl_access", 2, 3);
                 assert_ne!(directory.metadata().unwrap().mode() & 0o020, 0);
             }
             for kind in [io::ErrorKind::Unsupported, io::ErrorKind::CrossesDevices] {
@@ -1359,19 +1499,64 @@ mod tests {
                 assert!(!dest.exists());
             }
             assert_eq!(
-                move_into_validated(SourceCheck::unchecked(&source), &dest, None).unwrap(),
+                move_into_validated(SourceCheck::unchecked(&source), &dest, None)
+                    .unwrap()
+                    .method,
                 Method::Rename
             );
+            fs::rename(&dest, &source).unwrap();
+        }
+        set_named_acl(&directory, c"system.posix_acl_access", 8, 3);
+        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::CrossesDevices] {
+            dir.force_error(kind).unwrap();
             fs::rename(&dest, &source).unwrap();
         }
         // Use a fresh directory without the directory ACL above.
         let sticky = Scratch::new("sticky-parent");
         fs::set_permissions(&sticky.0, fs::Permissions::from_mode(0o1777)).unwrap();
+        NO_TMPFILE.set(true);
         for kind in [io::ErrorKind::Unsupported, io::ErrorKind::CrossesDevices] {
             fs::write(sticky.0.join("source"), b"original").unwrap();
             sticky.force_error(kind).unwrap();
             assert_eq!(fs::read(sticky.0.join("dest")).unwrap(), b"original");
             fs::remove_file(sticky.0.join("dest")).unwrap();
+        }
+        NO_TMPFILE.set(false);
+    }
+
+    #[test]
+    fn both_fallbacks_accept_directories_created_under_umask_0002() {
+        const CHILD: &str = "ETUDE_TEST_GROUP_UMASK";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new("sh").args(["-c", "umask 0002 && exec \"$@\"", "sh"])
+                .arg(std::env::current_exe().unwrap()).args(["--exact",
+                    "apply::linux::tests::both_fallbacks_accept_directories_created_under_umask_0002"])
+                .env(CHILD, "1").env("ETUDE_JOURNAL_KEY", "34".repeat(32)).status().unwrap();
+            assert!(status.success());
+            return;
+        }
+        let dir = Scratch::new("group-umask");
+        let from = dir.0.join("source-folder");
+        let to = dir.0.join("destination-folder");
+        for path in [&from, &to] {
+            fs::create_dir(path).unwrap();
+            assert_eq!(path.metadata().unwrap().mode() & 0o777, 0o775);
+        }
+        for kind in [io::ErrorKind::Unsupported, io::ErrorKind::CrossesDevices] {
+            let source = from.join("note");
+            let dest = to.join("note");
+            fs::write(&source, b"original").unwrap();
+            move_with(
+                SourceCheck::unchecked(&source),
+                &dest,
+                None,
+                |_, _, _, _| Err(kind.into()),
+                File::sync_all,
+            )
+            .unwrap();
+            assert!(!source.exists());
+            assert_eq!(fs::read(&dest).unwrap(), b"original");
+            fs::remove_file(dest).unwrap();
         }
     }
 
@@ -1460,8 +1645,8 @@ mod tests {
         fs::write(&source, b"original").unwrap();
         let second = dir.0.join("second");
         let stage = dir.0.join(".etude-stage-standalone-0");
-        // Add the link before our post-publication ctime baseline: only the
-        // final link-count check can catch it.
+        // Add the link before our post-publication ctime baseline. The
+        // stable metadata and the final link count both protect the source.
         NO_TMPFILE.set(true);
         BEFORE_PUBLISH.set(Some(Box::new(move || {
             fs::hard_link(stage, second).unwrap()
@@ -1529,7 +1714,7 @@ mod tests {
             fs::write(dir.0.join("source"), b"original").unwrap();
             let status = Command::new(std::env::current_exe().unwrap()).args(["--exact",
                 "apply::linux::tests::kill_during_named_staging_preserves_source_at_each_boundary"])
-                .env(CHILD, &dir.0).status().unwrap();
+                .env(CHILD, &dir.0).env("ETUDE_JOURNAL_KEY", "34".repeat(32)).status().unwrap();
             assert_eq!(status.signal(), Some(9));
             assert_eq!(fs::read(dir.0.join("source")).unwrap(), b"original");
             let stage = dir.0.join(".etude-stage-standalone-0");
@@ -1704,6 +1889,7 @@ mod tests {
                 "apply::linux::tests::killed_ownership_stage_leaves_no_hidden_name_and_retries",
             ])
             .env(CHILD, &dir.0)
+            .env("ETUDE_JOURNAL_KEY", "34".repeat(32))
             .status()
             .unwrap();
         // SIGKILL on the supported Linux targets.

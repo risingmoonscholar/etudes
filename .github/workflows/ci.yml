@@ -47,7 +47,31 @@ jobs:
           sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
           echo "ETUDE_TEST_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
           echo "ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1" >> "$GITHUB_ENV"
-      - run: cargo test --all
+      - run: |
+          umask 0002
+          cargo test --all
+      - name: Recover interrupted moves on FAT and exFAT
+        run: |
+          set -euo pipefail
+          umask 0002
+          cargo build -p sweep-cli -p stash-cli
+          sudo apt-get update -qq
+          sudo apt-get install -y dosfstools exfatprogs
+          work=$(mktemp -d)
+          mkdir -p "$work/root/Sorted"
+          for fs in vfat exfat; do
+            truncate -s 64M "$work/volume"
+            "mkfs.$fs" "$work/volume"
+            for mask in 0002 0000; do
+              (
+                loop=$(sudo losetup --find --show "$work/volume")
+                trap 'sudo losetup -d "$loop"' EXIT
+                sudo mount -t "$fs" -o "uid=$(id -u),gid=$(id -g),umask=$mask" "$loop" "$work/root/Sorted"
+                trap 'sudo umount "$work/root/Sorted" && sudo losetup -d "$loop"' EXIT
+                python3 scripts/test-linux-move-recovery.py "$work/root/Sorted" target/debug
+              )
+            done
+          done
       # GitHub-hosted Ubuntu runners provide passwordless sudo
       # (https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
       # Build first as the unprivileged runner user, then use util-linux
@@ -105,7 +129,9 @@ jobs:
           sudo mount -t tmpfs -o "size=64m,uid=$(id -u),gid=$(id -g)" tmpfs /mnt/etude-second-fs
           echo "ETUDE_TEST_SECOND_FS=/mnt/etude-second-fs" >> "$GITHUB_ENV"
           echo "ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1" >> "$GITHUB_ENV"
-      - run: cargo test --all
+      - run: |
+          umask 0002
+          cargo test --all
       - name: Run Linux locked-item tests with CAP_LINUX_IMMUTABLE
         run: |
           set -euo pipefail

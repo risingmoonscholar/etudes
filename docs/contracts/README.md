@@ -131,7 +131,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v21/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
+later declaration: `v22/sweep.json`, `v17/stash.json` and `v12/unpack.json` are the
 current pins. Pack's current pin is `v3/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -694,8 +694,25 @@ directory creation walk strictly beneath a pinned root descriptor via
 `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` (Linux 5.6+, fallback
 `openat(O_DIRECTORY | O_NOFOLLOW)`) + `mkdirat(2)`, lock-checking each pinned
 ancestor descriptor and refusing intermediate symlinks uniformly.
-`v21/sweep.json` pins this declaration and `v1/sweep.json` mirrors it;
+`v21/sweep.json` pins this declaration;
 `v20/sweep.json` remains retained. The result envelope stays at version 4.
+
+**Declaration versions 22 (sweep) and 17 (stash)** add optional
+`details.move_notices` to apply and restore results. Each notice gives the
+zero-based journal `entry_index`, a redacted destination `path`, and a
+`message`. The CLI numbers the same items starting at one. On Linux a notice
+accompanies a move granting additional group or other read access, or
+recovery of an identical published copy. The common result envelope stays
+at version 4. The current fixtures are pinned in `v22/sweep.json` and
+`v17/stash.json`; `v21/sweep.json` and `v16/stash.json` remain retained.
+
+The `linux_mount_masked_copy_bytes` domain permits rereading the source and
+destination for moves to FAT and exFAT. The `journal_duplicate_comparison_bytes`
+domain covers full comparison of the first unrecorded source and destination
+during undo or pop. Each comparison reads the regular files in bounded chunks.
+A completed copy whose mtime changed at whole-second precision records the
+observed seconds as a fourth field in its sealed `done` frame. Readers from
+earlier releases reject this frame. Existing three-field records still replay.
 
 **Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`

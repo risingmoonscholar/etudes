@@ -332,7 +332,7 @@ chflags uchg "$D"
 OUT=$("$STASH" pop "$D" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked folder, pop: exit"
 has "locked folder, pop: says it is locked" "$OUT" "1 item is locked"
-has "locked folder, pop: looks in that folder" "$OUT" "See which with: find '$D' -flags +uchg"
+has "locked folder, pop: looks in that folder" "$OUT" "See which with: find '$D' -maxdepth 0 -flags +uchg"
 chflags nouchg "$D"
 rm -f "$ETUDE_STATE_DIR"/*.journal
 

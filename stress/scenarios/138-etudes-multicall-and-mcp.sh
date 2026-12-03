@@ -78,6 +78,10 @@ for t in sweep stash unpack pack; do
     assert_no_panic "$label" "$(cat "$W/link.err" "$W/sub.err")"
   done
 done
+for tool in sweep stash; do
+  "$ETUDES" "$tool" contract --json >"$W/move-contract.json"
+  assert_eq "True" "$(field "$W/move-contract.json" '"move_notices" in r["details"]')" "$tool declares per-item move notices"
+done
 desk door
 "$W/links/sweep" "$W/door" --json >"$W/door-link.json" 2>"$W/err"; lc=$?
 "$ETUDES" sweep "$W/door" --json >"$W/door-sub.json" 2>"$W/err"; sc=$?

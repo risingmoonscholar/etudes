@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 16,
+    "schema_version": 17,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -318,6 +318,7 @@
       "default_user_content": "metadata_only",
       "content_exceptions": [
         "cross_device_copy",
+        "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
         "journal_fingerprint_prefixes",
         "explicit_selection_path_list_bytes"
       ],
@@ -352,7 +353,8 @@
             "project_marker_names",
             "journal_key",
             "journal_fingerprint_bytes",
-            "cross_device_source_bytes"
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes"
           ],
           "writes": [
             "selected_tree_entries",
@@ -370,6 +372,7 @@
             "os_random_bytes_for_selection_holding",
             "journal_key",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes",
             "journal_store",
             "journal_recorded_paths_metadata",
@@ -391,7 +394,9 @@
             "journal_store",
             "journal_key",
             "journal_recorded_paths_metadata",
+            "journal_duplicate_comparison_bytes",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes"
           ],
           "writes": [
@@ -538,6 +543,7 @@
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
     },
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery",
     "plan_binding": {
       "artifact_schema_version": 1,
       "digest": "sha256_metadata_configuration_and_choices",

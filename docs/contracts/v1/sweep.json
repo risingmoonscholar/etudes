@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 21,
+    "schema_version": 22,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -388,6 +388,7 @@
       "content_exceptions": [
         "explicit_tty_consent_text_prefix",
         "cross_device_copy",
+        "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
         "journal_fingerprint_prefixes",
         "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin"
       ],
@@ -463,6 +464,7 @@
             "journal_key",
             "journal_fingerprint_bytes",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "sweep_existing_profile_bytes",
             "sweep_preferences_bytes",
             "finder_tag_names",
@@ -488,6 +490,7 @@
             "journal_key",
             "journal_fingerprint_bytes",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "sweep_existing_profile_bytes",
             "sweep_preferences_bytes",
             "finder_tag_names",
@@ -537,6 +540,7 @@
             "project_marker_names",
             "journal_key",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes",
             "sweep_existing_profile_bytes",
             "sweep_preferences_bytes",
@@ -560,6 +564,7 @@
             "terminal_input",
             "journal_key",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes",
             "sweep_existing_profile_bytes",
             "sweep_preferences_bytes",
@@ -579,7 +584,9 @@
             "journal_store",
             "journal_key",
             "journal_recorded_paths_metadata",
+            "journal_duplicate_comparison_bytes",
             "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes",
             "finder_tag_names"
           ],
@@ -733,6 +740,7 @@
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
     },
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery",
     "plan_binding": {
       "artifact_schema_version": 1,
       "digest": "sha256_metadata_configuration_and_choices",

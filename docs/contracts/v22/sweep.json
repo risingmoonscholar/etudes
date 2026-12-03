@@ -1,0 +1,923 @@
+{
+  "schema_version": 4,
+  "tool_version": "<manifest-version>",
+  "operation_id": "<per-invocation>",
+  "status": "done",
+  "scope": {
+    "tool": "sweep",
+    "operation": "contract",
+    "domains": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "startup": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "evidence": "conditional declared domains; observations report actual instrumented reads"
+  },
+  "observations": {
+    "categories": [],
+    "scope": "instrumented operations on the command thread",
+    "unproven": [
+      "subprocess reads",
+      "environment access",
+      "operations outside instrumentation",
+      "absence of access when a counter is zero or missing"
+    ]
+  },
+  "effects": {
+    "outcome": "done",
+    "counters": [],
+    "unproven": [
+      "effects outside reported operation accounting; zero counters do not prove no effects"
+    ]
+  },
+  "verification": [
+    {
+      "claim": "command_completed",
+      "status": "pass"
+    },
+    {
+      "claim": "complete_read_coverage",
+      "status": "unproven"
+    },
+    {
+      "claim": "subprocess_network_absence",
+      "status": "unproven"
+    }
+  ],
+  "recovery": {
+    "mode": "no_operation_undo_needed",
+    "conditions": [],
+    "verification": "unproven; consult operation details and filesystem before retrying",
+    "operation": ""
+  },
+  "disclosure": {
+    "receipt_contains": "read categories and outcomes only; no contents, keys or environment values",
+    "zero_counters": "not evidence of no access",
+    "details": "may contain operation paths; treat as sensitive"
+  },
+  "details": {
+    "schema_version": 22,
+    "tool_version": "<manifest-version>",
+    "operation_id": "<per-invocation>",
+    "status": "done",
+    "tool": "sweep",
+    "kind": "capability_contract",
+    "refusal_codes": [
+      {
+        "code": "invalid_arguments",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "scan",
+          "apply",
+          "undo",
+          "forget",
+          "verify",
+          "lesson",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "status",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The arguments do not form a supported request."
+      },
+      {
+        "code": "unknown_option",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "scan",
+          "apply",
+          "undo",
+          "forget",
+          "verify",
+          "lesson",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "status",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "An option is not recognized by this command."
+      },
+      {
+        "code": "missing_input",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "scan",
+          "apply",
+          "undo",
+          "forget",
+          "verify",
+          "lesson",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "status",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The requested input is absent or no longer available; choose an existing input."
+      },
+      {
+        "code": "insufficient_space",
+        "retry": "after_change",
+        "subject_kind": "destination",
+        "operations": [
+          "apply",
+          "undo",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The destination volume lacks the working space this request needs; choose a suitable destination or reduce the input."
+      },
+      {
+        "code": "internal_error",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "scan",
+          "apply",
+          "undo",
+          "forget",
+          "verify",
+          "lesson",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "status",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The tool stopped on an internal failure; inspect its result and local state before choosing another action."
+      },
+      {
+        "code": "project_folder",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "scan",
+          "apply"
+        ],
+        "why": "The folder is a project and this request is refused for that folder."
+      },
+      {
+        "code": "destination_exists",
+        "retry": "after_change",
+        "subject_kind": "destination",
+        "operations": [
+          "apply",
+          "undo",
+          "export_plan",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The destination is occupied; choose or make a vacant destination before retrying."
+      },
+      {
+        "code": "destination_outside_root",
+        "retry": "after_change",
+        "subject_kind": "destination",
+        "operations": [
+          "apply",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The destination is outside the selected plan root; change the destination or plan."
+      },
+      {
+        "code": "plan_stale",
+        "retry": "after_change",
+        "subject_kind": "plan",
+        "operations": [
+          "apply",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The plan cannot run as made: what it saw has changed, or a folder it needs is locked. Clear any lock, then plan again."
+      },
+      {
+        "code": "profile_missing",
+        "retry": "after_change",
+        "subject_kind": "profile",
+        "operations": [
+          "scan",
+          "apply",
+          "review",
+          "save_plan"
+        ],
+        "why": "No saved profile exists; add one or choose another scheme."
+      },
+      {
+        "code": "download_in_flight",
+        "retry": "later",
+        "subject_kind": "download_in_flight",
+        "operations": [
+          "scan"
+        ],
+        "why": "The input appears to still be downloading and may be checked later."
+      },
+      {
+        "code": "journal_unreadable",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "apply",
+          "undo",
+          "status"
+        ],
+        "why": "A saved journal cannot be read: wrong key, damaged, or denied. Waiting does not help; restore its key or access first."
+      },
+      {
+        "code": "journal_key_unavailable",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "apply",
+          "undo",
+          "status"
+        ],
+        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain."
+      },
+      {
+        "code": "journal_write_failed",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "apply",
+          "undo",
+          "review",
+          "apply_exported_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The journal could not be written; free space or fix the state directory before retrying."
+      },
+      {
+        "code": "unknown_operation",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "undo",
+          "status"
+        ],
+        "why": "No journal contains the requested durable operation id."
+      },
+      {
+        "code": "unsafe_input",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "scan",
+          "apply",
+          "save_plan"
+        ],
+        "why": "The input violates a safety rule; change the input before retrying."
+      },
+      {
+        "code": "permission_denied",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "scan",
+          "apply",
+          "undo",
+          "forget",
+          "verify",
+          "lesson",
+          "review",
+          "export_plan",
+          "apply_exported_plan",
+          "status",
+          "propose",
+          "save_plan",
+          "apply_saved_plan"
+        ],
+        "why": "The request lacks required access; change the relevant permissions before retrying."
+      },
+      {
+        "code": "operation_incomplete",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "apply",
+          "undo",
+          "apply_saved_plan"
+        ],
+        "why": "The operation stopped part-way; inspect its journal or filesystem and resolve the reported condition before continuing."
+      },
+      {
+        "code": "unknown_item",
+        "retry": "never",
+        "subject_kind": "item",
+        "operations": [
+          "propose",
+          "save_plan"
+        ],
+        "why": "The request names an item that is not in the plan or the stash it addresses; the same request cannot work."
+      },
+      {
+        "code": "item_assigned_twice",
+        "retry": "never",
+        "subject_kind": "item",
+        "operations": [
+          "propose",
+          "save_plan"
+        ],
+        "why": "The proposal names one item more than once; the same proposal cannot work."
+      },
+      {
+        "code": "profile_invalid",
+        "retry": "after_change",
+        "subject_kind": "profile",
+        "operations": [
+          "scan",
+          "apply",
+          "review",
+          "propose",
+          "save_plan"
+        ],
+        "why": "The saved profile exists but cannot be used as written; correct the file before retrying."
+      },
+      {
+        "code": "profile_write_failed",
+        "retry": "after_change",
+        "subject_kind": "profile",
+        "operations": [
+          "apply",
+          "apply_exported_plan",
+          "apply_saved_plan"
+        ],
+        "why": "Routes could not be saved to the profile; the result says whether files moved. Fix the profile or its folder, or add the route by hand."
+      },
+      {
+        "code": "journal_times_tied",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "undo"
+        ],
+        "why": "Two or more saved journals carry the same time, so the tool cannot tell which one is newer and guesses nothing. Each one still opens by its id; details.same_time_records lists each id with its step."
+      }
+    ],
+    "contract_query": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "observation_scope": {
+      "default_user_content": "metadata_only",
+      "content_exceptions": [
+        "explicit_tty_consent_text_prefix",
+        "cross_device_copy",
+        "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
+        "journal_fingerprint_prefixes",
+        "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin"
+      ],
+      "symlinks": "refuse_or_skip",
+      "environment": [
+        "HOME",
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY",
+        "SWEEP_GRACE_SECS"
+      ],
+      "subprocess_environment": "inherited"
+    },
+    "mutation_scope": {
+      "operations": [
+        {
+          "operation": "export_plan",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names"
+          ],
+          "writes": [
+            "explicit_plan_file"
+          ]
+        },
+        {
+          "operation": "save_plan",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names",
+            "proposer_output_bytes_if_proposer",
+            "proposer_text_prefixes_if_builtin_proposer",
+            "private_plan_cache_metadata"
+          ],
+          "writes": [
+            "private_plan_cache"
+          ]
+        },
+        {
+          "operation": "propose",
+          "reads": [
+            "explicit_plan_file_bytes",
+            "explicit_proposal_file_bytes",
+            "private_plan_cache_bytes",
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "sweep_existing_profile_bytes"
+          ],
+          "writes": [
+            "explicit_plan_file",
+            "private_plan_cache"
+          ]
+        },
+        {
+          "operation": "apply_exported_plan",
+          "reads": [
+            "explicit_plan_file_bytes",
+            "private_plan_cache_bytes",
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "journal_key",
+            "journal_fingerprint_bytes",
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names",
+            "expired_journal_store"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "selected_tree_route_folders_if_missing",
+            "selected_tree_finder_tags",
+            "sweep_preferences_if_remember",
+            "journal_store",
+            "keychain_if_no_supplied_key",
+            "expired_journals_that_open_except_stash"
+          ]
+        },
+        {
+          "operation": "apply_saved_plan",
+          "reads": [
+            "private_plan_cache_bytes",
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "journal_key",
+            "journal_fingerprint_bytes",
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names",
+            "expired_journal_store"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "selected_tree_route_folders_if_missing",
+            "selected_tree_finder_tags",
+            "private_plan_cache",
+            "sweep_preferences_if_remember",
+            "journal_store",
+            "keychain_if_no_supplied_key",
+            "expired_journals_that_open_except_stash"
+          ]
+        },
+        {
+          "operation": "scan",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "scan_with_inspect_content",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "consented_text_prefixes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "finder_tag_names"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "apply",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "journal_key",
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "expired_journal_store"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "selected_tree_route_folders_if_missing",
+            "sweep_existing_profile_if_save_routes",
+            "journal_store",
+            "keychain_if_no_supplied_key",
+            "expired_journals_that_open_except_stash"
+          ]
+        },
+        {
+          "operation": "review",
+          "reads": [
+            "selected_tree_metadata",
+            "ancestor_metadata",
+            "project_marker_names",
+            "terminal_input",
+            "journal_key",
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
+            "journal_fingerprint_bytes",
+            "sweep_existing_profile_bytes",
+            "sweep_preferences_bytes",
+            "expired_journal_store"
+          ],
+          "writes": [
+            "selected_tree_entries",
+            "selected_tree_route_folders_if_missing",
+            "journal_store",
+            "keychain_if_no_supplied_key",
+            "expired_journals_that_open_except_stash"
+          ]
+        },
+        {
+          "operation": "undo",
+          "reads": [
+            "journal_store",
+            "journal_key",
+            "journal_recorded_paths_metadata",
+            "journal_duplicate_comparison_bytes",
+            "cross_device_source_bytes",
+            "linux_mount_masked_copy_bytes",
+            "journal_fingerprint_bytes",
+            "finder_tag_names"
+          ],
+          "writes": [
+            "journal_recorded_entries",
+            "journal_store",
+            "empty_group_directories",
+            "keychain_if_no_supplied_key",
+            "selected_tree_finder_tags",
+            "expired_journals_that_open_except_stash"
+          ]
+        },
+        {
+          "operation": "forget",
+          "reads": [
+            "journal_store_metadata",
+            "terminal_input"
+          ],
+          "writes": [
+            "sweep_journals",
+            "unpack_and_pack_journals",
+            "shared_keychain_key_if_authorized"
+          ]
+        },
+        {
+          "operation": "verify",
+          "reads": [
+            "journal_store_metadata",
+            "ancestor_metadata"
+          ],
+          "writes": []
+        },
+        {
+          "operation": "lesson",
+          "reads": [],
+          "writes": []
+        }
+      ],
+      "startup": {
+        "operation": "startup_except_contract",
+        "reads": [
+          "journal_store_metadata",
+          "legacy_state_metadata"
+        ],
+        "writes": [
+          "legacy_state_migration"
+        ]
+      }
+    },
+    "network": {
+      "policy": "none",
+      "runtime_enforcement": "none",
+      "subprocesses": [
+        "/usr/bin/security",
+        "caller_named_proposer_if_--proposer"
+      ],
+      "subprocess_network_verified": false
+    },
+    "overwrite": {
+      "user_destinations": "refused",
+      "owned_state": "journal_updates_replace"
+    },
+    "deletion": {
+      "source_entries": "relocation_and_size_checked_copy_unlink",
+      "user_payloads": "never",
+      "owned_artifacts": [
+        "expired_journals_that_open_except_stash",
+        "sweep_journals_on_forget",
+        "authorized_shared_key",
+        "empty_group_directories",
+        "case_probe_files"
+      ]
+    },
+    "reversibility": {
+      "mode": "conditional_journal_restore",
+      "conditions": [
+        "readable_journal",
+        "same_key",
+        "unchanged_items",
+        "vacant_original_paths",
+        "journal_not_expired",
+        "journal_progress_writable"
+      ],
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss"
+      ]
+    },
+    "persistent_state": {
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_namespace": "sweep",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
+      "result_artifacts": [
+        "group_directories"
+      ]
+    },
+    "formats": {
+      "filesystem_handling": "visible_regular_files_by_metadata_any_extension",
+      "content_inspection": {
+        "supported": [
+          ".txt",
+          ".md",
+          ".csv",
+          ".log",
+          ".json",
+          ".xml",
+          ".rtf",
+          ".eml",
+          ".vcf",
+          ".ini",
+          ".conf",
+          ".yml",
+          ".yaml",
+          ".tex",
+          ".tsv"
+        ],
+        "unsupported": [
+          ".pdf",
+          ".doc",
+          ".docx",
+          ".xls",
+          ".xlsx",
+          ".ppt",
+          ".pptx",
+          ".zip",
+          ".tar",
+          ".gz",
+          ".jpg",
+          ".png"
+        ],
+        "unlisted": "unsupported",
+        "matching": "case_insensitive_suffix"
+      },
+      "archive_extraction": {
+        "supported": [],
+        "unsupported": [
+          "all"
+        ],
+        "unlisted": "unsupported",
+        "matching": "case_insensitive_suffix"
+      }
+    },
+    "limits": {
+      "platform": "macos",
+      "inspection_max_bytes": 1048576,
+      "extraction_budget": "not_applicable"
+    },
+    "evidence": {
+      "kind": "declaration_not_receipt",
+      "access_verified": false,
+      "witness": "scripts/check-tool-contracts.py"
+    },
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery",
+    "plan_binding": {
+      "artifact_schema_version": 1,
+      "digest": "sha256_metadata_configuration_and_choices",
+      "identity": [
+        "root_device_and_inode",
+        "selected_file_device_inode_size_mode_nanosecond_mtime_ctime",
+        "observed_directory_names_and_project_markers"
+      ],
+      "profile": "sweep-metadata-v1",
+      "observation_contract": "stable_capability_declaration_digest_excluding_operation_id",
+      "stale": "refused_before_case_probe_journal_and_moves_replan_required",
+      "export": "explicit_mode_0600_file_outside_selected_tree",
+      "sensitivity": "selected_paths_and_metadata_held_names_are_commitments_no_payload_bytes",
+      "limit_bytes": 67108864,
+      "opaque_units": "bound_to_observed_metadata_not_unobserved_package_or_directory_contents",
+      "concurrency": "metadata_preflight_not_an_os_filesystem_lock"
+    },
+    "structured_progress": {
+      "flag": "--progress-json",
+      "stream": "stderr_ndjson_alongside_diagnostics",
+      "schema_version": 1,
+      "fields": [
+        "schema_version",
+        "event",
+        "tool_version",
+        "operation_id",
+        "operation",
+        "phase",
+        "planned",
+        "completed",
+        "journalled"
+      ],
+      "maximum_events": 12,
+      "counts": [
+        {
+          "operation": "apply",
+          "planned": "entries_after_full_preflight_validation",
+          "completed": "successful_moves_including_a_move_whose_done_record_failed",
+          "journalled": "successful_durable_done_records;_zero_without_a_journal"
+        },
+        {
+          "operation": "review",
+          "planned": "entries_after_full_preflight_validation",
+          "completed": "successful_moves_including_a_move_whose_done_record_failed",
+          "journalled": "successful_durable_done_records;_zero_without_a_journal"
+        },
+        {
+          "operation": "undo",
+          "planned": "journal_entries",
+          "completed": "entries_fully_examined_including_ones_left_alone_or_already_restored",
+          "journalled": "reversals_made_durable_by_this_run"
+        }
+      ],
+      "indeterminate": "phase_planning_with_planned_zero;_the_count_is_not_known_yet",
+      "terminal": "done_only_when_the_result_status_is_done_or_nothing_to_do;_otherwise_error;_absent_when_the_process_was_killed",
+      "ordering": "every_record_is_written_after_the_counted_step_and_any_required_durable_record",
+      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
+    },
+    "routing": {
+      "map": "--map EXT=Folder",
+      "new_folder_floor": "a group needs three eligible files only when sweep would create its folder; when the folder already exists as a direct child of the root, observed by the scan, any number moves into it (built-in groups and --map alike) and files already directly inside it are reported in place; saved routes have no floor; files below the floor are left_alone.no_clear_group",
+      "save_routes": "sweep apply PATH --map EXT=Folder --save-routes --yes; journal required; incompatible with tags",
+      "existing": "--scheme existing; a saved route moves any number of matching files, with no three-file floor; a saved route whose direct visible folder is missing has it created by apply only when at least one file moves into it, listed in the plan first and recorded in the journal; undo removes it when empty; a route with no files here is ignored and creates nothing; a file or link holding the name refuses before moves; routed files never fall to built-in groups",
+      "saved_route_plans": "an exported plan marks a saved-route group with plan signal tag 8; plans written by earlier versions read unchanged; a plan that holds a saved-route group needs declaration 17 or later, and an earlier version refuses it as an invalid or unsupported plan binding; artifact_schema_version stays 1",
+      "profile_path": "ETUDE_STATE_DIR/sweep-existing-profile.toml; default HOME/Library/Application Support/etudes/sweep-existing-profile.toml",
+      "profile_schema": "schema_version = 1; [[routes]] extension = quoted string, folder = quoted string",
+      "save_policy": "validated existing direct visible destinations only, checked against this tree for added routes only; conflicts refuse before moves; complete apply only; nothing new writes nothing; new routes are appended so existing text and comments stay; mode 0600 same-folder per-writer locked temporary file, fsync, rename; stale temporary files of dead writers are removed; undo keeps saved routes",
+      "save_result": "details.routes_saved: state saved|not_saved, reason null|refused_before_moves|apply_incomplete|profile_changed|write_failed, added and requested [{extension, folder}], profile, written, folder_synced; a failed save after moves is incomplete with profile_write_failed naming the profile",
+      "hint": "details.routing_hint: count, extensions (at most 3), folder, command; map advice needs three eligible files per extension and names a new folder for the person to replace, never one found in the tree; otherwise propose help; quiet suppresses text only",
+      "propose": "sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT, or sweep propose --plan-id ID --proposal P, which saves the new plan in the plan cache and returns its details.plan_id; a decision's mode is require_existing (the folder is there, as observed) or allow_create (also a folder that is not there yet: one plain visible name directly under the root, created by apply for the first file that moves, recorded in the journal and removed by undo when empty; a file or link holding the name refuses)"
+    },
+    "plan_cache": {
+      "save": "sweep PATH --plan [--json]: the bound plan is saved under ETUDE_STATE_DIR/plans/ (folder mode 0700, files mode 0600) and details.plan_id and details.plan_digest are returned; human output prints sweep apply --plan-id ID --yes",
+      "id": "p- and the first 16 lowercase hex digits of the plan's SHA-256 digest; the full digest is kept beside the plan and checked again on load",
+      "apply": "sweep apply --plan-id ID --yes, or sweep --apply ID --yes; the plan's digest and every observed file identity are verified first and a changed tree refuses plan_stale before anything moves; encrypted undo as for any apply; a clean apply removes that plan from the cache",
+      "bounds": "each save removes cached plans older than 24 hours and keeps at most 64; an expired or removed id is missing_input",
+      "compatibility": "--export-plan FILE and apply --plan FILE --plan-digest SHA work unchanged"
+    },
+    "intent": {
+      "flag": "--intent TEXT on a scan; 1 to 512 bytes, no control characters",
+      "output": "details.intent in the plan result; recorded with a saved plan and passed to a proposer; with --plan and no --proposer the built-in proposer answers it; with --proposer none it is only recorded and sweep's own grouping stands"
+    },
+    "proposer": {
+      "flag": "--proposer EXECUTABLE with --plan; an executable is never run unless passed; the names builtin and none are not executables (a file of that name is ./builtin or ./none)",
+      "builtin": "--proposer builtin, or --plan --intent TEXT with no --proposer; runs in this process, no subprocess, no network; also etudes proposer [--root DIR] and a symlink named etudes-proposer, which speak the request and response below",
+      "builtin_inputs": "only the plan's eligible items; their names; at most the first 4096 bytes of an eligible regular file whose extension is plain text, Markdown, code, JSON, CSV or a log and whose bytes hold no NUL, opened without following a link; the intent's words; the names of the root's visible folders; the saved preferences",
+      "builtin_decisions": "deterministic counting, no model, weights, training or saved state: 3 for each keyword in a file's name and 1 for each time a keyword is in its opening bytes, up to 5; a clause WORDS into FOLDER (also to, in, under, inside) sends matches to FOLDER; a bare keyword is the existing folder of that name or a new one; a saved name_contains rule is matched in the opening bytes too; an existing folder takes only a file the plan had no place for; an unmatched file keeps the plan's own folder",
+      "builtin_folders": "every folder name comes from the intent, an existing folder or a saved preference, never from a file's contents; require_existing for a folder that is there, allow_create otherwise",
+      "builtin_result": "checked by the same rules as sweep propose; details.proposer: name builtin, used, moves, skipped, created_folders, placed_differently, content_files_read, content_bytes_per_file 4096, note; when it changes nothing or its proposal does not pass the check, used is false and the saved plan is sweep's own; the plan summary then says contents of some text files were read when any were",
+      "process": "the executable is run directly, never through a shell, with the inherited environment and standard error; stdin and stdout are pipes",
+      "request": "one JSON object on stdin: schema_version 1, plan_digest, intent (string or null), existing_folders (visible direct folders of the root), items (the plan's eligible items: id, name, size, group), preferences (the saved rules in use); never file contents; at most 8 MiB",
+      "response": "a proposal on stdout, at most 1 MiB, checked by the same rules as sweep propose; the checked plan is what is saved",
+      "refusals": "a non-zero exit, a signal, more than 1 MiB, no answer within 120 seconds or a start failure is unsafe_input; malformed JSON is invalid_arguments; an item outside the eligible list (every personal record, project file, download in progress, recent file, symlink and hidden item is outside it) is unknown_item; nothing is moved or saved"
+    },
+    "preferences": {
+      "path": "ETUDE_STATE_DIR/sweep-preferences.toml; default HOME/Library/Application Support/etudes/sweep-preferences.toml",
+      "schema": "schema_version = 1; [[rules]] extension = quoted string (optional), name_contains = quoted case-insensitive substring (optional; one of the two is required), action = \"move\" or \"skip\", folder = quoted plain visible folder name (required for move, refused for skip)",
+      "planning": "--scheme folders only, unless --no-memory: regular files every safety hold let through are matched, first matching rule wins, before built-in grouping; skip leaves the file in place (reported with no group, still eligible for a proposal); move places it in the folder with no three-file floor, created by apply when missing; a move rule whose folder name a file or link holds is set aside; plan signal tag 9; details.memory: used, file, rules, set_aside, moved, skipped",
+      "precedence": "safety holds (personal records, project folders and documents, packages, downloads in progress, recent files, symlinks, hidden items) always win over saved preferences and proposers",
+      "remember": "apply --plan-id ID --remember --yes, or apply --plan F --plan-digest SHA --remember --yes for a proposal: where a proposal's explicit decision differs from the plan's own grouping (a different folder, or a skip of a file it would have moved), one deterministic rule is recorded: by extension when every decided file of that extension was decided alike, otherwise by extension and name; saved only after every planned move succeeds; a failed or partial apply saves nothing; undo keeps saved preferences",
+      "save_policy": "mode 0600; under a lock on the state folder, a same-folder locked temporary file is written, fsynced and renamed, then the folder is fsynced; a rule with the same match replaces the saved one, others are appended and the existing text and comments stay; details.preferences_saved: state saved|nothing_new|not_saved, reason null|apply_incomplete|write_failed, added, replaced, file, written",
+      "learning": "none: plain auditable rules; no model, weights or training"
+    },
+    "finder_aliases": {
+      "attribute": "com.apple.FinderInfo",
+      "read_scope": "selected_tree_metadata;_32_byte_attribute_only;_metadata_observation_category",
+      "handling": "skip_regular_files_with_big_endian_flags_word_at_offset_8_mask_0x8000;_never_resolve_or_read_payload",
+      "counter": "plan.skipped.aliases_skipped",
+      "unreadable": "hold_and_count_unreadable;_scan_incomplete",
+      "platform": "macos_only"
+    },
+    "locked_items": {
+      "flag": "macos:st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE;_linux:STATX_ATTR_IMMUTABLE_or_STATX_ATTR_APPEND_(FS_IMMUTABLE_FL,_FS_APPEND_FL,_or_FAT_ATTR_SYS_with_sys_immutable)",
+      "guiding_rule": "return_unknown_only_when_the_filesystem_can_enforce_an_immutable_or_append_only_lock_that_cannot_be_read;_filesystems_with_no_kernel_S_IMMUTABLE_or_S_APPEND_path_(exfat,_iso9660,_udf,_classic_hfs,_ramfs,_squashfs,_cramfs,_minix,_jffs2,_romfs)_return_unlocked;_network_and_fuse_volumes_without_GETFLAGS_(nfs,_cifs/smb2,_fuse,_9p,_ceph,_afs,_coda,_vboxsf)_return_not_inspectable_and_proceed_with_move_time_errors_plus_journal_rollback",
+      "read_scope": "selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd;_when_statx_cannot_answer,_O_PATH_fstat_and_fstatfs_classify_non_locking_and_remote_filesystems_before_PROC_SUPER_MAGIC_and_pid_verified_/proc/self/fd_pre_open_identity_check_and_reopen_for_FS_IOC_GETFLAGS_(or_FAT_IOCTL_GET_ATTRIBUTES_plus_pinned_fd_statx_mnt_id_and_byte_parsed_mountinfo_on_vfat/msdos);_unknown_state_held_unreadable",
+      "scan": "hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered_and_holds_only_direct_reference_family_siblings_in_its_parent_scope_under_untouched.held_near_locked_folder;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable;_not_inspectable_proceeds",
+      "apply": "checks_each_item_before_its_move_and_holds_a_newly_locked_item;_walks_and_creates_destination_folders_through_pinned_descriptors_(openat2_RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS_with_openat_O_NOFOLLOW_fallback_and_mkdirat),_lock_checking_each_pinned_ancestor_fd_and_refusing_intermediate_symlinks;_a_locked_root,_destination_folder,_or_source_parent_refuses_plan_stale_before_any_move;_clear_the_lock_(chattr_or_fatattr/remount_on_FAT)_then_plan_again;_never_tagged",
+      "counters": "plan.skipped.locked_skipped;_plan.skipped.locked_system;_plan.untouched.held_near_locked_folder;_apply.held_locked",
+      "platform": "macos_and_linux;_never_locked_elsewhere"
+    },
+    "status_lookup": {
+      "support": "read_only",
+      "queries": [
+        "status --id OPERATION",
+        "status PATH"
+      ],
+      "states": [
+        "refused",
+        "completed",
+        "interrupted",
+        "reversed",
+        "partly_reversed",
+        "in_progress"
+      ],
+      "counts": [
+        "planned",
+        "moved",
+        "reversed",
+        "not_as_left"
+      ],
+      "damaged": "true_when_the_record_lost_entries_so_its_counts_may_be_low",
+      "folder": "the_folder_the_apply_was_made_in;_the_folder_undo_--id_touches;_control_characters_shown_as_?_in_text_and_json",
+      "recovery_id": "durable_journal_id_in_recovery.operation;_top_level_operation_id_remains_per_invocation",
+      "side_effects": "none;_no_key_creation_migration_pruning_or_file_content_reads",
+      "disclosure": "path_query_returns_newest_first_without_file_names",
+      "command": "undo_by_that_row's_id;_null_when_nothing_is_left_to_reverse",
+      "same_time": "records_with_the_same_modification_time_are_still_listed;_each_such_row_adds_same_time_as_with_the_other_ids;_absent_otherwise;_their_order_is_by_id_and_says_nothing_about_which_is_newer",
+      "in_progress": "a_record_another_sweep_holds_an_advisory_lock_on_now;_an_apply_holds_its_own_record_from_its_first_recorded_move_until_it_returns;_counts_are_what_it_has_recorded_so_far;_damaged_false;_command_null;_without_advisory_locks_the_state_is_read_from_the_record_as_before"
+    },
+    "undo_lookup": {
+      "queries": [
+        "undo",
+        "undo PATH",
+        "undo --id OPERATION"
+      ],
+      "by_id": "opens_only_that_record_and_searches_no_other_to_choose_it;_other_records_are_read_only_to_keep_a_folder_they_may_need",
+      "by_id_refusals": "a_path_beside_it,_a_repeat,_an_empty_value_or_an_invalid_id_is_invalid_arguments;_an_id_no_record_holds_is_unknown_operation",
+      "unreadable_record": "undo_and_undo_path_stop_at_it;_details.records_that_open_lists_up_to_5_live_records,_newest_first,_each_with_its_step",
+      "same_time": "undo_and_undo_path_refuse_with_journal_times_tied_when_two_records_they_could_choose_have_the_same_modification_time;_only_records_with_work_left_count,_and_for_undo_path_only_that_folder's;_no_record_is_guessed_newer;_details.same_time_records_lists_every_tied_id_with_its_undo_--id_step;_undo_--id_is_unaffected"
+    },
+    "tag_scheme": {
+      "flag": "--scheme tags",
+      "platform": "macos_only;_refused_by_name_elsewhere",
+      "tag_source": "every_tag_name_comes_from_the_caller_through_--map_EXT=TAG;_sweep_invents_none",
+      "applied_by": "apply_--plan_FILE_--plan_digest_SHA_--yes_only;_the_live_apply_and_review_paths_refuse_tags",
+      "writes": "adds_one_tag_to_the_tag_list_of_planned_files;_existing_tags_kept_in_their_order;_nothing_moved_renamed_created_or_deleted",
+      "reads": "the_tag_list_of_files_sweep_may_tag_never_file_contents_and_never_finder_comments",
+      "new_tag": "no_file_in_the_scanned_folder_carries_it;_finder's_own_tag_list_is_not_readable_without_extra_permissions",
+      "plan_output": "each_tag_with_its_file_count_and_a_new_flag_in_human_and_json_output",
+      "unreadable_state": "a_file_whose_tag_attribute_cannot_be_read_or_parsed_is_listed_and_given_nothing",
+      "journal": "records_each_file's_previous_and_written_tag_bytes_before_the_first_write;_no_journal_refused",
+      "undo": "restores_the_recorded_previous_bytes_only_while_the_file_still_holds_what_apply_wrote;_a_changed_file_is_left_and_named",
+      "status_counts": "moved_counts_files_tagged_for_a_tag_operation"
+    }
+  },
+  "reason": {
+    "code": "done",
+    "retry": "not_needed"
+  }
+}
