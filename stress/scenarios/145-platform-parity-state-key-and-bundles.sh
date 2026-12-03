@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+# Platform parity across sweep, stash, unpack, pack and etudes:
+#
+# 1. All four capability contracts declare macos_and_linux, XDG_STATE_HOME,
+#    macOS-only /usr/bin/security, and unpack's quarantine platform policy.
+# 2. Copied macOS packages (Foo.app) and bundles (Track.logicx) stay whole at
+#    depth 2 and are refused as sweep roots on every platform.
+# 3. sweep apply --map ... --save-routes cleans up a stale pending file via
+#    flock(2) and sweep undo restores the folder byte for byte.
+# 4. stash holds and restores a folder cleanly; pack writes a reproducible
+#    archive; unpack extracts it and reports quarantine honestly (not_applicable
+#    on Linux, absent_on_captured_archive on macOS); etudes history and undo
+#    reverse both pack and unpack records.
+# 5. Under keychain_fenced (macOS sandbox-exec) when available, a first
+#    journalled run mints mode 0600 journal.key with journal_key_files_created=1
+#    and sweep forget --yes removes it.
+# Everything is synthetic, in a temp dir, and removed on exit.
+source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
+exec </dev/null
+require python3 "parses JSON results and inspects file modes" || exit 0
+
+W=$(workdir) || exit 1
+case "$W" in
+  "${TMPDIR:-/tmp}"/*|/private/var/folders/*|/tmp/*|/private/tmp/*) ;;
+  *) echo "refusing to use $W" >&2; exit 1 ;;
+esac
+[ -d "$W" ] || { echo "workdir missing: $W" >&2; exit 1; }
+cleanup() {
+  case "$W" in
+    "${TMPDIR:-/tmp}"/*|/private/var/folders/*|/tmp/*|/private/tmp/*) rm -rf "$W" ;;
+  esac
+  eval "$_stress_state_cleanup"
+}
+trap cleanup EXIT
+cd "$W" || exit 1
+export HOME="$W/home" ETUDE_STATE_DIR="$W/state" SWEEP_GRACE_SECS=0
+mkdir -p "$HOME" "$ETUDE_STATE_DIR"
+
+field() {
+  python3 - "$1" "$2" <<'PY'
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(eval(sys.argv[2], {"r": r}))
+PY
+}
+
+# 1. Contract checks across all four tools.
+for pair in "sweep:$SWEEP" "stash:$STASH" "unpack:$UNPACK" "pack:$PACK"; do
+  name="${pair%%:*}"
+  bin="${pair#*:}"
+  "$bin" contract --json >"$W/contract-$name.json" 2>"$W/contract-$name.err"; code=$?
+  assert_eq 0 "$code" "$name contract --json exits 0"
+  assert_eq "macos_and_linux" "$(field "$W/contract-$name.json" 'r["details"]["limits"]["platform"]')" \
+    "$name contract declares macos_and_linux"
+  assert_eq True "$(field "$W/contract-$name.json" '"XDG_STATE_HOME" in r["details"]["observation_scope"]["environment"]')" \
+    "$name contract declares XDG_STATE_HOME"
+  assert_eq True "$(field "$W/contract-$name.json" 'any("macos_only" in s for s in r["details"]["network"]["subprocesses"])')" \
+    "$name contract labels /usr/bin/security as macOS only"
+done
+assert_eq "macos_only;_reported_as_not_applicable_on_linux" \
+  "$(field "$W/contract-unpack.json" 'r["details"]["quarantine"]["platform"]')" \
+  "unpack contract declares quarantine as macOS only and not_applicable on Linux"
+
+# 2. Copied macOS packages and bundles stay whole at depth 2 and refuse as roots.
+B="$W/bundles"
+mkdir -p "$B/Foo.app/Contents/MacOS" "$B/Track.logicx" "$B/Box"
+for i in 1 2 3 4; do
+  printf 'png %s\n' "$i" >"$B/Foo.app/Contents/MacOS/icon$i.png"
+  printf 'wav %s\n' "$i" >"$B/Track.logicx/bounce$i.wav"
+done
+for i in 1 2 3; do
+  printf 'mesh %s\n' "$i" >"$B/model$i.bpy"
+done
+
+"$SWEEP" "$B" --depth 2 --json >"$W/scan-bundles.json" 2>"$W/scan-bundles.err"; code=$?
+assert_eq 1 "$code" "sweep scan of folder with Foo.app, Track.logicx and unmapped .bpy exits 1 (nothing_to_do)"
+assert_eq True "$(field "$W/scan-bundles.json" 'r["details"]["left_alone"]["packages_skipped"] >= 1')" \
+  "Track.logicx is counted as a skipped package"
+assert_eq True "$(field "$W/scan-bundles.json" 'all(not g["name"] in ("Images", "Audio") for g in r["details"]["groups"])')" \
+  "sweep never enters Foo.app or Track.logicx at depth 2"
+assert_exit 2 "sweep refuses Foo.app as root" -- "$SWEEP" "$B/Foo.app" --json
+assert_exit 2 "sweep refuses Track.logicx as root" -- "$SWEEP" "$B/Track.logicx" --json
+
+# 3. Stale pending profile file is removed via flock(2) during --save-routes.
+printf 'stale\n' >"$ETUDE_STATE_DIR/.sweep-existing-profile.pending"
+"$SWEEP" apply "$B" --map bpy=Box --save-routes --yes --json >"$W/save-routes.json" 2>"$W/save-routes.err"; code=$?
+assert_eq 0 "$code" "sweep apply --map bpy=Box --save-routes exits 0"
+[ ! -e "$ETUDE_STATE_DIR/.sweep-existing-profile.pending" ] \
+  && pass "stale .sweep-existing-profile.pending removed via flock(2)" \
+  || fail "stale .sweep-existing-profile.pending was left behind"
+[ -f "$B/Box/model1.bpy" ] && pass "routed .bpy file moved into Box" || fail "routed .bpy file did not move"
+assert_exit 0 "sweep undo restores routed files" -- "$SWEEP" undo "$B" --json
+[ -f "$B/model1.bpy" ] && pass "sweep undo returned model1.bpy" || fail "sweep undo did not return model1.bpy"
+
+# 4. stash, pack, unpack (quarantine honesty) and etudes history/undo.
+S="$W/stash-room"
+mkdir -p "$S"
+printf 'keep me\n' >"$S/note.txt"
+"$STASH" "$S" --json >"$W/stash.json" 2>"$W/stash.err"; code=$?
+assert_eq 0 "$code" "stash exits 0"
+assert_exit 0 "stash pop restores note.txt" -- "$STASH" pop "$S" --json
+assert_eq "keep me" "$(cat "$S/note.txt")" "stash round-trip preserves exact bytes"
+
+P="$W/pack-src"
+mkdir -p "$P"
+printf 'hello parity\n' >"$P/readme.txt"
+"$PACK" "$P" -o "$W/parity.tar" --json >"$W/pack.json" 2>"$W/pack.err"; code=$?
+assert_eq 0 "$code" "pack exits 0"
+PACK_ID="$(field "$W/pack.json" 'r["details"]["undo"]["id"]')"
+
+"$UNPACK" "$W/parity.tar" --into "$W/parity-out" --json >"$W/unpack.json" 2>"$W/unpack.err"; code=$?
+assert_eq 0 "$code" "unpack exits 0"
+UNPACK_ID="$(field "$W/unpack.json" 'r["details"]["undo"]["id"]')"
+assert_eq "hello parity" "$(cat "$W/parity-out/readme.txt")" "unpack extracted exact bytes"
+if [ "$(uname -s)" = "Darwin" ]; then
+  assert_eq "absent_on_captured_archive" "$(field "$W/unpack.json" 'r["details"]["quarantine"]')" \
+    "macOS unpack reports absent_on_captured_archive for unmarked archive"
+else
+  assert_eq "not_applicable" "$(field "$W/unpack.json" 'r["details"]["quarantine"]')" \
+    "Linux unpack reports quarantine as not_applicable"
+fi
+
+"$ETUDES" history --json >"$W/history.json" 2>"$W/history.err"; code=$?
+assert_eq 0 "$code" "etudes history --json exits 0"
+assert_eq True "$(field "$W/history.json" "any(row['id'] == '$PACK_ID' for row in r['operations']) and any(row['id'] == '$UNPACK_ID' for row in r['operations'])")" \
+  "etudes history lists both pack and unpack records"
+assert_exit 0 "etudes undo removes unpack output" -- "$ETUDES" undo "$UNPACK_ID" --json
+assert_exit 0 "etudes undo removes pack output" -- "$ETUDES" undo "$PACK_ID" --json
+[ ! -e "$W/parity-out" ] && pass "etudes undo removed extracted directory" || fail "extracted directory still exists"
+[ ! -e "$W/parity.tar" ] && pass "etudes undo removed packed archive" || fail "packed archive still exists"
+
+# 5. Local 0600 journal.key creation and destruction when keychain is unavailable.
+if keychain_fence_works; then
+  KF="$W/fenced-state"
+  mkdir -p "$KF" "$W/fenced-dir"
+  printf 'fenced payload\n' >"$W/fenced-dir/a.txt"
+  ETUDE_STATE_DIR="$KF" keychain_fenced "$PACK" "$W/fenced-dir" -o "$W/fenced.tar" --json \
+    >"$W/fenced-pack.json" 2>"$W/fenced-pack.err"; code=$?
+  assert_eq 0 "$code" "keychain-fenced first pack mints journal.key and exits 0"
+  assert_eq True "$(field "$W/fenced-pack.json" 'any(c["name"] == "journal_key_files_created" and c["count"] == 1 for c in r["effects"]["counters"])')" \
+    "first keyless run reports journal_key_files_created=1"
+  mode="$(python3 -c 'import os,sys; print(oct(os.stat(sys.argv[1]).st_mode & 0o777))' "$KF/journal.key")"
+  assert_eq "0o600" "$mode" "minted journal.key has mode 0600"
+  ETUDE_STATE_DIR="$KF" keychain_fenced "$SWEEP" forget --yes >"$W/forget.out" 2>"$W/forget.err"; code=$?
+  assert_eq 0 "$code" "sweep forget --yes removes local journal.key"
+  [ ! -e "$KF/journal.key" ] && pass "journal.key removed by sweep forget" || fail "journal.key survived sweep forget"
+fi

@@ -85,10 +85,24 @@ pub fn journal_key_problem(
     supplied: bool,
     takes_no_journal: bool,
 ) -> String {
+    #[cfg(target_os = "macos")]
     let fix = if supplied {
-        "Fix ETUDE_JOURNAL_KEY, or unset it to use the login keychain."
+        "Fix ETUDE_JOURNAL_KEY, or unset it to use the login keychain.".to_owned()
     } else {
-        "Unlock the login keychain, or set ETUDE_JOURNAL_KEY to 64 hex digits."
+        "Unlock the login keychain, or set ETUDE_JOURNAL_KEY to 64 hex digits.".to_owned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let fix = {
+        let key_file = shown(&etude_core::journal::state_dir().join("journal.key"));
+        if supplied {
+            format!(
+                "Fix ETUDE_JOURNAL_KEY, or unset it to use the key file at {key_file} (mode 0600, readable only by you)."
+            )
+        } else {
+            format!(
+                "Check the key file at {key_file} (mode 0600, readable only by you), or set ETUDE_JOURNAL_KEY to 64 hex digits."
+            )
+        }
     };
     let mut text =
         format!("{tool}: the journal key is unusable: {why}\n{fix} Nothing was changed.");

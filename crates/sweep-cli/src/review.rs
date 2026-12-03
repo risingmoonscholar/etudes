@@ -153,8 +153,15 @@ pub fn run_with(plan: &mut Plan, input: &mut dyn BufRead) -> io::Result<Outcome>
                             // their right, but it must be an informed choice:
                             // the folder is visible in Finder, indexed by
                             // Spotlight, and captured by every backup.
+                            #[cfg(target_os = "macos")]
                             println!(
                                 "\n    \"{}\" will be visible in Finder and Spotlight,\n    \
+                                 and captured by any backup or sync.",
+                                new.trim()
+                            );
+                            #[cfg(not(target_os = "macos"))]
+                            println!(
+                                "\n    \"{}\" will be visible in your file manager and desktop search,\n    \
                                  and captured by any backup or sync.",
                                 new.trim()
                             );

@@ -28,6 +28,12 @@ use std::process::ExitCode;
 use etude_core::plan;
 use etude_core::scan::{self, ScanConfig};
 
+#[cfg(target_os = "macos")]
+const METADATA_BASIS: &str = "filesystem and Finder organization metadata";
+#[cfg(not(target_os = "macos"))]
+const METADATA_BASIS: &str = "filesystem metadata";
+
+#[cfg(target_os = "macos")]
 const USAGE: &str = "\
 sweep: organise the obvious, leave the private alone
 
@@ -39,7 +45,7 @@ USAGE
     sweep apply --plan F --plan-digest SHA --yes
                                  move exactly the saved plan
     sweep PATH --scheme tags --map EXT=TAG --export-plan F
-                                 plan Finder tags to add; nothing is moved
+                                 plan Finder tags to add (macOS only); nothing is moved
     sweep apply PATH --only NAME move one group
     sweep PATH --plan [--intent TEXT] [--proposer EXE]
                                  save the plan privately; prints its plan id
@@ -72,7 +78,7 @@ FLAGS
     --scheme existing use the saved, versioned existing-folder profile. A
                       route moves any number of files; a missing route
                       folder is created only when files move
-    --scheme tags     add Finder tags and move nothing (macOS); needs --map
+    --scheme tags     add Finder tags and move nothing (macOS only); needs --map
     --depth N       recursion depth (default 1, max 8)
     --since N[h|d]  leave files changed in the last N alone (default 1d, 0 off)
     --map EXT=TAG     with --scheme tags: add the tag TAG to files with that
@@ -100,8 +106,8 @@ FLAGS
     --quiet         counts and signals only; never prints a filename
     --explain       print the signal trace for every file
     --allow-sync    proceed even inside a cloud-synced folder
-    --include-tagged  LOUD: also organise Finder-tagged items (default: left
-                      alone and counted). Tags stay on the item; a tagged item
+    --include-tagged  LOUD (macOS only): also organise Finder-tagged items (default:
+                      left alone and counted). Tags stay on the item; a tagged item
                       that would cross volumes is left in place
     --no-journal    apply without recording undo
     --version       print the version and exit
@@ -120,6 +126,102 @@ Sweep decides from filesystem and Finder organization metadata only; it never
 reads file contents to decide. When it moves a file it reads the first and last
 4 KiB, so undo can tell if that file changed. With --scheme tags it reads each
 file's tag list, never its contents, and adds to the list.
+
+There is one exception, and only when you ask for it: the built-in proposer,
+run by --plan with --intent (or --proposer builtin). It reads at most the
+first 4 KiB of text files the plan may already move, on this machine, to match
+them to the folders your intent names. Sweep checks what it proposes like any
+other proposal. --proposer none turns it off.";
+
+#[cfg(not(target_os = "macos"))]
+const USAGE: &str = "\
+sweep: organise the obvious, leave the private alone
+
+USAGE
+    sweep [PATH] [FLAGS]         analyse and build a plan; changes nothing
+    sweep review PATH            walk each group, rename or skip, then apply
+    sweep apply PATH --yes       scan again; move every group found then
+    sweep PATH --export-plan F   save the plan to F, a new file outside PATH
+    sweep apply --plan F --plan-digest SHA --yes
+                                 move exactly the saved plan
+    sweep PATH --scheme tags --map EXT=TAG --export-plan F
+                                 plan Finder tags to add (macOS only); nothing is moved
+    sweep apply PATH --only NAME move one group
+    sweep PATH --plan [--intent TEXT] [--proposer EXE]
+                                 save the plan privately; prints its plan id
+    sweep apply --plan-id ID --yes [--remember]
+                                 apply exactly that saved plan (also written
+                                 sweep --apply ID --yes)
+    sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT
+    sweep propose --plan-id ID --proposal P
+                                 check per-file decisions against a saved
+                                 plan and write a new plan; moves nothing
+    sweep undo [PATH]            reverse the most recent apply, or that folder's
+    sweep undo --id ID           reverse exactly one apply, opening only its record
+    sweep status --id ID --json  report one encrypted journal without names
+    sweep status PATH --json     report that folder's journals, newest first
+    sweep forget                 remove sweep's journals; ask before destroying
+                                 a key stash also relies on
+    sweep verify                 print sweep's own privacy posture
+    sweep contract --json        print the versioned capability contract
+    sweep lesson [N]             seven exercises against a folder you throw away
+
+FLAGS
+    --map EXT=Folder  route an unknown extension into a folder, this run only
+                      (repeatable; refusals still win; journal required)
+    --save-routes    apply: remember --map routes after all moves succeed
+                      (existing direct folders only; journal required).
+                      Undo moves files back but keeps saved routes
+    --scheme folders  group by file type and other built-in folder rules (default).
+                      A new folder needs 3 or more files; a folder of that
+                      name already here takes any number
+    --scheme existing use the saved, versioned existing-folder profile. A
+                      route moves any number of files; a missing route
+                      folder is created only when files move
+    --scheme tags     add Finder tags and move nothing (macOS only); needs --map
+    --depth N       recursion depth (default 1, max 8)
+    --since N[h|d]  leave files changed in the last N alone (default 1d, 0 off)
+    --map EXT=TAG     with --scheme tags (macOS only): add the tag TAG to files with
+                      that extension. Tags a file already has stay. Sweep never
+                      makes up a tag; the plan marks each new one
+    --json          machine-readable results on stdout (for agents)
+    --export-plan F save a private bound plan outside the selected tree
+    apply --plan F --plan-digest SHA --yes applies that exact observed plan
+    --proposal P    propose: a JSON file of per-file folder decisions
+    --plan          save the bound plan in sweep's private plan cache and
+                      print its plan id (kept 24 hours, at most 64 plans)
+    --intent TEXT   with --plan: what you want, recorded in the plan and
+                      passed to a proposer (1 to 512 bytes). With no
+                      --proposer, the built-in one answers it, on this
+                      machine, e.g. 'invoices into Finance'
+    --proposer EXE  with --plan: run EXE (no shell), send it the eligible
+                      files as JSON, and check its proposal like `propose`.
+                      `builtin` is the built-in proposer; `none` runs none
+    --remember      apply a proposed plan: save the ways it differed from
+                      sweep's grouping to sweep-preferences.toml after
+                      every move succeeds. Undo keeps saved preferences
+    --no-memory     plan without the saved preferences
+    --progress-json bounded versioned progress on stderr for apply, review or undo
+    --quiet         counts and signals only; never prints a filename
+    --explain       print the signal trace for every file
+    --allow-sync    proceed even inside a cloud-synced folder
+    --include-tagged  LOUD (macOS only): also organise Finder-tagged items
+    --no-journal    apply without recording undo
+    --version       print the version and exit
+    --inspect-content  read text file contents to refuse MORE files
+                       (asks first; never affects where anything moves)
+
+KEY
+    ETUDE_JOURNAL_KEY  64 hex digits (32 random bytes), overrides journal.key
+                       (mode 0600, readable only by you, in the state folder).
+                       Retain the same key for undo; see README for setup.
+
+Only `apply` changes anything: it moves files. Files that look like personal
+records are never moved, in any mode.
+
+Sweep decides from filesystem metadata only; it never reads file contents to
+decide. When it moves a file it reads the first and last 4 KiB, so undo can
+tell if that file changed.
 
 There is one exception, and only when you ask for it: the built-in proposer,
 run by --plan with --intent (or --proposer builtin). It reads at most the
@@ -335,14 +437,17 @@ fn cmd_status(args: &[String]) -> ExitCode {
         Ok(None) => {
             etude_core::scan::record_read_outcome("key_material", false);
             set_journal_key_reason();
+            #[cfg(target_os = "macos")]
+            let missing =
+                "there is no key in the login keychain, so undo records cannot be read".to_owned();
+            #[cfg(not(target_os = "macos"))]
+            let missing = format!(
+                "there is no key file at {} (readable only by you), so undo records cannot be read",
+                etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+            );
             eprintln!(
                 "{}",
-                etude_cli_support::journal_key_problem(
-                    "sweep",
-                    &"there is no key in the login keychain, so undo records cannot be read",
-                    false,
-                    false,
-                )
+                etude_cli_support::journal_key_problem("sweep", &missing, false, false)
             );
             return ExitCode::from(2);
         }
@@ -746,6 +851,7 @@ fn failure(
 /// The lesson is in the binary rather than in a README because a tool that
 /// cannot teach itself is a tool you have to be handheld through. It never
 /// runs a command for you: reading output you did not ask for teaches nothing.
+#[cfg(target_os = "macos")]
 const LESSON: &[(&str, &str)] = &[
     (
         "Point it at a folder",
@@ -807,6 +913,111 @@ const LESSON: &[(&str, &str)] = &[
          \n\
          Finder returns to before the apply in step 4. Run it again and it goes\n\
          back another step, to before the one group you moved in step 3.\n\
+         \n\
+             sweep undo\n\
+             sweep undo Desktop\n\
+         \n\
+         Each run reverses the most recent apply that has not been reversed yet.\n\
+         Naming a folder finds that folder's, which is what makes two applies to\n\
+         two different folders both reachable.\n\
+         \n\
+         That worked because the apply wrote a journal. Skip the journal and you\n\
+         give up the undo:\n\
+         \n\
+             sweep apply Desktop --yes --no-journal\n\
+             sweep undo\n\
+         \n\
+         It refuses. Nothing recorded where anything came from.",
+    ),
+    (
+        "Destroy what it remembered",
+        "    sweep undo\n\
+         \n\
+         It refuses now: everything it recorded has already been put back.\n\
+         \n\
+         The journal is still on disk. It can no longer undo anything, and it is\n\
+         still an index of your filenames for the rest of its thirty days. That\n\
+         is what this removes:\n\
+         \n\
+             sweep forget\n\
+         \n\
+         It asks first, because a key stash can rely on the same store. Read\n\
+         what it asks before answering.",
+    ),
+    (
+        "Make it state its promise",
+        "    sweep verify\n\
+         \n\
+         In step 3 you tried to break the promise and could not. This is that\n\
+         promise written down by the tool itself, and it is the thing to argue\n\
+         with if you want to argue with anything.\n\
+         \n\
+         A tool that tells you its posture can be checked against its own\n\
+         behaviour. One that does not has to be trusted.",
+    ),
+];
+
+#[cfg(not(target_os = "macos"))]
+const LESSON: &[(&str, &str)] = &[
+    (
+        "Point it at a folder",
+        "    mkdir -p ~/sweep-practice && cd ~/sweep-practice\n\
+             mkfx Desktop && sweep Desktop\n\
+         \n\
+         A hundred plausible files, and a plan for them. Nothing moved.\n\
+         \n\
+         Open the folder in your file manager and leave the window visible. Every\n\
+         step after this is worth watching happen.\n\
+         \n\
+         Find the line saying some files look like personal records and were\n\
+         not touched. Open one. That is the file this tool exists to not\n\
+         touch.\n\
+         \n\
+         `mkfx` builds throwaway fixtures and ships with the etudes source. Any\n\
+         folder of junk works as well.",
+    ),
+    (
+        "Ask why",
+        "    sweep Desktop --explain\n\
+         \n\
+         Every file, and the signals that placed it. This is how you disagree\n\
+         with a grouping instead of just distrusting it.\n\
+         \n\
+         Contents were not read to decide. The signals are filesystem metadata.\n\
+         \n\
+         The same plan comes in two other shapes:\n\
+         \n\
+             sweep Desktop --json     for something that will parse it\n\
+             sweep Desktop --quiet    counts only, never a filename",
+    ),
+    (
+        "Move one group instead of all of them",
+        "    sweep apply Desktop --only Screenshots\n\
+         \n\
+         All-or-nothing is a bad default for someone else's folder. Run the\n\
+         plan, pick one name out of it, move only that.\n\
+         \n\
+             sweep review Desktop\n\
+         \n\
+         Same idea, one group at a time, with a chance to rename before it\n\
+         moves.",
+    ),
+    (
+        "Try to move a personal record",
+        "    sweep apply Desktop --yes\n\
+         \n\
+         Watch your file manager. Groups move. Now look for the file you opened in step 1.\n\
+         \n\
+         It is still there. There is no flag in `sweep help` that moves it, and\n\
+         that is the claim the whole tool rests on. A refusal you can override\n\
+         is not a refusal.",
+    ),
+    (
+        "Put it back",
+        "    sweep undo\n\
+         \n\
+         Your file manager returns to before the apply in step 4. Run it again and it\n\
+         goes back another step, to before the one group you moved in step 3.\n\
          \n\
              sweep undo\n\
              sweep undo Desktop\n\
@@ -2253,9 +2464,7 @@ fn scan_and_plan(
     match inspect::consent_interactive() {
         Ok(true) => {}
         Ok(false) => {
-            println!(
-                "  Contents were not read. Continuing on filesystem and Finder organization metadata.\n"
-            );
+            println!("  Contents were not read. Continuing on {METADATA_BASIS}.\n");
             let proposed = plan_for(&scheme, &outcome, None);
             return Ok((proposed, None, scheme));
         }
@@ -2817,7 +3026,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     }
     if plan.groups.is_empty() {
         println!(
-            "\nScanned {}  ·  filesystem and Finder organization metadata{}  ·  sweep {}",
+            "\nScanned {}  ·  {METADATA_BASIS}{}  ·  sweep {}",
             etude_cli_support::counted(plan.scanned, "item", "items"),
             if proposer_read > 0 {
                 ", and the contents of some text files"
@@ -3536,9 +3745,9 @@ fn blocked_folders(p: &plan::Plan) -> Vec<&str> {
 fn render(p: &plan::Plan, quiet: bool, explain: bool, read_contents: bool, next: &[String]) {
     // This line must never claim more restraint than actually happened.
     let basis = if read_contents {
-        "filesystem and Finder organization metadata, and the contents of some text files"
+        format!("{METADATA_BASIS}, and the contents of some text files")
     } else {
-        "filesystem and Finder organization metadata  ·  no contents read to decide"
+        format!("{METADATA_BASIS}  ·  no contents read to decide")
     };
     println!(
         "\nScanned {}  ·  {basis}  ·  sweep {}\n",
@@ -6944,12 +7153,24 @@ fn forget_key_gate(args: &[String], stash_present: bool, is_tty: bool) -> Forget
 fn forget_shared_key_consent() -> bool {
     use std::io::{self, Write};
 
+    #[cfg(target_os = "macos")]
     println!(
         "\n\
   sweep and stash share one keychain key.\n\
   Destroying it will make any live stash permanently unrecoverable.\n\
   The holding directory stays. Nothing can open it.\n"
     );
+    #[cfg(not(target_os = "macos"))]
+    {
+        let key_file = etude_keep::state_dir().join(etude_keep::KEY_FILE);
+        println!(
+            "\n\
+  sweep and stash share one journal key at {} (mode 0600, readable only by you).\n\
+  Destroying it will make any live stash permanently unrecoverable.\n\
+  The holding directory stays. Nothing can open it.\n",
+            etude_cli_support::shown(&key_file)
+        );
+    }
     print!("  destroy the shared key anyway? [y/N] > ");
     let _ = io::stdout().flush();
     let mut line = String::new();
@@ -6976,12 +7197,18 @@ fn destroy_shared_key() -> ExitCode {
                 etude_cli_support::shown(&key_file)
             );
         } else {
+            #[cfg(target_os = "macos")]
             println!("Destroyed the journal key in the keychain.");
+            #[cfg(not(target_os = "macos"))]
+            println!(
+                "No journal key file at {} to destroy.",
+                etude_cli_support::shown(&key_file)
+            );
         }
         println!("Undo is no longer possible for any past run.");
         ExitCode::SUCCESS
     } else {
-        if local {
+        if local || !cfg!(target_os = "macos") {
             eprintln!(
                 "sweep: could not confirm the journal key was destroyed. It may still exist.\n\
                  Check {}.",
@@ -7026,10 +7253,25 @@ fn refuse_shared_key_destroy(removed_nothing: bool) -> ExitCode {
 /// removes it, and this says how, without reading the key to sort them.
 fn explain_kept_stash_records(records: &[PathBuf], shown_dir: &str) {
     const LISTED: usize = 10;
+    #[cfg(target_os = "macos")]
     let key = if std::env::var_os("ETUDE_JOURNAL_KEY").is_some() {
-        "the key in ETUDE_JOURNAL_KEY, which forget cannot destroy, or the keychain key"
+        "the key in ETUDE_JOURNAL_KEY, which forget cannot destroy, or the keychain key".to_owned()
     } else {
-        "ETUDE_JOURNAL_KEY, or the keychain key that forget destroys if you agree"
+        "ETUDE_JOURNAL_KEY, or the keychain key that forget destroys if you agree".to_owned()
+    };
+    #[cfg(not(target_os = "macos"))]
+    let key = {
+        let key_file =
+            etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE));
+        if std::env::var_os("ETUDE_JOURNAL_KEY").is_some() {
+            format!(
+                "the key in ETUDE_JOURNAL_KEY, which forget cannot destroy, or the key file at {key_file}"
+            )
+        } else {
+            format!(
+                "ETUDE_JOURNAL_KEY, or the key file at {key_file} that forget destroys if you agree"
+            )
+        }
     };
     eprintln!(
         "sweep: {} in {shown_dir}. Forget keeps them, because they may still restore files.\n\
@@ -7052,11 +7294,18 @@ fn explain_kept_stash_records(records: &[PathBuf], shown_dir: &str) {
     }
 }
 
-/// Said before `--yes` destroys the keychain key while stash records exist:
+/// Said before `--yes` destroys the shared key while stash records exist:
 /// the records it made stop opening, and their files stay where stash put them.
 fn warn_stash_records_lose_their_key(count: usize) {
+    #[cfg(target_os = "macos")]
+    let target = "the keychain key".to_owned();
+    #[cfg(not(target_os = "macos"))]
+    let target = format!(
+        "the journal key at {}",
+        etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+    );
     eprintln!(
-        "sweep: --yes destroys the keychain key now. {} made with it will no longer\n\
+        "sweep: --yes destroys {target} now. {} made with it will no longer\n\
          \x20      open, and their files stay in the hidden .stash- folders. To keep them,\n\
          \x20      do not use --yes: pop each first with `stash pop --id ID`, then forget.",
         etude_cli_support::counted(count, "stash record", "stash records")
@@ -7181,6 +7430,28 @@ fn verify() -> ExitCode {
         })
         .unwrap_or(0);
 
+    #[cfg(target_os = "macos")]
+    let tags_block = "\
+    Finder tags            whether one is present, never its name; only
+                           --scheme tags reads a file's tag list, to add to
+                           it. Finder comments are never read
+    one exception          if a tag lands on a file while sweep is moving it
+                           and the file cannot be moved back because its
+                           original place has been taken, sweep leaves it
+                           where it is, counts it as an item it could not
+                           return, and records that in the journal";
+    #[cfg(not(target_os = "macos"))]
+    let tags_block = "\
+    Finder tags            not applicable on Linux (macOS only)";
+
+    #[cfg(target_os = "macos")]
+    let encryption_line = "XChaCha20-Poly1305, keychain or ETUDE_JOURNAL_KEY";
+    #[cfg(not(target_os = "macos"))]
+    let encryption_line = format!(
+        "XChaCha20-Poly1305, {} (mode 0600, readable only by you) or ETUDE_JOURNAL_KEY",
+        etude_cli_support::shown(&dir.join(etude_keep::KEY_FILE))
+    );
+
     println!(
         "
 sweep {v}
@@ -7192,7 +7463,7 @@ sweep {v}
                            links no socket symbols.
 
   What it reads
-    to decide              filesystem and Finder organization metadata only;
+    to decide              {METADATA_BASIS} only;
                            never file contents
     the built-in proposer  only with --plan and --intent (or --proposer
                            builtin): at most the first 4 KiB of text files
@@ -7200,18 +7471,11 @@ sweep {v}
                            turns it off
     when it moves a file   the first and last 4 KiB, so undo can tell if that
                            file changed
-    Finder tags            whether one is present, never its name; only
-                           --scheme tags reads a file's tag list, to add to
-                           it. Finder comments are never read
-    one exception          if a tag lands on a file while sweep is moving it
-                           and the file cannot be moved back because its
-                           original place has been taken, sweep leaves it
-                           where it is, counts it as an item it could not
-                           return, and records that in the journal
+{tags_block}
 
   What is on this machine
     journals held          {count} in {dir}
-    journal encryption     XChaCha20-Poly1305, keychain or ETUDE_JOURNAL_KEY
+    journal encryption     {encryption_line}
     journal path synced    {synced}
     journal expiry         {ttl} days
 
@@ -7223,7 +7487,7 @@ sweep {v}
 
   Verify these claims yourself
     cargo test                     the full suite
-    scripts/no-network-test.sh     the suite with sockets denied by the OS
+    scripts/no-network-test.sh     the suite with sockets denied by the OS (macOS)
 
   Destroy sweep's journals:  sweep forget
     The key is shared with stash, so it goes only when no stash journal is

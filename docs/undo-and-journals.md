@@ -342,10 +342,21 @@ after this pop started, so nothing was restored."
 
 ## Where journals live
 
-Journals are namespaced per tool and share `~/Library/Application
-Support/etudes`, so `sweep undo` and `stash pop` cannot reverse each other's
-work. The files are named `sweep-ID.journal`, `stash-ID.journal`,
-`unpack-ID.journal` and `pack-ID.journal`.
+Journals are namespaced per tool and share one state directory, so `sweep undo`
+and `stash pop` cannot reverse each other's work. The files are named
+`sweep-ID.journal`, `stash-ID.journal`, `unpack-ID.journal` and
+`pack-ID.journal`.
+
+- **Override (`ETUDE_STATE_DIR`)**: takes precedence on every platform.
+- **macOS**: `~/Library/Application Support/etudes` (`XDG_STATE_HOME` is ignored).
+- **Linux**: `$XDG_STATE_HOME/etudes`, defaulting to `$HOME/.local/state/etudes`
+  when `XDG_STATE_HOME` is unset, empty, or relative, per the
+  [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir/0.8/)
+  (which places persistent actions history and undo history in `$XDG_STATE_HOME`).
+  If an earlier Linux build from source already created
+  `~/Library/Application Support/etudes` and the XDG folder does not exist yet,
+  the tools keep using the existing folder so undo history is never silently
+  orphaned, and print the `mv` command once on standard error.
 
 ## Encrypted undo without a login keychain
 
@@ -377,24 +388,34 @@ be able to read them. Unset the variable when the session is finished.
 
 ### When no keychain can be used
 
-Over SSH or in CI the login keychain is often out of reach. If
-`ETUDE_JOURNAL_KEY` is not set and the state folder holds no undo records, the
-first run that keeps a record makes a random key file there, `journal.key`,
-readable only by you (mode 0600). Later runs read that file before trying the
-keychain.
+On Linux there is no login keychain integration (Secret Service / D-Bus is not
+used), and on macOS over SSH or in CI the login keychain is often out of reach.
+If `ETUDE_JOURNAL_KEY` is not set and the state folder holds no undo records,
+the first run that keeps a record makes a random 256-bit key file there,
+`journal.key`, readable only by you (mode `0600`), written via a private
+temporary file, hard-linked atomically, and read back before use. Later runs
+read that file directly (never invoking `/usr/bin/security` on Linux, and
+before consulting the keychain on macOS). Read-only commands (`sweep status`,
+`stash status`, `etudes history`) never create `journal.key` when absent.
 
-- The run that makes the file prints
-  `etudes: created local journal key at PATH (0600)` on standard error. With
-  `--json`, its result has the counter `journal_key_files_created` with count
-  1 in `effects.counters`. A run that made no key file has no such counter.
+- On Linux, the run that makes the file prints
+  `etudes: created journal key at PATH (mode 0600, readable only by you)` on
+  standard error (on macOS, `etudes: created local journal key at PATH (0600)`).
+  With `--json`, its result has the counter `journal_key_files_created` with
+  count 1 in `effects.counters`. A run that made no key file has no such
+  counter.
+- On Linux, `journal.key` is refused if it is a symlink, not a regular file,
+  malformed, or readable by group or others (any `0077` mode bit set).
 - The key file sits in the same folder as the records it protects. Anyone who
   can read that folder, or a backup of it, can read the records: the names and
   paths of the files a tool handled and hashes of their contents, not the
-  contents themselves. Set
-  `ETUDE_JOURNAL_KEY` to keep the key somewhere else.
+  contents themselves. Set `ETUDE_JOURNAL_KEY` (for example from a secret
+  manager) to keep the key outside the state folder.
 - If the state folder already holds undo records and no key can be had, the
   tool refuses with exit 2 and the reason `journal_key_unavailable`. Making a
   second key would leave those records unreadable.
+- `sweep forget` removes `journal.key` when destroying the shared key (after
+  asking or requiring `--yes` if stash records exist).
 
 The encrypted journal format and cipher are unchanged. `sweep forget` cannot
 destroy a supplied key and refuses key destruction while the variable is set;

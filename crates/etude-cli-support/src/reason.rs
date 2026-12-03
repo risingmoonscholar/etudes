@@ -290,7 +290,7 @@ pub const CODES: &[CodeSpec] = &[
             "unpack:extract",
             "pack:pack",
         ],
-        explanation: "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain.",
+        explanation: "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY, unlock the login keychain (macOS), or check journal.key (Linux).",
     },
     CodeSpec {
         code: Code::JournalWriteFailed,

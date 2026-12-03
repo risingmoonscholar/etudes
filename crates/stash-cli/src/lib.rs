@@ -32,6 +32,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use etude_core::plan::{Group, Plan, Signal};
 use etude_core::scan::{self, ScanConfig};
 
+#[cfg(target_os = "macos")]
 const USAGE: &str = "\
 stash: clean now, decide later
 
@@ -92,6 +93,68 @@ files sweep would refuse to organise. Hidden items are left in place, and it
 says how many. A tagged item that would have to cross volumes is the one thing
 it leaves, because the copy would drop the tag; it then says the folder is NOT
 clear.
+That is deliberate: clearing a folder for a screen share means clearing it.
+With a journal, everything is reversible. stash prints what it took.";
+
+#[cfg(not(target_os = "macos"))]
+const USAGE: &str = "\
+stash: clean now, decide later
+
+USAGE
+    stash [PATH] [--for DURATION]   move everything into a hidden holding folder
+    --reason TEXT                   stash/select: say why; shown by status (max 256 bytes)
+    --ttl DURATION                  stash/select: let `stash gc` purge it after DURATION
+    stash select PATH...           stash exactly the chosen items; folders move whole
+    stash select --from0 FILE|-     read NUL-terminated UTF-8 paths; '-' reads stdin
+    --into FOLDER                   where stash select keeps what it holds
+    stash pop --id ID               restore exactly one operation
+    stash pop --id ID --item ITEM   restore one item from an operation
+    stash restore ID FILE           restore one item by its name or relative path
+                                    (also: stash pop ID FILE, --id ID --file FILE)
+    stash pop ID                    restore an operation id directly
+    stash pop [PATH]                restore the unique batch for PATH (or here)
+    stash pop [PATH] --latest       restore the latest live batch; no PATH means all
+    stash pop [PATH] --if-due       pop only if the deadline has passed;
+                                    exit 2 when early, 1 when nothing stashed,
+                                    3 when there is no folder at PATH
+    stash status [PATH]             what is stashed, and when it is due back
+    stash inspect --id ID           inspect item ids and what remains held
+    stash status --all              every stash this machine's journals know,
+                                    paths redacted; --paths shows them to a
+                                    person at a terminal
+    --show-origins                  status/list: show each stash's folder and the
+                                    folders its items came from, to any caller
+                                    that asks (an agent included). Never the
+                                    default; never file names
+    stash list                      the same as status; both show bytes held,
+                                    age and reason, and change nothing
+    stash gc [--dry-run]            permanently delete what --ttl batches hold once
+                                    expired; batches without --ttl are never purged
+    --no-gc                         stash/select: do not purge expired --ttl
+                                    batches after this stash (by default a
+                                    stash ends by doing what `stash gc` does)
+    stash contract --json           print the versioned capability contract
+    --no-journal                    folder mode only; removes undo. stash select needs undo
+    --allow-home                    stash your whole home folder; refused without it
+    --json                          machine-readable output (for agents)
+    --progress-json                 bounded versioned progress on stderr while
+                                    items move or restore
+    --export-plan FILE               save a private bound plan, without moving
+    --plan FILE --plan-digest SHA     apply exactly what was exported
+    --version                       print the version and exit
+    stash help
+
+DURATION
+    30m  2h  3d  1w        default: no deadline, restore whenever
+                           --for is a reminder only and never deletes anything
+
+KEY
+    ETUDE_JOURNAL_KEY  64 hex digits (32 random bytes), overrides journal.key
+                       (mode 0600, readable only by you, in the state folder).
+                       Retain the same key for undo; see README for setup.
+
+stash moves everything sweep can see, including the files sweep would refuse
+to organise. Hidden items are left in place, and it says how many.
 That is deliberate: clearing a folder for a screen share means clearing it.
 With a journal, everything is reversible. stash prints what it took.";
 
@@ -4239,14 +4302,17 @@ fn cmd_status_id(args: &[String]) -> ExitCode {
     let key = match etude_keep::key_if_present() {
         Ok(Some(key)) => key,
         Ok(None) => {
+            #[cfg(target_os = "macos")]
+            let missing =
+                "there is no key in the login keychain, so undo records cannot be read".to_owned();
+            #[cfg(not(target_os = "macos"))]
+            let missing = format!(
+                "there is no key file at {} (readable only by you), so undo records cannot be read",
+                etude_cli_support::shown(&etude_keep::state_dir().join(etude_keep::KEY_FILE))
+            );
             eprintln!(
                 "{}",
-                etude_cli_support::journal_key_problem(
-                    "stash",
-                    &"there is no key in the login keychain, so undo records cannot be read",
-                    false,
-                    false,
-                )
+                etude_cli_support::journal_key_problem("stash", &missing, false, false)
             );
             return refuse(etude_cli_support::reason::Code::JournalKeyUnavailable);
         }

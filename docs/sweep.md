@@ -101,7 +101,7 @@ and the plan says which folder would take them.
 
 ### Tag files, move nothing
 
-`sweep --scheme tags` adds Finder tags and moves nothing. You name the tag for
+`sweep --scheme tags` (macOS only) adds Finder tags and moves nothing. You name the tag for
 each extension with `--map EXT=TAG`. The tag can be one you already use, a new
 one an agent proposes, or a new one you asked for. Sweep never makes up a tag.
 
@@ -151,8 +151,11 @@ $ sweep apply --plan ~/plan.bin --plan-digest <digest> --yes
 ### Use folders you already have
 
 `sweep --scheme existing PATH` reads the plain profile
-`~/Library/Application Support/etudes/sweep-existing-profile.toml` (or the same
-filename under `ETUDE_STATE_DIR` when that variable is set).
+`sweep-existing-profile.toml` in the state folder:
+`~/Library/Application Support/etudes/sweep-existing-profile.toml` on macOS,
+`$XDG_STATE_HOME/etudes/sweep-existing-profile.toml` (default
+`~/.local/state/etudes/sweep-existing-profile.toml`) on Linux, or under
+`ETUDE_STATE_DIR` when that variable is set.
 Use `sweep apply PATH --map bpy="Blender Files" --save-routes --yes` to remember
 validated routes after every planned move succeeds. The destination must already
 be a direct visible folder. Conflicts refuse before moving anything; failed or
@@ -195,9 +198,9 @@ exported plan, and refuses replay if the profile changes.
 | State | Current behavior |
 |---|---|
 | locked | An unreadable subtree is counted and the scan reports incomplete; visible siblings remain usable. A selected folder that cannot be read at all is an error (exit 3, `permission_denied`) that names the folder and what to do next. |
-| immutable | A file or folder with the locked flag (Finder's Locked box, `chflags uchg` or `schg`) is left in place and counted, and the summary says how to clear it. A folder with the flag is not entered. Apply checks again before each move. A locked root or destination folder refuses the plan before any move. Sweep reads the flag from the metadata it already has. |
+| immutable | A file or folder with the immutable or append-only flag (macOS: Finder's Locked box, `chflags uchg` or `schg`; Linux: `chattr +i` / `+a` inspected via `statx(2)`/`FS_IOC_GETFLAGS`, or FAT `ATTR_SYS` with `sys_immutable`) is left in place and counted, and the summary says how to clear it (`chflags` on macOS, `chattr` or `fatattr` on Linux). A folder with the flag is not entered. Apply checks again before each move. A locked root or destination folder refuses the plan before any move. |
 | invisible | Hidden entries are skipped and counted. Unreadable entries are separately reported as incomplete. |
-| alias | Finder aliases are skipped by the kIsAlias flag in FinderInfo, without resolving them or reading their contents. Symlinks are skipped during scans; selected parent aliases are resolved for overlap checks. |
+| alias | Finder aliases (macOS only) are skipped by the kIsAlias flag in FinderInfo, without resolving them or reading their contents. Symlinks are skipped during scans; selected parent aliases are resolved for overlap checks. |
 | iCloud placeholder | Dot-prefixed `.icloud` stubs are skipped as hidden entries, not grouped as their missing original file. |
 | coordinated write | Recognized in-flight filename suffixes and recent modification times are held. Sweep does not query File Provider coordination, so those checks do not prove that no coordinated write is active. |
 
@@ -209,7 +212,7 @@ The four main plan-level refusal groups are named in the output with counts.
 A count with no reason beside it is the defect this project keeps finding in
 itself.
 
-**Finder-tagged items.** A file or folder with a Finder tag is organisation
+**Finder-tagged items (macOS only).** A file or folder with a Finder tag is organisation
 you may be using, so sweep leaves it where it is and says how many
 (`1 Finder-tagged item was left alone`). It asks only whether a tag is
 present: it never reads the tag names (only `--scheme tags` does, to add to
@@ -257,7 +260,8 @@ $ sweep ~/Downloads
 
 ### What it does not protect
 
-By default sweep groups files from filesystem and Finder metadata. A move
+By default sweep groups files from filesystem metadata (and Finder organization
+metadata on macOS). A move
 reads the first and last 4 KiB so undo can tell if the file changed. With
 `--plan --intent TEXT` or `--plan --proposer builtin`, the built-in proposer
 can read the first 4 KiB of eligible text files when choosing a destination.
@@ -309,7 +313,8 @@ the counts recorded so far and no undo step. `etudes history --tool sweep` lists
 ## Rules the tools share
 
 **Folder names are visible.** A folder named `Tax return 2024` can appear
-in Finder, Spotlight and backups. Sweep uses built-in groups unless you
+in your file manager (Finder and Spotlight on macOS), desktop search and
+backups. Sweep uses built-in groups unless you
 choose a route, supply a mapping or use a proposer. Interactive review also
 lets you choose a name.
 

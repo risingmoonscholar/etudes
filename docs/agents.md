@@ -83,11 +83,14 @@ request on stdin and writes a proposal on stdout. See [the built-in proposer](sw
 ## Where the journal key comes from
 
 A tool takes its journal key from `ETUDE_JOURNAL_KEY`, then from `journal.key`
-in the state folder, then from the login keychain. An agent host often has no
-usable keychain. There, the first run that keeps a record makes `journal.key`
-itself, and that run's result has the counter `journal_key_files_created` in
-`effects.counters`. From then on the key sits beside the records it protects.
-Set `ETUDE_JOURNAL_KEY` in the tool's environment to keep it elsewhere.
+in the state folder (`~/Library/Application Support/etudes` on macOS,
+`$XDG_STATE_HOME/etudes` defaulting to `~/.local/state/etudes` on Linux, or
+`ETUDE_STATE_DIR`), then on macOS from the login keychain. On Linux (and on a
+macOS agent host with no usable keychain), the first run that keeps a record
+makes `journal.key` (mode `0600`, readable only by you) itself, and that run's
+result has the counter `journal_key_files_created` in `effects.counters`. From
+then on the key sits beside the records it protects. Set `ETUDE_JOURNAL_KEY` in
+the tool's environment to keep it elsewhere.
 [Journal keys](undo-and-journals.md#when-no-keychain-can-be-used)
 
 ## Running as root, such as in a container

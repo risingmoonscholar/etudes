@@ -61,14 +61,17 @@ limits, three repetitions each (18 trials), and prints
 This maximum describes that fixture on that host; larger or faster extractions
 can overshoot further. There is no guaranteed maximum overshoot.
 
-## Download quarantine on extracted archives
+## Download quarantine on extracted archives (macOS only)
 
-Unpack captures `com.apple.quarantine` from the same no-follow source descriptor
-used to copy the archive. A change to that attribute during copying refuses the
-operation. After junk removal and wrapper flattening, unpack applies the captured
-opaque value to every final file and directory, including the destination root,
-and reads it back before publishing. Attribute values are never printed. A source
-without that attribute does not cause unpack to add one.
+On macOS, unpack captures `com.apple.quarantine` from the same no-follow source
+descriptor used to copy the archive. On Linux, `com.apple.quarantine` does not
+exist: unpack does not claim to have checked it and reports
+`"quarantine": "not_applicable"` in `--json` output. On macOS, a change to that
+attribute during copying refuses the operation. After junk removal and wrapper
+flattening, unpack applies the captured opaque value to every final file and
+directory, including the destination root, and reads it back before publishing.
+Attribute values are never printed. A source without that attribute does not
+cause unpack to add one.
 
 On macOS 27.0.1 (26A434), synthetic raw-extractor probes observed `/usr/bin/unzip
 -o -q` and `/usr/bin/tar -xf/-xzf/-xjf/-xJf` propagating the archive mark; repeated
@@ -92,7 +95,7 @@ Sources: Apple's [getxattr(2)](https://developer.apple.com/library/archive/docum
 and [fsetxattr(2)](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/fsetxattr.2.html)
 document descriptor access, absent attributes, and unsupported storage. Extractor
 propagation and exFAT storage are measured behavior, rather than promises inferred
-from these manuals. The unpack capability declaration is version 12 and the result
-envelope is version 4. `docs/contracts/v12/unpack.json` is the canonical pin and
+from these manuals. The unpack capability declaration is version 13 and the result
+envelope is version 4. `docs/contracts/v13/unpack.json` is the canonical pin and
 `v1/unpack.json` mirrors it; earlier pins stay immutable. `unpack contract --json`
 prints the current declaration.

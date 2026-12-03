@@ -264,19 +264,35 @@ pub struct Saved {
 const PENDING_PREFIX: &str = ".sweep-existing-profile.";
 const PENDING_SUFFIX: &str = ".pending";
 
-// Darwin SDK sys/fcntl.h. O_EXLOCK takes the lock in the same call that
-// creates the file, so no other process can see it unlocked while its
-// writer is alive.
-#[cfg(target_os = "macos")]
-pub(crate) const O_NOFOLLOW: i32 = 0x100;
-#[cfg(target_os = "macos")]
-const O_NONBLOCK: i32 = 0x4;
-#[cfg(target_os = "macos")]
-pub(crate) const O_EXLOCK: i32 = 0x20;
+// `getuid(2)` is standard POSIX on macOS and Linux:
+// https://man7.org/linux/man-pages/man2/getuid.2.html
+// `flock(2)` applies an advisory lock tied to the open file description on
+// both macOS and Linux (unlike macOS-only `O_EXLOCK`, Linux `open(2)` has no
+// open-time lock flag):
+// https://man7.org/linux/man-pages/man2/flock.2.html
+// https://man7.org/linux/man-pages/man2/open.2.html
+// `LOCK_EX` (2) and `LOCK_NB` (4) are identical on macOS (Darwin sys/file.h)
+// and Linux (`include/uapi/asm-generic/fcntl.h` at v6.14, inherited by x86_64
+// and arm64):
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/include/uapi/asm-generic/fcntl.h?h=v6.14
+// https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/plain/arch/arm64/include/uapi/asm/fcntl.h?h=v6.14
+const LOCK_EX: i32 = 2;
+const LOCK_NB: i32 = 4;
 
-#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn getuid() -> u32;
+    fn flock(fd: i32, operation: i32) -> i32;
+}
+
+/// Take a nonblocking exclusive `flock(2)` lock on `file`.
+pub(crate) fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: `file` owns a live descriptor for the duration of the call.
+    if unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
 }
 
 /// A private, fully validated profile prepared before any moves. Each writer
@@ -335,24 +351,24 @@ fn prepare_io(what: String, dir: &std::path::Path, error: &std::io::Error) -> Pr
 
 /// Remove pending files that a killed sweep left behind. A file is removed
 /// only when it is provably sweep's: our name pattern, a regular file of this
-/// user, and lockable, which means no live writer holds it. Anything else is
-/// left alone; it cannot block this run, because every writer has its own name.
-/// Only macOS can take the lock in the open call, so elsewhere nothing is
-/// removed: without the lock a live writer's file would look like a leftover.
+/// user, and lockable via nonblocking `flock(2)`, which means no live writer
+/// holds it. Callers hold an exclusive `flock(2)` on `dir` across both this
+/// sweep and the `open(O_CREAT | O_EXCL | O_NOFOLLOW)` + `flock(LOCK_EX | LOCK_NB)`
+/// creation of their own pending file, so a live writer's newly created file
+/// is never observed unlocked on Linux or macOS. Anything else is left alone;
+/// it cannot block this run, because every writer has its own name.
 fn remove_stale_pending(dir: &std::path::Path) {
     remove_stale_pending_named(dir, PENDING_PREFIX, PENDING_SUFFIX);
 }
 
 /// The same cleanup for any of sweep's locked pending-file names.
-#[cfg(not(target_os = "macos"))]
-pub(crate) fn remove_stale_pending_named(_dir: &std::path::Path, _prefix: &str, _suffix: &str) {}
-
-#[cfg(target_os = "macos")]
+/// Callers must hold an exclusive lock on `dir`.
 pub(crate) fn remove_stale_pending_named(dir: &std::path::Path, prefix: &str, suffix: &str) {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    // SAFETY: getuid(2) has no preconditions and takes no pointers.
     let uid = unsafe { getuid() };
     for entry in entries.flatten() {
         let name = entry.file_name();
@@ -369,11 +385,15 @@ pub(crate) fn remove_stale_pending_named(dir: &std::path::Path, prefix: &str, su
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        options.custom_flags(O_NOFOLLOW | O_NONBLOCK | O_EXLOCK);
-        // Held by a live writer: the open would block, so it fails here.
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
         let Ok(file) = options.open(&path) else {
             continue;
         };
+        // Held by a live writer: nonblocking flock(2) fails with EWOULDBLOCK.
+        if try_lock_exclusive(&file).is_err() {
+            continue;
+        }
         // A file with other names is not a leftover of ours: never unlink a
         // hard link that carries the pending name.
         let same = file.metadata().is_ok_and(|now| {
@@ -591,6 +611,17 @@ impl PendingRoutes {
                 &e,
             )
         })?;
+        let what = || {
+            format!(
+                "cannot write a new routes profile in {}",
+                etude_cli_support::shown(&parent)
+            )
+        };
+        // Hold the state folder across stale cleanup and pending-file creation
+        // + flock(2), so no other writer can ever see our new pending file
+        // unlocked between open(2) and flock(2).
+        let folder = std::fs::File::open(&parent).map_err(|e| prepare_io(what(), &parent, &e))?;
+        folder.lock().map_err(|e| prepare_io(what(), &parent, &e))?;
         remove_stale_pending(&parent);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -602,17 +633,16 @@ impl PendingRoutes {
         ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true).mode(0o600);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(O_NOFOLLOW | O_EXLOCK);
-        let what = || {
-            format!(
-                "cannot write a new routes profile in {}",
-                etude_cli_support::shown(&parent)
-            )
-        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        options.custom_flags(etude_core::open_flags::O_NOFOLLOW);
         let file = options
             .open(&temp)
             .map_err(|e| prepare_io(what(), &parent, &e))?;
+        if let Err(e) = try_lock_exclusive(&file) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(prepare_io(what(), &parent, &e));
+        }
+        drop(folder);
         pending.temp = Some((temp, file));
         let (_, file) = pending.temp.as_mut().expect("just set");
         use std::os::unix::fs::PermissionsExt;
@@ -786,8 +816,6 @@ mod writer_tests {
         assert!(pending_files(&base.join("state")).is_empty());
     }
 
-    // The lock that tells a leftover from a live file is macOS-only.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_killed_run_leftover_is_removed_but_a_held_file_is_not() {
         let (base, _cleanup) = temp_dir();
@@ -849,8 +877,6 @@ mod writer_tests {
         assert_eq!(parse(&after).unwrap().len(), 2);
     }
 
-    // The lock that tells a leftover from a live file is macOS-only.
-    #[cfg(target_os = "macos")]
     #[test]
     fn a_hard_link_with_the_pending_name_is_never_removed() {
         let (base, _cleanup) = temp_dir();
