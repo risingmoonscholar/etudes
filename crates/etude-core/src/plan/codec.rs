@@ -288,6 +288,7 @@ pub(super) fn encode(
                 let commitment = TreeSnapshot::path_commitment(Path::new(marker));
                 w.text(commitment.to_str().ok_or_else(invalid)?)?;
             }
+            Untouched::NearLockedFolder => w.byte(9),
         }
     }
     for count in [
@@ -458,6 +459,7 @@ pub(super) fn decode(data: &[u8]) -> io::Result<(Plan, TreeSnapshot, BindingCont
             3 => Untouched::InFlight,
             4 => Untouched::ProjectDocument,
             5 => Untouched::NearProjectDocument(r.text()?),
+            9 => Untouched::NearLockedFolder,
             _ => return Err(invalid()),
         };
         untouched.push((path, reason));
@@ -474,6 +476,7 @@ pub(super) fn decode(data: &[u8]) -> io::Result<(Plan, TreeSnapshot, BindingCont
         aliases_skipped: 0,
         locked_skipped: 0,
         locked_system: 0,
+        locked_fat: 0,
         recent_would_group: false,
         skipped_system: r.usize()?,
         skipped_project: r.usize()?,
@@ -626,6 +629,7 @@ mod tests {
             aliases_skipped: 0,
             locked_skipped: 0,
             locked_system: 0,
+            locked_fat: 0,
             recent_would_group: false,
             skipped_system: 3,
             skipped_project: 4,
@@ -686,6 +690,21 @@ mod tests {
         );
         let (decoded, _, _) = decode(&bytes).unwrap();
         assert!(!decoded.adds_tags);
+    }
+
+    #[test]
+    fn near_locked_folder_round_trips_under_its_own_tag() {
+        let (mut plan, snapshot, context) = fixture();
+        plan.untouched.push((
+            PathBuf::from("/synthetic/root/photo.png"),
+            Untouched::NearLockedFolder,
+        ));
+        let bytes = encode(&plan, &snapshot, &context).unwrap();
+        let (decoded, _, _) = decode(&bytes).unwrap();
+        assert!(decoded.untouched.iter().any(|(path, reason)| {
+            *path == TreeSnapshot::path_commitment(Path::new("/synthetic/root/photo.png"))
+                && *reason == Untouched::NearLockedFolder
+        }));
     }
 
     /// A saved-route group keeps its saved mark and its created folder

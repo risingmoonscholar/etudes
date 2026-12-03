@@ -103,6 +103,10 @@ pub enum Untouched {
     /// document could not reference (Documents, Archives, Installers) still
     /// sorts. Carries the marker's name so the output can say WHY.
     NearProjectDocument(String),
+    /// In a file family (Media, Images, Scripts, Data) sitting directly beside
+    /// a locked sibling folder whose contents were not entered; a project
+    /// document inside that locked folder might reference it.
+    NearLockedFolder,
     /// A tag plan only: the file already carries the tag the plan would add,
     /// so there is nothing to add.
     TagAlreadyPresent,

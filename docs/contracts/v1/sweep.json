@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 20,
+    "schema_version": 21,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -846,10 +846,11 @@
     },
     "locked_items": {
       "flag": "macos:st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE;_linux:STATX_ATTR_IMMUTABLE_or_STATX_ATTR_APPEND_(FS_IMMUTABLE_FL,_FS_APPEND_FL,_or_FAT_ATTR_SYS_with_sys_immutable)",
-      "read_scope": "selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd;_when_statx_cannot_answer,_O_PATH_fstat_skips_non_regular_non_dir_targets_before_PROC_SUPER_MAGIC_and_(st_dev,st_ino)_verified_/proc/self/fd_reopen_for_FS_IOC_GETFLAGS_(and_FAT_IOCTL_GET_ATTRIBUTES_plus_mountinfo_on_vfat/msdos);_unknown_state_held_unreadable",
-      "scan": "hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered_and_marks_sibling_document_scope_unreadable;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable",
-      "apply": "checks_each_item_before_its_move_and_holds_a_newly_locked_item;_a_locked_root,_destination_folder,_or_source_parent_refuses_plan_stale_before_any_move_because_the_plan_cannot_run_as_made;_clear_the_lock_then_plan_again;_never_tagged",
-      "counters": "plan.skipped.locked_skipped;_plan.skipped.locked_system;_apply.held_locked",
+      "guiding_rule": "return_unknown_only_when_the_filesystem_can_enforce_an_immutable_or_append_only_lock_that_cannot_be_read;_filesystems_with_no_kernel_S_IMMUTABLE_or_S_APPEND_path_(exfat,_iso9660,_udf,_classic_hfs,_ramfs,_squashfs,_cramfs,_minix,_jffs2,_romfs)_return_unlocked;_network_and_fuse_volumes_without_GETFLAGS_(nfs,_cifs/smb2,_fuse,_9p,_ceph,_afs,_coda,_vboxsf)_return_not_inspectable_and_proceed_with_move_time_errors_plus_journal_rollback",
+      "read_scope": "selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd;_when_statx_cannot_answer,_O_PATH_fstat_and_fstatfs_classify_non_locking_and_remote_filesystems_before_PROC_SUPER_MAGIC_and_pid_verified_/proc/self/fd_pre_open_identity_check_and_reopen_for_FS_IOC_GETFLAGS_(or_FAT_IOCTL_GET_ATTRIBUTES_plus_pinned_fd_statx_mnt_id_and_byte_parsed_mountinfo_on_vfat/msdos);_unknown_state_held_unreadable",
+      "scan": "hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered_and_holds_only_direct_reference_family_siblings_in_its_parent_scope_under_untouched.held_near_locked_folder;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable;_not_inspectable_proceeds",
+      "apply": "checks_each_item_before_its_move_and_holds_a_newly_locked_item;_walks_and_creates_destination_folders_through_pinned_descriptors_(openat2_RESOLVE_BENEATH|RESOLVE_NO_SYMLINKS_with_openat_O_NOFOLLOW_fallback_and_mkdirat),_lock_checking_each_pinned_ancestor_fd_and_refusing_intermediate_symlinks;_a_locked_root,_destination_folder,_or_source_parent_refuses_plan_stale_before_any_move;_clear_the_lock_(chattr_or_fatattr/remount_on_FAT)_then_plan_again;_never_tagged",
+      "counters": "plan.skipped.locked_skipped;_plan.skipped.locked_system;_plan.untouched.held_near_locked_folder;_apply.held_locked",
       "platform": "macos_and_linux;_never_locked_elsewhere"
     },
     "status_lookup": {

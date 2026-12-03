@@ -204,6 +204,8 @@ pub struct Plan {
     pub locked_skipped: usize,
     /// How many of those carry the system flag, or wait on a folder that does.
     pub locked_system: usize,
+    /// How many of those are Linux FAT `ATTR_SYS` + `sys_immutable` locks.
+    pub locked_fat: usize,
     /// The recent files would form a group if the window were ignored, so
     /// waiting can change the answer. Decided while planning; never stored.
     pub recent_would_group: bool,
@@ -288,6 +290,7 @@ impl Plan {
             aliases_skipped: 0,
             locked_skipped: 0,
             locked_system: 0,
+            locked_fat: 0,
             recent_would_group: false,
             skipped_system: 0,
             skipped_project: 0,
@@ -325,6 +328,7 @@ impl Plan {
             aliases_skipped: scan.aliases_skipped,
             locked_skipped: scan.locked_skipped,
             locked_system: scan.locked_system,
+            locked_fat: scan.locked_fat,
             recent_would_group: false,
             skipped_system: scan.skipped_system,
             skipped_project: scan.skipped_project,
@@ -411,6 +415,15 @@ impl Plan {
             }
         }
         marker.map(|m| (n, m))
+    }
+
+    /// Files held because they sit directly beside a locked folder whose
+    /// contents were not entered and may hold a project document referencing them.
+    pub fn near_locked_folder(&self) -> usize {
+        self.untouched
+            .iter()
+            .filter(|(_, u)| *u == Untouched::NearLockedFolder)
+            .count()
     }
 
     pub fn no_clear_group(&self) -> usize {
@@ -635,6 +648,7 @@ impl Plan {
                         "held_near_document",
                         j::num(self.near_document().map(|(n, _)| n).unwrap_or(0)),
                     ),
+                    ("held_near_locked_folder", j::num(self.near_locked_folder())),
                     ("projects_skipped", j::num(self.skipped_project)),
                     ("downloads_skipped", j::num(self.skipped_in_flight)),
                     ("packages_skipped", j::num(self.skipped_package)),
@@ -1463,14 +1477,18 @@ fn group_entries(
     // unreadable rather than assumed unlocked.
     let mut locked_skipped = scan.locked_skipped;
     let mut locked_system = scan.locked_system;
+    let mut locked_fat = scan.locked_fat;
     let mut skipped_unreadable = scan.skipped_unreadable;
     groups.retain(|group| {
         let dest = scan.root.join(&group.name);
         match crate::scan::check_lock_at(&dest) {
-            Ok(crate::scan::LockState::Locked) => {
+            Ok(crate::scan::LockState::Locked(kind)) => {
                 locked_skipped += group.members.len();
                 if crate::scan::has_system_lock_flag(&dest) {
                     locked_system += group.members.len();
+                }
+                if kind == crate::scan::LockKind::FatSysImmutable {
+                    locked_fat += group.members.len();
                 }
                 false
             }
@@ -1478,7 +1496,7 @@ fn group_entries(
                 skipped_unreadable += group.members.len();
                 false
             }
-            Ok(crate::scan::LockState::Unlocked) => true,
+            Ok(crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => {
                 skipped_unreadable += group.members.len();
@@ -1507,6 +1525,7 @@ fn group_entries(
         aliases_skipped: scan.aliases_skipped,
         locked_skipped,
         locked_system,
+        locked_fat,
         recent_would_group: false,
         skipped_system: scan.skipped_system,
         skipped_project: scan.skipped_project,
@@ -1876,6 +1895,7 @@ mod tests {
             aliases_skipped: 0,
             locked_skipped: 0,
             locked_system: 0,
+            locked_fat: 0,
             skipped_system: 0,
             skipped_project: 0,
             skipped_in_flight: 0,

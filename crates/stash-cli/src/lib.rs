@@ -913,10 +913,11 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
         if outcome.locked_skipped > 0 {
             eprintln!(
                 "       {}",
-                etude_cli_support::problems::locked_steps(
+                etude_cli_support::problems::locked_steps_for(
                     path,
                     outcome.locked_skipped,
-                    outcome.locked_system
+                    outcome.locked_system,
+                    outcome.locked_fat,
                 )
             );
             etude_cli_support::envelope::detail(etude_core::json::obj(&[
@@ -1130,7 +1131,12 @@ fn execute_stash(
             if clear {
                 println!("The selected folder is clear.\n");
             } else {
-                print_locked_skipped(bound.locked_skipped, bound.locked_system, &bound.root);
+                print_locked_skipped(
+                    bound.locked_skipped,
+                    bound.locked_system,
+                    bound.locked_fat,
+                    &bound.root,
+                );
                 print_stash_holds(
                     &r,
                     true,
@@ -1322,9 +1328,11 @@ fn print_stash_failure(
                 "       Free some space or fix that folder, or set ETUDE_STATE_DIR to another one."
             );
         }
-        E::DestinationLocked(path) => eprintln!(
+        E::DestinationLocked(locked) => eprintln!(
             "{}",
-            etude_cli_support::problems::locked_folder_message("stash", path, again)
+            etude_cli_support::problems::locked_folder_message_for(
+                "stash", &locked.0, locked.1, again
+            )
         ),
         other => eprintln!("stash: {doing}: {}", apply_error_reason(other)),
     }
@@ -1640,12 +1648,22 @@ fn unreadable_note(count: usize) -> String {
 }
 
 /// Locked items the scan held: never selected, never moved.
-fn print_locked_skipped(locked_skipped: usize, locked_system: usize, folder: &Path) {
+fn print_locked_skipped(
+    locked_skipped: usize,
+    locked_system: usize,
+    locked_fat: usize,
+    folder: &Path,
+) {
     if locked_skipped > 0 {
         println!(
             "{}. {}",
             etude_cli_support::problems::locked_note(locked_skipped),
-            etude_cli_support::problems::locked_steps(folder, locked_skipped, locked_system)
+            etude_cli_support::problems::locked_steps_for(
+                folder,
+                locked_skipped,
+                locked_system,
+                locked_fat
+            )
         );
     }
 }

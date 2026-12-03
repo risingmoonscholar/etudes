@@ -582,6 +582,54 @@ fn locking_a_project_folder_keeps_its_sibling_assets_held() {
     }
 }
 
+#[test]
+fn empty_locked_folder_narrowly_holds_root_assets_without_blocking_sibling_pdfs_or_permission_denied()
+ {
+    let mut s = scene("narrow-hold");
+    for n in 1..=5 {
+        fs::remove_file(s.root.join(format!("document-{n}.pdf"))).unwrap();
+        fs::write(s.root.join(format!("photo-{n}.png")), b"png").unwrap();
+    }
+    let keep = s.root.join("Keep");
+    fs::create_dir(&keep).unwrap();
+    let sibling = s.root.join("Ordinary");
+    fs::create_dir(&sibling).unwrap();
+    for n in 1..=5 {
+        fs::write(sibling.join(format!("report-{n}.pdf")), b"pdf").unwrap();
+    }
+    if !s.try_lock(&keep) {
+        return;
+    }
+    let root = s.root.to_str().unwrap();
+
+    let text_out = sweep(&s, &[root, "--depth", "2", "--since", "0"]);
+    let text = out(&text_out);
+    assert!(text_out.status.success(), "{}", both(&text_out));
+    assert!(
+        text.contains("5 files kept: beside a locked folder whose documents may reference them"),
+        "{text}"
+    );
+    assert!(
+        !text.contains("could not be read"),
+        "locked folder sibling hold must not print unreadable warning: {text}"
+    );
+    assert!(
+        text.contains("Documents"),
+        "PDFs in ordinary sibling folder must stay eligible: {text}"
+    );
+
+    let json_out = sweep(&s, &[root, "--depth", "2", "--since", "0", "--json"]);
+    let json = out(&json_out);
+    assert!(json_out.status.success(), "{}", both(&json_out));
+    assert!(json.contains("\"status\":\"done\""), "{json}");
+    assert!(json.contains("\"code\":\"done\""), "{json}");
+    assert!(!json.contains("permission_denied"), "{json}");
+    assert!(json.contains("\"locked_skipped\":1"), "{json}");
+    assert!(json.contains("\"unreadable\":0"), "{json}");
+    assert!(json.contains("\"held_near_locked_folder\":5"), "{json}");
+    assert!(json.contains("\"scanned\":5"), "{json}");
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn an_append_only_item_is_held_and_gets_linux_advice() {

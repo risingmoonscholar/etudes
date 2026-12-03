@@ -420,15 +420,27 @@ fn the_scan_holds_a_locked_folder_whole_and_does_not_enter_it() {
 }
 
 #[test]
-fn a_locked_folder_is_never_entered_yet_still_holds_potentially_referenced_siblings() {
+fn a_locked_folder_is_never_entered_yet_narrowly_holds_direct_reference_siblings_only() {
     let _g = lock();
     let mut s = scene(
         "no-enter-doc",
-        &["photo-1.png", "photo-2.png", "photo-3.png", "invoice.pdf"],
+        &[
+            "photo-1.png",
+            "photo-2.png",
+            "photo-3.png",
+            "photo-4.png",
+            "photo-5.png",
+            "invoice.pdf",
+        ],
     );
     let locked_dir = s.root.join("Keep");
     fs::create_dir(&locked_dir).unwrap();
     fs::write(locked_dir.join("scene.blend"), b"blend").unwrap();
+    let sibling_dir = s.root.join("Ordinary");
+    fs::create_dir(&sibling_dir).unwrap();
+    for n in 1..=5 {
+        fs::write(sibling_dir.join(format!("doc-{n}.pdf")), b"pdf").unwrap();
+    }
     if !s.try_lock(&locked_dir) {
         return;
     }
@@ -438,6 +450,10 @@ fn a_locked_folder_is_never_entered_yet_still_holds_potentially_referenced_sibli
     };
     let out = scan::scan(&s.root, &deep).unwrap();
     assert_eq!(out.locked_skipped, 1);
+    assert_eq!(
+        out.skipped_unreadable, 0,
+        "locked folder sibling hold must NOT mark candidates unreadable: {out:?}"
+    );
 
     // Independently verify TreeSnapshot never entered the locked folder.
     let snapshot = out.snapshot.as_ref().expect("snapshot captured");
@@ -455,17 +471,32 @@ fn a_locked_folder_is_never_entered_yet_still_holds_potentially_referenced_sibli
             .any(|e| e.path == TreeSnapshot::path_commitment(Path::new("Keep/scene.blend"))),
         "TreeSnapshot must never enter the locked folder"
     );
+    // Direct reference-family siblings (5 root PNGs) are held with their own
+    // dedicated NearLockedFolder reason (not NearProjectDocument, not unreadable).
+    assert_eq!(out.project_holds.len(), 5, "{:?}", out.project_holds);
     assert!(
-        out.project_holds.is_empty(),
-        "locked folder was not entered to read marker names: {:?}",
+        out.project_holds
+            .iter()
+            .all(|(p, reason)| p.parent() == Some(s.root.as_path())
+                && *reason == etude_core::Untouched::NearLockedFolder),
+        "{:?}",
         out.project_holds
     );
-    // Because the locked folder was not inspected, its sibling document scope
-    // is unreadable: potentially-referenced sibling PNGs stay held, while
-    // unrelated non-reference files (invoice.pdf) remain eligible.
-    let names: Vec<_> = out.entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["invoice.pdf"]);
-    assert!(out.skipped_unreadable >= 3, "{out:?}");
+    // Both the root PDF AND all 5 PDFs inside the ordinary sibling directory
+    // stay eligible.
+    let mut names: Vec<_> = out.entries.iter().map(|e| e.name.as_str()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "doc-1.pdf",
+            "doc-2.pdf",
+            "doc-3.pdf",
+            "doc-4.pdf",
+            "doc-5.pdf",
+            "invoice.pdf",
+        ]
+    );
 }
 
 #[test]
@@ -513,7 +544,7 @@ fn source_preflight_propagates_lock_probe_error_before_any_move() {
 }
 
 #[test]
-fn intermediate_symlink_to_locked_destination_ancestor_refuses_before_any_move() {
+fn intermediate_symlink_destination_ancestor_refuses_uniformly_before_any_move() {
     let _g = lock();
     let mut s = scene("sym-dest-ancestor", &["alpha.txt", "beta.txt"]);
     let first = s.root.join("First");
@@ -544,16 +575,177 @@ fn intermediate_symlink_to_locked_destination_ancestor_refuses_before_any_move()
     if !s.try_lock(&locked_real) {
         return;
     }
+    // Descriptor walk with RESOLVE_NO_SYMLINKS / O_NOFOLLOW refuses any
+    // intermediate symlink destination before any move, whether it points
+    // inside or outside the root.
     let failure =
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
-            .expect_err("symlinked locked destination ancestor must refuse before first move");
+            .expect_err("intermediate symlink destination ancestor must refuse before first move");
     assert!(
-        matches!(failure, ApplyError::DestinationLocked(ref p) if p == &locked_real),
+        matches!(failure, ApplyError::StalePlan(ref e) if e.to_string().contains("destination must stay inside the plan root")),
         "{failure:?}"
     );
     assert!(s.files[0].exists(), "first file must not move");
     assert!(s.files[1].exists(), "second file must not move");
     assert!(fs::read_dir(&first).unwrap().next().is_none());
+    assert!(!locked_real.join("new").exists());
+}
+
+#[test]
+fn direct_locked_destination_ancestor_refuses_before_any_move() {
+    let _g = lock();
+    let mut s = scene("direct-dest-ancestor", &["alpha.txt", "beta.txt"]);
+    let first = s.root.join("First");
+    let locked_parent = s.root.join("RealLocked");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&locked_parent).unwrap();
+
+    let out = scan::scan(&s.root, &config(false)).unwrap();
+    let plan = Plan::with_groups(
+        &out,
+        vec![
+            Group {
+                name: "First".into(),
+                signal: Signal::Collected { count: 1 },
+                members: vec![s.files[0].clone()],
+                accepted: true,
+            },
+            Group {
+                name: "RealLocked/new".into(),
+                signal: Signal::Collected { count: 1 },
+                members: vec![s.files[1].clone()],
+                accepted: true,
+            },
+        ],
+    );
+    if !s.try_lock(&locked_parent) {
+        return;
+    }
+    let failure =
+        apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
+            .expect_err("locked destination ancestor must refuse before first move");
+    assert!(
+        matches!(failure, ApplyError::DestinationLocked(ref locked) if locked.0 == locked_parent),
+        "{failure:?}"
+    );
+    assert!(s.files[0].exists(), "first file must not move");
+    assert!(s.files[1].exists(), "second file must not move");
+    assert!(fs::read_dir(&first).unwrap().next().is_none());
+    assert!(!locked_parent.join("new").exists());
+}
+
+#[test]
+fn swapped_intermediate_symlink_cannot_create_directory_outside_root() {
+    let _g = lock();
+    let s = scene("swap-dest-toctou", &["alpha.txt"]);
+    let parent = s.root.join("Parent");
+    fs::create_dir(&parent).unwrap();
+    let outside = s.base.join("outside");
+    fs::create_dir(&outside).unwrap();
+
+    let out = scan::scan(&s.root, &config(false)).unwrap();
+    let plan = Plan::with_groups(
+        &out,
+        vec![Group {
+            name: "Parent/Nested".into(),
+            signal: Signal::Collected { count: 1 },
+            members: vec![s.files[0].clone()],
+            accepted: true,
+        }],
+    );
+
+    // After preflight & journal save, swap `Parent` with a symlink pointing
+    // outside the root. Descriptor-based walking (`openat2` RESOLVE_BENEATH |
+    // RESOLVE_NO_SYMLINKS / `openat(O_NOFOLLOW)` + `mkdirat`) must refuse
+    // without creating `outside/Nested`.
+    let parent_for_hook = parent.clone();
+    let outside_for_hook = outside.clone();
+    let mut swap = move |_idx: usize, _root: &Path| {
+        fs::remove_dir(&parent_for_hook).unwrap();
+        std::os::unix::fs::symlink(&outside_for_hook, &parent_for_hook).unwrap();
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            after_journal: Some(&mut swap),
+            ..Default::default()
+        },
+    )
+    .expect_err("swapped intermediate symlink must refuse");
+    assert!(
+        matches!(failure.error, ApplyError::StalePlan(ref e) if e.to_string().contains("destination must stay inside the plan root")),
+        "{failure:?}"
+    );
+    assert!(
+        !outside.join("Nested").exists(),
+        "mkdirat must NEVER create a directory outside the root"
+    );
+    assert!(s.files[0].exists(), "source must stay intact");
+}
+
+#[test]
+fn move_time_eperm_on_second_member_rolls_back_group_via_journal() {
+    let _g = lock();
+    let s = scene("eperm-rollback", &["a.pdf", "b.pdf", "c.pdf"]);
+    let orig_a = fs::read(&s.files[0]).unwrap();
+    let orig_b = fs::read(&s.files[1]).unwrap();
+    let orig_c = fs::read(&s.files[2]).unwrap();
+    let plan = collected(&s);
+
+    // Simulates a server-side lock on a Category (d) volume (NFS/CIFS/FUSE
+    // where LockState::NotInspectable lets the plan proceed): member 0 moves,
+    // member 1 hits EPERM at rename time.
+    let mut inject = |idx: usize, _src: &Path| -> Option<std::io::Error> {
+        if idx == 1 {
+            Some(std::io::Error::from_raw_os_error(1)) // EPERM
+        } else {
+            None
+        }
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut inject),
+            ..Default::default()
+        },
+    )
+    .expect_err("injected EPERM on second member must fail apply");
+
+    assert!(
+        matches!(failure.error, ApplyError::Io(ref e) if e.raw_os_error() == Some(1)),
+        "{failure:?}"
+    );
+    assert_eq!(failure.moved, 1);
+    assert!(failure.copy_left.is_none());
+    let journal_id = failure
+        .durable_journal_id
+        .as_deref()
+        .expect("partial apply must leave a durable journal id");
+
+    // Member 0 moved safely; members 1 & 2 stayed untouched at origin.
+    assert!(!s.files[0].exists());
+    assert_eq!(fs::read(s.root.join("Collected/a.pdf")).unwrap(), orig_a);
+    assert_eq!(fs::read(&s.files[1]).unwrap(), orig_b);
+    assert_eq!(fs::read(&s.files[2]).unwrap(), orig_c);
+    assert!(!s.root.join("Collected/b.pdf").exists());
+
+    // Rolling back via the journal restores the entire group consistently and
+    // removes the empty created destination folder.
+    let mut journal = Journal::load_sealed("test", journal_id, &TestSeal).unwrap();
+    let undone = apply::undo(&mut journal, &TestSeal);
+    assert!(undone.error.is_none(), "{undone:?}");
+    assert_eq!(undone.restored, 1);
+    assert!(undone.skipped_changed.is_empty());
+    assert!(undone.skipped_occupied.is_empty());
+    assert!(undone.skipped_missing.is_empty());
+    assert_eq!(fs::read(&s.files[0]).unwrap(), orig_a);
+    assert_eq!(fs::read(&s.files[1]).unwrap(), orig_b);
+    assert_eq!(fs::read(&s.files[2]).unwrap(), orig_c);
+    assert!(!s.root.join("Collected").exists());
 }
 
 #[test]
@@ -662,7 +854,7 @@ fn two_group_apply_refuses_before_any_move_when_second_destination_is_locked_lat
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect_err("second locked destination must refuse before first move");
     assert!(
-        matches!(failure, ApplyError::DestinationLocked(ref p) if p == &dest2),
+        matches!(failure, ApplyError::DestinationLocked(ref locked) if locked.0 == dest2),
         "{failure:?}"
     );
     assert!(s.files[0].exists(), "first file must not have moved");
@@ -705,7 +897,7 @@ fn two_group_apply_refuses_before_any_move_when_second_destination_is_append_onl
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect_err("append-only destination must refuse before any move so undo cannot EPERM");
     assert!(
-        matches!(failure, ApplyError::DestinationLocked(ref p) if p == &dest2),
+        matches!(failure, ApplyError::DestinationLocked(ref locked) if locked.0 == dest2),
         "{failure:?}"
     );
     assert!(s.files[0].exists() && s.files[1].exists());
@@ -864,7 +1056,7 @@ fn append_only_root_refuses_without_leaving_case_probe_behind() {
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect_err("append-only root must refuse before probing case sensitivity");
     assert!(
-        matches!(failure, ApplyError::DestinationLocked(ref p) if p == &s.root),
+        matches!(failure, ApplyError::DestinationLocked(ref locked) if locked.0 == s.root),
         "{failure:?}"
     );
     let entries: Vec<String> = fs::read_dir(&s.root)
