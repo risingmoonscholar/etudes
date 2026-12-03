@@ -103,6 +103,43 @@ pub(crate) const O_TMPFILE: i32 = 0o20000000 | O_DIRECTORY;
 #[cfg(target_os = "linux")]
 pub(crate) const O_PATH: i32 = 0o10000000;
 
+/// Fail with `ENOTDIR` if the pathname is not a directory.
+/// Differs by CPU on Linux:
+/// - `include/uapi/asm-generic/fcntl.h`: `0o00200000` (`1 << 16`) on x86, x86_64,
+///   riscv64, loongarch64, s390x.
+/// - `arch/{arm64,arm,powerpc}/include/uapi/asm/fcntl.h`: `0o40000` (`1 << 14`)
+///   on aarch64, arm, powerpc, powerpc64.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/arm64/include/uapi/asm/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/arm/include/uapi/asm/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/arch/powerpc/include/uapi/asm/fcntl.h
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    )
+))]
+pub(crate) const O_DIRECTORY: i32 = 1 << 14;
+#[cfg(all(
+    target_os = "linux",
+    not(any(
+        target_arch = "aarch64",
+        target_arch = "arm",
+        target_arch = "powerpc",
+        target_arch = "powerpc64"
+    ))
+))]
+pub(crate) const O_DIRECTORY: i32 = 1 << 16;
+
+/// Set close-on-exec atomically on open.
+/// Same value (`0o02000000`) across asm-generic and arch/{arm64,arm,powerpc}.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+#[cfg(target_os = "linux")]
+pub(crate) const O_CLOEXEC: i32 = 0o02000000;
+
 /// Do not wait on a FIFO swapped in for the file.
 #[cfg(target_os = "macos")]
 pub const O_NONBLOCK: i32 = 0x0004; // Darwin SDK sys/fcntl.h
@@ -193,6 +230,33 @@ mod tests {
             .custom_flags(NOFOLLOW_NONBLOCK)
             .open(dir.join("target"));
         assert!(plain.is_ok(), "a regular file must still open: {plain:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn o_directory_refuses_a_regular_file_on_this_machine() {
+        // ENOTDIR is 20 in include/uapi/asm-generic/errno-base.h.
+        const ENOTDIR: i32 = 20;
+        let dir = scratch("dir");
+        let file = dir.join("regular");
+        std::fs::write(&file, b"x").unwrap();
+        let opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_DIRECTORY | O_CLOEXEC)
+            .open(&file);
+        match opened {
+            Ok(_) => panic!("O_DIRECTORY ({O_DIRECTORY:#o}) opened a regular file"),
+            Err(e) => assert_eq!(e.raw_os_error(), Some(ENOTDIR), "{e}"),
+        }
+        let dir_opened = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(O_PATH | O_DIRECTORY | O_CLOEXEC)
+            .open(&dir);
+        assert!(
+            dir_opened.is_ok(),
+            "O_PATH | O_DIRECTORY must open a directory: {dir_opened:?}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

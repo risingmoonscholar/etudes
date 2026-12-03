@@ -42,6 +42,82 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --all
+      # GitHub-hosted Ubuntu runners provide passwordless sudo
+      # (https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
+      # Build first as the unprivileged runner user, then use util-linux
+      # setpriv(1) to drop back to the runner's non-root uid/gid while keeping
+      # only CAP_LINUX_IMMUTABLE via ambient capabilities (capabilities(7)).
+      # ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS=1 turns any skip into a hard failure.
+      - name: Run Linux locked-item tests with CAP_LINUX_IMMUTABLE
+        run: |
+          set -euo pipefail
+          cargo test --no-run -p etude-core --lib
+          cargo test --no-run -p etude-core --test immutable_flag
+          cargo test --no-run -p sweep-cli --test locked_items
+          cargo test --no-run -p stash-cli --test locked_items
+          CARGO_BIN="$(command -v cargo)"
+          run_locked() {
+            sudo setpriv \
+              --reuid="$(id -u)" \
+              --regid="$(id -g)" \
+              --init-groups \
+              --inh-caps=+linux_immutable \
+              --ambient-caps=+linux_immutable \
+              -- env "PATH=$PATH" \
+                 "HOME=$HOME" \
+                 "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+                 "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+                 ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS=1 \
+                 "$CARGO_BIN" test --offline "$@"
+          }
+          run_locked -p etude-core --lib linux_iflags
+          run_locked -p etude-core --test immutable_flag
+          run_locked -p sweep-cli --test locked_items
+          run_locked -p stash-cli --test locked_items
+
+  linux-arm64:
+    name: second-platform check, non-blocking (ubuntu-arm64)
+    # Standard GitHub-hosted arm64 Ubuntu runner label:
+    # https://docs.github.com/en/actions/reference/runners/github-hosted-runners
+    runs-on: ubuntu-24.04-arm
+    # Non-blocking (not in required checks) alongside the x86_64 Linux job.
+    # Verifies ARM64-specific open flags (O_NOFOLLOW, O_DIRECTORY), syscall
+    # numbers (statx=291, renameat2=276), and ioctl encodings on real hardware.
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --all
+      - name: Run Linux locked-item tests with CAP_LINUX_IMMUTABLE
+        run: |
+          set -euo pipefail
+          cargo test --no-run -p etude-core --lib
+          cargo test --no-run -p etude-core --test immutable_flag
+          cargo test --no-run -p sweep-cli --test locked_items
+          cargo test --no-run -p stash-cli --test locked_items
+          CARGO_BIN="$(command -v cargo)"
+          run_locked() {
+            sudo setpriv \
+              --reuid="$(id -u)" \
+              --regid="$(id -g)" \
+              --init-groups \
+              --inh-caps=+linux_immutable \
+              --ambient-caps=+linux_immutable \
+              -- env "PATH=$PATH" \
+                 "HOME=$HOME" \
+                 "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+                 "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
+                 ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS=1 \
+                 "$CARGO_BIN" test --offline "$@"
+          }
+          run_locked -p etude-core --lib linux_iflags
+          run_locked -p etude-core --test immutable_flag
+          run_locked -p sweep-cli --test locked_items
+          run_locked -p stash-cli --test locked_items
 
   macos:
     name: fmt, clippy, test, no-network (macos)

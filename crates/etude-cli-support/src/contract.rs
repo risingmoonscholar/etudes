@@ -584,12 +584,12 @@ pub fn declaration(
             ("platform", j::str("macos_only")),
         ])));
         fields.push(("locked_items", j::obj(&[
-            ("flag", j::str("st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE")),
-            ("read_scope", j::str("selected_tree_metadata;_from_the_lstat_already_taken_per_entry;_no_extra_read")),
-            ("scan", j::str("hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered;_a_group_whose_existing_destination_folder_is_locked_is_held")),
-            ("apply", j::str("one_lstat_per_item_before_its_move_holds_a_newly_locked_item;_a_locked_root_or_destination_folder_refuses_plan_stale_before_any_move_because_the_plan_cannot_run_as_made;_clear_the_lock_then_plan_again;_never_tagged")),
+            ("flag", j::str("macos:st_flags_UF_IMMUTABLE_or_SF_IMMUTABLE;_linux:STATX_ATTR_IMMUTABLE_or_STATX_ATTR_APPEND_(FS_IMMUTABLE_FL_or_FS_APPEND_FL)")),
+            ("read_scope", j::str("selected_tree_metadata;_macos:from_the_lstat_already_taken_per_entry;_linux:statx_AT_SYMLINK_NOFOLLOW_relative_to_pinned_parent_dirfd_with_O_PATH_fstat_and_FS_IOC_GETFLAGS_fallback_when_statx_cannot_answer;_never_opens_device_nodes;_unknown_state_held_unreadable")),
+            ("scan", j::str("hold_locked_files_and_folders_by_name;_a_locked_folder_is_not_entered;_a_group_whose_existing_destination_folder_is_locked_is_held;_unknown_lock_state_held_and_counted_unreadable")),
+            ("apply", j::str("checks_each_item_before_its_move_and_holds_a_newly_locked_item;_a_locked_root,_destination_folder,_or_source_parent_refuses_plan_stale_before_any_move_because_the_plan_cannot_run_as_made;_clear_the_lock_then_plan_again;_never_tagged")),
             ("counters", j::str("plan.skipped.locked_skipped;_plan.skipped.locked_system;_apply.held_locked")),
-            ("platform", j::str("macos_only;_never_locked_elsewhere")),
+            ("platform", j::str("macos_and_linux;_never_locked_elsewhere")),
         ])));
         fields.push(("status_lookup", j::obj(&[
             ("support", j::str("read_only")),

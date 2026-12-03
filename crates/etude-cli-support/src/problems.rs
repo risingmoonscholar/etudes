@@ -323,7 +323,7 @@ pub fn denied_advice(
     let Some(first) = locked.first() else {
         #[cfg(target_os = "linux")]
         return Some(format!(
-            "A file may be locked. {UNLOCK}\n       See which with: lsattr -R {}\n       If none is locked, check file ownership, mount options, or security policy.",
+            "A file may be locked. {UNLOCK}\n       See which with: lsattr -d {0} && lsattr -R {0}\n       If none is locked, check file ownership, mount options, or security policy.",
             crate::quoted_path(within),
         ));
         #[cfg(not(target_os = "linux"))]
@@ -340,10 +340,30 @@ pub fn denied_advice(
         first.parent().unwrap_or(first)
     };
     let system = locked.iter().any(|path| scan::has_system_lock_flag(path));
-    Some(locked_advice(locked.len(), folder, system, work))
+    let parent_only = locked.iter().all(|path| {
+        *path == folder || (path.is_dir() && paths.iter().any(|p| p.parent() == Some(*path)))
+    });
+    Some(locked_advice_for(
+        locked.len(),
+        folder,
+        system,
+        work,
+        parent_only,
+    ))
 }
 
+#[cfg(test)]
 fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) -> String {
+    locked_advice_for(count, folder, system, work, false)
+}
+
+fn locked_advice_for(
+    count: usize,
+    folder: &Path,
+    system: bool,
+    work: LockedWork,
+    parent_only: bool,
+) -> String {
     let (items, why) = match work {
         LockedWork::Move => (
             crate::counted(count, "item is", "items are"),
@@ -358,6 +378,15 @@ fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) ->
             "a locked file cannot take back its old tags",
         ),
     };
+    if parent_only {
+        if system {
+            return format!(
+                "{items} locked by a system flag, and {why}. {}",
+                system_unlock_parent_step(folder)
+            );
+        }
+        return format!("{items} locked, and {why}. {}", unlock_parent_step(folder));
+    }
     if system {
         return format!(
             "{items} locked by a system flag, and {why}. {}",
@@ -379,6 +408,40 @@ pub const UNLOCK_FOLDER: &str =
 #[cfg(target_os = "linux")]
 pub const UNLOCK_FOLDER: &str =
     "Run sudo chattr -i on the folder (or sudo chattr -a if it is append-only).";
+
+/// How to inspect and clear a lock on a parent folder itself.
+/// On Linux, `lsattr -d` inspects the directory itself whereas `lsattr -R`
+/// lists only its contents.
+pub fn unlock_parent_step(folder: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{UNLOCK_FOLDER}\n       See which with: lsattr -d {}",
+            crate::quoted_path(folder)
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "{UNLOCK_FOLDER}\n       See which with: find {} -maxdepth 0 -flags +uchg",
+            crate::quoted_path(folder)
+        )
+    }
+}
+
+fn system_unlock_parent_step(folder: &Path) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        unlock_parent_step(folder)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "An administrator can clear it with sudo chflags noschg on the folder.\n       See which with: find {} -maxdepth 0 -flags +schg",
+            crate::quoted_path(folder)
+        )
+    }
+}
 
 /// How to clear a lock. Scans count locked items without naming them, so the
 /// step also finds them.
@@ -459,10 +522,21 @@ pub fn locked_note(count: usize) -> String {
 /// line after this one says what became of the files. `again` is the command
 /// that makes a new plan.
 pub fn locked_folder_message(tool: &str, folder: &Path, again: &str) -> String {
-    format!(
-        "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Then plan again with: {again}",
-        crate::shown(folder)
-    )
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Check with: lsattr -d {}. Then plan again with: {again}",
+            crate::shown(folder),
+            crate::quoted_path(folder),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Then plan again with: {again}",
+            crate::shown(folder)
+        )
+    }
 }
 
 /// A folder named on the command line that cannot be opened. One condition, one
@@ -937,6 +1011,25 @@ mod tests {
         assert!(!tag.contains("moved"), "{tag}");
 
         let folder = Path::new("/nowhere");
+        let parent_step = unlock_parent_step(folder);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                parent_step.contains("lsattr -d '/nowhere'"),
+                "{parent_step}"
+            );
+            assert!(!parent_step.contains("lsattr -R"), "{parent_step}");
+            let locked_msg = locked_folder_message("stash", folder, "stash '/nowhere'");
+            assert!(locked_msg.contains("lsattr -d '/nowhere'"), "{locked_msg}");
+            assert!(!locked_msg.contains("lsattr -R"), "{locked_msg}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                parent_step.contains("find '/nowhere' -maxdepth 0 -flags +uchg"),
+                "{parent_step}"
+            );
+        }
         #[cfg(target_os = "linux")]
         {
             let step = locked_steps(folder, 2, 0);

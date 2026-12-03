@@ -1459,20 +1459,32 @@ fn group_entries(
     // A destination folder that already exists and carries the immutable
     // flag cannot receive anything. Its group is held here, by name, and its
     // members are counted as locked, so apply never has to refuse it.
+    // An existing destination whose lock state cannot be verified is held as
+    // unreadable rather than assumed unlocked.
     let mut locked_skipped = scan.locked_skipped;
     let mut locked_system = scan.locked_system;
+    let mut skipped_unreadable = scan.skipped_unreadable;
     groups.retain(|group| {
-        let locked = matches!(
-            crate::scan::is_locked_at(&scan.root.join(&group.name)),
-            Ok(true)
-        );
-        if locked {
-            locked_skipped += group.members.len();
-            if crate::scan::has_system_lock_flag(&scan.root.join(&group.name)) {
-                locked_system += group.members.len();
+        let dest = scan.root.join(&group.name);
+        match crate::scan::check_lock_at(&dest) {
+            Ok(crate::scan::LockState::Locked) => {
+                locked_skipped += group.members.len();
+                if crate::scan::has_system_lock_flag(&dest) {
+                    locked_system += group.members.len();
+                }
+                false
+            }
+            Ok(crate::scan::LockState::Unknown) => {
+                skipped_unreadable += group.members.len();
+                false
+            }
+            Ok(crate::scan::LockState::Unlocked) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                skipped_unreadable += group.members.len();
+                false
             }
         }
-        !locked
     });
 
     untouched.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1500,7 +1512,7 @@ fn group_entries(
         skipped_project: scan.skipped_project,
         skipped_in_flight: scan.skipped_in_flight,
         skipped_package: scan.skipped_package,
-        skipped_unreadable: scan.skipped_unreadable,
+        skipped_unreadable,
         skipped_tagged: scan.skipped_tagged,
         include_tagged: scan.include_tagged,
         adds_tags: false,

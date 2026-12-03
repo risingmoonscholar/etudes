@@ -329,6 +329,10 @@ impl TreeSnapshot {
                 || is_hidden(&name)
                 || never_enter(&name)
                 || is_refused_system_location(&absolute)
+                || !matches!(
+                    check_lock_entry(&absolute, metadata),
+                    Ok(LockState::Unlocked)
+                )
             {
                 continue;
             }
@@ -784,7 +788,11 @@ fn member_document_scope(root: &Path, dir: &Path) -> DocumentScope {
                 .iter()
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
         {
-            scope.merge(document_scope(root, &entry.path()));
+            let child = entry.path();
+            if !matches!(check_lock_at(&child), Ok(LockState::Unlocked)) {
+                continue;
+            }
+            scope.merge(document_scope(root, &child));
         }
     }
     scope
@@ -936,10 +944,27 @@ pub enum ScanError {
     Io(io::Error),
 }
 
-/// Whether the file or folder at `path` is locked. A missing or unreadable path
-/// counts as not locked. Moving a locked item gives EPERM.
+/// Outcome of querying whether an entry carries an OS-level lock flag
+/// (`UF_IMMUTABLE` / `SF_IMMUTABLE` on macOS; `STATX_ATTR_IMMUTABLE` /
+/// `STATX_ATTR_APPEND` or `FS_IMMUTABLE_FL` / `FS_APPEND_FL` on Linux).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// Confirmed locked by flag.
+    Locked,
+    /// Confirmed not locked (or not a regular file/directory, or filesystem
+    /// does not support lock flags).
+    Unlocked,
+    /// Flag state could not be determined (e.g. a denied or blocked read on
+    /// Linux). Callers must not treat this as provably unlocked.
+    Unknown,
+}
+
+/// Whether the file or folder at `path` is confirmed locked. Missing or
+/// unreadable paths return `false` here; callers that decide whether to move
+/// or descend must use [`check_lock_at`] so unknown states are never assumed
+/// unlocked.
 pub fn is_locked(path: &Path) -> bool {
-    is_locked_at(path).unwrap_or(false)
+    matches!(check_lock_at(path), Ok(LockState::Locked))
 }
 
 /// How many entries the count below reads before it stops. It only decides a
@@ -1804,14 +1829,20 @@ fn walk(
                 .iter()
                 .any(|s| name.to_ascii_lowercase().ends_with(s))
         {
+            // Never enter a locked folder (or one whose lock state cannot be
+            // verified) even for document-marker enumeration.
+            let child_path = item.path();
+            if !matches!(check_lock_at(&child_path), Ok(LockState::Unlocked)) {
+                continue;
+            }
             #[cfg(test)]
             BEFORE_CHILD_DOCUMENT_PROBE.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
-                    hook(&item.path());
+                    hook(&child_path);
                 }
             });
-            children.push(item.path());
-            scope.merge(document_scope(root, &item.path()));
+            children.push(child_path.clone());
+            scope.merge(document_scope(root, &child_path));
         }
     }
     #[cfg(test)]
@@ -1861,13 +1892,22 @@ fn walk(
         // A locked item cannot be renamed and a locked folder cannot have
         // entries moved out of it, so neither is a candidate. On macOS the
         // flag comes from metadata already read above; on Linux it is read
-        // from the inode with FS_IOC_GETFLAGS.
-        if is_locked_entry(&path, &meta) {
-            out.locked_skipped += 1;
-            if has_system_flag(&meta) {
-                out.locked_system += 1;
+        // from the inode via `statx(2)` (with a safe `O_PATH` + `FS_IOC_GETFLAGS`
+        // fallback). An unknown or errored flag read is held as unreadable
+        // rather than assumed unlocked.
+        match check_lock_entry(&path, &meta) {
+            Ok(LockState::Locked) => {
+                out.locked_skipped += 1;
+                if has_system_flag(&meta) {
+                    out.locked_system += 1;
+                }
+                continue;
             }
-            continue;
+            Ok(LockState::Unlocked) => {}
+            Ok(LockState::Unknown) | Err(_) => {
+                out.skipped_unreadable += 1;
+                continue;
+            }
         }
         if !cfg.whole_units && meta.is_file() {
             match is_finder_alias(&path) {
@@ -2048,28 +2088,37 @@ fn flags_system_lock(flags: u32) -> bool {
     flags & SF_IMMUTABLE != 0
 }
 
-/// Other platforms have no `st_flags` in `stat(2)`; Linux inode flags require
-/// an open descriptor via [`is_locked_at`].
+/// Other platforms have no `st_flags` in `stat(2)`; Linux inode flags are
+/// queried via [`check_lock_at`].
 #[cfg(not(target_os = "macos"))]
 pub fn has_lock_flag(_: &fs::Metadata) -> bool {
     false
 }
 
-/// Whether the entry at `path` (with already-fetched `meta`) is locked.
-fn is_locked_entry(path: &Path, meta: &fs::Metadata) -> bool {
+/// Query lock state for `path` using already-fetched `meta` where possible.
+fn check_lock_entry(path: &Path, meta: &fs::Metadata) -> io::Result<LockState> {
     #[cfg(target_os = "macos")]
     {
         let _ = path;
-        has_lock_flag(meta)
+        Ok(if has_lock_flag(meta) {
+            LockState::Locked
+        } else {
+            LockState::Unlocked
+        })
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux_iflags::is_locked_with_meta(path, meta).unwrap_or(false)
+        let _ = meta;
+        crate::linux_iflags::check_lock_at(path).map(|state| match state {
+            crate::linux_iflags::LockState::Locked => LockState::Locked,
+            crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
+            crate::linux_iflags::LockState::Unknown => LockState::Unknown,
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = (path, meta);
-        false
+        Ok(LockState::Unlocked)
     }
 }
 
@@ -2090,23 +2139,47 @@ fn has_system_flag(_: &fs::Metadata) -> bool {
     false
 }
 
-/// Whether the entry at `path` is locked by flag, without following links.
-/// On macOS this is one `lstat`; on Linux it checks `FS_IOC_GETFLAGS` on an
-/// `O_NOFOLLOW | O_NONBLOCK` descriptor. Apply uses it just before each move.
-pub fn is_locked_at(path: &Path) -> io::Result<bool> {
-    let meta = fs::symlink_metadata(path)?;
+/// Query whether the entry at `path` is locked by flag, without following links.
+/// On macOS this is one `lstat`; on Linux it uses `statx(2)` relative to a
+/// pinned parent directory descriptor (falling back safely to `O_PATH` +
+/// `fstat` + `/proc/self/fd` + `FS_IOC_GETFLAGS` only when `statx` cannot
+/// answer). Returns [`LockState::Unknown`] rather than `Unlocked` if reading
+/// the attributes was denied or blocked.
+pub fn check_lock_at(path: &Path) -> io::Result<LockState> {
     #[cfg(target_os = "macos")]
     {
-        Ok(has_lock_flag(&meta))
+        let meta = fs::symlink_metadata(path)?;
+        Ok(if has_lock_flag(&meta) {
+            LockState::Locked
+        } else {
+            LockState::Unlocked
+        })
     }
     #[cfg(target_os = "linux")]
     {
-        crate::linux_iflags::is_locked_with_meta(path, &meta)
+        crate::linux_iflags::check_lock_at(path).map(|state| match state {
+            crate::linux_iflags::LockState::Locked => LockState::Locked,
+            crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
+            crate::linux_iflags::LockState::Unknown => LockState::Unknown,
+        })
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = meta;
-        Ok(false)
+        let _ = fs::symlink_metadata(path)?;
+        Ok(LockState::Unlocked)
+    }
+}
+
+/// Boolean helper over [`check_lock_at`]: `Locked` -> `Ok(true)`,
+/// `Unlocked` -> `Ok(false)`, `Unknown` -> `Err(PermissionDenied)`.
+pub fn is_locked_at(path: &Path) -> io::Result<bool> {
+    match check_lock_at(path)? {
+        LockState::Locked => Ok(true),
+        LockState::Unlocked => Ok(false),
+        LockState::Unknown => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "could not verify lock attributes",
+        )),
     }
 }
 
