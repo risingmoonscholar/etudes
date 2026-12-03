@@ -796,6 +796,52 @@ fn apply_plan_with_structured_progress(
             metadata: plan.journal_metadata.clone(),
         };
 
+        // A locked root, existing destination folder, or source parent refuses
+        // renames (or on Linux +a lets files be created without being removed).
+        // Check every required folder BEFORE `folds_case(&plan.root)` writes
+        // its probe file and BEFORE any move happens.
+        let mut checked_folders = HashSet::new();
+        check_folder_unlocked(&plan.root)?;
+        checked_folders.insert(plan.root.clone());
+        for g in plan.groups.iter().filter(|g| g.accepted) {
+            let dest_dir = plan.root.join(&g.name);
+            if crate::scan::is_synced(&dest_dir) && !plan.allow_sync {
+                return Err(ApplyError::DestinationIsSynced(dest_dir));
+            }
+            // Check dest_dir and any existing intermediate folder under plan.root
+            // (including the real directory target of any intermediate symlink
+            // that `create_destination_dirs` will follow).
+            let mut ancestor = dest_dir.as_path();
+            while ancestor != plan.root.as_path() {
+                if checked_folders.insert(ancestor.to_path_buf()) {
+                    check_existing_dir_unlocked(ancestor, &resolved_root, &mut checked_folders)?;
+                }
+                match ancestor.parent() {
+                    Some(parent) => ancestor = parent,
+                    None => break,
+                }
+            }
+            for src in &g.members {
+                // Removing a name from an immutable or append-only source parent
+                // fails with EPERM (Linux fs/namei.c `may_delete`). Check every
+                // source parent before moving anything.
+                if let Some(parent) = src.parent()
+                    && checked_folders.insert(parent.to_path_buf())
+                {
+                    check_folder_unlocked(parent)?;
+                }
+                // If an item's lock state cannot be verified or its probe errors
+                // (e.g. a denied flag read or EIO), propagate before `folds_case`
+                // and before moving earlier items rather than stopping partway.
+                match crate::scan::check_lock_at(src).map_err(ApplyError::Io)? {
+                    crate::scan::LockState::Unknown => {
+                        return Err(ApplyError::Io(unknown_lock_error(src)));
+                    }
+                    crate::scan::LockState::Locked | crate::scan::LockState::Unlocked => {}
+                }
+            }
+        }
+
         // Build the full entry list first, so the journal describes the whole
         // intended operation before any of it happens.
         // Ask the destination filesystem once, not once per file.
@@ -812,20 +858,8 @@ fn apply_plan_with_structured_progress(
             })
             .map(|group| plan.root.join(&group.name))
             .collect();
-        // A locked folder refuses every rename into or out of it. Ask once
-        // per folder, before anything moves: one lstat each.
-        if crate::scan::is_locked_at(&plan.root).map_err(ApplyError::Io)? {
-            return Err(ApplyError::DestinationLocked(plan.root.clone()));
-        }
         for g in plan.groups.iter().filter(|g| g.accepted) {
             let dest_dir = plan.root.join(&g.name);
-            if crate::scan::is_synced(&dest_dir) && !plan.allow_sync {
-                return Err(ApplyError::DestinationIsSynced(dest_dir));
-            }
-            if matches!(fs::symlink_metadata(&dest_dir), Ok(meta) if meta.is_dir() && crate::scan::has_lock_flag(&meta))
-            {
-                return Err(ApplyError::DestinationLocked(dest_dir));
-            }
             for src in &g.members {
                 let Some(name) = src.file_name() else {
                     continue;
@@ -938,16 +972,22 @@ fn apply_plan_with_structured_progress(
                 }
                 continue;
             }
-            // Move-time flag check, one lstat: an item locked after the scan
-            // is held and counted, whatever the plan's tag policy. The OS
-            // would refuse the rename anyway; this names the reason first.
-            if crate::scan::is_locked_at(&from).map_err(ApplyError::Io)? {
-                j.entries[i].state = EntryState::Held;
-                held_locked += 1;
-                if let Some(sl) = sealer {
-                    j.record_held(i, sl).map_err(ApplyError::Journal)?;
+            // Move-time flag check: an item locked after the scan is held and
+            // counted, whatever the plan's tag policy. An unknown lock state
+            // stops the apply rather than moving an unverified item.
+            match crate::scan::check_lock_at(&from).map_err(ApplyError::Io)? {
+                crate::scan::LockState::Locked => {
+                    j.entries[i].state = EntryState::Held;
+                    held_locked += 1;
+                    if let Some(sl) = sealer {
+                        j.record_held(i, sl).map_err(ApplyError::Journal)?;
+                    }
+                    continue;
                 }
-                continue;
+                crate::scan::LockState::Unknown => {
+                    return Err(ApplyError::Io(unknown_lock_error(&from)));
+                }
+                crate::scan::LockState::Unlocked => {}
             }
             // The identity of the destination folder as checked here. The
             // move below is made into the folder with this identity, not into
@@ -1585,6 +1625,78 @@ fn directory_identity(path: &Path) -> Option<(u64, u64)> {
     {
         let _ = metadata;
         None
+    }
+}
+
+fn unknown_lock_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("cannot verify lock flags for {}", path.display()),
+    )
+}
+
+fn check_folder_unlocked(dir: &Path) -> Result<(), ApplyError> {
+    match crate::scan::check_lock_at(dir).map_err(ApplyError::Io)? {
+        crate::scan::LockState::Locked => Err(ApplyError::DestinationLocked(dir.to_path_buf())),
+        crate::scan::LockState::Unknown => Err(ApplyError::Io(unknown_lock_error(dir))),
+        crate::scan::LockState::Unlocked => Ok(()),
+    }
+}
+
+fn check_existing_dir_unlocked(
+    dir: &Path,
+    resolved_root: &Path,
+    checked_folders: &mut HashSet<PathBuf>,
+) -> Result<(), ApplyError> {
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(ApplyError::Io(err)),
+    };
+    if meta.file_type().is_symlink() {
+        // An intermediate symlink inside the root is followed by
+        // `create_destination_dirs`; check the real resolved ancestor
+        // directory it points to so a symlink cannot hide a locked parent.
+        let resolved = match fs::canonicalize(dir) {
+            Ok(resolved) => resolved,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Err(destination_outside_root());
+            }
+            Err(err) => return Err(ApplyError::Io(err)),
+        };
+        if !resolved.starts_with(resolved_root) {
+            return Err(destination_outside_root());
+        }
+        if !checked_folders.insert(resolved.clone()) {
+            return Ok(());
+        }
+        let target_meta = match fs::symlink_metadata(&resolved) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => return Err(ApplyError::Io(err)),
+        };
+        if !target_meta.is_dir() {
+            return Ok(());
+        }
+        return match crate::scan::check_lock_at(&resolved) {
+            Ok(crate::scan::LockState::Locked) => Err(ApplyError::DestinationLocked(resolved)),
+            Ok(crate::scan::LockState::Unknown) => {
+                Err(ApplyError::Io(unknown_lock_error(&resolved)))
+            }
+            Ok(crate::scan::LockState::Unlocked) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(ApplyError::Io(err)),
+        };
+    }
+    if !meta.is_dir() {
+        return Ok(());
+    }
+    match crate::scan::check_lock_at(dir) {
+        Ok(crate::scan::LockState::Locked) => Err(ApplyError::DestinationLocked(dir.to_path_buf())),
+        Ok(crate::scan::LockState::Unknown) => Err(ApplyError::Io(unknown_lock_error(dir))),
+        Ok(crate::scan::LockState::Unlocked) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(ApplyError::Io(err)),
     }
 }
 

@@ -323,7 +323,7 @@ pub fn denied_advice(
     let Some(first) = locked.first() else {
         #[cfg(target_os = "linux")]
         return Some(format!(
-            "A file may be locked. {UNLOCK}\n       See which with: lsattr -R {}\n       If none is locked, check file ownership, mount options, or security policy.",
+            "A file may be locked. {UNLOCK}\n       See which with: lsattr -d {0} && lsattr -R {0}\n       If none is locked, check file ownership, mount options, or security policy.",
             crate::quoted_path(within),
         ));
         #[cfg(not(target_os = "linux"))]
@@ -340,11 +340,22 @@ pub fn denied_advice(
         first.parent().unwrap_or(first)
     };
     let system = locked.iter().any(|path| scan::has_system_lock_flag(path));
-    Some(locked_advice(locked.len(), folder, system, work))
+    let parent_only = locked.iter().all(|path| {
+        path.is_dir() && (*path == within || paths.iter().any(|p| p.parent() == Some(*path)))
+    });
+    if parent_only {
+        return Some(locked_parent_advice(locked.len(), &locked, system, work));
+    }
+    Some(locked_advice_for(locked.len(), folder, system, work))
 }
 
+#[cfg(test)]
 fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) -> String {
-    let (items, why) = match work {
+    locked_advice_for(count, folder, system, work)
+}
+
+fn locked_work_words(count: usize, work: LockedWork) -> (String, &'static str) {
+    match work {
         LockedWork::Move => (
             crate::counted(count, "item is", "items are"),
             "a locked item cannot be moved",
@@ -357,7 +368,24 @@ fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) ->
             crate::counted(count, "file is", "files are"),
             "a locked file cannot take back its old tags",
         ),
+    }
+}
+
+fn locked_parent_advice(count: usize, parents: &[&Path], system: bool, work: LockedWork) -> String {
+    let (items, why) = locked_work_words(count, work);
+    let step = if system {
+        system_unlock_parent_steps(parents)
+    } else {
+        unlock_parent_steps(parents)
     };
+    if system {
+        return format!("{items} locked by a system flag, and {why}. {step}");
+    }
+    format!("{items} locked, and {why}. {step}")
+}
+
+fn locked_advice_for(count: usize, folder: &Path, system: bool, work: LockedWork) -> String {
+    let (items, why) = locked_work_words(count, work);
     if system {
         return format!(
             "{items} locked by a system flag, and {why}. {}",
@@ -379,6 +407,46 @@ pub const UNLOCK_FOLDER: &str =
 #[cfg(target_os = "linux")]
 pub const UNLOCK_FOLDER: &str =
     "Run sudo chattr -i on the folder (or sudo chattr -a if it is append-only).";
+
+/// How to inspect and clear a lock on a parent folder itself.
+/// On Linux, `lsattr -d` inspects the directory itself whereas `lsattr -R`
+/// lists only its contents.
+pub fn unlock_parent_step(folder: &Path) -> String {
+    unlock_parent_steps(&[folder])
+}
+
+fn unlock_parent_steps(folders: &[&Path]) -> String {
+    let quoted: Vec<String> = folders.iter().map(|f| crate::quoted_path(f)).collect();
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{UNLOCK_FOLDER}\n       See which with: lsattr -d {}",
+            quoted.join(" ")
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "{UNLOCK_FOLDER}\n       See which with: find {} -maxdepth 0 -flags +uchg",
+            quoted.join(" ")
+        )
+    }
+}
+
+fn system_unlock_parent_steps(folders: &[&Path]) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        unlock_parent_steps(folders)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let quoted: Vec<String> = folders.iter().map(|f| crate::quoted_path(f)).collect();
+        format!(
+            "An administrator can clear it with sudo chflags noschg on the folder.\n       See which with: find {} -maxdepth 0 -flags +schg",
+            quoted.join(" ")
+        )
+    }
+}
 
 /// How to clear a lock. Scans count locked items without naming them, so the
 /// step also finds them.
@@ -459,10 +527,21 @@ pub fn locked_note(count: usize) -> String {
 /// line after this one says what became of the files. `again` is the command
 /// that makes a new plan.
 pub fn locked_folder_message(tool: &str, folder: &Path, again: &str) -> String {
-    format!(
-        "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Then plan again with: {again}",
-        crate::shown(folder)
-    )
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Check with: lsattr -d {}. Then plan again with: {again}",
+            crate::shown(folder),
+            crate::quoted_path(folder),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "{tool}: {} is locked, so nothing can move into or out of it, and this plan cannot run as made.\n       {UNLOCK_FOLDER} Then plan again with: {again}",
+            crate::shown(folder)
+        )
+    }
 }
 
 /// A folder named on the command line that cannot be opened. One condition, one
@@ -937,6 +1016,25 @@ mod tests {
         assert!(!tag.contains("moved"), "{tag}");
 
         let folder = Path::new("/nowhere");
+        let parent_step = unlock_parent_step(folder);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                parent_step.contains("lsattr -d '/nowhere'"),
+                "{parent_step}"
+            );
+            assert!(!parent_step.contains("lsattr -R"), "{parent_step}");
+            let locked_msg = locked_folder_message("stash", folder, "stash '/nowhere'");
+            assert!(locked_msg.contains("lsattr -d '/nowhere'"), "{locked_msg}");
+            assert!(!locked_msg.contains("lsattr -R"), "{locked_msg}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                parent_step.contains("find '/nowhere' -maxdepth 0 -flags +uchg"),
+                "{parent_step}"
+            );
+        }
         #[cfg(target_os = "linux")]
         {
             let step = locked_steps(folder, 2, 0);
@@ -952,6 +1050,128 @@ mod tests {
             assert!(system_only.contains("noschg") && !system_only.contains("nouchg"));
             let both = locked_steps(folder, 2, 1);
             assert!(both.contains("+uchg") && both.contains("+schg"));
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn parent_lock_advice_names_the_actual_locked_subfolder() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir =
+            std::env::temp_dir().join(format!("etude-problems-parent-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let child = sub.join("file.txt");
+        std::fs::write(&child, b"x").unwrap();
+
+        let fd = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK)
+            .open(&sub)
+            .unwrap();
+
+        #[cfg(target_os = "macos")]
+        let locked = {
+            unsafe extern "C" {
+                fn fchflags(fd: std::ffi::c_int, flags: u32) -> std::ffi::c_int;
+            }
+            const UF_IMMUTABLE: u32 = 0x0000_0002;
+            assert_eq!(unsafe { fchflags(fd.as_raw_fd(), UF_IMMUTABLE) }, 0);
+            true
+        };
+
+        #[cfg(target_os = "linux")]
+        let locked = {
+            use etude_core::linux_iflags::{FS_IMMUTABLE_FL, FS_IOC_GETFLAGS, FS_IOC_SETFLAGS};
+            #[cfg(not(any(target_env = "musl", target_os = "android")))]
+            type IoctlRequest = core::ffi::c_ulong;
+            #[cfg(any(target_env = "musl", target_os = "android"))]
+            type IoctlRequest = std::ffi::c_int;
+            unsafe extern "C" {
+                fn ioctl(fd: std::ffi::c_int, request: IoctlRequest, ...) -> std::ffi::c_int;
+            }
+            let mut flags: std::ffi::c_int = 0;
+            let got = unsafe { ioctl(fd.as_raw_fd(), FS_IOC_GETFLAGS as IoctlRequest, &mut flags) };
+            if got == 0 {
+                let mut updated = ((flags as u32) | FS_IMMUTABLE_FL) as std::ffi::c_int;
+                unsafe {
+                    ioctl(
+                        fd.as_raw_fd(),
+                        FS_IOC_SETFLAGS as IoctlRequest,
+                        &mut updated,
+                    ) == 0
+                }
+            } else {
+                false
+            }
+        };
+
+        let advice = if locked {
+            let eperm = std::io::Error::from_raw_os_error(1);
+            move_denied_advice(&eperm, std::slice::from_ref(&child), &dir)
+        } else {
+            None
+        };
+
+        // Always unlock via the pinned descriptor before asserting.
+        #[cfg(target_os = "macos")]
+        if locked {
+            unsafe extern "C" {
+                fn fchflags(fd: std::ffi::c_int, flags: u32) -> std::ffi::c_int;
+            }
+            let _ = unsafe { fchflags(fd.as_raw_fd(), 0) };
+        }
+        #[cfg(target_os = "linux")]
+        if locked {
+            use etude_core::linux_iflags::{FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, LOCK_FLAGS};
+            #[cfg(not(any(target_env = "musl", target_os = "android")))]
+            type IoctlRequest = core::ffi::c_ulong;
+            #[cfg(any(target_env = "musl", target_os = "android"))]
+            type IoctlRequest = std::ffi::c_int;
+            unsafe extern "C" {
+                fn ioctl(fd: std::ffi::c_int, request: IoctlRequest, ...) -> std::ffi::c_int;
+            }
+            let mut flags: std::ffi::c_int = 0;
+            if unsafe { ioctl(fd.as_raw_fd(), FS_IOC_GETFLAGS as IoctlRequest, &mut flags) } == 0 {
+                let mut updated = ((flags as u32) & !LOCK_FLAGS) as std::ffi::c_int;
+                let _ = unsafe {
+                    ioctl(
+                        fd.as_raw_fd(),
+                        FS_IOC_SETFLAGS as IoctlRequest,
+                        &mut updated,
+                    )
+                };
+            }
+        }
+        drop(fd);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        if !locked {
+            if std::env::var_os("ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS").is_some() {
+                panic!("ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS is set, but locking subfolder failed");
+            }
+            return;
+        }
+
+        let advice = advice.expect("parent lock advice");
+        let quoted_sub = crate::quoted_path(&sub);
+        #[cfg(target_os = "linux")]
+        {
+            assert!(
+                advice.contains(&format!("lsattr -d {quoted_sub}")),
+                "expected locked subfolder {quoted_sub}, got: {advice}"
+            );
+            assert!(!advice.contains("lsattr -R"), "{advice}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(
+                advice.contains(&format!("find {quoted_sub} -maxdepth 0 -flags +uchg")),
+                "expected locked subfolder {quoted_sub}, got: {advice}"
+            );
         }
     }
 

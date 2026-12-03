@@ -131,7 +131,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v19/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
+later declaration: `v20/sweep.json`, `v16/stash.json` and `v12/unpack.json` are the
 current pins. Pack's current pin is `v3/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -649,8 +649,24 @@ is `false` and the saved plan is sweep's own. `forget` gains the write domain
 `unpack_and_pack_journals`: it now removes unpack's and pack's undo records
 with sweep's own, because they hold nothing and could not be read once the key
 is destroyed. It still removes no stash record. `v19/sweep.json` pins this
-declaration and `v1/sweep.json` mirrors it; `v18/sweep.json` remains retained.
+declaration and `v18/sweep.json` remains retained.
 The result envelope stays at version 4.
+
+**Declaration version 20 (sweep)** updates `locked_items` for Linux lock
+detection and locked-folder sibling protection. On Linux, `sweep` reads
+`STATX_ATTR_IMMUTABLE` and `STATX_ATTR_APPEND` via `statx(2)` relative to a
+pinned parent directory descriptor, falling back when `statx(2)` cannot answer
+to `O_PATH` + `fstat(2)` (skipping non-regular/non-directory targets) followed
+by a `PROC_SUPER_MAGIC`- and `(st_dev, st_ino)`-verified `/proc/self/fd` reopen
+for `FS_IOC_GETFLAGS` (plus `FAT_IOCTL_GET_ATTRIBUTES` and `/proc/self/mountinfo`
+`sys_immutable` checks on `vfat`/`msdos`). Denied or unverified lock states are
+held and counted as unreadable rather than assumed unlocked. A locked child
+folder is never entered and marks its parent's document scope unreadable so
+potentially-referenced sibling assets are held. On apply, a locked root,
+destination folder (or existing ancestor), or source parent refuses
+`plan_stale` before any move. `v20/sweep.json` pins this declaration and
+`v1/sweep.json` mirrors it; `v19/sweep.json` remains retained. The result
+envelope stays at version 4.
 
 **Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`

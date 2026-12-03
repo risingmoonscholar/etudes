@@ -383,6 +383,39 @@ pub fn prepare(options: &Options) -> Result<Prepared, Problem> {
             shown(&typed)
         )));
     }
+    // Check that the holding parent is not locked BEFORE `reserve` creates a
+    // `.stash-selection-*` directory inside it: on Linux an append-only (`+a`)
+    // parent allows creating the directory but refuses removing it later.
+    match scan::check_lock_at(&parent) {
+        Ok(scan::LockState::Locked) => {
+            #[cfg(target_os = "linux")]
+            let check = format!(
+                " Check with: lsattr -d {}.",
+                etude_cli_support::quoted_path(&parent)
+            );
+            #[cfg(not(target_os = "linux"))]
+            let check = "";
+            return Err(Problem::refused(
+                format!(
+                    "stash: {} is locked, so nothing can move into or out of it. Nothing was moved.\n       {}{check}",
+                    shown(&parent),
+                    problems::UNLOCK_FOLDER,
+                ),
+                Code::PlanStale,
+            ));
+        }
+        Ok(scan::LockState::Unknown) => {
+            return Err(Problem::failed(
+                format!(
+                    "stash: cannot verify lock attributes for {}. Nothing was moved.",
+                    shown(&parent),
+                ),
+                Code::PermissionDenied,
+            ));
+        }
+        Ok(scan::LockState::Unlocked) => {}
+        Err(error) => return Err(parent_problem(&typed, named, &error)),
+    }
     for (source, source_metadata) in &entries {
         if parent.starts_with(source) {
             return Err(unsafe_input(format!(
