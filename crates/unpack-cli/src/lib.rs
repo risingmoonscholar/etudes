@@ -2986,10 +2986,27 @@ fn staging_names(dest: &Path) -> Option<Vec<std::ffi::OsString>> {
     Some(names)
 }
 
+// Linux cannot emulate an exclusive directory rename by reserving a name:
+// plain rename could replace an empty directory swapped in after mkdir.
+// https://man7.org/linux/man-pages/man2/rename.2.html
+#[cfg(target_os = "linux")]
+fn publish_staging(staging: &Path, dest: &Path) -> Result<(), String> {
+    etude_core::linux_rename::no_replace(staging, dest).map_err(|error| {
+        let reason = if etude_core::linux_rename::unavailable(&error) {
+            "this filesystem cannot publish a folder exclusively".to_owned()
+        } else {
+            plain_io_error(&error)
+        };
+        format!("{reason}; {} was not replaced", shown(dest))
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
 fn publish_staging(staging: &Path, dest: &Path) -> Result<(), String> {
     publish_staging_with(staging, dest, rename_no_replace, || {})
 }
 
+#[cfg(any(test, not(target_os = "linux")))]
 fn publish_staging_with(
     staging: &Path,
     dest: &Path,
@@ -3051,7 +3068,7 @@ fn rename_no_replace(staging: &Path, dest: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn rename_no_replace(_staging: &Path, _dest: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }

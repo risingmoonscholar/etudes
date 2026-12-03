@@ -2,8 +2,8 @@
 //!
 //! The bytes go to a private `0600` file created with `O_CREAT | O_EXCL` in
 //! the destination's folder, are flushed with `fsync`, and only then take the
-//! destination's name: by `renamex_np(RENAME_EXCL)` on macOS, which refuses
-//! an existing destination atomically, or by `link` then `unlink` where that
+//! destination's name by exclusive rename on macOS and Linux. This refuses
+//! an existing destination atomically. Publication uses `link` then `unlink` where that
 //! is unsupported, since `link` refuses an existing name too. A destination
 //! that appears in the meantime is never replaced. Until publication the
 //! temporary file is removed on every failure, panics included.
@@ -117,6 +117,8 @@ fn publish_no_replace(from: &Path, to: &Path) -> Result<(), PublishError> {
         Err(error) if !unsupported(&error) => return Err(PublishError::Io(error)),
         Err(_) => {}
     }
+    // link refuses an existing destination, including in the Linux fallback.
+    // https://man7.org/linux/man-pages/man2/link.2.html
     match std::fs::hard_link(from, to) {
         Ok(()) => {
             let _ = std::fs::remove_file(from);
@@ -131,9 +133,10 @@ fn publish_no_replace(from: &Path, to: &Path) -> Result<(), PublishError> {
 
 /// ENOTSUP, EINVAL or ENOSYS: this volume or system cannot rename
 /// exclusively, so the link fallback runs.
+#[cfg(not(target_os = "linux"))]
 fn unsupported(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::Unsupported
-        || matches!(error.raw_os_error(), Some(45 | 22 | 78))
+        || (cfg!(target_os = "macos") && matches!(error.raw_os_error(), Some(45 | 22 | 78)))
 }
 
 #[cfg(target_os = "macos")]
@@ -157,7 +160,10 @@ fn rename_excl(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+use etude_core::linux_rename::{no_replace as rename_excl, unavailable as unsupported};
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn rename_excl(_from: &Path, _to: &Path) -> std::io::Result<()> {
     Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
 }

@@ -58,8 +58,11 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::in_dir(&std::env::temp_dir())
+    }
+    fn in_dir(parent: &Path) -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = parent.join(format!(
             "etudes-exact-selection-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
@@ -540,4 +543,53 @@ fn known_sync_sources_and_holding_parents_refuse_before_any_moves() {
     assert_eq!(std::fs::read(local).unwrap(), b"synthetic local");
     assert_eq!(std::fs::read_dir(synced_parent).unwrap().count(), 1);
     f.holding_empty();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
+    use std::fs::{self, FileTimes};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let local = Fixture::new();
+    let device = fs::metadata(&local.root).unwrap().dev();
+    let other = [Path::new("/mnt/other"), Path::new("/dev/shm")]
+        .into_iter()
+        .find(|p| fs::metadata(p).is_ok_and(|md| md.is_dir() && md.dev() != device))
+        .expect("this test needs a writable second filesystem; mount a tmpfs at /mnt/other");
+    let remote = Fixture::in_dir(other);
+    let source = remote.file("original.txt", b"bytes on another disk");
+    let mtime = UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789);
+    let atime = mtime - Duration::from_secs(300);
+    let file = fs::File::open(&source).unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o641))
+        .unwrap();
+    file.set_times(FileTimes::new().set_accessed(atime).set_modified(mtime))
+        .unwrap();
+    drop(file);
+    let moved = local.select(&[&source]);
+    let root = local.root_after(&moved);
+    let holding = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let copy = holding.join("00000000/original.txt");
+    let md = fs::metadata(&copy).unwrap();
+    assert_eq!(md.dev(), device);
+    assert_eq!(md.accessed().unwrap(), atime);
+    assert_eq!(md.modified().unwrap(), mtime);
+    assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!(md.len(), b"bytes on another disk".len() as u64);
+    assert!(!source.exists());
+
+    let popped = local.pop(&root);
+    assert!(
+        popped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&popped.stderr)
+    );
+    let md = fs::metadata(&source).unwrap();
+    assert_eq!(md.accessed().unwrap(), atime);
+    assert_eq!(md.modified().unwrap(), mtime);
+    assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!(fs::read(source).unwrap(), b"bytes on another disk");
+    local.holding_empty();
 }

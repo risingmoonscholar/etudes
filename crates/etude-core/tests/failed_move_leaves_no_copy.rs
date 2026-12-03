@@ -7,7 +7,7 @@
 //! The link-then-unlink fallback is forced with the existing fault hooks, and
 //! the source's folder is made read-only after the link, so removing the
 //! source fails the way it does on a real volume.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 use etude_core::{
     apply::{self, ApplyError, ApplyFaults},
     journal::{Journal, Sealer},
@@ -121,7 +121,7 @@ fn run(lock_destination: bool) {
         fs::set_permissions(folder, fs::Permissions::from_mode(0o755)).unwrap();
     }
     assert!(
-        matches!(&failure.error, ApplyError::Io(e) if e.raw_os_error() == Some(13)),
+        matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
         "the original error is kept: {:?}",
         failure.error
     );

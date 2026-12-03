@@ -1682,6 +1682,26 @@ fn a_plain_rename_never_replaces_this() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn moving_a_folder_preserves_an_existing_empty_destination() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("etudes_folder_collision_{}", std::process::id()));
+    let source = root.join("source");
+    let occupied = root.join("occupied");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&occupied).unwrap();
+    fs::write(source.join("note"), b"source contents").unwrap();
+    let before = fs::metadata(&occupied).unwrap().ino();
+    let err = apply::move_one_for_tests(&source, &occupied).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::metadata(&occupied).unwrap().ino(), before);
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+    assert_eq!(fs::read(source.join("note")).unwrap(), b"source contents");
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn a_killed_undo_resumes_where_it_stopped_instead_of_starting_over() {
     // Issue #7. Undo used to hold every reversal in memory and write the
