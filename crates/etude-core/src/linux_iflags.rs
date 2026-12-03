@@ -293,10 +293,10 @@ pub(crate) const SMB_SUPER_MAGIC: u64 = 0x517b;
 pub(crate) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
 pub(crate) const V9FS_MAGIC: u64 = 0x0102_1997;
 const CEPH_SUPER_MAGIC: u64 = 0x00c3_6400;
-const AFS_FS_MAGIC: u64 = 0x6b41_4653;
+pub(crate) const AFS_FS_MAGIC: u64 = 0x6b41_4653;
 const AFS_SUPER_MAGIC: u64 = 0x5346_414f;
-const CODA_SUPER_MAGIC: u64 = 0x7375_7245;
-const VBOXSF_SUPER_MAGIC: u64 = 0x786f_4256;
+pub(crate) const CODA_SUPER_MAGIC: u64 = 0x7375_7245;
+pub(crate) const VBOXSF_SUPER_MAGIC: u64 = 0x786f_4256;
 
 // Procfs magic for verifying `/proc/self/fd` and `/proc/self/mountinfo`.
 const PROC_SUPER_MAGIC: u64 = 0x9fa0;

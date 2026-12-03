@@ -121,6 +121,9 @@ impl OptionError<'_> {
     pub fn message(&self) -> String {
         match *self {
             Self::Unknown(name) => format!("unknown option {}.", crate::shown_text(name)),
+            Self::Missing(name, Some("--")) => {
+                format!("{name} needs a value before `--`.")
+            }
             Self::Missing(name, Some(next)) if !next.is_empty() => format!(
                 "{name} needs a value, and `{}` is another option.",
                 crate::shown_text(next)
@@ -199,6 +202,11 @@ pub fn parse_options<'a>(
                 parsed.flags.push((name.to_owned(), value));
             }
         }
+    }
+    // Asking for help wins over every other mistake on the line, as it did
+    // before options were parsed once: the person learns the right spelling.
+    if parsed.help {
+        return Ok(());
     }
     first_error.map_or(Ok(()), Err)
 }

@@ -39,6 +39,19 @@ pub fn unavailable(error: &io::Error) -> bool {
 /// - NFS: `nfs_rename` in
 ///   <https://github.com/torvalds/linux/blob/v6.14/fs/nfs/dir.c> lines
 ///   2705–2717 (`if (flags) return -EINVAL;`).
+/// - vboxsf, eCryptfs, kAFS, OCFS2 and Coda, each `if (flags) return -EINVAL;`:
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/vboxsf/dir.c> line 406,
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/ecryptfs/inode.c> line 598,
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/afs/dir.c> line 1963,
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/ocfs2/namei.c> line 1231,
+///   <https://github.com/torvalds/linux/blob/v6.14/fs/coda/dir.c> line 308.
+///
+/// The SMB client is not listed: `cifs_rename2` accepts `RENAME_NOREPLACE`
+/// (<https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/inode.c>
+/// line 2464, "No-replace is the natural behavior for CIFS" at line 2513), so
+/// EINVAL there is the server's answer, not a missing flag. OrangeFS also
+/// refuses the flag (`fs/orangefs/namei.c` line 383) but is not listed until
+/// its `f_type` is confirmed from source.
 ///
 /// In `do_renameat2` (<https://github.com/torvalds/linux/blob/v6.14/fs/namei.c>
 /// lines 5122–5206), the VFS-level causes of `EINVAL` are invalid `flags`
@@ -72,22 +85,28 @@ pub fn unavailable_for_publish(from: &Path, to: &Path, error: &io::Error) -> boo
         && crate::linux_iflags::fstatfs_type(dir.as_raw_fd()).is_ok_and(einval_can_mean_unsupported)
 }
 
-// https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h
-// The SMB client also propagates server-dependent rename errors:
-// https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/inode.c (cifs_rename2)
+// f_type values: <https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h>
+// (ECRYPTFS_SUPER_MAGIC line 21, OCFS2_SUPER_MAGIC line 52); vboxsf and kAFS set
+// their own: fs/vboxsf/super.c line 22, fs/afs/super.c line 461 (`AFS_FS_MAGIC`,
+// reported by afs_statfs at line 761).
+const ECRYPTFS_SUPER_MAGIC: u64 = 0xf15f;
+const OCFS2_SUPER_MAGIC: u64 = 0x7461_636f;
+
 fn einval_can_mean_unsupported(fs_type: u64) -> bool {
     use crate::linux_iflags::{
-        CIFS_SUPER_MAGIC, FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC, SMB_SUPER_MAGIC, SMB2_SUPER_MAGIC,
-        V9FS_MAGIC,
+        AFS_FS_MAGIC, CODA_SUPER_MAGIC, FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC, V9FS_MAGIC,
+        VBOXSF_SUPER_MAGIC,
     };
     matches!(
         fs_type,
         V9FS_MAGIC
             | FUSE_SUPER_MAGIC
             | NFS_SUPER_MAGIC
-            | SMB_SUPER_MAGIC
-            | CIFS_SUPER_MAGIC
-            | SMB2_SUPER_MAGIC
+            | VBOXSF_SUPER_MAGIC
+            | ECRYPTFS_SUPER_MAGIC
+            | AFS_FS_MAGIC
+            | OCFS2_SUPER_MAGIC
+            | CODA_SUPER_MAGIC
     )
 }
 
@@ -194,17 +213,29 @@ mod tests {
         let enosys = io::Error::from_raw_os_error(38);
         let nul_err = io::Error::new(io::ErrorKind::InvalidInput, "nul byte");
 
+        // 9p, FUSE, NFS, vboxsf, eCryptfs, kAFS, OCFS2, Coda.
         for magic in [
             0x0102_1997,
             0x6573_5546,
             0x6969,
+            0x786f_4256,
+            0xf15f,
+            0x6b41_4653,
+            0x7461_636f,
+            0x7375_7245,
+        ] {
+            assert!(einval_can_mean_unsupported(magic));
+        }
+        // FAT, exFAT, ext4, none, and the SMB client, which takes the flag.
+        for magic in [
+            0x4d44,
+            0x2011_bab0,
+            0xef53,
+            0,
             0x517b,
             0xff53_4d42,
             0xfe53_4d42,
         ] {
-            assert!(einval_can_mean_unsupported(magic));
-        }
-        for magic in [0x4d44, 0x2011_bab0, 0xef53, 0] {
             assert!(!einval_can_mean_unsupported(magic));
         }
         let parent = std::fs::File::open(&dir).unwrap();

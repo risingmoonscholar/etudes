@@ -22,10 +22,13 @@ def check(tool, command, root):
         (["--", "--", "--json"], 2, False),
         (["--unknown", "--json"], 2, True),
         (["--help", "--json"], 0, True),
+        # Asking for help wins over any other mistake on the line.
+        (["--help", "--unknown", "--json"], 0, True),
+        ([option, "-h", "--json"], 0, True),
         ([b"bad\xff", "--json"], 2, True),
     ]
     if tool in ("pack", "sweep", "unpack"):
-        cases.append((["help", option, "--json"], 2, True))
+        cases.append((["help", option, "--json"], 0, True))
     if tool == "pack":
         cases += [
             ([source, "--exclude", "--", "--dry-run", "--json"], 2, False),

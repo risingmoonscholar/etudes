@@ -16,7 +16,7 @@ marks access as unverified; a self-reported count cannot prove absence of access
 
 `observation_scope` declares default access to user payloads, content exceptions,
 symlink handling and environment variable names. It never outputs their values.
-Subprocesses inherit the environment. `mutation_scope.operations` gives each
+Each contract's `subprocess_environment` says what environment every subprocess gets: some start from a cleared one (sweep and stash run `mdls` with only a fixed `PATH` and `LC_ALL=C`), others inherit it. `mutation_scope.operations` gives each
 operation's read and write domains; `mutation_scope.startup` must be added to
 every operation except `contract`. Sweep's startup deletes no journal: a sweep
 `apply`, `review`, exported-plan apply or `undo` may delete expired journals of
