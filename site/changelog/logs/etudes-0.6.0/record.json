@@ -17,8 +17,8 @@
   "builds": {
     "after": {
       "ref": "HEAD",
-      "rev": "1414fdfd1c4d489fbdfddb096c201c5bbe166538",
-      "commit": "1414fdf",
+      "rev": "62c32ee7d5c46abbdf2e3f3cdd6d3eb7c2aaf33d",
+      "commit": "62c32ee",
       "tag": null,
       "build": "cargo build --release --locked -p etudes-cli",
       "version_output": "etudes 0.6.0",

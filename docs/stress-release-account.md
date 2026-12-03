@@ -20,7 +20,7 @@ performance optimization.
 ## Candidate evidence (2026-09-24 and 2026-09-25)
 
 The 2026-09-24 full stress run completed on Apple Silicon macOS at candidate commit
-`67363b3dc3eb4038d772c0139ec601f855f33961` (run
+`146e60509f9cc5aedad79ad1ac71c4237641528d` (run
 `20260924T095419Z-86516`). Its per-scenario summary is retained in
 [`release-evidence/0.5.3-stress-20260924.json`](release-evidence/0.5.3-stress-20260924.json).
 
@@ -45,29 +45,29 @@ current latency; journal optimization remains a separate, profile-led question
 tracked by [issue #12](https://github.com/risingmoonscholar/etudes/issues/12).
 
 Local candidate installation checks passed for sweep, stash, and unpack at
-current `main` commit `ba7055206ca2f56bcbce628d753dba65427e327b`; the
+current `main` commit `c6c7656161552bb3125a59c836d1d634949cba51`; the
 release-gate unit tests also passed 5/5 there. Cargo used its local cache in
 offline mode because this shell could not resolve crates.io. The exact current
 check record is retained in
-[`release-evidence/0.5.3-candidate-checks-ba705520-20260924.json`](release-evidence/0.5.3-candidate-checks-ba705520-20260924.json).
+[`release-evidence/0.5.3-candidate-checks-c6c76561-20260924.json`](release-evidence/0.5.3-candidate-checks-c6c76561-20260924.json).
 Earlier PR-head evidence remains in
 [`release-evidence/0.5.3-candidate-checks-20260924.json`](release-evidence/0.5.3-candidate-checks-20260924.json).
 These checks build and exercise candidate binaries locally; they do not verify
 published tags. The latest Rust product-code commit is
-`484feef76cd7b6eea450e65386d352b51af5769f`; later branch commits also add
+`b0ce5ac13a875d08c6630b23ef9ca051d2afd4be`; later branch commits also add
 release-gate scripts, tests, and Pages workflow wiring, alongside demo/evidence
 and documentation updates.
 
 After the demo and evidence corrections, the candidate install check passed at
-local review commit `cc29019e2c44d0f6afb3737df404de9ee4251fd1`; all three tools
+local review commit `0c06cb2dfd581129fe4272431eaf66744db4eb72`; all three tools
 installed and passed their synthetic operation and recovery or refusal checks.
 That check record contains 12 Pages-gate unit tests and an unverified remote tag
 lookup because the shell could not resolve GitHub. The later Pages-gate result
-is separate: at `af6c966`, its 14 unit tests passed and it rejected the current
+is separate: at `42f7465`, its 14 unit tests passed and it rejected the current
 page against live tags before upload. The claims check, all seven transcript
 reproductions, and the focused NFC/NFD `EXDEV` fallback test also passed. The
 candidate checks are retained in
-[`release-evidence/0.5.3-candidate-checks-cc29019-20260924.json`](release-evidence/0.5.3-candidate-checks-cc29019-20260924.json).
+[`release-evidence/0.5.3-candidate-checks-0c06cb2-20260924.json`](release-evidence/0.5.3-candidate-checks-0c06cb2-20260924.json).
 The live Pages-gate result is retained in
 [`release-evidence/0.5.3-pages-gate-20260924.json`](release-evidence/0.5.3-pages-gate-20260924.json).
 The direct published-tag check failed as expected: all three proposed 0.5.3
@@ -80,28 +80,28 @@ release. A follow-up independent review found no remaining selector defect.
 
 ## Repository and release gates
 
-PR #104 has merged to `main` as `12b47967bb08539058ecb22393ffab255b6c0876`.
+PR #104 has merged to `main` as `2a5dda216b707616637aaa70309d76ddba354d51`.
 The candidate work merged through PR #105 as
-`ac1c106962e008f289c02093570cf61efde76b73`; this closes issue #103 with the
+`5d641ed11797b19e16d1d0c3eada956a3791353d`; this closes issue #103 with the
 deterministic NFC/NFD fallback evidence above.
 
-A read-only independent review, run in a sandbox, examined product commit `484feef` and the local demo/evidence branch
-against `main` at `ba70552`. It found no definite product defect in the macOS
+A read-only independent review, run in a sandbox, examined product commit `b0ce5ac` and the local demo/evidence branch
+against `main` at `c6c7656`. It found no definite product defect in the macOS
 fallback or progress code, and identified two definite demo-evidence wording
 defects: a stale stress summary and a transcript field that called combined
-stdout/stderr `stdout`. Those were corrected in local commits `cc5678a` and
-`2795820`; a follow-up confirmed the stress totals and exit-code legend are
+stdout/stderr `stdout`. Those were corrected in local commits `a088e1c` and
+`5cee578`; a follow-up confirmed the stress totals and exit-code legend are
 distinct. The review ran `cargo test --all` (278 passed, 1 ignored), but did not
 rerun the stress suite or candidate-install checks. It is not Factory
 certification, and it does not verify published tags. No Factory observer
 result is claimed.
 
-A second read-only independent review at `85d1946` again found no defect in the #103
+A second read-only independent review at `02a779d` again found no defect in the #103
 fallback or #12 progress implementation. It did find that the 9,999-file
 scenario had merged output streams, so it could not prove progress-channel
 separation or the output bound. The scenario now checks each stream and the
 ten-line limit; the follow-up review found these corrections sound. The review record is
-[`release-evidence/0.5.3-independent-review-85d1946-20260925.json`](release-evidence/0.5.3-independent-review-85d1946-20260925.json).
+[`release-evidence/0.5.3-independent-review-02a779d-20260925.json`](release-evidence/0.5.3-independent-review-02a779d-20260925.json).
 
 The 0.5.3 tags were absent during these September 24–25 checks, so those checks
 could not verify installation or behavior from the tags. The tags now exist
@@ -118,7 +118,7 @@ On 2026-09-25, an independent read-only check fetched the public
 tags and hosted transcript manifest successfully. All three proposed 0.5.3
 tags remain absent; the latest public versions are sweep 0.5.2, stash 0.5.2,
 and unpack 0.5.1. However, the hosted Pages transcript manifest reports 0.5.3
-for all three tools at capture commit `484feef`. The public demo therefore
+for all three tools at capture commit `b0ce5ac`. The public demo therefore
 advertises an unpublished candidate. This is not merely a pending release gate:
 the Pages site already carries candidate version claims.
 
@@ -132,15 +132,15 @@ branch. PR #107 is pushed and ready for review, but not merged; until it is,
 dispatch. The earlier live-state review is retained in
 [`release-evidence/0.5.3-independent-release-review-20260925.json`](release-evidence/0.5.3-independent-release-review-20260925.json).
 The current code and evidence review is retained in
-[`release-evidence/0.5.3-independent-review-85d1946-20260925.json`](release-evidence/0.5.3-independent-review-85d1946-20260925.json).
+[`release-evidence/0.5.3-independent-review-02a779d-20260925.json`](release-evidence/0.5.3-independent-review-02a779d-20260925.json).
 
 ## Local rerun (2026-09-25)
 
-At product checkout `85d1946f3d566f3e89985e4be99c6065a958b023`, all three tools
+At product checkout `02a779dbd1f1836ffaec0e927797aadb24c7cc90`, all three tools
 were installed locally and passed version, synthetic operation, and
 recovery/refusal checks. The claims check and all seven transcript
 reproductions passed. The exact results are retained in
-[`release-evidence/0.5.3-candidate-checks-85d1946-20260925.json`](release-evidence/0.5.3-candidate-checks-85d1946-20260925.json).
+[`release-evidence/0.5.3-candidate-checks-02a779d-20260925.json`](release-evidence/0.5.3-candidate-checks-02a779d-20260925.json).
 These were local candidate builds. The 0.5.3 tags were absent on 2026-09-25,
 so these checks did not install from them.
 

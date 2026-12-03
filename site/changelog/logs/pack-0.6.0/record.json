@@ -17,8 +17,8 @@
   "builds": {
     "after": {
       "ref": "HEAD",
-      "rev": "cfc0c78ccb968f2efd0ed783bb20136cf3d1161e",
-      "commit": "cfc0c78",
+      "rev": "2d8a574fa68ca96f8091f1efaf93ff82f87ecff1",
+      "commit": "2d8a574",
       "tag": null,
       "build": "cargo build --release --locked -p pack-cli",
       "version_output": "pack 0.6.0",

@@ -14,7 +14,7 @@ Sweep alone cannot prevent an agent with unrestricted shell or filesystem access
 
 ## Friction review of the 0.5.5 candidate
 
-Reviewed at commit `4443b9e`; these are workflow findings, not claims that the release violates its contract.
+Reviewed at commit `48d267b`; these are workflow findings, not claims that the release violates its contract.
 
 1. **The obvious apply command makes a fresh plan.** A preview followed by `sweep apply PATH --yes` can select different files in a changing folder. Applying exactly what was previewed requires exporting a plan and carrying its digest into a separate command. Make exact-plan application the easy path, with a clear recovery when a plan becomes stale. See [plan-binding.md](../plan-binding.md).
 2. **Age does not establish inactivity.** The default one-day modification-time grace period cannot identify an older handoff or log still needed by a process. Persistent user-controlled exclusions and per-file leave-alone choices would help; neither proves that all active files are detected. See [scan.rs](../../crates/etude-core/src/scan.rs).

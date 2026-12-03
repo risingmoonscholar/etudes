@@ -26,8 +26,8 @@
     },
     "after": {
       "ref": "unpack-v0.5.3",
-      "rev": "427582b850f7f4b461cc5eb1c4b27dbabdc9a14e",
-      "commit": "427582b",
+      "rev": "23681e5da0f5d87fce55f6e1c0be91acabbf2b13",
+      "commit": "23681e5",
       "tag": "unpack-v0.5.3",
       "build": "cargo build --release --locked -p unpack-cli",
       "version_output": "unpack 0.5.3",

@@ -1,6 +1,6 @@
 # Mid-apply fault injection diagnosis
 
-Base: `7879023317f9bffe62bc93e33fc50df2b0deb5a8` (0.5.4 candidate).
+Base: `14b712d92553651af5648be26db791a9d2e38e39` (0.5.4 candidate).
 The two stress scenarios and all their assertions remain unchanged. This
 change supplies a separate reproducible diagnostic and a proposal for review;
 it does not claim that the existing timing probes are fixed.
@@ -64,7 +64,7 @@ these experiments do not claim to exercise that seam.
 ## Proposed witness integration (requires approval)
 
 Extend the dev-only journal-dump watcher with an apply mode analogous to
-`--watch-undo` from commit `6902603`. Use each trial's own fresh state directory
+`--watch-undo` from commit `0150892`. Use each trial's own fresh state directory
 and key, discover its sweep journal, read durable Moved states, and SIGSTOP
 its caller-supplied positive PID after early partial progress. Confirm OS
 stopped state and reload the authenticated journal **after stopping**. A

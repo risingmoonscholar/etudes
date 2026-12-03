@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-24",
-  "revision": "af6c966",
+  "revision": "42f7465",
   "working_tree_changes": "Local Pages gate/test updates add support for historical shared workspace tags, capped at v0.5.1.",
   "legacy_shared_tag_cutoff": "v0.5.1; later releases require per-tool tags.",
   "commands": {

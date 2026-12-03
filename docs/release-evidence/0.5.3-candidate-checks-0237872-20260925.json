@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-25",
-  "revision": "02378728c998438662d37672a84182ac981a316a",
+  "revision": "a243d4bf057192820c1b000217d48b718325b4f8",
   "working_tree_changes": "Only demo GIFs, demo capture sources, demo page copy, and capture theme are modified; no Rust product source changed.",
   "environment": {
     "cargo_net_offline": true,
@@ -85,7 +85,7 @@
       "stash": "0.5.2",
       "unpack": "0.5.1"
     },
-    "live_pages": "all three tools advertised as 0.5.3 at capture commit 484feef",
+    "live_pages": "all three tools advertised as 0.5.3 at capture commit b0ce5ac",
     "pages_gate_on_origin_main": false
   }
 }

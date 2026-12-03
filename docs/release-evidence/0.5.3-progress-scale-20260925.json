@@ -1,8 +1,8 @@
 {
   "checked_date_local": "2026-09-25",
-  "product_revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
+  "product_revision": "02a779dbd1f1836ffaec0e927797aadb24c7cc90",
   "scenario": "stress/scenarios/50-scale-flat-10k-apply-timing.sh",
-  "worktree_note": "At HEAD 85d1946, the scenario file had the recorded local stdout/stderr assertion changes; Rust product source was unchanged from the candidate build.",
+  "worktree_note": "At HEAD 02a779d, the scenario file had the recorded local stdout/stderr assertion changes; Rust product source was unchanged from the candidate build.",
   "full_run": {
     "run_id": "20260926T022134Z-32412",
     "command": "CARGO_NET_OFFLINE=true STRESS_RESULTS_DIR=/private/tmp/etudes-053-stress-results bash stress/run.sh flat-10k-apply-timing",

@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-24",
-  "revision": "ba7055206ca2f56bcbce628d753dba65427e327b",
+  "revision": "c6c7656161552bb3125a59c836d1d634949cba51",
   "environment": {
     "cargo_net_offline": true,
     "reason": "The sandbox could not resolve index.crates.io; all locked dependencies were available in the local Cargo cache."
@@ -15,7 +15,7 @@
       "exit_code": 0,
       "result": "PASS",
       "stdout": [
-        "mode=candidate checkout=ba7055206ca2f56bcbce628d753dba65427e327b",
+        "mode=candidate checkout=c6c7656161552bb3125a59c836d1d634949cba51",
         "installing sweep 0.5.3",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.3",

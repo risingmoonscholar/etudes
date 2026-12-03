@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-25",
-  "revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
+  "revision": "02a779dbd1f1836ffaec0e927797aadb24c7cc90",
   "working_tree_state": "clean at the reviewed revision",
   "change": "Pages deploys only on a per-tool stable GitHub Release or stable-promotion event. The job validates the exact per-tool tag, checks out the immutable commit associated with that release event, and compares the page manifest to GitHub Release records with explicit draft=false and prerelease=false before artifact upload. Demo-only pushes, manual dispatches, and prereleases cannot deploy.",
   "checks": {
@@ -55,11 +55,11 @@
     },
     "independent_review": {
       "result": "COMPLETED",
-      "reviewed_revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
-      "evidence_file": "0.5.3-independent-review-85d1946-20260925.json",
+      "reviewed_revision": "02a779dbd1f1836ffaec0e927797aadb24c7cc90",
+      "evidence_file": "0.5.3-independent-review-02a779d-20260925.json",
       "reason": "No product defect was found for #103 or #12. The first review identified stale checkout metadata, a broken evidence path, an overstated hosted-manifest gate claim, and a CLI-level progress stream/bound test gap. Those corrections passed a follow-up review; no remaining defect was reported."
     }
   },
-  "external_state": "A separate read-only review fetched the public tag state and hosted transcript manifest: all v0.5.3 tags are absent, stable versions are sweep/stash 0.5.2 and unpack 0.5.1, while hosted Pages still advertises 0.5.3. See 0.5.3-independent-review-85d1946-20260925.json.",
+  "external_state": "A separate read-only review fetched the public tag state and hosted transcript manifest: all v0.5.3 tags are absent, stable versions are sweep/stash 0.5.2 and unpack 0.5.1, while hosted Pages still advertises 0.5.3. See 0.5.3-independent-review-02a779d-20260925.json.",
   "publication": "The branch was subsequently pushed and PR #107 is ready for review. No tag, release, merge, or deployment was performed."
 }

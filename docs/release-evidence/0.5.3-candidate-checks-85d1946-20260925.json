@@ -1,6 +1,6 @@
 {
   "checked_date_local": "2026-09-25",
-  "product_revision": "85d1946f3d566f3e89985e4be99c6065a958b023",
+  "product_revision": "02a779dbd1f1836ffaec0e927797aadb24c7cc90",
   "scope": "Rust product source at this revision; later uncommitted edits in this run change only workflow, tests, stress assertions, and documentation.",
   "checks": {
     "candidate_install": {
