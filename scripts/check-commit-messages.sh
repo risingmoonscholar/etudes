@@ -1,35 +1,30 @@
 #!/bin/sh
 # Keep AI model, vendor and co-author names out of commit messages and
-# identities. Two checks, both run in CI on every push and pull request and by
-# the pre-push hook:
+# identities, in all history of HEAD. Run in CI on every push and pull request,
+# and by the pre-push hook:
 #
-#   scripts/check-commit-messages.sh            all history of HEAD: no
-#                                               co-author trailer and no
-#                                               "claude", the same rule as the
-#                                               "no claude signature in history"
-#                                               gate in scripts/publish.sh
-#   scripts/check-commit-messages.sh A..B       new commits A..B: the stricter
-#                                               rule, which also names other
-#                                               vendors and their models
+#   scripts/check-commit-messages.sh            all history of HEAD
+#   scripts/check-commit-messages.sh A..B       the same, and lists the new
+#                                               commits A..B that break it
 #
-# GitHub writes "Merge pull request #N from owner/branch" itself, after review,
-# so merge subject lines are not held to the stricter rule.
+# History was rewritten on 2026-12-03 so that none of it names a vendor, so the
+# rule holds for every commit, merge subjects included: a branch named after a
+# vendor would leak through GitHub's "Merge pull request #N from owner/branch".
+# "cursor" is left out because it is also an ordinary word in replay code.
 set -eu
 range=${1:-}
-history='co-authored-by|claude|anthropic'
-strict='co-authored-by|claude|anthropic|openai|gemini|codex|gpt-[0-9]|generated with'
+names='co-authored-by|claude|anthropic|openai|gemini|codex|copilot|gpt-[0-9]|generated with [[]?claude'
 # Read the log first, so a bad range fails here instead of inside a pipe.
 log() { git log --format='%h%x09%an <%ae>%x09%cn <%ce>%n%B' "$@"; }
 fail=0
 all=$(log HEAD)
-bad=$(printf '%s\n' "$all" | grep -inE "$history" || true)
+bad=$(printf '%s\n' "$all" | grep -inE "$names" || true)
 if [ -n "$bad" ]; then
   echo "history of HEAD names a co-author or model:" >&2; echo "$bad" >&2; fail=1
 fi
 if [ -n "$range" ]; then
   new=$(log "$range")
-  bad=$(printf '%s\n' "$new" | grep -vE '^Merge (pull request|branch|remote-tracking branch) ' \
-    | grep -inE "$strict" || true)
+  bad=$(printf '%s\n' "$new" | grep -inE "$names" || true)
   if [ -n "$bad" ]; then
     echo "new commits in $range name a model, vendor or co-author:" >&2; echo "$bad" >&2; fail=1
   fi
