@@ -40,6 +40,7 @@ use etude_cli_support::progress::Reporter;
 use etude_cli_support::reason::{Code as ReasonCode, Reason, Subject};
 use etude_cli_support::{counted, plain_io_error, quoted_path, shown, shown_text};
 use etude_core::apply::{ProgressPhase, StructuredProgress};
+use etude_core::open_flags::{F_DUPFD_CLOEXEC, F_SETFD};
 use safety::Unsafe;
 
 // `unpack` deliberately targets the macOS system extractors.  Do not replace
@@ -181,6 +182,8 @@ has been added to it. --no-journal keeps no record.";
 /// measured on macOS 27.0.1. There the copy keeps its private name, as it did
 /// before, and `Drop` removes it; a SIGKILL can strand that one.
 struct ArchiveAnchor {
+    #[cfg(test)]
+    missing_for_command: std::cell::Cell<bool>,
     /// Read-only. Never handed to a child except through `prepare`.
     file: std::fs::File,
     path: PathBuf,
@@ -242,38 +245,31 @@ impl From<&str> for ArchiveAnchorError {
 thread_local! {
     static DESCRIPTOR_PATH_REFUSED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static AFTER_ANCHOR_COPY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
-    /// Prepared commands to pass by, then how many to start with the copy's
-    /// descriptor closed, so the tool cannot open `/dev/fd/N`.
-    static COPY_CLOSED_FOR: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
-    /// How many prepared commands started with the descriptor closed.
-    static COPY_CLOSED_FIRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Prepared commands to pass by, then how many to give a missing descriptor path.
+    static COPY_MISSING_FOR: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+    /// How many prepared commands received the missing path.
+    static COPY_MISSING_FIRED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many commands were prepared with the copy's descriptor.
     static COPY_PREPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// The reason code of the last refusal or failure.
     static LAST_REASON: std::cell::Cell<Option<ReasonCode>> = const { std::cell::Cell::new(None) };
 }
 
-/// True when this prepared command must start with the copy's descriptor
-/// closed. Compiled out of the shipped binary.
+/// True when this command must receive a missing descriptor path.
 #[cfg(test)]
-fn copy_closed_for_this_command() -> bool {
+fn copy_missing_for_this_command() -> bool {
     COPY_PREPARED.with(|prepared| prepared.set(prepared.get() + 1));
-    let (pass, close) = COPY_CLOSED_FOR.with(|fault| fault.get());
+    let (pass, miss) = COPY_MISSING_FOR.with(|fault| fault.get());
     if pass > 0 {
-        COPY_CLOSED_FOR.with(|fault| fault.set((pass - 1, close)));
+        COPY_MISSING_FOR.with(|fault| fault.set((pass - 1, miss)));
         return false;
     }
-    if close == 0 {
+    if miss == 0 {
         return false;
     }
-    COPY_CLOSED_FOR.with(|fault| fault.set((0, close - 1)));
-    COPY_CLOSED_FIRED.with(|fired| fired.set(fired.get() + 1));
+    COPY_MISSING_FOR.with(|fault| fault.set((0, miss - 1)));
+    COPY_MISSING_FIRED.with(|fired| fired.set(fired.get() + 1));
     true
-}
-
-#[cfg(not(test))]
-fn copy_closed_for_this_command() -> bool {
-    false
 }
 
 impl ArchiveAnchor {
@@ -294,6 +290,8 @@ impl ArchiveAnchor {
         let mark = quarantine::capture(&source)?;
         let (mut output, file, kept) = Self::create_private()?;
         let anchor = Self {
+            #[cfg(test)]
+            missing_for_command: std::cell::Cell::new(false),
             path: kept
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(format!("/dev/fd/{}", file.as_raw_fd()))),
@@ -386,7 +384,20 @@ impl ArchiveAnchor {
         Err("could not create a private archive anchor".into())
     }
 
+    fn next_command_path(&self) -> &Path {
+        #[cfg(test)]
+        self.missing_for_command
+            .set(copy_missing_for_this_command());
+        self.path()
+    }
+
     fn path(&self) -> &Path {
+        // Closing a real fd lets the child reuse its number for another file.
+        // A negative number cannot name any descriptor, even under emulation.
+        #[cfg(test)]
+        if self.missing_for_command.get() {
+            return Path::new("/dev/fd/-1");
+        }
         &self.path
     }
 
@@ -420,6 +431,11 @@ impl ArchiveAnchor {
     /// needs a rewind. The descriptor stays close-on-exec in this process, so
     /// only a command prepared here inherits it.
     fn prepare(&self, command: &mut Command) -> Result<(), String> {
+        #[cfg(test)]
+        if self.missing_for_command.get() {
+            // Leave the real copy close-on-exec for this attempt.
+            return Ok(());
+        }
         if self.kept.is_some() {
             return Ok(());
         }
@@ -427,14 +443,10 @@ impl ArchiveAnchor {
             .seek(std::io::SeekFrom::Start(0))
             .map_err(|error| error.to_string())?;
         let fd = self.file.as_raw_fd();
-        let closed = copy_closed_for_this_command();
         // SAFETY: `fcntl` is async-signal-safe, and the closure touches only
         // the copied integer and the error number between fork and exec.
         unsafe {
             command.pre_exec(move || {
-                if closed {
-                    return Ok(());
-                }
                 if fcntl(fd, F_SETFD, 0) == -1 {
                     return Err(std::io::Error::last_os_error());
                 }
@@ -470,7 +482,7 @@ impl ArchiveAnchor {
         if self.kept.is_some() {
             return None;
         }
-        let path = self.path.as_os_str().as_encoded_bytes();
+        let path = self.path().as_os_str().as_encoded_bytes();
         let mut line = format!("{program}:  cannot find or open ").into_bytes();
         line.extend_from_slice(path);
         line.extend_from_slice(b", ");
@@ -567,10 +579,6 @@ fn descriptor_path_opens(file: &std::fs::File) -> bool {
     std::fs::File::open(format!("/dev/fd/{}", file.as_raw_fd())).is_ok()
 }
 
-// Source: fcntl(2), and F_SETFD in the SDK's sys/fcntl.h.
-const F_SETFD: i32 = 2;
-// Source: F_DUPFD_CLOEXEC in the SDK's sys/fcntl.h.
-const F_DUPFD_CLOEXEC: i32 = 67;
 unsafe extern "C" {
     fn fcntl(fd: i32, cmd: i32, ...) -> i32;
 }
@@ -2282,7 +2290,7 @@ fn listing_output(
         copy_open_attempts(fmt),
         || {
             let mut command =
-                listing_command(fmt, anchor.path(), typed).map_err(ListError::Tool)?;
+                listing_command(fmt, anchor.next_command_path(), typed).map_err(ListError::Tool)?;
             anchor.prepare(&mut command).map_err(ListError::Tool)?;
             let out = command
                 .output()
@@ -3009,7 +3017,7 @@ fn extract(
     let extracted = on_private_copy(
         copy_open_attempts(fmt),
         || {
-            let mut cmd = extractor_command(fmt, anchor.path(), dest);
+            let mut cmd = extractor_command(fmt, anchor.next_command_path(), dest);
             anchor.prepare(&mut cmd)?;
             if let Some(lock) = lock {
                 lock.inherit(&mut cmd);
@@ -4530,18 +4538,18 @@ mod tests {
         (root, archive, dest)
     }
 
-    /// Run unpack with the copy's descriptor closed for `close` commands,
+    /// Run unpack with a missing descriptor path for `miss` commands,
     /// after `pass` commands that run normally. Returns the exit code, the
-    /// reason code, how many commands the fault closed and how many were
+    /// reason code, how many commands received that path and how many were
     /// prepared.
-    fn run_with_copy_closed(
+    fn run_with_copy_missing(
         archive: &Path,
         dest: &Path,
         pass: usize,
-        close: usize,
+        miss: usize,
     ) -> (ExitCode, Option<ReasonCode>, usize, usize) {
-        COPY_CLOSED_FOR.with(|fault| fault.set((pass, close)));
-        COPY_CLOSED_FIRED.with(|fired| fired.set(0));
+        COPY_MISSING_FOR.with(|fault| fault.set((pass, miss)));
+        COPY_MISSING_FIRED.with(|fired| fired.set(0));
         COPY_PREPARED.with(|prepared| prepared.set(0));
         LAST_REASON.with(|last| last.set(None));
         let code = run(
@@ -4553,7 +4561,7 @@ mod tests {
                 "1G".into(),
             ],
         );
-        let left = COPY_CLOSED_FOR.with(|fault| fault.replace((0, 0)));
+        let left = COPY_MISSING_FOR.with(|fault| fault.replace((0, 0)));
         assert_eq!(
             left,
             (0, 0),
@@ -4562,7 +4570,7 @@ mod tests {
         (
             code,
             LAST_REASON.with(|last| last.get()),
-            COPY_CLOSED_FIRED.with(|fired| fired.get()),
+            COPY_MISSING_FIRED.with(|fired| fired.get()),
             COPY_PREPARED.with(|prepared| prepared.get()),
         )
     }
@@ -4578,10 +4586,10 @@ mod tests {
     fn a_copy_the_tool_could_not_open_once_is_opened_again() {
         for (step, pass) in COPY_READERS {
             let (root, archive, dest) = copy_fault_fixture("once");
-            let (code, reason, fired, prepared) = run_with_copy_closed(&archive, &dest, pass, 1);
+            let (code, reason, fired, prepared) = run_with_copy_missing(&archive, &dest, pass, 1);
             assert_eq!(code, ExitCode::SUCCESS, "{step}: reason {reason:?}");
             assert_eq!(fired, 1, "{step}: the fault did not fire");
-            assert_eq!(prepared, 4, "{step}: only the closed command runs twice");
+            assert_eq!(prepared, 4, "{step}: only the failed command runs twice");
             assert_eq!(
                 std::fs::read(dest.join("plain.txt")).expect("read extracted file"),
                 b"plain"
@@ -4595,7 +4603,7 @@ mod tests {
         for (step, pass) in COPY_READERS {
             let (root, archive, dest) = copy_fault_fixture("always");
             let (code, reason, fired, prepared) =
-                run_with_copy_closed(&archive, &dest, pass, COPY_OPEN_ATTEMPTS);
+                run_with_copy_missing(&archive, &dest, pass, COPY_OPEN_ATTEMPTS);
             assert_eq!(code, ExitCode::from(3), "{step}");
             // archive_unreadable is "could not be read" and "could not be fully
             // extracted"; unsafe_input is "lists its names but not what kind".
@@ -4611,7 +4619,7 @@ mod tests {
             );
             assert_eq!(
                 fired, COPY_OPEN_ATTEMPTS,
-                "{step}: every attempt was closed"
+                "{step}: every attempt received the missing path"
             );
             assert_eq!(
                 prepared,
@@ -4627,7 +4635,7 @@ mod tests {
     fn a_damaged_zip_is_still_unreadable_and_is_read_once() {
         let (root, archive, dest) = copy_fault_fixture("junk");
         std::fs::write(&archive, b"this is not a zip archive at all").expect("write junk");
-        let (code, reason, fired, prepared) = run_with_copy_closed(&archive, &dest, 0, 0);
+        let (code, reason, fired, prepared) = run_with_copy_missing(&archive, &dest, 0, 0);
         assert_eq!(code, ExitCode::from(3));
         assert_eq!(reason, Some(ReasonCode::ArchiveUnreadable));
         assert_eq!(fired, 0);
@@ -4782,7 +4790,7 @@ mod tests {
         assert_eq!(flipped, members, "every member is damaged once");
         std::fs::write(&archive, bytes).expect("write damaged fixture");
 
-        let (code, reason, fired, prepared) = run_with_copy_closed(&archive, &dest, 0, 0);
+        let (code, reason, fired, prepared) = run_with_copy_missing(&archive, &dest, 0, 0);
         assert_eq!(code, ExitCode::from(3));
         assert_eq!(reason, Some(ReasonCode::ArchiveUnreadable));
         assert_eq!(fired, 0);

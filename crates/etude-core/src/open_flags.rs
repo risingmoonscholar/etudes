@@ -15,7 +15,7 @@
 //! - mips, sparc, alpha and parisc number O_NONBLOCK or O_NOFOLLOW differently
 //!   again. Nobody has checked them for these tools, so they do not build.
 //!
-//! Source: https://github.com/torvalds/linux/blob/master/include/uapi/asm-generic/fcntl.h
+//! Source: https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
 //! and the arch headers above. The test below opens a real symlink on
 //! whichever machine runs it, so CI on each CPU checks the number.
 
@@ -41,6 +41,20 @@ compile_error!(
 compile_error!(
     "open_flags: O_NOFOLLOW and O_NONBLOCK are not checked for this CPU; read its arch/*/include/uapi/asm/fcntl.h and add it"
 );
+
+// F_SETFD, F_GETFD and FD_CLOEXEC agree on both systems.
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.101.15/bsd/sys/fcntl.h
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub const F_SETFD: i32 = 2;
+
+// https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.101.15/bsd/sys/fcntl.h
+#[cfg(target_os = "macos")]
+pub const F_DUPFD_CLOEXEC: i32 = 67;
+// F_LINUX_SPECIFIC_BASE + 6. The generic header above defines the base.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/fcntl.h
+#[cfg(target_os = "linux")]
+pub const F_DUPFD_CLOEXEC: i32 = 1024 + 6;
 
 /// Do not follow a symlink in the last part of the path: the open fails with ELOOP.
 #[cfg(target_os = "macos")]
@@ -139,6 +153,27 @@ pub const ELOOP: i32 = 40;
 mod tests {
     use super::*;
     use std::os::unix::fs::OpenOptionsExt;
+
+    #[test]
+    fn duplicate_at_minimum_sets_close_on_exec() {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        unsafe extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        const F_GETFD: i32 = 1;
+        const FD_CLOEXEC: i32 = 1;
+        let file = std::fs::File::open("/dev/null").unwrap();
+        let minimum = file.as_raw_fd() + 1;
+        // SAFETY: file is open, and a successful duplication returns a new fd.
+        let raw = unsafe { fcntl(file.as_raw_fd(), F_DUPFD_CLOEXEC, minimum) };
+        assert!(raw >= minimum, "duplicate {raw}, requested {minimum}");
+        let duplicate = unsafe { OwnedFd::from_raw_fd(raw) };
+        // SAFETY: F_GETFD takes no third argument and duplicate is open.
+        let flags = unsafe { fcntl(duplicate.as_raw_fd(), F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(flags & FD_CLOEXEC, FD_CLOEXEC);
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         let dir =
