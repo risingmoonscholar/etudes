@@ -87,9 +87,9 @@ watched_by = []
 unwatched = "release.yml generates it, and the tap commit is a manual step; brew style, brew audit --strict, brew install and brew test were run by hand against local tarballs, and no CI job runs brew on it"
 
 [surface.install-script]
-what = "scripts/install.sh, served as /install.sh on the site and attached to each etudes release: machine detection, SHA-256 refusal, gh attestation verification when gh is signed in, install without sudo"
+what = "scripts/install.sh, served as /install.sh on the site and attached to each etudes release: machine detection, refusal without curl, SHA-256 refusal, gh attestation verification when gh 2.51 or later is signed in, install without sudo"
 watched_by = []
-unwatched = "check-site.py holds the published copy byte-identical to scripts/install.sh, but no check runs it; it was run by hand on macOS, Debian and Alpine against a local copy of a release, including a tampered tarball"
+unwatched = "check-site.py holds the published copy byte-identical to scripts/install.sh, but no check runs it; it was run by hand against a local copy of a release on macOS, on Debian and Alpine with curl, and on Debian and Alpine without curl (refused), with real gh 2.46.0, 2.50.0 and 2.51.0, and earlier with a tampered tarball"
 
 [surface.release-artifacts]
 what = "the four etudes tarballs, their SHA256SUMS, the macOS Developer ID signature and notarization, and the build-provenance attestations that .github/workflows/release.yml makes"

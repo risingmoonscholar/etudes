@@ -3,15 +3,16 @@
 #
 #   curl -fsSL https://risingmoonscholar.github.io/etudes/install.sh | sh
 #
-# It downloads one tarball and the release's SHA256SUMS, checks the tarball's
-# SHA-256 against it and refuses on any mismatch. If the GitHub CLI is
-# installed, new enough (2.49 or later, the first with `gh attestation`) and
-# signed in, it also checks the build-provenance attestation with
-# `gh attestation verify --signer-workflow`, and refuses if that fails. It says
-# whether that check ran. Nothing else is downloaded, nothing is run from the
-# download except `etudes --version` after it is installed, and sudo is never
-# used. It puts etudes in the install folder with sweep, stash, unpack and pack
-# links to it, as the Homebrew formula does.
+# It needs curl, and without it says how to install curl and installs
+# nothing. It downloads one tarball and the release's SHA256SUMS, checks the
+# tarball's SHA-256 against it and refuses on any mismatch. If the GitHub CLI
+# is installed, new enough (2.51 or later, the first with
+# `gh attestation verify --signer-workflow`) and signed in, it also checks the
+# build-provenance attestation, and refuses if that fails. It says whether
+# that check ran. Nothing else is downloaded, nothing is run from the download
+# except `etudes --version` after it is installed, and sudo is never used. It
+# puts etudes in the install folder with sweep, stash, unpack and pack links
+# to it, as the Homebrew formula does.
 #
 # Everything is inside main(), called on the last line, so a download cut
 # short runs nothing.
@@ -72,60 +73,44 @@ detect_target() {
 
 # --- downloading ----------------------------------------------------------------
 
-# An https source must stay https through every redirect. A mirror or test
+# The page that says how to download and check a build by hand.
+BY_HAND=https://github.com/$REPO#download-and-check-a-build-by-hand
+
+# curl or nothing, checked before anything is downloaded or written. curl
+# refuses a redirect to http (--proto-redir, curl(1)). wget cannot: GNU Wget's
+# --https-only applies "in recursive mode" only (wget 1.24.5, doc/wget.texi),
+# and BusyBox wget follows any Location (busybox 1.36.1, networking/wget.c).
+require_curl() {
+  command -v curl >/dev/null 2>&1 && return 0
+  printf 'etudes-install: error: %s\n' "needs curl to download the release, and curl is not installed." >&2
+  printf 'etudes-install: %s\n' "Install curl as root with your system's package manager, then run this again:" >&2
+  printf '  %s\n' \
+    "apt-get install curl     Debian, Ubuntu" \
+    "dnf install curl         Fedora, RHEL" \
+    "apk add curl             Alpine" \
+    "pacman -S curl           Arch" \
+    "zypper install curl      openSUSE" >&2
+  printf 'etudes-install: %s\n' \
+    "Or download the tarball and SHA256SUMS and check them by hand: $BY_HAND" \
+    "Nothing was installed." >&2
+  exit 1
+}
+
+# An https source must stay https through every redirect: --proto limits the
+# first request and --proto-redir every redirect (curl(1)). A mirror or test
 # that names an http:// or file:// URL is fetched as it says.
-choose_downloader() {
+choose_protocols() {
   case "$RELEASES $API" in
-    "https://"*" https://"*) https_only=true ;;
+    "https://"*" https://"*) protos="=https" ;;
     *)
-      https_only=false
+      protos="=https,http,file"
       say "a source is not https ($RELEASES, $API): downloads are not limited to https"
       ;;
   esac
-  if command -v curl >/dev/null 2>&1; then
-    downloader=curl
-    # --proto limits the first request and --proto-redir every redirect
-    # (curl(1)).
-    if [ "$https_only" = true ]; then protos="=https"; else protos="=https,http,file"; fi
-  elif command -v wget >/dev/null 2>&1; then
-    # GNU Wget and BusyBox wget both. Neither has an option that refuses a
-    # redirect to http: GNU Wget's --https-only works "in recursive mode"
-    # only (wget 1.24.5, doc/wget.texi and src/recur.c), and BusyBox wget
-    # follows any Location (busybox 1.36.1, networking/wget.c). Both print
-    # every response's headers with -S, even with -q (GNU: src/http.c
-    # print_response_line logs LOG_ALWAYS; BusyBox: fgets_trim_sanitize), so
-    # the redirects are read from there and refused before the file is used.
-    downloader=wget
-  else
-    fail "needs curl or wget to download the release"
-  fi
-}
-
-# Every Location header must name https, or be a path on the same server.
-# BusyBox wget built with its own TLS code skips certificate checks and says
-# "TLS certificate validation not implemented" (networking/wget.c,
-# spawn_ssl_client); a download that cannot be authenticated is refused.
-check_wget_log() { # LOG URL FILE
-  if grep -q 'TLS certificate validation not implemented' "$1"; then
-    rm -f "$3"
-    fail "this wget does not check TLS certificates. Install curl and run this again. Nothing was installed."
-  fi
-  bad=$(sed -n 's/^ *[Ll]ocation: *//p' "$1" | tr -d '\r' | grep -v -e '^https://' -e '^/' | head -n 1 || true)
-  if [ -n "$bad" ]; then
-    rm -f "$3"
-    fail "$2 redirected to $bad, which is not https. Nothing was installed."
-  fi
 }
 
 fetch() { # URL FILE
-  if [ "$downloader" = curl ]; then
-    curl --proto "$protos" --proto-redir "$protos" --tlsv1.2 -fsSL -o "$2" "$1"
-  else
-    wget -q -S -O "$2" "$1" 2>"$work/wget.log" || { sed 's/^/  wget: /' "$work/wget.log" >&2; return 1; }
-    if [ "$https_only" = true ]; then
-      check_wget_log "$work/wget.log" "$1" "$2"
-    fi
-  fi
+  curl --proto "$protos" --proto-redir "$protos" --tlsv1.2 -fsSL -o "$2" "$1"
 }
 
 choose_sha256() {
@@ -144,37 +129,72 @@ choose_sha256() {
 # releases (GET /repos/{owner}/{repo}/releases), with no redirect to parse.
 # Not /releases/latest: the API sorts that by created_at, "the date of the
 # commit used for the release", and the five releases of a version share one
-# commit. Each JSON member is put on its own line; a quote inside a string
-# value is escaped as \", so a line that starts with "tag_name", "draft" or
-# "prerelease" is a release's own member. The list is newest first, so the
-# newest etudes release is on the first page.
+# commit. The list is newest first, so the newest etudes release is on the
+# first page.
+#
+# The JSON is read without trusting the order of members: an object is "an
+# unordered collection" of them (RFC 8259, section 1). sed hides escaped
+# backslashes and quotes, so every " left opens or closes a string, and awk
+# splits on it: even fields are strings, odd fields the punctuation and
+# literals between them. Depth counts { and [. A release is an object at depth
+# 2, in the top-level array, and only its own tag_name, draft and prerelease
+# are read, in any order, when its closing brace is reached.
 latest_version() {
   if ! fetch "$API/releases?per_page=100" "$work/releases.json"; then
     fail "could not list the releases at $API/releases (the reason is above). Without signing in, GitHub allows 60 API requests an hour from one address; if that is the cause, wait an hour or set ETUDES_VERSION, for example ETUDES_VERSION=0.6.0."
   fi
-  # shellcheck disable=SC2020 # tr maps each of , { } to a newline
-  version=$(tr ',{}' '\n\n\n' <"$work/releases.json" | awk '
-    function value(line) {
-      sub(/^[ \t]*"[a-z_]*"[ \t]*:[ \t]*/, "", line)
-      sub(/[ \t]*$/, "", line)
-      gsub(/"/, "", line)
-      return line
-    }
+  version=$(sed -e 's/\\\\/@@/g' -e 's/\\"/@@/g' "$work/releases.json" | awk -F'"' '
     function newer(a, b,   x, y, i) {
       if (b == "") return 1
       split(a, x, "."); split(b, y, ".")
       for (i = 1; i <= 3; i++) if (x[i] + 0 != y[i] + 0) return x[i] + 0 > y[i] + 0
       return 0
     }
-    /^[ \t]*"tag_name"[ \t]*:/ { tag = value($0); draft = ""; pre = ""; next }
-    /^[ \t]*"draft"[ \t]*:/ { draft = value($0) }
-    /^[ \t]*"prerelease"[ \t]*:/ { pre = value($0) }
-    tag != "" && draft != "" && pre != "" {
-      if (draft == "false" && pre == "false" && tag ~ /^etudes-v[0-9]+\.[0-9]+\.[0-9]+$/) {
-        v = substr(tag, 9)
-        if (newer(v, best)) best = v
+    # A value for the member named by want: "s:" a string, "l:" a literal.
+    function take(v) {
+      if (want != "") member[want] = v
+      want = ""
+    }
+    function flush() {
+      if (word != "") take("l:" word)
+      word = ""
+    }
+    {
+      for (i = 1; i <= NF; i++) {
+        if (i % 2 == 0) {
+          if (want != "") take("s:" $i)
+          else key = $i
+          continue
+        }
+        n = length($i)
+        for (j = 1; j <= n; j++) {
+          c = substr($i, j, 1)
+          if (c == "{" || c == "[") {
+            flush(); want = ""
+            depth++
+            if (depth == 2 && c == "{") { member["tag_name"] = ""; member["draft"] = ""; member["prerelease"] = "" }
+          } else if (c == "}" || c == "]") {
+            flush()
+            if (depth == 2 && c == "}") {
+              tag = member["tag_name"]
+              if (member["draft"] == "l:false" && member["prerelease"] == "l:false" && tag ~ /^s:etudes-v[0-9]+\.[0-9]+\.[0-9]+$/) {
+                v = substr(tag, 11)
+                if (newer(v, best)) best = v
+              }
+            }
+            depth--
+          } else if (c == ":") {
+            flush()
+            if (depth == 2 && (key == "tag_name" || key == "draft" || key == "prerelease")) want = key
+            key = ""
+          } else if (c == ",") {
+            flush(); want = ""; key = ""
+          } else if (c != " " && c != "\t" && c != "\r") {
+            word = word c
+          }
+        }
+        flush()
       }
-      tag = ""
     }
     END { print best }')
   [ -n "$version" ] || fail "$API/releases lists no published etudes release. Set ETUDES_VERSION, for example ETUDES_VERSION=0.6.0."
@@ -187,10 +207,12 @@ check_attestation() { # TARBALL
     say "attestation not checked: gh is not installed (https://cli.github.com)"
     return 0
   fi
-  # `gh attestation` first shipped in GitHub CLI 2.49.0; an older gh has no
-  # such command and fails its --help.
-  if ! gh attestation verify --help >/dev/null 2>&1; then
-    say "attestation not checked: gh is older than 2.49"
+  # --signer-workflow first appeared in GitHub CLI 2.51.0 (cli/cli v2.51.0,
+  # pkg/cmd/attestation/verify/verify.go; v2.50.0 has no such flag). gh 2.49
+  # and 2.50 have `gh attestation verify` without it, and an older gh has no
+  # attestation command, so the flag is looked for in the help itself.
+  if ! gh attestation verify --help 2>&1 | grep -q -e '--signer-workflow'; then
+    say "attestation not checked: gh is older than 2.51, the first with gh attestation verify --signer-workflow"
     return 0
   fi
   if ! gh auth status >/dev/null 2>&1; then
@@ -208,14 +230,30 @@ check_attestation() { # TARBALL
 
 # --- install ----------------------------------------------------------------------
 
-# A link NAME -> etudes beside it. An existing link is replaced; anything
-# else with that name is left alone and named.
+# A link NAME -> etudes beside it, added to $linked. An existing link is
+# replaced; anything else with that name is left alone and named.
 link_tool() { # NAME
   if [ -e "$INSTALL_DIR/$1" ] && [ ! -L "$INSTALL_DIR/$1" ]; then
     say "left $INSTALL_DIR/$1 alone: it is not a link. 'etudes $1' runs the same tool."
     return 0
   fi
   ln -sfn etudes "$INSTALL_DIR/$1"
+  linked="$linked $1"
+}
+
+# "a", "a and b", "a, b and c".
+english_list() { # WORD...
+  case $# in
+    0) return 0 ;;
+    1) printf '%s' "$1" ;;
+    *)
+      first=$1
+      shift
+      printf '%s' "$first"
+      while [ $# -gt 1 ]; do printf ', %s' "$1"; shift; done
+      printf ' and %s' "$1"
+      ;;
+  esac
 }
 
 main() {
@@ -225,11 +263,12 @@ main() {
   INSTALL_DIR=${ETUDES_INSTALL_DIR:-${HOME:?HOME is not set}/.local/bin}
 
   detect_target
+  require_curl
   choose_sha256
+  choose_protocols
   work=$(mktemp -d 2>/dev/null || mktemp -d -t etudes-install)
   trap 'rm -rf "$work"' EXIT
   trap 'exit 1' HUP INT TERM
-  choose_downloader
 
   if [ -n "${ETUDES_VERSION:-}" ]; then
     version=${ETUDES_VERSION#v}
@@ -275,10 +314,16 @@ main() {
   chmod 755 "$INSTALL_DIR/.etudes.$$"
   mv -f "$INSTALL_DIR/.etudes.$$" "$INSTALL_DIR/etudes"
   installed=$("$INSTALL_DIR/etudes" --version) || fail "the installed binary did not run"
+  linked=""
   for tool in $TOOLS; do
     link_tool "$tool"
   done
-  say "installed $installed at $INSTALL_DIR/etudes, with $TOOLS linked to it"
+  # shellcheck disable=SC2086 # one word per linked tool
+  if [ -n "$linked" ]; then
+    say "installed $installed at $INSTALL_DIR/etudes, with $(english_list $linked) linked to it"
+  else
+    say "installed $installed at $INSTALL_DIR/etudes, with no tool linked to it"
+  fi
 
   case ":${PATH:-}:" in
     *":$INSTALL_DIR:"*) ;;

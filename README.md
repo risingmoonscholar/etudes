@@ -35,10 +35,10 @@ One binary, `etudes`, runs all four tools. With Homebrew, on macOS or Linux:
 brew install risingmoonscholar/etudes/etudes
 ```
 
-Or run the install script. It downloads the build for your machine from the
-GitHub release and checks its SHA-256 against the release's checksum file.
-If GitHub CLI 2.49 or later is installed and signed in, it also verifies the
-build's attestation, and it says whether it did. It puts `etudes` in
+Or run the install script. It needs curl. It downloads the build for your
+machine from the GitHub release and checks its SHA-256 against the release's
+checksum file. If GitHub CLI 2.51 or later is installed and signed in, it also
+verifies the build's attestation, and it says whether it did. It puts `etudes` in
 `~/.local/bin` (set `ETUDES_INSTALL_DIR` to choose another folder), with
 `sweep`, `stash`, `unpack` and `pack` linked to it as Homebrew does, and never
 uses sudo.
@@ -51,12 +51,15 @@ There are builds for macOS on Apple silicon and Intel, signed with a
 Developer ID and notarized by Apple, and for Linux on x86_64 and aarch64, as
 static binaries. On Windows, use the Linux build inside WSL.
 
-To download and check a build by hand, set `t` to `aarch64-apple-darwin`,
-`x86_64-apple-darwin`, `x86_64-unknown-linux-musl` or
-`aarch64-unknown-linux-musl`. On Linux, use `sha256sum` in place of
-`shasum -a 256`. The `gh` line checks that the tarball has a build-provenance
-attestation from this repository, signed by its release workflow,
-`.github/workflows/release.yml`.
+### Download and check a build by hand
+
+Set `t` to `aarch64-apple-darwin`, `x86_64-apple-darwin`,
+`x86_64-unknown-linux-musl` or `aarch64-unknown-linux-musl`. On Linux, use
+`sha256sum` in place of `shasum -a 256`. Without curl, download the two files
+from the [release page](https://github.com/risingmoonscholar/etudes/releases)
+in a browser. The `gh` line, which needs GitHub CLI 2.51 or later, checks
+that the tarball has a build-provenance attestation from this repository,
+signed by its release workflow, `.github/workflows/release.yml`.
 
 ```sh
 v=0.6.0 t=aarch64-apple-darwin
