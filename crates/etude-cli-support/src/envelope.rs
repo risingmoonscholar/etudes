@@ -303,7 +303,7 @@ pub fn move_notices(notices: &[etude_core::apply::MoveNotice]) {
                 state.move_notices.push(j::obj(&[
                     ("entry_index", j::num(notice.index)),
                     ("path", j::str(&path)),
-                    ("message", j::str(notice.message)),
+                    ("message", j::str(&notice.message)),
                 ]));
             }
         });

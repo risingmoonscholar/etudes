@@ -62,7 +62,7 @@ pub(super) fn for_journal(j: &crate::journal::Journal) -> Vec<PathBuf> {
     find(
         j.entries
             .iter()
-            .filter_map(|e| e.to.parent())
+            .flat_map(|e| e.from.parent().into_iter().chain(e.to.parent()))
             .chain(j.created_directories.iter().map(|d| d.path.as_path())),
         Some(&j.id),
     )

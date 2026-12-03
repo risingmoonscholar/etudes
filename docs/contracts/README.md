@@ -700,19 +700,21 @@ ancestor descriptor and refusing intermediate symlinks uniformly.
 **Declaration versions 22 (sweep) and 17 (stash)** add optional
 `details.move_notices` to apply and restore results. Each notice gives the
 zero-based journal `entry_index`, a redacted destination `path`, and a
-`message`. The CLI numbers the same items starting at one. On Linux a notice
-accompanies a move granting additional group or other read access, or
-recovery of an identical published copy. The common result envelope stays
-at version 4. The current fixtures are pinned in `v22/sweep.json` and
-`v17/stash.json`; `v21/sweep.json` and `v16/stash.json` remain retained.
+`message`. The CLI numbers the same items starting at one. On Linux the
+message names the access gained (readable, writable or executable) and who
+gained it (everyone on this computer,
+the file's group or other users). A copy using a different SELinux context
+also gets a notice. Undo and pop keep both files when the first unrecorded
+move has a regular file at each path. They print a quoted removal command
+for use after manual comparison and continue restoring earlier moves.
+Stage discovery checks the original and destination parents and directories
+created by the operation, including during an interrupted restore.
 
-The `linux_mount_masked_copy_bytes` domain permits rereading the source and
-destination for moves to FAT and exFAT. The `journal_duplicate_comparison_bytes`
-domain covers full comparison of the first unrecorded source and destination
-during undo or pop. Each comparison reads the regular files in bounded chunks.
-A completed copy whose mtime changed at whole-second precision records the
-observed seconds as a fourth field in its sealed `done` frame. Readers from
-earlier releases reject this frame. Existing three-field records still replay.
+FAT and exFAT copies check size, ownership and timestamps after copying.
+Recovery accounts for the filesystem's timestamp precision and range using
+the original fingerprint and the released three-field `done` frame.
+The result envelope stays at version 4. The current fixtures are
+`v22/sweep.json` and `v17/stash.json`, with mirrors under `v1/`.
 
 **Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`

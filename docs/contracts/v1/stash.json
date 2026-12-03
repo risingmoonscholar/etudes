@@ -353,8 +353,7 @@
             "project_marker_names",
             "journal_key",
             "journal_fingerprint_bytes",
-            "cross_device_source_bytes",
-            "linux_mount_masked_copy_bytes"
+            "cross_device_source_bytes"
           ],
           "writes": [
             "selected_tree_entries",
@@ -372,7 +371,6 @@
             "os_random_bytes_for_selection_holding",
             "journal_key",
             "cross_device_source_bytes",
-            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes",
             "journal_store",
             "journal_recorded_paths_metadata",
@@ -394,9 +392,7 @@
             "journal_store",
             "journal_key",
             "journal_recorded_paths_metadata",
-            "journal_duplicate_comparison_bytes",
             "cross_device_source_bytes",
-            "linux_mount_masked_copy_bytes",
             "journal_fingerprint_bytes"
           ],
           "writes": [
@@ -543,7 +539,7 @@
       "access_verified": false,
       "witness": "scripts/check-tool-contracts.py"
     },
-    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message for widened read access or an identical interrupted copy removed during recovery",
+    "move_notices": "details.move_notices when present lists zero-based entry_index, redacted destination path, and message. Newly granted permissions are described as readable, writable or executable by everyone on this computer, the file's group or other users at the destination. A changed SELinux context and a possible interrupted copy retained at both paths are also reported.",
     "plan_binding": {
       "artifact_schema_version": 1,
       "digest": "sha256_metadata_configuration_and_choices",

@@ -80,7 +80,7 @@ for t in sweep stash unpack pack; do
 done
 for tool in sweep stash; do
   "$ETUDES" "$tool" contract --json >"$W/move-contract.json"
-  assert_eq "True" "$(field "$W/move-contract.json" '"move_notices" in r["details"]')" "$tool declares per-item move notices"
+  assert_eq "True" "$(field "$W/move-contract.json" 'all(w in r["details"]["move_notices"] for w in ("readable", "writable", "executable", "SELinux", "retained"))')" "$tool declares gained permissions, changed contexts and retained copies"
 done
 desk door
 "$W/links/sweep" "$W/door" --json >"$W/door-link.json" 2>"$W/err"; lc=$?
