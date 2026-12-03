@@ -2428,7 +2428,13 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // Held until pop returns. Read the record again under the hold: another
     // pop may have restored items since it was first read.
     let Some(_hold) = hold_for_pop(&j) else {
-        eprintln!("stash: could not lock the undo record. Nothing was restored.");
+        match batches::record_path(&j.id) {
+            Ok(path) => eprintln!(
+                "stash: {}",
+                etude_cli_support::unheld_record(&path, &format!("stash pop --id {}", j.id))
+            ),
+            Err(_) => eprintln!("stash: could not hold the undo record. Nothing was restored."),
+        }
         return fail(etude_cli_support::reason::Code::JournalUnreadable);
     };
     let had_work = !journal_is_fully_undone(&j) || waited_on().contains(&j.id);

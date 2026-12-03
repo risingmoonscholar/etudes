@@ -457,7 +457,19 @@ fn pop_requires_a_writable_journal_lock_before_moving_any_item() {
     fs::set_permissions(record, fs::Permissions::from_mode(0o400)).unwrap();
     let out = f.run(&["pop", "--id", &id, "--json"]);
     assert_eq!(out.status.code(), Some(3));
-    assert!(text(&out.stderr).contains("could not lock"));
+    let said = text(&out.stderr);
+    assert!(
+        said.contains("could not hold the undo record in "),
+        "{said}"
+    );
+    assert!(
+        said.contains(": permission denied. Nothing was restored."),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("run `stash pop --id {id}` again.")),
+        "{said}"
+    );
     assert_eq!(
         fs::read(holding(&f.path("tree")).join("note")).unwrap(),
         b"held"

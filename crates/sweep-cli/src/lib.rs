@@ -6149,7 +6149,16 @@ fn finish_undo(
     // undo may have restored files since it was first read. Every caller
     // passes a record with work left.
     let Some(hold) = hold_for_undo(&j.id, WORKING_ON_THESE_FILES) else {
-        eprintln!("sweep: could not lock the undo record. Nothing was restored.");
+        match etude_core::journal::state_dir() {
+            Ok(dir) => eprintln!(
+                "sweep: {}",
+                etude_cli_support::unheld_record(
+                    &dir.join(format!("sweep-{}.journal", j.id)),
+                    &format!("sweep undo --id {}", j.id)
+                )
+            ),
+            Err(_) => eprintln!("sweep: could not hold the undo record. Nothing was restored."),
+        }
         return failure(etude_cli_support::reason::Code::JournalUnreadable, None);
     };
     // Not through choose_waiting: this run holds the record, and a second

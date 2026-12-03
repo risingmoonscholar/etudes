@@ -131,8 +131,49 @@ pub fn journal_write_problem(error: &etude_core::journal::JournalError) -> Strin
     )
 }
 
+/// Text for an undo record this run could not hold before restoring: where
+/// it is, why, that nothing was restored, and the command to run again.
+///
+/// Holding opens the record for writing, so a record that cannot be written
+/// (immutable, read-only volume) is refused here, before anything moves. The
+/// reason is read by opening the record the same way again; it only explains
+/// the refusal and decides nothing.
+pub fn unheld_record(path: &std::path::Path, again: &str) -> String {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true);
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
+    }
+    let why = match options.open(path) {
+        Err(error) => plain_io_error(&error),
+        Ok(_) => "it was replaced while this run opened it".to_owned(),
+    };
+    let place = path.parent().map_or_else(|| shown(path), shown);
+    format!(
+        "could not hold the undo record in {place}: {why}. Nothing was restored.\n\
+         \x20      Once the record can be written, run `{again}` again."
+    )
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unheld_record_names_the_place_the_reason_and_the_step() {
+        let dir = std::env::temp_dir().join(format!("etude-unheld-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("stash-x.journal");
+        let text = super::unheld_record(&missing, "stash pop --id x");
+        assert!(text.starts_with(&format!(
+            "could not hold the undo record in {}: no such file or directory.",
+            super::shown(&dir)
+        )));
+        assert!(text.contains("Nothing was restored."));
+        assert!(text.ends_with("run `stash pop --id x` again."));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn printed_names_and_counts_read_correctly() {
         use std::path::Path;
