@@ -634,8 +634,22 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
+    /// Writes an executable script without this process ever holding it open
+    /// for writing. Tests run on many threads: a fork on another thread while
+    /// this one held the write descriptor would give that child a copy, and
+    /// executing the script would then fail with ETXTBSY (execve(2): "the
+    /// file is open for writing by one or more processes"). A child `cp`
+    /// writes it instead, from a source this process never executes.
     fn make_script(path: &Path, body: &str) {
-        fs::write(path, body).unwrap();
+        let source = path.with_extension("src");
+        fs::write(&source, body).unwrap();
+        let copied = std::process::Command::new("cp")
+            .arg(&source)
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(copied.success(), "cp {source:?} {path:?}");
+        fs::remove_file(&source).unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
