@@ -494,8 +494,10 @@ fn undo_refuses_an_extraction_that_was_edited_or_added_to_and_removes_nothing() 
             "edit" => std::fs::write(dest.join("README.md"), "my own edits\n").unwrap(),
             "add" => std::fs::write(dest.join("src/mine.txt"), "my new file\n").unwrap(),
             _ => {
-                std::fs::remove_file(dest.join("README.md")).unwrap();
-                std::fs::write(dest.join("README.md"), "private readme\n").unwrap();
+                // Same bytes, new inode: written beside it and renamed over,
+                // so ext4 cannot reuse the old inode number for it.
+                std::fs::write(dest.join("README.md.copy"), "private readme\n").unwrap();
+                std::fs::rename(dest.join("README.md.copy"), dest.join("README.md")).unwrap();
             }
         }
         let before = tree(&dest);
@@ -580,8 +582,13 @@ fn undo_removes_an_unchanged_archive_and_refuses_a_changed_one() {
     assert!(manifest.exists(), "a refused undo removed the manifest");
 
     // A copy with the right bytes under the same name is a different file.
-    std::fs::remove_file(&archive).unwrap();
-    std::fs::write(&archive, &original).unwrap();
+    // It is written while the original still exists and renamed over it, so
+    // it gets a new inode: ext4 can hand a freed inode number straight back,
+    // and a byte-identical file on the same inode in the same second cannot
+    // be told apart (see `a_replaced_file_or_folder_refuses` in etude-core).
+    let copy = base.dir.join("proj.tar.gz.copy");
+    std::fs::write(&copy, &original).unwrap();
+    std::fs::rename(&copy, &archive).unwrap();
     let refused = base.run(Some(KEY_A), &["undo", &id, "--json"]);
     assert_eq!(refused.status.code(), Some(3));
     assert!(archive.exists() && manifest.exists());
