@@ -31,7 +31,7 @@ fn scratch(name: &str) -> (PathBuf, Cleanup) {
 fn linux_keyless_lifecycle_uses_xdg_state_dir_and_never_mentions_keychain() {
     let (base, _cleanup) = scratch("lifecycle");
     let home = base.join("home");
-    let xdg = base.join("xdg-state");
+    let xdg = base.join("xdg-\x1bstate");
     let work = base.join("work");
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&work).unwrap();
@@ -88,6 +88,11 @@ fn linux_keyless_lifecycle_uses_xdg_state_dir_and_never_mentions_keychain() {
     let key_meta = std::fs::symlink_metadata(&key_path).expect("journal.key created");
     assert_eq!(key_meta.permissions().mode() & 0o777, 0o600);
     let apply_err = String::from_utf8_lossy(&apply.stderr);
+    assert!(
+        apply_err.contains("xdg-?state/etudes/journal.key"),
+        "{apply_err}"
+    );
+    assert!(!apply_err.contains('\x1b'));
     assert!(
         apply_err.contains("readable only by you"),
         "stderr should explain key file permissions: {apply_err}"

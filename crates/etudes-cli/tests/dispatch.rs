@@ -145,3 +145,7 @@ fn a_tool_refuses_a_bad_argument_the_same_way_either_way() {
         assert_ne!(via_sub.status.code(), Some(0), "{tool}");
     }
 }
+
+const CONTRACT_TOOL: &str = "etudes";
+const CONTRACT_BINARY: &str = env!("CARGO_BIN_EXE_etudes");
+include!("../../etude-cli-support/test-support/argument_probe.rs");

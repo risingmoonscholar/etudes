@@ -229,19 +229,35 @@ first 4 KiB of text files the plan may already move, on this machine, to match
 them to the folders your intent names. Sweep checks what it proposes like any
 other proposal. --proposer none turns it off.";
 
+use etude_cli_support::args::ParsedArgs;
+
+enum Command {
+    Contract(Vec<String>),
+    Help,
+    Version,
+    Run(ParsedArgs),
+}
+
+struct ParsedCli {
+    invocation: etude_cli_support::envelope::Invocation,
+    action: Result<Command, (etude_cli_support::reason::Code, String)>,
+}
+
 /// Run `sweep` on `args`, the arguments past the program name.
 ///
 /// The standalone `sweep` binary and the `etudes` multi-call binary both enter
 /// here, so the two behave identically.
 pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
-    let args = match etude_cli_support::args::collect_from("sweep", env!("CARGO_PKG_VERSION"), args)
-    {
-        Ok(args) => args,
-        Err(code) => return code,
-    };
+    let (args, bad) = etude_cli_support::args::decode(args);
     let args = apply_shorthand(args);
-    etude_cli_support::envelope::begin("sweep", env!("CARGO_PKG_VERSION"), &args);
-    let code = std::panic::catch_unwind(|| run_main(args)).unwrap_or_else(|_| {
+    let parsed = parse_cli(&args);
+    etude_cli_support::envelope::begin("sweep", env!("CARGO_PKG_VERSION"), parsed.invocation);
+    if let Some(bad) = bad {
+        let code = bad.refuse("sweep");
+        etude_cli_support::envelope::finish(code);
+        return code;
+    }
+    let code = std::panic::catch_unwind(|| execute(parsed.action)).unwrap_or_else(|_| {
         set_reason(etude_cli_support::reason::Code::InternalError, None);
         ExitCode::from(3)
     });
@@ -250,9 +266,19 @@ pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
 }
 
 /// `sweep --apply ID ...` is `sweep apply --plan-id ID ...`. Only a leading
-/// `--apply` with a value is rewritten, so nothing else changes meaning.
+/// `--apply` with a value (or `--apply=ID`) is rewritten, so nothing else
+/// changes meaning.
 fn apply_shorthand(args: Vec<String>) -> Vec<String> {
-    if args.first().map(String::as_str) != Some("--apply") || args.len() < 2 {
+    if let Some(id) = args
+        .first()
+        .and_then(|arg| arg.strip_prefix("--apply="))
+        .map(str::to_owned)
+    {
+        let mut out = vec!["apply".to_owned(), format!("--plan-id={id}")];
+        out.extend(args.into_iter().skip(1));
+        return out;
+    }
+    if args.first().map(String::as_str) != Some("--apply") {
         return args;
     }
     let mut out = vec!["apply".to_owned(), "--plan-id".to_owned()];
@@ -260,28 +286,121 @@ fn apply_shorthand(args: Vec<String>) -> Vec<String> {
     out
 }
 
-fn run_main(args: Vec<String>) -> ExitCode {
-    if args.first().is_some_and(|arg| arg == "contract") {
-        return etude_cli_support::contract::command(
+fn operation_for_cmd(cmd: &str, parsed: &ParsedArgs) -> etude_cli_support::envelope::Operation {
+    use etude_cli_support::envelope::Operation;
+    match cmd {
+        "contract" => Operation::Contract,
+        "apply" => {
+            if parsed.has("--plan-id") {
+                Operation::ApplySavedPlan
+            } else if parsed.has("--plan") {
+                Operation::ApplyExportedPlan
+            } else {
+                Operation::Apply
+            }
+        }
+        "undo" => Operation::Undo,
+        "forget" => Operation::Forget,
+        "verify" => Operation::Verify,
+        "lesson" => Operation::Lesson,
+        "review" => Operation::Review,
+        "status" => Operation::Status,
+        "propose" => Operation::Propose,
+        _ => {
+            if parsed.has("--plan") {
+                Operation::SavePlan
+            } else if parsed.has("--export-plan") {
+                Operation::ExportPlan
+            } else if parsed.has("--inspect-content") {
+                Operation::ScanWithInspectContent
+            } else {
+                Operation::Scan
+            }
+        }
+    }
+}
+
+fn parse_cli(args: &[String]) -> ParsedCli {
+    use etude_cli_support::envelope::{Invocation, Operation};
+    use etude_cli_support::reason::Code;
+
+    if args.first().is_some_and(|word| word == "contract") {
+        return ParsedCli {
+            invocation: Invocation::new(Operation::Contract),
+            action: Ok(Command::Contract(args.to_vec())),
+        };
+    }
+
+    let (mut parsed, tail) = ParsedArgs::help_or_version(args);
+    let first = tail.first().map(String::as_str);
+    let cmd = if parsed.help || parsed.version {
+        ""
+    } else {
+        COMMAND_FLAGS
+            .iter()
+            .find(|(cmd, _)| !cmd.is_empty() && Some(*cmd) == first)
+            .map_or("", |(cmd, _)| *cmd)
+    };
+    parsed.command = cmd;
+    let result = parse_into(cmd, &tail[usize::from(!cmd.is_empty())..], &mut parsed);
+    let operation = if parsed.help {
+        Operation::Help
+    } else if parsed.version {
+        Operation::Version
+    } else {
+        operation_for_cmd(cmd, &parsed)
+    };
+    let invocation = parsed.invocation(operation);
+    let action = result.and_then(|()| {
+        if parsed.help {
+            return Ok(Command::Help);
+        }
+        if parsed.version {
+            if let Some(extra) = parsed.positionals.first() {
+                return Err((
+                    Code::InvalidArguments,
+                    format!(
+                        "version takes no arguments, and got `{}`.",
+                        etude_cli_support::shown_text(extra)
+                    ),
+                ));
+            }
+            return Ok(Command::Version);
+        }
+        validate_positionals(&parsed).map_err(|msg| (Code::InvalidArguments, msg))?;
+        Ok(Command::Run(parsed))
+    });
+    ParsedCli { invocation, action }
+}
+
+fn execute(action: Result<Command, (etude_cli_support::reason::Code, String)>) -> ExitCode {
+    match action {
+        Ok(Command::Contract(args)) => etude_cli_support::contract::command(
             etude_cli_support::contract::Tool::Sweep,
             env!("CARGO_PKG_VERSION"),
             &args,
             etude_read::scan::TEXT_EXTS,
             Some(etude_read::buf::MAX_READ),
-        );
+        ),
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
+        Ok(Command::Version) => {
+            println!("sweep {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
+        Err((code, msg)) => {
+            eprintln!("sweep: {msg}");
+            refusal(code, None)
+        }
+        Ok(Command::Run(parsed)) => run_main(&parsed),
     }
+}
 
-    if etude_cli_support::wants_help(&args) {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-
-    if !args.first().is_some_and(|arg| {
-        matches!(
-            arg.as_str(),
-            "version" | "--version" | "-V" | "help" | "lesson"
-        )
-    }) && !has(&args, "--no-journal")
+fn run_main(args: &ParsedArgs) -> ExitCode {
+    if args.command != "lesson"
+        && !args.has("--no-journal")
         && let Err(error) = etude_core::journal::state_dir()
     {
         return etude_cli_support::missing_state_folder("sweep", error);
@@ -289,67 +408,14 @@ fn run_main(args: Vec<String>) -> ExitCode {
 
     // Status is a strictly read-only journal query. It must run before legacy
     // migration and expiry pruning, both of which can modify journal state.
-    if args.first().is_some_and(|arg| arg == "status") {
-        if let Err(msg) = check_flags("status", &args) {
-            eprintln!("sweep: {msg}");
-            let code = if msg.contains("unknown option") {
-                etude_cli_support::reason::Code::UnknownOption
-            } else {
-                etude_cli_support::reason::Code::InvalidArguments
-            };
-            return refusal(code, None);
-        }
-        if let Err(msg) = check_positionals("status", &args) {
-            eprintln!("sweep: {msg}");
-            return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
-        }
+    if args.command == "status" {
         disable_core_dumps();
-        return cmd_status(&args);
+        return cmd_status(args);
     }
 
     // Core dumps can carry filenames from the heap into a file the OS may offer
     // to upload. Close that before doing any work. THREAT-MODEL § T5.
     disable_core_dumps();
-
-    // Every command's arguments are checked here, once, before the command runs
-    // and before startup touches any state, so a refusal changes nothing.
-    // Doing it per-command is what let three of them ship with no checking at
-    // all, and `sweep forget --frobnicate` destroy a journal on a typo.
-    // Which command was named, or "" for a bare scan. Derived from the table
-    // rather than listed again here: a second list of subcommands is the kind
-    // of duplicate that goes stale, and clippy's suggestion to simplify this
-    // to unwrap_or_default() would put a PATH in `cmd`, find no entry, and
-    // silently check nothing.
-    //
-    // A command dispatched but missing from the table lands on "" and is
-    // checked against the SCAN flags, which is neither open nor closed: it
-    // would allow --json and refuse a flag that command actually needed. That
-    // is a wrong answer rather than a safe one, so the real defence is the
-    // test every_dispatched_command_declares_its_flags, which stops such a
-    // command from shipping at all. An earlier version of this comment
-    // claimed it failed closed; a review pointed out that it does not.
-    let first = args.first().map(String::as_str).unwrap_or_default();
-    let cmd = if COMMAND_FLAGS
-        .iter()
-        .any(|(c, _)| !c.is_empty() && *c == first)
-    {
-        first
-    } else {
-        ""
-    };
-    if let Err(msg) = check_flags(cmd, &args) {
-        eprintln!("sweep: {msg}");
-        let code = if msg.contains("unknown option") {
-            etude_cli_support::reason::Code::UnknownOption
-        } else {
-            etude_cli_support::reason::Code::InvalidArguments
-        };
-        return refusal(code, None);
-    }
-    if let Err(msg) = check_positionals(cmd, &args) {
-        eprintln!("sweep: {msg}");
-        return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
-    }
 
     // One-time move from the old XDG-style state directory to the correct
     // macOS one (issue #23). Before anything reads state_dir(), so nothing
@@ -357,62 +423,30 @@ fn run_main(args: Vec<String>) -> ExitCode {
     // the old one still has what it's looking for.
     etude_core::journal::migrate_legacy_state_dir();
 
-    match args.first().map(String::as_str) {
-        None => run_scan(&std::env::current_dir().unwrap_or_default(), &args),
-        Some("help" | "--help" | "-h") => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some("version" | "--version" | "-V") => {
-            println!("sweep {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        Some("verify") => verify(),
-        Some("lesson") => cmd_lesson(&args),
-        Some("apply") => cmd_apply(&args),
-        Some("propose") => cmd_propose(&args),
-        Some("undo") => cmd_undo(&args),
-        Some("status") => cmd_status(&args),
-        Some("forget") => cmd_forget(&args),
-        Some("review") => cmd_review(&args),
-        // Every remaining shape -- a bare path, a path behind flags, `--`
-        // -- goes through the one finder. The arm this replaces matched any
-        // leading flag and scanned the current directory, so
-        // `sweep --depth 2 ~/Downloads` reported on wherever the user
-        // happened to be standing and never looked at the path they typed.
-        _ => match path_arg("", &args) {
-            Ok(Some(p)) => run_scan(&p, &args),
-            Ok(None) => run_scan(&std::env::current_dir().unwrap_or_default(), &args),
-            Err(msg) => {
-                eprintln!("sweep: {msg}");
-                refusal(etude_cli_support::reason::Code::InvalidArguments, None)
-            }
+    match args.command {
+        "verify" => verify(),
+        "lesson" => cmd_lesson(args),
+        "apply" => cmd_apply(args),
+        "propose" => cmd_propose(args),
+        "undo" => cmd_undo(args),
+        "status" => cmd_status(args),
+        "forget" => cmd_forget(args),
+        "review" => cmd_review(args),
+        _ => match path_arg(args) {
+            Some(p) => run_scan(&p, args),
+            None => run_scan(&std::env::current_dir().unwrap_or_default(), args),
         },
     }
 }
 
 /// Read-only journal status by durable id or operation root. This deliberately
 /// bypasses startup migration and pruning in `run_main`.
-fn cmd_status(args: &[String]) -> ExitCode {
+fn cmd_status(args: &ParsedArgs) -> ExitCode {
     use etude_cli_support::reason::{Code, Reason};
-    let json = has(args, "--json");
-    let tail: Vec<&str> = args
-        .iter()
-        .skip(1)
-        .map(String::as_str)
-        .filter(|arg| *arg != "--json")
-        .collect();
-    let id_arg = if tail.first() == Some(&"--id") && tail.len() == 2 {
-        Some(tail[1].to_owned())
-    } else {
-        None
-    };
-    let path = if id_arg.is_none() && tail.len() == 1 && tail[0] != "--id" {
-        Some(PathBuf::from(tail[0]))
-    } else {
-        None
-    };
-    if id_arg.is_none() == path.is_none() {
+    let json = args.has("--json");
+    let id_arg = args.value("--id");
+    let path = args.positionals.first().map(PathBuf::from);
+    if id_arg.is_none() == path.is_none() || args.positionals.len() > 1 {
         eprintln!("sweep: status expects either --id OPERATION or one PATH");
         etude_cli_support::envelope::reason(Reason::refusal(Code::InvalidArguments, None));
         return ExitCode::from(2);
@@ -1019,8 +1053,8 @@ const LESSON: &[(&str, &str)] = &[
     ),
 ];
 
-fn cmd_lesson(args: &[String]) -> ExitCode {
-    let n = match args.get(1) {
+fn cmd_lesson(args: &ParsedArgs) -> ExitCode {
+    let n = match args.positionals.first() {
         None => {
             println!("sweep lesson: {} exercises\n", LESSON.len());
             for (i, (title, _)) in LESSON.iter().enumerate() {
@@ -1053,20 +1087,11 @@ fn cmd_lesson(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn has(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
-}
-
-fn value(args: &[String], flag: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == flag)?;
-    args.get(i + 1).cloned()
-}
-
 /// `folders` is the currently implemented organization scheme. Keep its name
 /// explicit in the CLI so later schemes cannot silently change today's
 /// default behavior.
-fn parse_scheme(args: &[String]) -> Result<(), String> {
-    match value(args, "--scheme") {
+fn parse_scheme(args: &ParsedArgs) -> Result<(), String> {
+    match args.value("--scheme") {
         None => Ok(()),
         Some(name) if name == "folders" || name == "existing" => Ok(()),
         Some(name) if name == "tags" && cfg!(target_os = "macos") => Ok(()),
@@ -1084,8 +1109,8 @@ fn parse_scheme(args: &[String]) -> Result<(), String> {
 /// `--include-tagged` opts into organising Finder-tagged items on macOS.
 /// Consistent with `--scheme tags` above, it is refused on non-macOS hosts
 /// rather than silently ignored or emitting a misleading Finder warning.
-fn parse_include_tagged(args: &[String]) -> Result<(), String> {
-    if has(args, "--include-tagged") && !cfg!(target_os = "macos") {
+fn parse_include_tagged(args: &ParsedArgs) -> Result<(), String> {
+    if args.has("--include-tagged") && !cfg!(target_os = "macos") {
         return Err("`--include-tagged` needs macOS: Finder tags exist only on macOS".to_string());
     }
     Ok(())
@@ -1095,8 +1120,8 @@ fn parse_include_tagged(args: &[String]) -> Result<(), String> {
 /// Present-but-invalid (not a number, or outside 1..=8) is an explicit
 /// error, never a silent fallback -- a wrong depth changes what gets
 /// scanned and must not fail quietly.
-fn parse_depth(args: &[String]) -> Result<u8, String> {
-    match value(args, "--depth") {
+fn parse_depth(args: &ParsedArgs) -> Result<u8, String> {
+    match args.value("--depth") {
         None => Ok(1),
         Some(v) => match v.parse::<u8>() {
             Ok(d) if (1..=8).contains(&d) => Ok(d),
@@ -1133,18 +1158,15 @@ fn parse_depth(args: &[String]) -> Result<u8, String> {
 /// their folder is idle can say so; someone tidying right after a download
 /// session can widen it. Returns None when the flag is absent, meaning "use
 /// the default", which is distinct from Some(ZERO), meaning "no window".
-fn since_flag(args: &[String]) -> Result<Option<std::time::Duration>, String> {
+fn since_flag(args: &ParsedArgs) -> Result<Option<std::time::Duration>, String> {
     // The flag is read before the environment variable on purpose. Someone who
     // types --since means it, and a stale SWEEP_GRACE_SECS exported into a
     // shell hours ago should not quietly outrank what they just typed.
-    if let Some(i) = args.iter().position(|a| a == "--since") {
-        let raw = args.get(i + 1).ok_or_else(|| {
-            "--since needs a value, like --since 6h. Run `sweep help`.".to_string()
-        })?;
+    if let Some(raw) = args.value_ref("--since") {
         let (digits, unit) = match raw.chars().last() {
             Some('h' | 'H') => (&raw[..raw.len() - 1], 60 * 60),
             Some('d' | 'D') => (&raw[..raw.len() - 1], 24 * 60 * 60),
-            _ => (raw.as_str(), 24 * 60 * 60),
+            _ => (raw, 24 * 60 * 60),
         };
         // Wrong window, loud. This mirrors parse_depth, and for the same
         // reason: --since decides which files are held back, so a value the
@@ -1311,180 +1333,81 @@ fn nearest_flag(typo: &str, flags: &[(&'static str, bool)]) -> Option<&'static s
         .map(|(name, _)| name)
 }
 
-/// Refuse any flag the named command does not read.
-///
-/// `cmd` is the subcommand name, or `""` for a bare scan. Runs before the
-/// command does anything, so a refusal cannot produce output that looks like
-/// the work succeeding.
-fn check_flags(cmd: &str, args: &[String]) -> Result<(), String> {
-    let Some((_, allowed)) = COMMAND_FLAGS.iter().find(|(c, _)| *c == cmd) else {
-        return Ok(());
+fn unknown_option_error(
+    cmd: &str,
+    allowed: &[(&'static str, bool)],
+    option: &str,
+) -> (etude_cli_support::reason::Code, String) {
+    use etude_cli_support::reason::Code;
+    let here = if cmd.is_empty() {
+        "a scan".to_string()
+    } else {
+        format!("`sweep {cmd}`")
     };
-    // Flags already seen, so a repeat is refused rather than silently
-    // dropped. Found by scoping a rustc-style caret: the argument errors
-    // where naming the token is genuinely ambiguous are the ones where a
-    // token appears twice, and measuring the main such case showed sweep did
-    // not report it at all. It took the first occurrence and discarded the
-    // rest without a word.
-    //
-    // A review corrected an earlier version of this comment that said this
-    // was the ONLY ambiguous case. It is not. `--yes --only --yes` reports
-    // "--only needs a value, and `--yes` is another option" while two
-    // `--yes` tokens exist -- the second is rejected as a missing value, not
-    // as a repeat, so this check does not cover it. The message still names
-    // the flag whose value is missing, which is enough to locate the
-    // mistake, but a caret would genuinely be clearer there and that case is
-    // real rather than dismissed.
-    //
-    //   sweep DIR --depth 1 --depth 3    scanned 6   (--depth 3 ignored)
-    //   sweep DIR --depth 3 --depth 1    scanned 12  (--depth 1 ignored)
-    //
-    // The same command in a different order means a different thing, and
-    // nothing said so. On apply it decides which files move: `--only A
-    // --only B --yes` moved A and left every file in B where it was.
-    //
-    // One flag is repeatable: --map accumulates one mapping per occurrence,
-    // and validate_maps rejects a duplicate EXTENSION inside the set with a
-    // message naming it. Every other flag stays non-repeatable -- a repeat is
-    // a mistake where the user believes something is happening that is not.
-    // (The first version of this comment said "no flag here is repeatable"
-    // and the guard enforced it against --map too, which made the repeatable
-    // flag unusable and let a vacuous stress test pass on the wrong exit 2.)
-    let mut seen: Vec<&str> = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        // Everything after `--` is a path, however flag-shaped.
-        if a == "--" {
-            break;
-        }
-        // A single dash counts too. The old per-command checks only looked at
-        // `--`, so `-n` and `-x` stayed silent everywhere, which is the same
-        // defect one level down. `-h` and `-V` are answered at dispatch and
-        // never reach here.
-        if a.starts_with('-') && !matches!(a.as_str(), "--help" | "--version" | "-h" | "-V") {
-            if a != "--map" && seen.contains(&a.as_str()) {
-                return Err(format!(
-                    "{a} was given more than once, and only the first would\n       \
-                     have been used. Remove the ones you do not mean."
-                ));
-            }
-            seen.push(a);
-            match allowed.iter().find(|(name, _)| *name == a.as_str()) {
-                Some((_, takes_value)) => {
-                    if *takes_value {
-                        // A value that is itself flag-shaped means the value
-                        // was forgotten. `--only --yes` used to take "--yes"
-                        // as the group name, filter for a group called that,
-                        // find none and exit 1 saying there was nothing to
-                        // apply, which reads as "no work" rather than "you
-                        // typed it wrong".
-                        match args.get(i + 1) {
-                            // `-1` is a bad value, not an option; the flag's
-                            // own parser says so.
-                            Some(v)
-                                if v.starts_with('-')
-                                    && v != "--"
-                                    && !v[1..].starts_with(|c: char| c.is_ascii_digit()) =>
-                            {
-                                return Err(format!(
-                                    "{a} needs a value, and `{v}` is another option."
-                                ));
-                            }
-                            Some(v) if v.is_empty() => {
-                                return Err(format!("{a} needs a value and got nothing."));
-                            }
-                            None => {
-                                return Err(format!("{a} needs a value and got nothing."));
-                            }
-                            Some(_) => {}
-                        }
-                        i += 1;
-                    }
+    let elsewhere = flag_belongs_to(option, cmd);
+    if !elsewhere.is_empty() {
+        let list: Vec<String> = elsewhere
+            .iter()
+            .map(|c| {
+                if *c == "a scan" {
+                    "a scan".to_string()
+                } else {
+                    format!("`sweep {c}`")
                 }
-                None => {
-                    let here = if cmd.is_empty() {
-                        "a scan".to_string()
-                    } else {
-                        format!("`sweep {cmd}`")
-                    };
-                    let elsewhere = flag_belongs_to(a, cmd);
-                    if !elsewhere.is_empty() {
-                        let list: Vec<String> = elsewhere
-                            .iter()
-                            .map(|c| {
-                                if *c == "a scan" {
-                                    "a scan".to_string()
-                                } else {
-                                    format!("`sweep {c}`")
-                                }
-                            })
-                            .collect();
-                        return Err(format!(
-                            "{a} applies to {}, not to {here}.",
-                            list.join(" and ")
-                        ));
-                    }
-                    return Err(match nearest_flag(a, allowed) {
-                        Some(sugg) => {
-                            format!("unknown option {a}. Did you mean {sugg}? Run `sweep help`.")
-                        }
-                        None => format!("unknown option {a}. Run `sweep help`."),
-                    });
-                }
-            }
-        }
-        i += 1;
+            })
+            .collect();
+        return (
+            Code::InvalidArguments,
+            format!("{option} applies to {}, not to {here}.", list.join(" and ")),
+        );
     }
-    Ok(())
+    let msg = match nearest_flag(option, allowed) {
+        Some(sugg) => format!(
+            "unknown option {}. Did you mean {sugg}? Run `sweep help`.",
+            etude_cli_support::shown_text(option)
+        ),
+        None => format!(
+            "unknown option {}. Run `sweep help`.",
+            etude_cli_support::shown_text(option)
+        ),
+    };
+    (Code::UnknownOption, msg)
 }
 
-/// Arguments that are not flags or flag values, for `cmd`.
-fn positionals<'a>(cmd: &str, args: &'a [String]) -> Vec<&'a str> {
+/// Single-pass parser for one command's arguments (after the subcommand word,
+/// if any). Validates every option, rejects missing / `--` / flag-shaped values
+/// (unless given in `--opt=value` form), and records every positional operand
+/// (including everything after the first `--`).
+fn parse_into(
+    cmd: &str,
+    args: &[String],
+    parsed: &mut ParsedArgs,
+) -> Result<(), (etude_cli_support::reason::Code, String)> {
+    use etude_cli_support::args::{OptionError, is_negative_number, parse_options};
+    use etude_cli_support::reason::Code;
     let allowed = COMMAND_FLAGS
         .iter()
         .find(|(c, _)| *c == cmd)
         .map_or(&[][..], |(_, flags)| *flags);
-    let mut found = Vec::new();
-    let mut i = usize::from(!cmd.is_empty());
-    while i < args.len() {
-        let a = args[i].as_str();
-        if a == "--" {
-            found.extend(args[i + 1..].iter().map(String::as_str));
-            break;
-        }
-        match allowed.iter().find(|(name, _)| *name == a) {
-            Some((_, true)) => i += 2,
-            Some((_, false)) => i += 1,
-            None => {
-                if !a.starts_with('-') {
-                    found.push(a);
-                }
-                i += 1;
-            }
-        }
-    }
-    found
+    parse_options(parsed, args, allowed, &["--map"], |_, value| {
+        !value.starts_with('-') || is_negative_number(value)
+    })
+    .map_err(|error| match error {
+        OptionError::Unknown(name) => unknown_option_error(cmd, allowed, name),
+        OptionError::Missing(name, None | Some("")) => (
+            Code::InvalidArguments,
+            format!("{name} needs a value and got nothing."),
+        ),
+        _ => (Code::InvalidArguments, error.message()),
+    })
 }
 
 /// Refuse a word the named command would otherwise drop without a word.
 /// `sweep apply A B` moved A and never mentioned B, and `sweep forget xyz`
 /// removed every sweep journal after a stray word.
-fn check_positionals(cmd: &str, args: &[String]) -> Result<(), String> {
-    let first = args.first().map(String::as_str).unwrap_or_default();
-    if matches!(first, "version" | "--version" | "-V") {
-        return match args[1..].iter().find(|arg| !arg.starts_with('-')) {
-            Some(extra) => Err(format!(
-                "version takes no arguments, and got `{}`.",
-                etude_cli_support::shown_text(extra)
-            )),
-            None => Ok(()),
-        };
-    }
-    if first == "help" {
-        return Ok(());
-    }
-    let found = positionals(cmd, args);
+fn validate_positionals(args: &ParsedArgs) -> Result<(), String> {
+    let cmd = args.command;
+    let found = &args.positionals;
     let quoted = |word: &str| format!("`{}`", etude_cli_support::shown_text(word));
     if matches!(cmd, "" | "apply" | "undo" | "review" | "status")
         && found.first().is_some_and(|folder| folder.is_empty())
@@ -1560,68 +1483,25 @@ fn no_such_group(only: &str, groups: &[plan::Group], place: &str) -> Option<Stri
     ))
 }
 
-/// The positional PATH for `cmd`, skipping any flag's value while it looks.
-///
-/// This was `apply_path`, hardcoded to "apply", and the bug it fixed was
-/// present in every other command that takes a path:
-///
-///   sweep --depth 2 DIR          scanned the CURRENT directory and never
-///                                looked at DIR. Exit 0, no warning.
-///   sweep review --depth 2 DIR   took "2" as the path and failed to read it.
-///
-/// Both hand-rolled the search as "the first argument not starting with -",
-/// which is the value of `--depth`. `apply` alone consulted COMMAND_FLAGS to
-/// step over a flag's value, and had a test named
-/// `apply_depth_value_is_not_mistaken_for_the_path` guarding it.
-///
-/// So this is the same lesson as COMMAND_FLAGS itself, whose comment says a
-/// per-command list "left the next command exposed" five times running. One
-/// finder, parameterised by command, means a command cannot pick the path
-/// wrongly rather than merely being unlikely to.
-fn path_arg(cmd: &str, args: &[String]) -> Result<Option<PathBuf>, String> {
-    Ok(typed_path_arg(cmd, args)?.map(|p| PathBuf::from(expand_tilde(p))))
+/// Expand the positional path after option parsing.
+fn path_arg(args: &ParsedArgs) -> Option<PathBuf> {
+    typed_path_arg(args).map(|p| PathBuf::from(expand_tilde(p)))
 }
 
 /// The path argument exactly as typed, before `~` is expanded, for a printed
 /// step that should read the way the person wrote it.
-fn typed_path_arg<'a>(cmd: &str, args: &'a [String]) -> Result<Option<&'a str>, String> {
-    let mut path = None;
-    let mut i = 0;
-    while i < args.len() {
-        let a = &args[i];
-        if a == "--" {
-            if path.is_none() {
-                path = args.get(i + 1).map(String::as_str);
-            }
-            break;
-        }
-        if let Some((_, allowed)) = COMMAND_FLAGS.iter().find(|(c, _)| *c == cmd)
-            && let Some((_, takes_value)) = allowed.iter().find(|(name, _)| *name == a)
-        {
-            i += if *takes_value { 2 } else { 1 };
-            continue;
-        }
-        if a.starts_with('-') {
-            return Err(format!("unknown option {a}. Run `sweep help`."));
-        }
-        if path.is_none() {
-            path = Some(a.as_str());
-        }
-        i += 1;
-    }
-    Ok(path)
+fn typed_path_arg(args: &ParsedArgs) -> Option<&str> {
+    args.positionals.first().map(String::as_str)
 }
 
 /// The scanned folder as one shell word that runs from the current folder,
 /// written the way the person typed it: `~/Desktop`, `Downloads`, or `.` when
 /// they typed none. Falls back to the full quoted path when the typed form
 /// cannot be pasted safely.
-fn typed_folder_word(path: &Path, args: &[String]) -> String {
+fn typed_folder_word(path: &Path, args: &ParsedArgs) -> String {
     use etude_cli_support::shell_word;
-    let typed = match typed_path_arg("", args) {
-        Ok(Some(typed)) => typed,
-        Ok(None) => return ".".to_owned(),
-        Err(_) => return etude_cli_support::quoted_path(path),
+    let Some(typed) = typed_path_arg(args) else {
+        return ".".to_owned();
     };
     // Only `~/` is expanded, and only when HOME is set: the same rule as
     // `expand_tilde`, so the shell reads the word back as the same folder.
@@ -1636,15 +1516,12 @@ fn typed_folder_word(path: &Path, args: &[String]) -> String {
 }
 
 /// The id given to `undo --id`. A word after `--` is a folder, however it looks.
-fn undo_id(args: &[String]) -> Option<&str> {
-    let flags = args.split(|arg| arg == "--").next()?;
-    let at = flags.iter().position(|arg| arg == "--id")?;
-    flags.get(at + 1).map(String::as_str)
+fn undo_id(args: &ParsedArgs) -> Option<&str> {
+    args.value_ref("--id")
 }
 
-fn apply_path(args: &[String]) -> Result<PathBuf, String> {
-    path_arg("apply", args)?
-        .ok_or_else(|| "apply requires an explicit PATH. Run `sweep help`.".to_string())
+fn apply_path(args: &ParsedArgs) -> Result<PathBuf, String> {
+    path_arg(args).ok_or_else(|| "apply requires an explicit PATH. Run `sweep help`.".to_string())
 }
 
 fn expand_tilde(p: &str) -> String {
@@ -1661,25 +1538,16 @@ fn expand_tilde(p: &str) -> String {
 /// it AND consented. Returns the plan plus any inspection stats to disclose.
 /// Every `--map EXT=Folder` in order. Parsing only; validation happens in
 /// etude-core against the actual root, all-or-nothing.
-fn map_flags(args: &[String]) -> Result<Vec<(String, String)>, String> {
+fn map_flags(args: &ParsedArgs) -> Result<Vec<(String, String)>, String> {
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--map" {
-            let v = args
-                .get(i + 1)
-                .ok_or_else(|| "--map needs EXT=Folder, like --map bpy=Blender".to_string())?;
-            let (ext, folder) = v.split_once('=').ok_or_else(|| {
-                format!(
-                    "--map {}: expected EXT=Folder",
-                    etude_cli_support::shown_text(v)
-                )
-            })?;
-            out.push((ext.to_string(), folder.to_string()));
-            i += 2;
-            continue;
-        }
-        i += 1;
+    for v in args.values("--map") {
+        let (ext, folder) = v.split_once('=').ok_or_else(|| {
+            format!(
+                "--map {}: expected EXT=Folder",
+                etude_cli_support::shown_text(&v)
+            )
+        })?;
+        out.push((ext.to_string(), folder.to_string()));
     }
     Ok(out)
 }
@@ -1798,10 +1666,10 @@ fn scheme_refusal(error: SchemeError) -> ExitCode {
     refusal(code, subject)
 }
 
-fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeError> {
+fn resolve_scheme(args: &ParsedArgs, root: &Path) -> Result<SchemeConfig, SchemeError> {
     parse_scheme(args)?;
     parse_include_tagged(args)?;
-    match value(args, "--scheme").as_deref().unwrap_or("folders") {
+    match args.value("--scheme").as_deref().unwrap_or("folders") {
         "folders" => {
             let raw = map_flags(args)?;
             let maps = if raw.is_empty() {
@@ -1809,7 +1677,7 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
             } else {
                 plan::validate_maps(&raw, root)?
             };
-            let memory = if has(args, "--no-memory") {
+            let memory = if args.has("--no-memory") {
                 None
             } else {
                 match preferences::load() {
@@ -1839,7 +1707,7 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
             })
         }
         "existing" => {
-            if has(args, "--map") {
+            if args.has("--map") {
                 return Err(SchemeError::Arguments(
                     "--map cannot be combined with --scheme existing; edit the saved profile instead".into(),
                 ));
@@ -1859,7 +1727,7 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
             })
         }
         "tags" => {
-            if has(args, "--include-tagged") {
+            if args.has("--include-tagged") {
                 return Err(SchemeError::Arguments(
                     "--include-tagged does nothing with --scheme tags: tags are added to tagged files too, and their existing tags stay"
                         .into(),
@@ -1878,10 +1746,10 @@ fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeEr
     }
 }
 
-fn planning_profile(args: &[String], inspected: bool, scheme: &SchemeConfig) -> String {
+fn planning_profile(args: &ParsedArgs, inspected: bool, scheme: &SchemeConfig) -> String {
     // Written only when set, so a plan made under the default policy binds
     // exactly as before.
-    let tagged = if has(args, "--include-tagged") {
+    let tagged = if args.has("--include-tagged") {
         ";include_tagged=true"
     } else {
         ""
@@ -1905,7 +1773,7 @@ fn planning_profile(args: &[String], inspected: bool, scheme: &SchemeConfig) -> 
         "scheme={};depth={:?};sync={};grace={:?};maps={:?};content={inspected};profile_sha256={}{tagged}{tag_maps}{memory}",
         scheme.name,
         parse_depth(args),
-        has(args, "--allow-sync"),
+        args.has("--allow-sync"),
         since_flag(args).map(|value| value.or(ScanConfig::default().grace)),
         scheme.maps,
         scheme.profile_sha256
@@ -1987,8 +1855,8 @@ struct AfterApply {
 }
 
 /// A folder or a planning flag beside a saved plan changes nothing it says.
-fn refuse_plan_reshaping(args: &[String]) -> Option<ExitCode> {
-    if path_arg("apply", &args[1..]).is_ok_and(|path| path.is_some()) {
+fn refuse_plan_reshaping(args: &ParsedArgs) -> Option<ExitCode> {
+    if path_arg(args).is_some() {
         return Some(etude_cli_support::problems::plan_path_problem("sweep").report());
     }
     if let Some(flag) = [
@@ -2004,22 +1872,22 @@ fn refuse_plan_reshaping(args: &[String]) -> Option<ExitCode> {
         "--save-routes",
     ]
     .iter()
-    .find(|flag| has(args, flag))
+    .find(|flag| args.has(flag))
     {
         return Some(etude_cli_support::problems::plan_flag_problem("sweep", flag).report());
     }
     None
 }
 
-fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
+fn apply_exported_plan(args: &ParsedArgs, file: &str) -> ExitCode {
     if let Some(code) = refuse_plan_reshaping(args) {
         return code;
     }
-    if has(args, "--plan-id") {
+    if args.has("--plan-id") {
         eprintln!("sweep: give --plan-id ID or --plan FILE --plan-digest SHA, not both");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
-    let Some(digest) = value(args, "--plan-digest") else {
+    let Some(digest) = args.value("--plan-digest") else {
         eprintln!("sweep: --plan requires the digest printed with the exported plan");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     };
@@ -2029,7 +1897,7 @@ fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
     };
     // A proposal exported to a file leaves its taught preferences in the
     // plan cache's record for that digest; a plain plan teaches nothing.
-    let remember = has(args, "--remember").then(|| {
+    let remember = args.has("--remember").then(|| {
         plan_cache::meta_for_digest(&digest)
             .map(|meta| meta.rules)
             .unwrap_or_default()
@@ -2045,12 +1913,12 @@ fn apply_exported_plan(args: &[String], file: &str) -> ExitCode {
 }
 
 /// `sweep apply --plan-id ID --yes`: the plan `sweep PATH --plan` saved.
-fn apply_cached_plan(args: &[String], id: &str) -> ExitCode {
+fn apply_cached_plan(args: &ParsedArgs, id: &str) -> ExitCode {
     use etude_cli_support::reason::Code;
     if let Some(code) = refuse_plan_reshaping(args) {
         return code;
     }
-    if has(args, "--plan-digest") {
+    if args.has("--plan-digest") {
         eprintln!("sweep: --plan-id carries its own digest; drop --plan-digest");
         return refusal(Code::InvalidArguments, None);
     }
@@ -2062,7 +1930,7 @@ fn apply_cached_plan(args: &[String], id: &str) -> ExitCode {
         Ok(plan) => plan,
         Err(code) => return code,
     };
-    let remember = has(args, "--remember").then(|| meta.rules.clone());
+    let remember = args.has("--remember").then(|| meta.rules.clone());
     apply_bound_plan(
         args,
         bound,
@@ -2100,7 +1968,7 @@ fn load_cached(id: &str) -> Result<(PathBuf, plan_cache::Meta), ExitCode> {
     })
 }
 
-fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApply) -> ExitCode {
+fn apply_bound_plan(args: &ParsedArgs, mut bound: plan::BoundPlan, after: AfterApply) -> ExitCode {
     let context = current_binding_context(&bound.context().profile);
     if let Err(error) = bound.validate(&context) {
         return own_step(
@@ -2116,8 +1984,8 @@ fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApp
     if bound.plan.include_tagged {
         include_tagged_warning();
     }
-    let only = value(args, "--only");
-    if !has(args, "--yes") && only.is_none() {
+    let only = args.value("--only");
+    if !args.has("--yes") && only.is_none() {
         eprintln!("sweep: applying requires --yes or --only NAME");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
@@ -2143,7 +2011,7 @@ fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApp
         eprintln!("sweep: nothing to apply.");
         return ExitCode::from(1);
     }
-    if has(args, "--no-journal")
+    if args.has("--no-journal")
         && bound.groups.iter().any(|group| {
             group.accepted
                 && matches!(
@@ -2160,7 +2028,7 @@ fn apply_bound_plan(args: &[String], mut bound: plan::BoundPlan, after: AfterApp
             Some(etude_cli_support::reason::Subject::wait("input", None)),
         );
     }
-    let sl = if has(args, "--no-journal") {
+    let sl = if args.has("--no-journal") {
         None
     } else {
         let Some(sl) = sealer(false) else {
@@ -2317,11 +2185,11 @@ fn memory_counts(p: &plan::Plan, memory: &Memory) -> (usize, usize) {
 fn memory_report(
     p: &plan::Plan,
     scheme: &SchemeConfig,
-    args: &[String],
+    args: &ParsedArgs,
 ) -> Option<(String, String)> {
     use etude_core::json as j;
     let file = preferences::path().ok()?;
-    if has(args, "--no-memory") {
+    if args.has("--no-memory") {
         return Some((
             j::obj(&[
                 ("used", j::bool(false)),
@@ -2360,7 +2228,7 @@ fn memory_report(
 
 fn scan_and_plan(
     path: &Path,
-    args: &[String],
+    args: &ParsedArgs,
 ) -> Result<(plan::Plan, Option<etude_read::Stats>, SchemeConfig), ExitCode> {
     let scheme = resolve_scheme(args, path).map_err(scheme_refusal)?;
     let depth = match parse_depth(args) {
@@ -2375,10 +2243,10 @@ fn scan_and_plan(
     };
     let cfg = ScanConfig {
         depth,
-        allow_sync: has(args, "--allow-sync"),
+        allow_sync: args.has("--allow-sync"),
         // A tag plan adds to a file's tags and moves nothing, so a tagged
         // file is not held back from it.
-        include_tagged: has(args, "--include-tagged") || scheme.name == "tags",
+        include_tagged: args.has("--include-tagged") || scheme.name == "tags",
         grace: match since_flag(args) {
             Ok(g) => g.or(ScanConfig::default().grace),
             Err(msg) => {
@@ -2401,7 +2269,7 @@ fn scan_and_plan(
 
     // Agent-directed moves without a journal would be moves nobody can
     // reverse, initiated by the party most likely to be wrong. Refused.
-    if scheme.name == "tags" && has(args, "--no-journal") {
+    if scheme.name == "tags" && args.has("--no-journal") {
         eprintln!(
             "sweep: adding tags with --no-journal is refused. Tags must stay restorable;\n\
              drop --no-journal."
@@ -2411,7 +2279,7 @@ fn scan_and_plan(
             Some(etude_cli_support::reason::Subject::wait("input", None)),
         ));
     }
-    if !scheme.maps.is_empty() && has(args, "--no-journal") {
+    if !scheme.maps.is_empty() && args.has("--no-journal") {
         eprintln!(
             "sweep: routed moves with --no-journal are refused. A mapped move must stay\n\
              reversible; drop --no-journal."
@@ -2422,7 +2290,7 @@ fn scan_and_plan(
         ));
     }
 
-    if !has(args, "--inspect-content") {
+    if !args.has("--inspect-content") {
         let proposed = plan_for(&scheme, &outcome, None);
         return Ok((proposed, None, scheme));
     }
@@ -2450,7 +2318,7 @@ fn scan_and_plan(
     Ok((p, Some(insp.0.stats), scheme))
 }
 
-fn routing_hint(p: &plan::Plan, path: &Path, args: &[String]) -> Option<(String, String)> {
+fn routing_hint(p: &plan::Plan, path: &Path, args: &ParsedArgs) -> Option<(String, String)> {
     if p.adds_tags || p.unclaimed.is_empty() {
         return None;
     }
@@ -2511,12 +2379,12 @@ fn routing_hint(p: &plan::Plan, path: &Path, args: &[String]) -> Option<(String,
     let folder = &fallback;
     let mut carried = String::new();
     for flag in ["--depth", "--since"] {
-        if let Some(v) = value(args, flag) {
+        if let Some(v) = args.value(flag) {
             carried.push_str(&format!(" {flag} {}", etude_cli_support::shell_word(&v)?));
         }
     }
     for flag in ["--allow-sync", "--include-tagged"] {
-        if has(args, flag) {
+        if args.has(flag) {
             carried.push_str(&format!(" {flag}"));
         }
     }
@@ -2550,8 +2418,8 @@ fn routing_hint(p: &plan::Plan, path: &Path, args: &[String]) -> Option<(String,
 }
 
 /// `--intent TEXT`: 1 to 512 bytes, no control characters.
-fn intent_arg(args: &[String]) -> Result<Option<String>, String> {
-    let Some(intent) = value(args, "--intent") else {
+fn intent_arg(args: &ParsedArgs) -> Result<Option<String>, String> {
+    let Some(intent) = args.value("--intent") else {
         return Ok(None);
     };
     if intent.is_empty() || intent.len() > 512 {
@@ -2564,15 +2432,15 @@ fn intent_arg(args: &[String]) -> Result<Option<String>, String> {
 }
 
 /// The scan flags that only make sense together, checked before the scan.
-fn check_plan_flags(args: &[String]) -> Result<(), String> {
-    if has(args, "--plan") && has(args, "--export-plan") {
+fn check_plan_flags(args: &ParsedArgs) -> Result<(), String> {
+    if args.has("--plan") && args.has("--export-plan") {
         return Err(
             "--plan saves the plan in sweep's own cache and --export-plan writes it to a file; choose one".into(),
         );
     }
-    if has(args, "--proposer")
-        && !has(args, "--plan")
-        && value(args, "--proposer").as_deref() != Some(builtin::NONE)
+    if args.has("--proposer")
+        && !args.has("--plan")
+        && args.value("--proposer").as_deref() != Some(builtin::NONE)
     {
         return Err(
             "--proposer needs --plan: its proposal is saved as a plan to apply by id".into(),
@@ -2732,9 +2600,9 @@ fn run_builtin_proposer(
     }
 }
 
-fn run_scan(path: &Path, args: &[String]) -> ExitCode {
-    let quiet = has(args, "--quiet");
-    let explain = has(args, "--explain");
+fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
+    let quiet = args.has("--quiet");
+    let explain = args.has("--explain");
     if let Err(msg) = check_plan_flags(args) {
         eprintln!("sweep: {msg}");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
@@ -2750,7 +2618,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     // Quiet suppresses text only; agents still get the structured hint.
     let hint = routing_hint(&plan, path, args);
     if !quiet
-        && !has(args, "--json")
+        && !args.has("--json")
         && let Some((text, _)) = &hint
     {
         println!("{text}");
@@ -2759,7 +2627,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     let mut export_binding = None;
     let mut export_items = None;
     let mut exported = None;
-    if let Some(file) = value(args, "--export-plan") {
+    if let Some(file) = args.value("--export-plan") {
         let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
         let bound = match bound_or_refuse(plan.clone(), context) {
             Ok(bound) => bound,
@@ -2774,7 +2642,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
             )
             .report();
         }
-        if !has(args, "--json") {
+        if !args.has("--json") {
             println!(
                 "Plan exported to {file}; contains selected paths and metadata. Digest: {}",
                 bound.digest()
@@ -2798,7 +2666,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
     // Files whose opening bytes the built-in proposer read. The summary line
     // says "no contents read" only when this is 0.
     let mut proposer_read = 0usize;
-    if has(args, "--plan") {
+    if args.has("--plan") {
         let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
         let bound = match bound_or_refuse(plan.clone(), context) {
             Ok(bound) => bound,
@@ -2806,7 +2674,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
         };
         // --proposer none runs none. --proposer builtin, or an --intent with
         // no --proposer, runs the built-in one. Anything else is a program.
-        let chosen = value(args, "--proposer");
+        let chosen = args.value("--proposer");
         let use_builtin = match chosen.as_deref() {
             Some(name) => name == builtin::NAME,
             None => intent.is_some(),
@@ -2848,7 +2716,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
                     fields.push(("note", etude_core::json::str(note)));
                 }
                 proposer_json = Some(etude_core::json::obj(&fields));
-                if !quiet && !has(args, "--json") {
+                if !quiet && !args.has("--json") {
                     match (&built.proposed, &built.note) {
                         (Some(proposed), _) => println!(
                             "The built-in proposer placed {} ({} differently from sweep's own grouping); sweep checked every decision.",
@@ -2887,7 +2755,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
                         ),
                     ),
                 ]));
-                if !quiet && !has(args, "--json") {
+                if !quiet && !args.has("--json") {
                     println!(
                         "The proposer placed {} and skipped {}; sweep checked every decision.",
                         etude_cli_support::counted(proposed.moves, "file", "files"),
@@ -2987,7 +2855,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
             Some(etude_cli_support::reason::Subject::wait("input", None)),
         );
     }
-    if plan.groups.is_empty() && has(args, "--json") {
+    if plan.groups.is_empty() && args.has("--json") {
         println!("{}", plan_json());
         return ExitCode::from(1);
     }
@@ -3049,7 +2917,7 @@ fn run_scan(path: &Path, args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    if has(args, "--json") {
+    if args.has("--json") {
         // The agent contract: same data the human rendering draws from, so the
         // tool cannot tell a person one thing and an agent another.
         println!("{}", plan_json());
@@ -3276,8 +3144,8 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
 
 /// `--include-tagged` changes the default custody rule, so it is announced
 /// on stderr every time it is used, including under `--json` and `--quiet`.
-fn print_include_tagged_warning(args: &[String]) {
-    if has(args, "--include-tagged") {
+fn print_include_tagged_warning(args: &ParsedArgs) {
+    if args.has("--include-tagged") {
         include_tagged_warning();
     }
 }
@@ -3542,7 +3410,7 @@ struct Footer<'a> {
     tmp: &'a Path,
 }
 
-fn next_commands(args: &[String], footer: &Footer) -> Vec<String> {
+fn next_commands(args: &ParsedArgs, footer: &Footer) -> Vec<String> {
     let quiet = footer.quiet;
     use etude_cli_support::shell_word;
     // A word that pastes as typed: plain or in single quotes, or, for a name
@@ -3564,25 +3432,21 @@ fn next_commands(args: &[String], footer: &Footer) -> Vec<String> {
     if let Some((file, digest)) = footer.exported {
         return exported_steps(&word(file, "<file>"), digest, footer.tags);
     }
-    let path = match path_arg("", args) {
-        Ok(Some(_)) if quiet => "<path>".to_owned(),
-        Ok(Some(path)) => pasteable(&path),
-        _ => ".".to_owned(),
+    let path = match path_arg(args) {
+        Some(_) if quiet => "<path>".to_owned(),
+        Some(path) => pasteable(&path),
+        None => ".".to_owned(),
     };
     let mut carried = String::new();
-    let mut i = 0;
-    while i < args.len() && args[i] != "--" {
-        match args[i].as_str() {
+    for (flag, val) in &args.flags {
+        match flag.as_str() {
             "--depth" | "--since" | "--scheme" | "--map" => {
-                let value = args.get(i + 1).map_or("", String::as_str);
-                let value = pasteable(Path::new(value));
-                carried.push_str(&format!(" {} {value}", args[i]));
-                i += 1;
+                let value = pasteable(Path::new(val.as_deref().unwrap_or("")));
+                carried.push_str(&format!(" {flag} {value}"));
             }
-            "--allow-sync" | "--include-tagged" => carried.push_str(&format!(" {}", args[i])),
+            "--allow-sync" | "--include-tagged" => carried.push_str(&format!(" {flag}")),
             _ => {}
         }
-        i += 1;
     }
     // Only a scan reads contents. Apply and review take no --inspect-content,
     // so they cannot repeat what it held back; the export binds that choice.
@@ -3591,7 +3455,7 @@ fn next_commands(args: &[String], footer: &Footer) -> Vec<String> {
     let inspected = footer.read_contents;
     let mut next = Vec::new();
     // Review takes no --map, so it cannot offer the plan a mapped scan showed.
-    if !has(args, "--map") {
+    if !args.has("--map") {
         next.push(format!("Review: sweep review {path}{carried}"));
         next.push(
             "        This scans again, shows each group, and moves only the groups you accept."
@@ -3609,7 +3473,7 @@ fn next_commands(args: &[String], footer: &Footer) -> Vec<String> {
                 .to_owned(),
         );
     }
-    let content = if has(args, "--inspect-content") {
+    let content = if args.has("--inspect-content") {
         " --inspect-content"
     } else {
         ""
@@ -3911,15 +3775,8 @@ fn set_journal_key_reason() {
 /// No plan is persisted between commands. See the module docs in review.rs:
 /// a stored plan is a second plaintext index of the user's filenames, and
 /// deleting the asset beats protecting it.
-fn cmd_review(args: &[String]) -> ExitCode {
-    let path = match path_arg("review", &args[1..]) {
-        Ok(Some(p)) => p,
-        Ok(None) => std::env::current_dir().unwrap_or_default(),
-        Err(msg) => {
-            eprintln!("sweep: {msg}");
-            return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
-        }
-    };
+fn cmd_review(args: &ParsedArgs) -> ExitCode {
+    let path = path_arg(args).unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
     let scheme = match resolve_scheme(args, &path) {
         Ok(scheme) => scheme,
@@ -3939,8 +3796,8 @@ fn cmd_review(args: &[String]) -> ExitCode {
     };
     let cfg = ScanConfig {
         depth,
-        allow_sync: has(args, "--allow-sync"),
-        include_tagged: has(args, "--include-tagged"),
+        allow_sync: args.has("--allow-sync"),
+        include_tagged: args.has("--include-tagged"),
         grace: match since_flag(args) {
             Ok(g) => g.or(ScanConfig::default().grace),
             Err(msg) => {
@@ -3981,7 +3838,7 @@ fn cmd_review(args: &[String]) -> ExitCode {
             failure(etude_cli_support::reason::Code::InternalError, None)
         }
         Ok(review::Outcome::Apply) => {
-            let use_journal = !has(args, "--no-journal");
+            let use_journal = !args.has("--no-journal");
             let sl = if use_journal {
                 match sealer(false) {
                     Some(s) => Some(s),
@@ -5000,7 +4857,7 @@ fn finish_apply(
                 if let Some(id) = undo_record_id(jp) {
                     println!("Undo record id: {id}");
                 }
-                println!("Encrypted journal: {}", jp.display());
+                println!("Encrypted journal: {}", etude_cli_support::shown(jp));
             }
             None => println!("No journal was written. This cannot be undone."),
         }
@@ -5078,12 +4935,12 @@ fn print_apply_holds(r: &etude_core::apply::ApplyReport, root: &Path) {
 /// Re-scans rather than trusting a stored plan. The filesystem may have changed
 /// since the plan was printed, and a stale plan is the write-freshness failure:
 /// the record says one thing and the tree says another.
-fn cmd_apply(args: &[String]) -> ExitCode {
-    if has(args, "--save-routes")
-        && (!has(args, "--map")
-            || has(args, "--no-journal")
-            || value(args, "--scheme").as_deref() == Some("tags")
-            || has(args, "--plan"))
+fn cmd_apply(args: &ParsedArgs) -> ExitCode {
+    if args.has("--save-routes")
+        && (!args.has("--map")
+            || args.has("--no-journal")
+            || args.value("--scheme").as_deref() == Some("tags")
+            || args.has("--plan"))
     {
         eprintln!(
             "sweep: --save-routes requires --map on a live apply with a journal; it cannot use --scheme tags, --no-journal or --plan. Nothing was moved. Drop the conflicting option."
@@ -5091,23 +4948,23 @@ fn cmd_apply(args: &[String]) -> ExitCode {
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
 
-    if let Some(file) = value(args, "--plan") {
+    if let Some(file) = args.value("--plan") {
         return apply_exported_plan(args, &file);
     }
-    if let Some(id) = value(args, "--plan-id") {
+    if let Some(id) = args.value("--plan-id") {
         return apply_cached_plan(args, &id);
     }
-    if has(args, "--plan-digest") {
+    if args.has("--plan-digest") {
         eprintln!("sweep: --plan-digest requires --plan FILE");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
-    if has(args, "--remember") {
+    if args.has("--remember") {
         eprintln!(
             "sweep: --remember saves how a proposed plan differed from sweep's grouping, so it needs --plan-id ID or --plan FILE --plan-digest SHA. Nothing was moved."
         );
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
-    let path = match apply_path(&args[1..]) {
+    let path = match apply_path(args) {
         Ok(path) => path,
         Err(msg) => {
             eprintln!("sweep: {msg}");
@@ -5119,7 +4976,7 @@ fn cmd_apply(args: &[String]) -> ExitCode {
         Err(error) => return scheme_refusal(error),
     };
 
-    let pending = if has(args, "--save-routes") {
+    let pending = if args.has("--save-routes") {
         match existing_profile::PendingRoutes::prepare(&path, &scheme.maps) {
             Ok(pending) => Some(pending),
             Err(error) => return save_routes_refusal(&error, &scheme.maps),
@@ -5136,9 +4993,9 @@ fn cmd_apply(args: &[String]) -> ExitCode {
         );
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
-    let accept_all = has(args, "--yes");
-    let only = value(args, "--only");
-    let use_journal = !has(args, "--no-journal");
+    let accept_all = args.has("--yes");
+    let only = args.value("--only");
+    let use_journal = !args.has("--no-journal");
 
     if !accept_all && only.is_none() {
         eprintln!(
@@ -5157,8 +5014,8 @@ fn cmd_apply(args: &[String]) -> ExitCode {
     };
     let cfg = ScanConfig {
         depth,
-        allow_sync: has(args, "--allow-sync"),
-        include_tagged: has(args, "--include-tagged"),
+        allow_sync: args.has("--allow-sync"),
+        include_tagged: args.has("--include-tagged"),
         grace: match since_flag(args) {
             Ok(g) => g.or(ScanConfig::default().grace),
             Err(msg) => {
@@ -5291,22 +5148,20 @@ fn cmd_apply(args: &[String]) -> ExitCode {
 /// Checks per-file decisions against an exported plan and writes a new bound
 /// plan. Moves nothing. The library enforces every rule; this only reads the
 /// files, maps a refusal to its code and prints.
-fn cmd_propose(args: &[String]) -> ExitCode {
+fn cmd_propose(args: &ParsedArgs) -> ExitCode {
     use etude_cli_support::reason::{Code, Subject};
-    let by_id = value(args, "--plan-id");
+    let by_id = args.value("--plan-id");
     let source_ok = match &by_id {
-        Some(_) => {
-            !has(args, "--plan") && !has(args, "--plan-digest") && !has(args, "--export-plan")
-        }
-        None => has(args, "--plan") && has(args, "--plan-digest") && has(args, "--export-plan"),
+        Some(_) => !args.has("--plan") && !args.has("--plan-digest") && !args.has("--export-plan"),
+        None => args.has("--plan") && args.has("--plan-digest") && args.has("--export-plan"),
     };
-    let Some(proposal) = value(args, "--proposal").filter(|_| source_ok) else {
+    let Some(proposal) = args.value("--proposal").filter(|_| source_ok) else {
         eprintln!(
             "sweep: propose needs --plan-id ID --proposal P, or --plan, --plan-digest, --proposal and --export-plan"
         );
         return refusal(Code::InvalidArguments, None);
     };
-    if path_arg("propose", &args[1..]).is_ok_and(|path| path.is_some()) {
+    if path_arg(args).is_some() {
         return etude_cli_support::problems::plan_path_problem("sweep").report();
     }
     let (bound, source_meta) = match &by_id {
@@ -5321,8 +5176,8 @@ fn cmd_propose(args: &[String]) -> ExitCode {
             }
         }
         None => {
-            let file = value(args, "--plan").unwrap_or_default();
-            let digest = value(args, "--plan-digest").unwrap_or_default();
+            let file = args.value("--plan").unwrap_or_default();
+            let digest = args.value("--plan-digest").unwrap_or_default();
             match load_saved_plan(Path::new(&file), &digest) {
                 Ok(plan) => {
                     let meta = plan_cache::meta_for_digest(&digest);
@@ -5391,7 +5246,7 @@ fn cmd_propose(args: &[String]) -> ExitCode {
         intent.as_deref(),
         proposed.preference_rules(),
     );
-    let out = value(args, "--export-plan");
+    let out = args.value("--export-plan");
     let plan_id = match &out {
         Some(out) => {
             if let Err(error) = proposed.plan.export(Path::new(out)) {
@@ -5895,7 +5750,7 @@ fn goes_on_to(next: &str, waited: &str, started: Option<u128>) -> bool {
     newer_apply(next, waited) && applied_before(next, started)
 }
 
-fn cmd_undo(args: &[String]) -> ExitCode {
+fn cmd_undo(args: &ParsedArgs) -> ExitCode {
     let _ = UNDO_STARTED.set(
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -5916,24 +5771,13 @@ fn cmd_undo(args: &[String]) -> ExitCode {
     code
 }
 
-fn undo_with(args: &[String], sl: &KeychainSeal) -> ExitCode {
-    // check_positionals has already refused a folder beside it and a bad id.
+fn undo_with(args: &ParsedArgs, sl: &KeychainSeal) -> ExitCode {
+    // validate_positionals has already refused a folder beside it and a bad id.
     if let Some(id) = undo_id(args) {
         return undo_by_id(id, sl);
     }
 
-    // A named path reverses that folder's apply, whichever one it was.
-    // Correct by coincidence before this: `undo` reads no value-bearing flag,
-    // so "first argument not starting with -" happened to be the path. The
-    // day someone gives undo a flag with a value, it would have broken the
-    // same way review did.
-    let named = match path_arg("undo", &args[1..]) {
-        Ok(p) => p,
-        Err(msg) => {
-            eprintln!("sweep: {msg}");
-            return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
-        }
-    };
+    let named = path_arg(args);
     if let Some(path) = named {
         if path.is_file() {
             return path_is_a_file(&path);
@@ -7113,11 +6957,11 @@ enum ForgetKeyGate {
     Refuse,
 }
 
-fn forget_key_gate(args: &[String], stash_present: bool, is_tty: bool) -> ForgetKeyGate {
+fn forget_key_gate(args: &ParsedArgs, stash_present: bool, is_tty: bool) -> ForgetKeyGate {
     if !stash_present {
         return ForgetKeyGate::Proceed;
     }
-    if has(args, "--yes") {
+    if args.has("--yes") {
         return ForgetKeyGate::Proceed;
     }
     if is_tty {
@@ -7304,7 +7148,7 @@ fn warn_stash_records_lose_their_key(count: usize) {
     );
 }
 
-fn cmd_forget(args: &[String]) -> ExitCode {
+fn cmd_forget(args: &ParsedArgs) -> ExitCode {
     use std::io::IsTerminal;
 
     use etude_cli_support::reason::{Code, Subject};
@@ -7536,6 +7380,36 @@ mod tests {
         args.iter().map(|a| (*a).to_owned()).collect()
     }
 
+    fn parsed(cmd: &'static str, args: &[&str]) -> ParsedArgs {
+        let raw = words(args);
+        let start = usize::from(!cmd.is_empty() && raw.first().map(String::as_str) == Some(cmd));
+        let mut out = ParsedArgs {
+            command: cmd,
+            ..ParsedArgs::default()
+        };
+        parse_into(cmd, &raw[start..], &mut out).expect("valid test args");
+        out
+    }
+
+    fn check_flags(cmd: &str, args: &[String]) -> Result<(), String> {
+        let mut out = ParsedArgs::default();
+        parse_into(cmd, args, &mut out).map_err(|(_, msg)| msg)
+    }
+
+    fn check_positionals(cmd: &str, args: &[String]) -> Result<(), String> {
+        let start = usize::from(!cmd.is_empty() && args.first().map(String::as_str) == Some(cmd));
+        let static_cmd = COMMAND_FLAGS
+            .iter()
+            .find(|(c, _)| *c == cmd)
+            .map_or("", |(c, _)| *c);
+        let mut out = ParsedArgs {
+            command: static_cmd,
+            ..ParsedArgs::default()
+        };
+        parse_into(cmd, &args[start..], &mut out).map_err(|(_, msg)| msg)?;
+        validate_positionals(&out)
+    }
+
     /// Removes the scene's folder when its test ends, pass or fail.
     struct SceneGuard(PathBuf);
     impl Drop for SceneGuard {
@@ -7574,7 +7448,7 @@ mod tests {
     fn next_steps_say_that_apply_and_review_scan_again() {
         let (root, home, tmp, _guard) = scene("plain");
         let next = next_commands(
-            &words(&["inbox", "--depth", "2"]),
+            &parsed("", &["inbox", "--depth", "2"]),
             &footer(&root, &home, &tmp),
         );
         assert_eq!(
@@ -7611,7 +7485,7 @@ mod tests {
             shown_tmp("sweep.plan")
         );
         assert_eq!(plan_file_outside(Path::new("/"), Some(&home), &tmp), None);
-        let next = next_commands(&words(&["/"]), &footer(Path::new("/"), &home, &tmp));
+        let next = next_commands(&parsed("", &["/"]), &footer(Path::new("/"), &home, &tmp));
         assert_eq!(next[4], "Save:   sweep / --export-plan FILE");
         assert!(
             next[5].starts_with("        Replace FILE with a new file name outside this folder.")
@@ -7644,7 +7518,7 @@ mod tests {
     #[test]
     fn mapped_next_steps_keep_the_map_and_the_warning() {
         let (root, home, tmp, _guard) = scene("mapped");
-        let args = words(&["in box", "--map", "fig=Design"]);
+        let args = parsed("", &["in box", "--map", "fig=Design"]);
         let next = next_commands(&args, &footer(&root, &home, &tmp));
         assert_eq!(
             next[0],
@@ -7665,7 +7539,7 @@ mod tests {
     #[test]
     fn inspected_next_steps_name_the_checks_apply_skips() {
         let (root, home, tmp, _guard) = scene("inspect");
-        let args = words(&["inbox", "--inspect-content"]);
+        let args = parsed("", &["inbox", "--inspect-content"]);
         let read = Footer {
             read_contents: true,
             ..footer(&root, &home, &tmp)
@@ -7684,7 +7558,7 @@ mod tests {
     #[test]
     fn a_scan_that_read_no_contents_has_no_content_line() {
         let (root, home, tmp, _guard) = scene("unread");
-        let args = words(&["inbox", "--inspect-content"]);
+        let args = parsed("", &["inbox", "--inspect-content"]);
         let next = next_commands(&args, &footer(&root, &home, &tmp));
         assert!(!next.iter().any(|line| line == CONTENT_LINE), "{next:?}");
         assert_eq!(
@@ -7699,7 +7573,7 @@ mod tests {
     fn next_steps_quote_a_name_with_control_characters() {
         let (root, home, tmp, _guard) = scene("control");
         let next = next_commands(
-            &words(&["in\tbox\x1b\x07", "--map", "x\ty=Docs"]),
+            &parsed("", &["in\tbox\x1b\x07", "--map", "x\ty=Docs"]),
             &footer(&root, &home, &tmp),
         );
         assert!(next.iter().all(|line| !line.contains('<')), "{next:?}");
@@ -7711,7 +7585,7 @@ mod tests {
             "{next:?}"
         );
         assert!(next.contains(&"Save:   sweep $'in\\x09box\\x1b\\x07' --map $'x\\x09y=Docs' --export-plan ~/sweep.plan".to_owned()), "{next:?}");
-        let next = next_commands(&words(&["in\nbox"]), &footer(&root, &home, &tmp));
+        let next = next_commands(&parsed("", &["in\nbox"]), &footer(&root, &home, &tmp));
         assert!(
             next.contains(&"Review: sweep review $'in\\x0abox'".to_owned()),
             "{next:?}"
@@ -7725,7 +7599,7 @@ mod tests {
             quiet: true,
             ..footer(&root, &home, &tmp)
         };
-        let next = next_commands(&words(&["inbox"]), &quiet);
+        let next = next_commands(&parsed("", &["inbox"]), &quiet);
         assert!(next.iter().all(|line| !line.contains("inbox")));
         assert!(next.contains(&"Apply:  sweep apply <path> --yes".to_owned()));
         assert!(next.contains(&"Save:   sweep <path> --export-plan ~/sweep.plan".to_owned()));
@@ -7743,7 +7617,7 @@ mod tests {
         };
         let apply = "Apply this plan: sweep apply --plan '/tmp/my plan' --plan-digest ab12 --yes";
         assert_eq!(
-            next_commands(&words(&["inbox"]), &bound),
+            next_commands(&parsed("", &["inbox"]), &bound),
             [
                 apply,
                 "        This moves only this plan. It refuses if anything it scanned has changed.",
@@ -7754,7 +7628,7 @@ mod tests {
             ..bound
         };
         assert_eq!(
-            next_commands(&words(&["inbox"]), &tags),
+            next_commands(&parsed("", &["inbox"]), &tags),
             [
                 apply,
                 "        This adds only the tags in this plan and moves nothing. It refuses if anything it scanned has changed.",
@@ -7831,46 +7705,40 @@ mod tests {
             "--dry-run".to_string(),
             "--yes".to_string(),
         ];
-        assert!(apply_path(&args).is_err());
+        assert!(check_flags("apply", &args).is_err());
     }
 
     // apply must never infer consent to operate on the process's directory.
     #[test]
     fn apply_without_a_path_is_an_error_not_the_current_directory() {
-        assert!(apply_path(&["--yes".to_string()]).is_err());
+        assert!(apply_path(&parsed("apply", &["--yes"])).is_err());
     }
 
     // wrong depth must not silently become the shallowest scan.
     #[test]
     fn parse_depth_rejects_garbage_and_out_of_range() {
-        assert_eq!(parse_depth(&[]), Ok(1));
-        assert_eq!(
-            parse_depth(&["--depth".to_string(), "8".to_string()]),
-            Ok(8)
-        );
-        assert!(parse_depth(&["--depth".to_string(), "999".to_string()]).is_err());
-        assert!(parse_depth(&["--depth".to_string(), "0".to_string()]).is_err());
-        assert!(parse_depth(&["--depth".to_string(), "banana".to_string()]).is_err());
+        assert_eq!(parse_depth(&parsed("", &[])), Ok(1));
+        assert_eq!(parse_depth(&parsed("", &["--depth", "8"])), Ok(8));
+        assert!(parse_depth(&parsed("", &["--depth", "999"])).is_err());
+        assert!(parse_depth(&parsed("", &["--depth", "0"])).is_err());
+        assert!(parse_depth(&parsed("", &["--depth", "banana"])).is_err());
     }
 
     #[test]
     fn folders_is_the_explicit_and_default_scheme() {
-        assert_eq!(parse_scheme(&[]), Ok(()));
-        assert_eq!(parse_scheme(&["--scheme".into(), "folders".into()]), Ok(()));
-        assert_eq!(
-            parse_scheme(&["--scheme".into(), "existing".into()]),
-            Ok(())
-        );
+        assert_eq!(parse_scheme(&parsed("", &[])), Ok(()));
+        assert_eq!(parse_scheme(&parsed("", &["--scheme", "folders"])), Ok(()));
+        assert_eq!(parse_scheme(&parsed("", &["--scheme", "existing"])), Ok(()));
         // `tags` is built, on macOS only: it writes a macOS file attribute.
         assert_eq!(
-            parse_scheme(&["--scheme".into(), "tags".into()]).is_ok(),
+            parse_scheme(&parsed("", &["--scheme", "tags"])).is_ok(),
             cfg!(target_os = "macos")
         );
         assert_eq!(
-            parse_include_tagged(&["--include-tagged".into()]).is_ok(),
+            parse_include_tagged(&parsed("", &["--include-tagged"])).is_ok(),
             cfg!(target_os = "macos")
         );
-        assert!(parse_scheme(&["--scheme".into(), "labels".into()]).is_err());
+        assert!(parse_scheme(&parsed("", &["--scheme", "labels"])).is_err());
     }
 
     /// A grace window the parser could not read must not become the default.
@@ -7880,7 +7748,7 @@ mod tests {
     /// when it was discarded. Same rule as parse_depth above.
     #[test]
     fn since_rejects_garbage_rather_than_falling_back_to_the_default() {
-        let s = |v: &str| since_flag(&["--since".to_string(), v.to_string()]);
+        let s = |v: &str| since_flag(&parsed("", &["--since", v]));
         assert_eq!(s("0"), Ok(Some(std::time::Duration::ZERO)));
         assert_eq!(
             s("6h"),
@@ -7892,9 +7760,9 @@ mod tests {
         );
         assert!(s("banana").is_err());
         assert!(s("6hh").is_err());
-        assert!(s("").is_err());
+        assert!(parse_cli(&words(&["--since", ""])).action.is_err());
         // present but with nothing after it
-        assert!(since_flag(&["--since".to_string()]).is_err());
+        assert!(parse_cli(&words(&["--since"])).action.is_err());
         // Release builds wrapped this and swept with a window nobody chose.
         assert!(s("18446744073709551615d").is_err());
         assert!(s("999999999999999999999").is_err());
@@ -7912,8 +7780,8 @@ mod tests {
     fn an_explicit_since_outranks_the_harness_environment_variable() {
         // SAFETY: single-threaded test, variable removed before returning.
         unsafe { std::env::set_var("SWEEP_GRACE_SECS", "0") };
-        let typed = since_flag(&["--since".to_string(), "6h".to_string()]);
-        let untyped = since_flag(&[]);
+        let typed = since_flag(&parsed("", &["--since", "6h"]));
+        let untyped = since_flag(&ParsedArgs::default());
         unsafe { std::env::remove_var("SWEEP_GRACE_SECS") };
         assert_eq!(typed, Ok(Some(std::time::Duration::from_secs(6 * 60 * 60))));
         assert_eq!(untyped, Ok(Some(std::time::Duration::ZERO)));
@@ -7961,24 +7829,26 @@ mod tests {
                 other => panic!("{other} takes a value but this test has none for it"),
             };
 
-            let after: Vec<String> = vec![
-                "/tmp/somewhere".into(),
-                (*flag).to_string(),
-                value.to_string(),
-            ];
-            let before: Vec<String> = vec![
-                (*flag).to_string(),
-                value.to_string(),
-                "/tmp/somewhere".into(),
-            ];
+            let mut after = ParsedArgs {
+                command: cmd,
+                ..ParsedArgs::default()
+            };
+            parse_into(cmd, &words(&["/tmp/somewhere", flag, value]), &mut after)
+                .expect("path after flags");
+            let mut before = ParsedArgs {
+                command: cmd,
+                ..ParsedArgs::default()
+            };
+            parse_into(cmd, &words(&[flag, value, "/tmp/somewhere"]), &mut before)
+                .expect("path before flags");
 
             assert_eq!(
-                path_arg(cmd, &after).expect("path after flags"),
+                path_arg(&after),
                 Some(PathBuf::from("/tmp/somewhere")),
                 "{cmd}: the path was lost when it came before {flag}"
             );
             assert_eq!(
-                path_arg(cmd, &before).expect("path before flags"),
+                path_arg(&before),
                 Some(PathBuf::from("/tmp/somewhere")),
                 "{cmd}: {flag}'s value {value:?} was mistaken for the path, or \
                  the path was ignored and the current directory used instead"
@@ -7989,12 +7859,7 @@ mod tests {
     // a value consumed by a flag is not a positional path.
     #[test]
     fn apply_depth_value_is_not_mistaken_for_the_path() {
-        let args = [
-            "--depth".to_string(),
-            "3".to_string(),
-            "--yes".to_string(),
-            "/tmp/somewhere".to_string(),
-        ];
+        let args = parsed("apply", &["--depth", "3", "--yes", "/tmp/somewhere"]);
         assert_eq!(apply_path(&args), Ok(PathBuf::from("/tmp/somewhere")));
     }
 
@@ -8008,11 +7873,7 @@ mod tests {
 
         let original = std::env::current_dir().unwrap();
         std::env::set_current_dir(&root).unwrap();
-        let _ = cmd_apply(&[
-            "apply".to_string(),
-            "--yes".to_string(),
-            "--no-journal".to_string(),
-        ]);
+        let _ = cmd_apply(&parsed("apply", &["apply", "--yes", "--no-journal"]));
         std::env::set_current_dir(original).unwrap();
 
         let untouched = root.join("IMG_4400.HEIC").exists();
@@ -8069,8 +7930,8 @@ mod tests {
     // --yes is the only non-interactive way past the shared-key gate.
     #[test]
     fn forget_yes_bypasses_the_shared_key_prompt() {
-        let yes = ["forget".to_string(), "--yes".to_string()];
-        let no = ["forget".to_string()];
+        let yes = parsed("forget", &["--yes"]);
+        let no = parsed("forget", &[]);
 
         assert_eq!(
             forget_key_gate(&yes, true, false),
@@ -8422,7 +8283,7 @@ mod tests {
         assert_eq!(sweep, 1, "sweep journal not counted");
         assert!(stash_present, "stash journal not detected");
         assert_eq!(
-            forget_key_gate(&["forget".to_string()], stash_present, false),
+            forget_key_gate(&ParsedArgs::default(), stash_present, false),
             ForgetKeyGate::Refuse,
             "detected stash did not require confirmation"
         );
@@ -8633,7 +8494,7 @@ mod tests {
     fn every_dispatched_command_declares_its_flags() {
         let src = include_str!("lib.rs");
         let dispatch = src
-            .split_once("match args.first().map(String::as_str) {")
+            .split_once("match args.command {")
             .and_then(|(_, rest)| rest.split_once("\n}"))
             .map(|(d, _)| d)
             .expect("the dispatch match must be findable");
@@ -8641,15 +8502,11 @@ mod tests {
         let mut dispatched: Vec<String> = Vec::new();
         for line in dispatch.lines() {
             let t = line.trim();
-            if !t.starts_with("Some(") {
+            if !t.starts_with('"') {
                 continue;
             }
-            // Every literal in the arm, not just the first. An or-pattern like
-            // Some("purge" | "scrub") carries two, and a review caught the
-            // earlier version reading only the first and missing the rest.
             let arm = t.split("=>").next().unwrap_or(t);
             for piece in arm.split('"').skip(1).step_by(2) {
-                // help/version are answered at dispatch, never reaching a command.
                 if matches!(
                     piece,
                     "help" | "--help" | "-h" | "version" | "--version" | "-V" | "--"
@@ -8739,7 +8596,7 @@ mod tests {
         }
         // After `--` it is a folder that happens to be called that.
         assert!(check_positionals("undo", &args(&["undo", "--", "--id"])).is_ok());
-        assert_eq!(undo_id(&args(&["undo", "--", "--id", "x"])), None);
+        assert_eq!(undo_id(&parsed("undo", &["undo", "--", "--id", "x"])), None);
         assert!(check_flags("undo", &args(&["--id", "a", "--id", "b"])).is_err());
         assert!(check_flags("undo", &args(&["--id", ""])).is_err());
         assert!(check_flags("undo", &args(&["--id"])).is_err());

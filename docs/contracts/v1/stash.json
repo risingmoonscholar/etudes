@@ -331,7 +331,7 @@
         "ETUDE_JOURNAL_KEY",
         "ETUDE_ALLOW_ROOT"
       ],
-      "subprocess_environment": "inherited"
+      "subprocess_environment": "env_clear_with_fixed_PATH_and_LC_ALL=C_for_mdls_(macos_only);_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
     },
     "mutation_scope": {
       "operations": [

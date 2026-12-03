@@ -470,7 +470,11 @@ mod tests {
 
     #[test]
     fn the_engine_terminal_waits_for_the_outcome_and_is_written_once() {
-        crate::envelope::begin("stash", "1", &["pop".into()]);
+        crate::envelope::begin(
+            "stash",
+            "1",
+            crate::envelope::Invocation::new(crate::envelope::Operation::Pop),
+        );
         let mut bytes = Vec::new();
         {
             let mut reporter = json_reporter(&mut bytes);
@@ -488,7 +492,11 @@ mod tests {
 
     #[test]
     fn done_is_withheld_when_the_result_reads_incomplete_despite_exit_zero() {
-        crate::envelope::begin("stash", "1", &["pop".into()]);
+        crate::envelope::begin(
+            "stash",
+            "1",
+            crate::envelope::Invocation::new(crate::envelope::Operation::Pop),
+        );
         crate::envelope::status("incomplete");
         let mut bytes = Vec::new();
         {
@@ -502,7 +510,11 @@ mod tests {
 
     #[test]
     fn nothing_to_do_finishes_as_done_with_zero_counts() {
-        crate::envelope::begin("stash", "1", &["pop".into()]);
+        crate::envelope::begin(
+            "stash",
+            "1",
+            crate::envelope::Invocation::new(crate::envelope::Operation::Pop),
+        );
         let mut bytes = Vec::new();
         json_reporter(&mut bytes).finish(ExitCode::from(1));
         let text = String::from_utf8(bytes).unwrap();

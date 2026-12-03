@@ -892,186 +892,220 @@ fn plain_text(message: &str) -> String {
     plain
 }
 
+#[derive(Debug, Default)]
+struct Request {
+    archive: PathBuf,
+    into: Option<String>,
+    max_size: Option<u64>,
+    globs: Vec<String>,
+    only: Vec<String>,
+    list: bool,
+    json: bool,
+    no_journal: bool,
+}
+
+enum Action {
+    Contract(Vec<String>),
+    Help,
+    Version,
+    Run(Request),
+}
+
+struct ParsedCli {
+    invocation: etude_cli_support::envelope::Invocation,
+    action: Result<Action, BadArgument>,
+}
+
 /// Run `unpack` on `args`, the arguments past the program name.
 ///
 /// The standalone `unpack` binary and the `etudes` multi-call binary both enter
 /// here, so the two behave identically.
 pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
     install_sigterm_handler();
-    let args =
-        match etude_cli_support::args::collect_from("unpack", env!("CARGO_PKG_VERSION"), args) {
-            Ok(args) => args,
-            Err(code) => return code,
-        };
-    etude_cli_support::envelope::begin("unpack", env!("CARGO_PKG_VERSION"), &args);
-    let code = std::panic::catch_unwind(|| run_main(args))
+    let (args, bad) = etude_cli_support::args::decode(args);
+    let parsed = parse_cli(&args);
+    etude_cli_support::envelope::begin("unpack", env!("CARGO_PKG_VERSION"), parsed.invocation);
+    if let Some(bad) = bad {
+        let code = bad.refuse("unpack");
+        etude_cli_support::envelope::finish(code);
+        return code;
+    }
+    let code = std::panic::catch_unwind(|| execute(parsed.action))
         .unwrap_or_else(|_| failure(ReasonCode::InternalError, None));
     etude_cli_support::envelope::finish(code);
     code
 }
 
-fn run_main(args: Vec<String>) -> ExitCode {
-    if args.first().is_some_and(|arg| arg == "contract") {
-        let code = etude_cli_support::contract::command(
-            etude_cli_support::contract::Tool::Unpack,
-            env!("CARGO_PKG_VERSION"),
-            &args,
-            &[],
-            None,
-        );
-        if code != ExitCode::SUCCESS {
-            etude_cli_support::envelope::reason(Reason::refusal(
-                ReasonCode::InvalidArguments,
+fn execute(action: Result<Action, BadArgument>) -> ExitCode {
+    match action {
+        Ok(Action::Contract(args)) => {
+            let code = etude_cli_support::contract::command(
+                etude_cli_support::contract::Tool::Unpack,
+                env!("CARGO_PKG_VERSION"),
+                &args,
+                &[],
                 None,
-            ));
+            );
+            if code != ExitCode::SUCCESS {
+                etude_cli_support::envelope::reason(Reason::refusal(
+                    ReasonCode::InvalidArguments,
+                    None,
+                ));
+            }
+            code
         }
-        return code;
-    }
-    if etude_cli_support::wants_help(&args) {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    if let Some(dd) = dash_dash_index(&args) {
-        let before = archive_first(args[..dd].to_vec());
-        if let Err(problem) = validate_args(&before) {
-            return problem.refuse();
-        }
-        let after = &args[dd + 1..];
-        match before.first().map(String::as_str) {
-            Some("help" | "--help" | "-h") => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            Some("version" | "--version" | "-V") => {
-                if let Some(extra) = after.first() {
-                    return BadArgument::Invalid(format!(
-                        "unexpected word \"{}\". Give one archive and any options. \
-                         Run `unpack help`.",
-                        shown_text(extra)
-                    ))
-                    .refuse();
-                }
-                println!("unpack {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            Some(p) if !p.starts_with('-') => {
-                if let Some(extra) = after.first() {
-                    return BadArgument::Invalid(format!(
-                        "unexpected word \"{}\". Give one archive and any options. \
-                         Run `unpack help`.",
-                        shown_text(extra)
-                    ))
-                    .refuse();
-                }
-                if p.is_empty() {
-                    eprintln!(
-                        "unpack: the archive name is empty. Give the archive: unpack ARCHIVE."
-                    );
-                    return refusal(ReasonCode::InvalidArguments, None);
-                }
-                return run(&PathBuf::from(expand_tilde(p)), &before[1..]);
-            }
-            _ => {
-                let Some(archive) = after.first() else {
-                    if let Some(p) = before.first() {
-                        let shown_p = shown_text(p);
-                        eprintln!(
-                            "unpack: {shown_p} describes what to do with an archive, so it needs one.\n     \
-                             unpack ARCHIVE {shown_p}"
-                        );
-                    } else {
-                        eprintln!(
-                            "unpack: the archive name is missing. Give the archive: unpack ARCHIVE."
-                        );
-                    }
-                    return refusal(ReasonCode::InvalidArguments, None);
-                };
-                if let Some(extra) = after.get(1) {
-                    return BadArgument::Invalid(format!(
-                        "unexpected word \"{}\". Give one archive and any options. \
-                         Run `unpack help`.",
-                        shown_text(extra)
-                    ))
-                    .refuse();
-                }
-                if archive.is_empty() {
-                    eprintln!(
-                        "unpack: the archive name is empty. Give the archive: unpack ARCHIVE."
-                    );
-                    return refusal(ReasonCode::InvalidArguments, None);
-                }
-                return run(&PathBuf::from(expand_tilde(archive)), &before);
-            }
-        }
-    }
-    let args = archive_first(args);
-    if let Err(problem) = validate_args(&args) {
-        return problem.refuse();
-    }
-    match args.first().map(String::as_str) {
-        None | Some("help" | "--help" | "-h") => {
+        Ok(Action::Help) => {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("version" | "--version" | "-V") => {
+        Ok(Action::Version) => {
             println!("unpack {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        // Every option was recognized above and no archive was found among the
-        // words, so the archive is the one thing missing.
-        Some(p) if p.starts_with('-') => {
-            let shown_p = shown_text(p);
-            eprintln!(
-                "unpack: {shown_p} describes what to do with an archive, so it needs one.\n     \
-                 unpack ARCHIVE {shown_p}"
-            );
-            refusal(ReasonCode::InvalidArguments, None)
-        }
-        Some("") => {
-            eprintln!("unpack: the archive name is empty. Give the archive: unpack ARCHIVE.");
-            refusal(ReasonCode::InvalidArguments, None)
-        }
-        Some(p) => run(&PathBuf::from(expand_tilde(p)), &args[1..]),
+        Ok(Action::Run(request)) => run(&request),
+        Err(problem) => problem.refuse(),
     }
 }
 
-/// Index of `--` at an option boundary, skipping values belonging to options
-/// that take one.
-fn dash_dash_index(args: &[String]) -> Option<usize> {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--" => return Some(i),
-            "--into" | "--max-size" | "--glob" | "--only"
-                if args.get(i + 1).is_some_and(|v| !v.starts_with('-')) =>
-            {
-                i += 2;
-            }
-            _ => i += 1,
-        }
+fn parse_cli(args: &[String]) -> ParsedCli {
+    use etude_cli_support::envelope::{Invocation, Operation};
+
+    if args.is_empty() {
+        return ParsedCli {
+            invocation: Invocation::new(Operation::Help),
+            action: Ok(Action::Help),
+        };
     }
-    None
+
+    if args.first().is_some_and(|word| word == "contract") {
+        return ParsedCli {
+            invocation: Invocation::new(Operation::Contract),
+            action: Ok(Action::Contract(args.to_vec())),
+        };
+    }
+
+    use etude_cli_support::args::{OptionError, ParsedArgs, parse_options};
+    let (mut parsed, args) = ParsedArgs::help_or_version(args);
+    let options = [
+        ("--into", true),
+        ("--max-size", true),
+        ("--glob", true),
+        ("--only", true),
+        ("--list", false),
+        ("--json", false),
+        ("--no-journal", false),
+        ("--progress-json", false),
+    ];
+    let result = parse_options(
+        &mut parsed,
+        args,
+        &options,
+        &[
+            "--glob",
+            "--only",
+            "--list",
+            "--json",
+            "--no-journal",
+            "--progress-json",
+        ],
+        |_, value| !value.starts_with('-'),
+    );
+    let list = parsed.has("--list");
+    let operation = if parsed.help {
+        Operation::Help
+    } else if parsed.version {
+        Operation::Version
+    } else if list {
+        Operation::List
+    } else {
+        Operation::Extract
+    };
+    let invocation = parsed.invocation(operation);
+    let action = result
+        .map_err(|error| match error {
+            OptionError::Unknown(word) if !word.contains(char::is_whitespace) => {
+                BadArgument::UnknownOption(word.into())
+            }
+            OptionError::Unknown(word) => unexpected_word(word),
+            OptionError::Missing("--into", Some(v)) if !v.is_empty() => {
+                BadArgument::Invalid(format!("--into needs a folder, got \"{}\".", shown_text(v)))
+            }
+            OptionError::Missing("--into", _) => {
+                BadArgument::Invalid("--into needs a folder: --into DIR.".into())
+            }
+            OptionError::Missing("--max-size", value) => parse_max_size(value.unwrap_or("")).unwrap_err(),
+            OptionError::Missing(opt @ ("--glob" | "--only"), Some(v)) if v.starts_with('-') => {
+                BadArgument::Invalid(format!(
+                    "{opt} needs a pattern, got \"{}\". A pattern that starts with - can be written as [-]{}.",
+                    shown_text(v),
+                    shown_text(&v[1..])
+                ))
+            }
+            OptionError::Missing(opt @ ("--glob" | "--only"), _) => {
+                BadArgument::Invalid(format!("{opt} needs a pattern: {opt} PATTERN."))
+            }
+            _ => BadArgument::Invalid(error.message()),
+        })
+        .and_then(|()| {
+            if parsed.help {
+                return Ok(Action::Help);
+            }
+            if parsed.version {
+                if let Some(extra) = parsed.positionals.first() {
+                    return Err(unexpected_word(extra));
+                }
+                return Ok(Action::Version);
+            }
+            let globs = parsed.values("--glob");
+            let only = parsed.values("--only");
+            if !globs.is_empty() && !list {
+                return Err(BadArgument::Invalid(
+                    "--glob filters a listing, so it needs --list. To extract only some members, use --only PATTERN.".into()
+                ));
+            }
+            if !only.is_empty() && list {
+                return Err(BadArgument::Invalid(
+                    "--only chooses what to extract, and --list extracts nothing. To see which members a pattern matches, use --list --glob PATTERN.".into()
+                ));
+            }
+            for pattern in globs.iter().chain(&only) {
+                glob::validate(pattern).map_err(BadArgument::Invalid)?;
+            }
+            let max_size = parsed.value_ref("--max-size").map(parse_max_size).transpose()?;
+            let archive = match parsed.positionals.as_slice() {
+                [] => {
+                    let message = if let Some((flag, _)) = parsed.flags.first() {
+                        format!("{flag} describes what to do with an archive, so it needs one.\n     unpack ARCHIVE {flag}")
+                    } else {
+                        "the archive name is missing. Give the archive: unpack ARCHIVE.".into()
+                    };
+                    return Err(BadArgument::Invalid(message));
+                }
+                [_, extra, ..] => return Err(unexpected_word(extra)),
+                [s] if s.is_empty() => return Err(BadArgument::Invalid(
+                    "the archive name is empty. Give the archive: unpack ARCHIVE.".into()
+                )),
+                [s] => PathBuf::from(expand_tilde(s)),
+            };
+            Ok(Action::Run(Request {
+                archive,
+                into: parsed.value("--into"),
+                max_size,
+                globs,
+                only,
+                list,
+                json: invocation.json,
+                no_journal: invocation.no_journal,
+            }))
+        });
+    ParsedCli { invocation, action }
 }
 
-/// Move the archive to the front when options came first, so the checks below
-/// see one order. A value belonging to --into or --max-size is never taken for
-/// the archive, and a word this stops at stays where it is, to be refused.
-fn archive_first(mut args: Vec<String>) -> Vec<String> {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--list" | "--json" | "--no-journal" | etude_cli_support::progress::FLAG => i += 1,
-            "--into" | "--max-size" | "--glob" | "--only" => i += 2,
-            "help" | "version" | "contract" => break,
-            word if word.starts_with('-') => break,
-            _ => {
-                let archive = args.remove(i);
-                args.insert(0, archive);
-                break;
-            }
-        }
-    }
-    args
+fn unexpected_word(word: &str) -> BadArgument {
+    BadArgument::Invalid(format!(
+        "unexpected word \"{}\". Give one archive and any options. Run `unpack help`.",
+        shown_text(word)
+    ))
 }
 
 fn expand_tilde(p: &str) -> String {
@@ -1083,112 +1117,8 @@ fn expand_tilde(p: &str) -> String {
     }
 }
 
-fn flag(args: &[String], f: &str) -> bool {
-    args.iter().any(|a| a == f)
-}
-
-fn value(args: &[String], f: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == f)?;
-    args.get(i + 1).cloned()
-}
-
-/// Every value of a repeatable option, in order.
-fn values(args: &[String], f: &str) -> Vec<String> {
-    args.iter()
-        .enumerate()
-        .filter(|(_, arg)| *arg == f)
-        .filter_map(|(i, _)| args.get(i + 1).cloned())
-        .collect()
-}
-
-/// Reject typos and incomplete options before reading the archive or creating
-/// output. Every argument after the archive must be a recognized option or the
-/// value consumed by one. Without an archive, every argument must be one too.
-fn validate_args(args: &[String]) -> Result<(), BadArgument> {
-    let _ = max_size_flag(args)?;
-    for option in ["--into", "--max-size"] {
-        if args.iter().filter(|arg| *arg == option).count() > 1 {
-            return Err(BadArgument::Invalid(format!(
-                "{option} was given more than once, and only the first would have been used. \
-                 Remove the ones you do not mean."
-            )));
-        }
-    }
-    let listing = args.iter().any(|arg| arg == "--list");
-    if args.iter().any(|arg| arg == "--glob") && !listing {
-        return Err(BadArgument::Invalid(
-            "--glob filters a listing, so it needs --list. To extract only some members, \
-             use --only PATTERN."
-                .into(),
-        ));
-    }
-    if args.iter().any(|arg| arg == "--only") && listing {
-        return Err(BadArgument::Invalid(
-            "--only chooses what to extract, and --list extracts nothing. To see which \
-             members a pattern matches, use --list --glob PATTERN."
-                .into(),
-        ));
-    }
-    let no_archive = args.first().is_some_and(|first| first.starts_with('-'))
-        && !matches!(args[0].as_str(), "--version" | "-V");
-    let mut i = usize::from(!no_archive);
-    while i < args.len() {
-        match args[i].as_str() {
-            "--list" | "--json" | "--no-journal" | etude_cli_support::progress::FLAG => i += 1,
-            "--into" => {
-                let Some(directory) = args.get(i + 1).filter(|value| !value.is_empty()) else {
-                    return Err(BadArgument::Invalid(
-                        "--into needs a folder: --into DIR.".into(),
-                    ));
-                };
-                // With no archive at all, that is the mistake to report first.
-                if no_archive && directory.starts_with('-') {
-                    i += 1;
-                    continue;
-                }
-                if directory.starts_with('-') {
-                    return Err(BadArgument::Invalid(format!(
-                        "--into needs a folder, got \"{}\".",
-                        shown_text(directory)
-                    )));
-                }
-                i += 2;
-            }
-            // max_size_flag has already judged the value.
-            "--max-size" => i += 2,
-            option @ ("--glob" | "--only") => {
-                let Some(pattern) = args.get(i + 1).filter(|value| !value.is_empty()) else {
-                    return Err(BadArgument::Invalid(format!(
-                        "{option} needs a pattern: {option} PATTERN."
-                    )));
-                };
-                if let Some(rest) = pattern.strip_prefix('-') {
-                    return Err(BadArgument::Invalid(format!(
-                        "{option} needs a pattern, got \"{}\". A pattern that starts with - \
-                         can be written as [-]{}.",
-                        shown_text(pattern),
-                        shown_text(rest)
-                    )));
-                }
-                glob::validate(pattern).map_err(BadArgument::Invalid)?;
-                i += 2;
-            }
-            option if option.starts_with('-') && !option.contains(char::is_whitespace) => {
-                return Err(BadArgument::UnknownOption(option.into()));
-            }
-            word => {
-                return Err(BadArgument::Invalid(format!(
-                    "unexpected word \"{}\". Give one archive and any options. \
-                     Run `unpack help`.",
-                    shown_text(word)
-                )));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn run(archive: &Path, args: &[String]) -> ExitCode {
+fn run(request: &Request) -> ExitCode {
+    let archive = request.archive.as_path();
     match etude_core::scan::observe_read("archive_metadata", std::fs::metadata(archive)) {
         Ok(metadata) if metadata.is_file() => {}
         Ok(_) => {
@@ -1291,16 +1221,10 @@ fn run(archive: &Path, args: &[String]) -> ExitCode {
     }
 
     // Every path below here does work that takes time, so it is reported.
-    let mut progress = Reporter::for_operation(
-        "unpack",
-        if flag(args, "--list") {
-            "list"
-        } else {
-            "extract"
-        },
-    );
+    let mut progress =
+        Reporter::for_operation("unpack", if request.list { "list" } else { "extract" });
     progress.indeterminate();
-    let code = unpack_checked(archive, fmt, args, &mut progress);
+    let code = unpack_checked(archive, fmt, request, &mut progress);
     progress.finish(code);
     code
 }
@@ -1308,7 +1232,7 @@ fn run(archive: &Path, args: &[String]) -> ExitCode {
 fn unpack_checked(
     archive: &Path,
     fmt: Format,
-    args: &[String],
+    request: &Request,
     progress: &mut Reporter<std::io::Stderr>,
 ) -> ExitCode {
     // Copy the input once, before either listing. From this point onward no
@@ -1350,8 +1274,8 @@ fn unpack_checked(
 
     // Decided here so a refusal below can print a command that works. Nothing
     // is created at this path until step 4.
-    let dest = match value(args, "--into") {
-        Some(d) => PathBuf::from(expand_tilde(&d)),
+    let dest = match request.into.as_deref() {
+        Some(d) => PathBuf::from(expand_tilde(d)),
         None => archive
             .parent()
             .unwrap_or(Path::new("."))
@@ -1369,7 +1293,7 @@ fn unpack_checked(
         );
         return failure(ReasonCode::ArchiveUnreadable, input_subject(archive));
     }
-    let listing_only = flag(args, "--list");
+    let listing_only = request.list;
     if fmt == Format::Gz && listing_only && !pinned.head(6).is_ok_and(|head| gunzip_reads(&head)) {
         return unreadable(archive, fmt);
     }
@@ -1479,11 +1403,11 @@ fn unpack_checked(
     let password_protected = encrypted > 0;
     // The whole archive was judged above; a pattern only narrows what is
     // shown or published.
-    let globs = values(args, "--glob");
-    let only = values(args, "--only");
+    let globs = &request.globs;
+    let only = &request.only;
     let shown_entries: Vec<&String> = entries
         .iter()
-        .filter(|path| globs.is_empty() || glob::selects(&globs, path))
+        .filter(|path| globs.is_empty() || glob::selects(globs, path))
         .collect();
 
     if listing_only {
@@ -1503,7 +1427,7 @@ fn unpack_checked(
         }
     }
 
-    if listing_only && flag(args, "--json") {
+    if listing_only && request.json {
         // Lets an agent inspect an archive and decide, without extracting.
         use etude_core::json as j;
         println!(
@@ -1531,7 +1455,7 @@ fn unpack_checked(
             ])
         );
         if !globs.is_empty() && shown_entries.is_empty() {
-            eprintln!("unpack: no member matches {}.", patterns_text(&globs));
+            eprintln!("unpack: no member matches {}.", patterns_text(globs));
             return ExitCode::from(1);
         }
         return ExitCode::SUCCESS;
@@ -1548,7 +1472,7 @@ fn unpack_checked(
             } else {
                 "match"
             },
-            patterns_text(&globs)
+            patterns_text(globs)
         );
         for p in shown_entries.iter().take(40) {
             println!("  {}", shown_text(p));
@@ -1612,7 +1536,7 @@ fn unpack_checked(
         return ExitCode::SUCCESS;
     }
 
-    if !blocked.is_empty() && flag(args, "--json") {
+    if !blocked.is_empty() && request.json {
         use etude_core::json as j;
         println!(
             "{}",
@@ -1663,7 +1587,7 @@ fn unpack_checked(
     // is created for it. Metadata files alone do not count: they are dropped.
     let selected: Vec<&String> = entries
         .iter()
-        .filter(|path| only.is_empty() || glob::selects(&only, path))
+        .filter(|path| only.is_empty() || glob::selects(only, path))
         .collect();
     let selected_kept = selected.iter().filter(|p| !safety::is_junk(p)).count();
     if !only.is_empty() && selected_kept == 0 {
@@ -1671,10 +1595,10 @@ fn unpack_checked(
             "unpack: no member of {} matches {}. Nothing was extracted. \
              See what is inside with: unpack {} --list",
             shown(archive),
-            patterns_text(&only),
+            patterns_text(only),
             quoted_path(archive)
         );
-        if flag(args, "--json") {
+        if request.json {
             use etude_core::json as j;
             println!(
                 "{}",
@@ -1710,10 +1634,7 @@ fn unpack_checked(
     // 4 GB refuses an ordinary project on a roomy disk and permits filling a
     // full one.
     let free = free_bytes(folder_of(&dest));
-    let chosen_limit = match max_size_flag(args) {
-        Ok(limit) => limit,
-        Err(problem) => return problem.refuse(),
-    };
+    let chosen_limit = request.max_size;
     let budget = chosen_limit.unwrap_or_else(|| safety::budget(free));
     match free {
         Some(f) if f < MIN_FREE_BYTES => {
@@ -1737,7 +1658,7 @@ fn unpack_checked(
     // retry is never refused because a half-extraction already exists.
     // The key first: a successful extraction is one `etudes undo` can take
     // back, so a key that cannot be had refuses before anything is written.
-    let key = match undo_key(args) {
+    let key = match undo_key(request.no_journal) {
         Ok(key) => key,
         Err(code) => return code,
     };
@@ -1874,7 +1795,10 @@ fn unpack_checked(
                     Some(Subject::wait("destination", None)),
                 );
             }
-            let into = value(args, "--into").map(|d| PathBuf::from(expand_tilde(&d)));
+            let into = request
+                .into
+                .as_deref()
+                .map(|d| PathBuf::from(expand_tilde(d)));
             eprintln!(
                 "{}",
                 limit_message(
@@ -1903,7 +1827,7 @@ fn unpack_checked(
     if !only.is_empty()
         && let Err(error) = keep_only(
             staging,
-            &only,
+            only,
             &selected,
             staging::lock_path(staging).as_deref(),
         )
@@ -2003,7 +1927,7 @@ fn unpack_checked(
     };
     etude_cli_support::envelope::effect("paths_audited", audited);
     etude_cli_support::envelope::effect("metadata_files_removed", removed);
-    if flag(args, "--json") {
+    if request.json {
         use etude_core::json as j;
         println!(
             "{}",
@@ -2041,7 +1965,7 @@ fn unpack_checked(
             "  {} of {}, chosen by {}",
             kept,
             counted(entries.len() - junk, "entry", "entries"),
-            patterns_text(&only)
+            patterns_text(only)
         );
     }
     if flattened {
@@ -2103,9 +2027,9 @@ impl UndoRecord {
 /// The key the undo record will be sealed with, or `None` when no record is
 /// kept. A key that cannot be had, or a journal store
 /// that cannot be written, refuses with nothing written.
-fn undo_key(args: &[String]) -> Result<Option<[u8; 32]>, ExitCode> {
+fn undo_key(no_journal: bool) -> Result<Option<[u8; 32]>, ExitCode> {
     // Unit tests run in this process with the developer's own state folder.
-    if flag(args, "--no-journal") || cfg!(test) {
+    if no_journal || cfg!(test) {
         return Ok(None);
     }
     if let Err(error) = etude_core::journal::state_dir() {
@@ -2420,12 +2344,10 @@ fn list_members(
     Ok(TypedListing { members, encrypted })
 }
 
-/// External decompressor helper required by GNU tar for compressed tar formats.
-///
-/// GNU tar 1.35 (`src/system.c`, `run_decompress_program`) executes `gzip`,
-/// `bzip2`, or `xz` via `execvp(3)` inside `TRUSTED_PATH`. `bsdtar` /
-/// libarchive links `zlib`, `libbz2`, and `liblzma` in-process when built with
-/// them, so this pre-check runs only for GNU tar.
+/// Default program names for diagnostics. GNU tar can be configured with
+/// another compressor (e.g. lbzip2), so only tar can decide what it needs.
+/// GNU tar 1.35, configure.ac (TAR_COMPR_PROGRAM) and src/system.c
+/// (run_decompress_program): https://ftp.gnu.org/gnu/tar/tar-1.35.tar.xz
 fn tar_decompressor(fmt: Format) -> Option<SystemTool> {
     match fmt {
         Format::TarGz => Some(SystemTool::Gzip),
@@ -2476,12 +2398,6 @@ fn listing_command(fmt: Format, archive: &Path, typed: bool) -> Result<Command, 
         (Format::Dmg, _) => return Err("dmg unsupported".into()),
     };
     let resolved = resolve_extractor(tool)?;
-    if tool == SystemTool::Tar
-        && resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu)
-        && let Some(helper) = tar_decompressor(fmt)
-    {
-        resolve_extractor(helper)?;
-    }
     let mut command = resolved.command();
     // Pin GNU tar's quoting style explicitly so even a build compiled with a
     // non-default `DEFAULT_QUOTING_STYLE` matches `decode_tar_escape`.
@@ -2671,15 +2587,12 @@ fn list(anchor: &ArchiveAnchor, fmt: Format) -> Result<PlainListing, ListError> 
 /// indistinguishable from a 6 GB bomb from here. A refusal with no way past it
 /// is a wall rather than a safety feature, so the way past it is named in the
 /// refusal itself.
-fn max_size_flag(args: &[String]) -> Result<Option<u64>, BadArgument> {
-    let Some(i) = args.iter().position(|a| a == "--max-size") else {
-        return Ok(None);
-    };
-    let Some(raw) = args.get(i + 1).filter(|value| !value.is_empty()) else {
+fn parse_max_size(raw: &str) -> Result<u64, BadArgument> {
+    if raw.is_empty() {
         return Err(BadArgument::Invalid(
             "--max-size needs a size, such as 500M or 2G.".into(),
         ));
-    };
+    }
     let bad = || {
         BadArgument::Invalid(format!(
             "--max-size needs a whole number above 0, optionally with M or G, got \"{}\".",
@@ -2689,7 +2602,7 @@ fn max_size_flag(args: &[String]) -> Result<Option<u64>, BadArgument> {
     let (digits, mult) = match raw.chars().last() {
         Some('G' | 'g') => (&raw[..raw.len() - 1], 1024 * 1024 * 1024),
         Some('M' | 'm') => (&raw[..raw.len() - 1], 1024 * 1024),
-        _ => (raw.as_str(), 1),
+        _ => (raw, 1),
     };
     let amount = digits.parse::<u64>().map_err(|_| bad())?;
     let bytes = amount.checked_mul(mult).ok_or_else(|| {
@@ -2701,7 +2614,7 @@ fn max_size_flag(args: &[String]) -> Result<Option<u64>, BadArgument> {
     if bytes == 0 {
         return Err(bad());
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 /// Least free space extraction will start with.
@@ -3570,11 +3483,6 @@ fn extractor_command(fmt: Format, archive: &Path, dest: &Path) -> Result<Command
                 _ => unreachable!("dmg and zip handled above"),
             };
             let resolved = resolve_extractor(SystemTool::Tar)?;
-            if resolved.tar_flavor == Some(system_tool::TarFlavor::Gnu)
-                && let Some(helper) = tar_decompressor(fmt)
-            {
-                resolve_extractor(helper)?;
-            }
             let mut command = resolved.command();
             // Both GNU tar 1.35 (`tar(1)`, GNU tar manual §4.4.4 "Option
             // Summary": `--same-owner` is the default for the superuser;
@@ -3609,20 +3517,28 @@ fn tar_lacks_flag(stderr: &[u8]) -> bool {
 ///   lines 429–431): `Can't initialize filter; unable to run program "<prog>"`.
 fn tar_missing_helper(stderr: &[u8], fmt: Format) -> Option<String> {
     let helper = tar_decompressor(fmt)?;
-    let text = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    if text.contains("cannot exec")
-        || text.contains("can't initialize filter; unable to run program")
-    {
-        Some(
-            system_tool::ToolError::Missing {
-                tool: helper,
-                name: helper.binary_name().to_owned(),
-            }
-            .to_string(),
-        )
-    } else {
-        None
+    let text = String::from_utf8_lossy(stderr);
+    let program = text.lines().find_map(|line| {
+        if let Some((prefix, _)) = line.split_once(": Cannot exec:") {
+            return prefix.rsplit_once(": ").map(|(_, name)| name);
+        }
+        line.split_once("Can't initialize filter; unable to run program \"")
+            .and_then(|(_, tail)| tail.split_once('"'))
+            .map(|(name, _)| name)
+    })?;
+    if program != helper.binary_name() {
+        return Some(format!(
+            "tar could not execute its configured decompressor {}.",
+            shown_text(program)
+        ));
     }
+    Some(
+        system_tool::ToolError::Missing {
+            tool: helper,
+            name: program.to_owned(),
+        }
+        .to_string(),
+    )
 }
 
 fn remove_junk(dest: &Path) -> usize {
@@ -4074,17 +3990,6 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         ] {
             match resolve_extractor(tool) {
                 Ok(expected_bin) => {
-                    if tool == SystemTool::Tar
-                        && expected_bin.tar_flavor == Some(system_tool::TarFlavor::Gnu)
-                        && let Some(helper) = tar_decompressor(format)
-                        && let Err(reason) = resolve_extractor(helper)
-                    {
-                        assert_eq!(
-                            extractor_command(format, archive, dest).unwrap_err(),
-                            reason
-                        );
-                        continue;
-                    }
                     let command = extractor_command(format, archive, dest).unwrap();
                     assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                     assert_eq!(
@@ -4139,17 +4044,6 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
             for (typed_row, flags) in [(false, plain), (true, typed)] {
                 match resolve_extractor(tool) {
                     Ok(expected_bin) => {
-                        if tool == SystemTool::Tar
-                            && expected_bin.tar_flavor == Some(system_tool::TarFlavor::Gnu)
-                            && let Some(helper) = tar_decompressor(format)
-                            && let Err(reason) = resolve_extractor(helper)
-                        {
-                            assert_eq!(
-                                listing_command(format, archive, typed_row).unwrap_err(),
-                                reason
-                            );
-                            continue;
-                        }
                         let command = listing_command(format, archive, typed_row).unwrap();
                         assert_eq!(command.get_program(), expected_bin.path.as_os_str());
                         let mut expected_args: Vec<&OsStr> = Vec::new();
@@ -4224,6 +4118,12 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         let msg = tar_missing_helper(gnu_bz2, Format::TarBz2).expect("missing bzip2");
         assert!(msg.contains("bzip2 was not found"), "{msg}");
 
+        let alternate = b"tar (child): lbzip2: Cannot exec: No such file or directory\n";
+        assert!(
+            tar_missing_helper(alternate, Format::TarBz2)
+                .unwrap()
+                .contains("decompressor lbzip2")
+        );
         let gnu_xz = b"tar (child): xz: Cannot exec: No such file or directory\n";
         let msg = tar_missing_helper(gnu_xz, Format::TarXz).expect("missing xz");
         assert!(msg.contains("xz was not found"), "{msg}");
@@ -4437,15 +4337,12 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
                 }
             }));
         });
-        let result = run(
-            &archive,
-            &[
-                "--into".into(),
-                dest.display().to_string(),
-                "--max-size".into(),
-                "1G".into(),
-            ],
-        );
+        let result = run(&Request {
+            archive: archive.to_path_buf(),
+            into: Some(dest.display().to_string()),
+            max_size: Some(1 << 30),
+            ..Request::default()
+        });
 
         assert_eq!(result, ExitCode::SUCCESS);
         assert_eq!(
@@ -4511,15 +4408,12 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         assert!(compressed.status.success(), "gzip fixture creation failed");
         std::fs::write(&archive, compressed.stdout).expect("write gzip archive");
 
-        let result = run(
-            &archive,
-            &[
-                "--into".into(),
-                dest.display().to_string(),
-                "--max-size".into(),
-                "1G".into(),
-            ],
-        );
+        let result = run(&Request {
+            archive: archive.to_path_buf(),
+            into: Some(dest.display().to_string()),
+            max_size: Some(1 << 30),
+            ..Request::default()
+        });
 
         assert_eq!(result, ExitCode::SUCCESS);
         assert_eq!(
@@ -4600,20 +4494,6 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         })
         .unwrap_err();
         assert!(error.starts_with("this filesystem cannot publish a folder exclusively"));
-        assert!(!dest.exists());
-        assert!(staging.exists());
-        // Sibling EINVAL (9p / WSL2 /mnt/c, FUSE without FUSE_RENAME2, NFS)
-        // maps to the same "cannot publish exclusively" message.
-        // https://github.com/torvalds/linux/blob/v6.14/fs/9p/vfs_inode.c
-        // https://github.com/torvalds/linux/blob/v6.14/fs/fuse/dir.c
-        let error = publish_linux(&staging, &dest, |_, _| {
-            Err(std::io::Error::from_raw_os_error(22))
-        })
-        .unwrap_err();
-        assert!(
-            error.starts_with("this filesystem cannot publish a folder exclusively"),
-            "{error}"
-        );
         assert!(!dest.exists());
         assert!(staging.exists());
         // Moving a directory into itself gives EINVAL across different parents
@@ -4930,33 +4810,69 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
     #[test]
     fn options_may_come_before_the_archive_and_no_value_is_taken_for_it() {
         let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        for (given, expected) in [
-            (vec!["--list", "a.zip"], vec!["a.zip", "--list"]),
-            (
-                vec!["--into", "o", "--json", "a.zip"],
-                vec!["a.zip", "--into", "o", "--json"],
-            ),
-            (vec!["--into", "a.zip"], vec!["--into", "a.zip"]),
-            (vec!["--frob", "a.zip"], vec!["--frob", "a.zip"]),
-            (vec!["--json", "contract"], vec!["--json", "contract"]),
-            (vec!["a.zip", "--list"], vec!["a.zip", "--list"]),
-        ] {
-            assert_eq!(archive_first(args(&given)), args(&expected));
-        }
-        // Every refusal survives the move.
-        assert!(validate_args(&archive_first(args(&["--list", "a.zip", "b.zip"]))).is_err());
-        assert!(validate_args(&archive_first(args(&["--into", "--json", "a.zip"]))).is_err());
+        let req = |words: &[&str]| match parse_cli(&args(words)).action {
+            Ok(Action::Run(request)) => request,
+            other => panic!("expected Action::Run for {words:?}, got {}", other.is_err()),
+        };
+
+        let r = req(&["--list", "a.zip"]);
+        assert_eq!(r.archive, Path::new("a.zip"));
+        assert!(r.list);
+
+        let r = req(&["--into", "o", "--json", "a.zip"]);
+        assert_eq!(r.archive, Path::new("a.zip"));
+        assert_eq!(r.into.as_deref(), Some("o"));
+        assert!(r.json);
+
+        let r = req(&["a.zip", "--list"]);
+        assert_eq!(r.archive, Path::new("a.zip"));
+        assert!(r.list);
+
+        let r = req(&["--progress-json", "--list", "a.zip"]);
+        assert_eq!(r.archive, Path::new("a.zip"));
+        assert!(
+            r.list
+                && parse_cli(&args(&["--progress-json", "--list", "a.zip"]))
+                    .invocation
+                    .progress_json
+        );
+
+        // Every refusal survives the single-pass parser.
+        assert!(parse_cli(&args(&["--into", "a.zip"])).action.is_err());
+        assert!(
+            parse_cli(&args(&["--list", "a.zip", "b.zip"]))
+                .action
+                .is_err()
+        );
+        assert!(
+            parse_cli(&args(&["--into", "--json", "a.zip"]))
+                .action
+                .is_err()
+        );
+        assert!(
+            parse_cli(&args(&["--into", "--no-journal", "--", "a.tar"]))
+                .action
+                .is_err()
+        );
         assert!(matches!(
-            validate_args(&archive_first(args(&["--frob", "a.zip"]))),
+            parse_cli(&args(&["--frob", "a.zip"])).action,
             Err(BadArgument::UnknownOption(_))
         ));
-        assert!(validate_args(&archive_first(args(&["--progress-json", "a.zip"]))).is_ok());
-        assert_eq!(
-            archive_first(args(&["--progress-json", "--list", "a.zip"]))[0],
-            "a.zip"
+        assert!(
+            parse_cli(&args(&["--progress-json", "a.zip"]))
+                .action
+                .is_ok()
         );
-        assert!(validate_args(&archive_first(args(&["--max-size", "0", "a.zip"]))).is_err());
-        assert!(validate_args(&archive_first(args(&["a.zip", "--max-size", "0G"]))).is_err());
+        assert!(
+            parse_cli(&args(&["--max-size", "0", "a.zip"]))
+                .action
+                .is_err()
+        );
+        assert!(
+            parse_cli(&args(&["a.zip", "--max-size", "0G"]))
+                .action
+                .is_err()
+        );
     }
 
     /// The default limit cannot be reached in a test without writing over a GB.
@@ -5230,15 +5146,12 @@ x root        0 Dec 31  1969 evil -> /etc/passwd
         COPY_MISSING_FIRED.with(|fired| fired.set(0));
         COPY_PREPARED.with(|prepared| prepared.set(0));
         LAST_REASON.with(|last| last.set(None));
-        let code = run(
-            archive,
-            &[
-                "--into".into(),
-                dest.display().to_string(),
-                "--max-size".into(),
-                "1G".into(),
-            ],
-        );
+        let code = run(&Request {
+            archive: archive.to_path_buf(),
+            into: Some(dest.display().to_string()),
+            max_size: Some(1 << 30),
+            ..Request::default()
+        });
         let left = COPY_MISSING_FOR.with(|fault| fault.replace((0, 0)));
         assert_eq!(
             left,

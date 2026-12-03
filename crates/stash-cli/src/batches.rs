@@ -8,36 +8,14 @@ pub enum Selector {
     Root(PathBuf),
     Latest(Option<PathBuf>),
 }
-pub fn selector(args: &[String]) -> Result<Selector, &'static str> {
-    let mut id = None;
-    let mut named = None;
-    let mut latest = false;
-    let mut index = 1;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--id" => {
-                index += 1;
-                let value = args.get(index).ok_or("--id requires an operation id")?;
-                if id.replace(value.clone()).is_some() {
-                    return Err("--id may be supplied once");
-                }
-            }
-            "--latest" => {
-                if latest {
-                    return Err("--latest may be supplied once");
-                }
-                latest = true;
-            }
-            "--json" | "--if-due" | etude_cli_support::progress::FLAG => {}
-            value if value.starts_with('-') => return Err("unknown pop option"),
-            value => {
-                if named.replace(value.to_owned()).is_some() {
-                    return Err("pop accepts one id or path");
-                }
-            }
-        }
-        index += 1;
-    }
+pub fn selector(args: &super::ParsedArgs) -> Result<Selector, &'static str> {
+    let id = args.value("--id");
+    let latest = args.has("--latest");
+    let named = match args.positionals.as_slice() {
+        [] => None,
+        [path] => Some(path.clone()),
+        _ => return Err("pop accepts one id or path"),
+    };
     if id.is_some() && (latest || named.is_some()) {
         return Err("--id cannot be combined with a path or --latest");
     }

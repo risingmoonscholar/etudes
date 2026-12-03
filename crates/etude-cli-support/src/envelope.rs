@@ -21,7 +21,7 @@ pub const FIELDS: &[&str] = &[
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-enum Operation {
+pub enum Operation {
     Contract,
     Help,
     Version,
@@ -49,6 +49,30 @@ enum Operation {
     Extract,
     Pack,
     DryRun,
+}
+
+/// Parsed command-line metadata supplied by the tool's single argument parser.
+///
+/// The result envelope never re-scans `argv`; every tool parses its arguments
+/// once and passes the resulting flags and operation here so parser and
+/// envelope can never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Invocation {
+    pub operation: Operation,
+    pub json: bool,
+    pub no_journal: bool,
+    pub progress_json: bool,
+}
+
+impl Invocation {
+    pub const fn new(operation: Operation) -> Self {
+        Self {
+            operation,
+            json: false,
+            no_journal: false,
+            progress_json: false,
+        }
+    }
 }
 
 impl Operation {
@@ -195,65 +219,9 @@ struct ResultState {
 }
 thread_local! { static RESULT: RefCell<ResultState> = RefCell::new(ResultState::default()); }
 
-pub fn begin(tool: &str, version: &str, args: &[String]) {
+pub fn begin(tool: &str, version: &str, invocation: Invocation) {
     etude_core::scan::reset_receipt();
-    let flags = || args.iter().take_while(|arg| *arg != "--");
-    let first = args.first().map(String::as_str);
-    let operation = match first {
-        Some("contract") => Operation::Contract,
-        Some("help" | "--help" | "-h") => Operation::Help,
-        Some("version" | "--version" | "-V") => Operation::Version,
-        Some("apply") if tool == "sweep" => Operation::Apply,
-        Some("undo") if tool == "sweep" => Operation::Undo,
-        Some("forget") if tool == "sweep" => Operation::Forget,
-        Some("verify") if tool == "sweep" => Operation::Verify,
-        Some("lesson") if tool == "sweep" => Operation::Lesson,
-        Some("review") if tool == "sweep" => Operation::Review,
-        Some("status") if tool == "sweep" => Operation::Status,
-        Some("propose") if tool == "sweep" => Operation::Propose,
-        Some("pop" | "restore") if tool == "stash" => Operation::Pop,
-        Some("status" | "list") if tool == "stash" => Operation::Status,
-        Some("inspect") if tool == "stash" => Operation::Inspect,
-        Some("gc") if tool == "stash" => Operation::Gc,
-        _ if tool == "unpack" && flags().any(|arg| arg == "--list") => Operation::List,
-        _ if tool == "pack" && flags().any(|arg| arg == "--dry-run") => Operation::DryRun,
-        _ => match tool {
-            "sweep" => Operation::Scan,
-            "stash" => Operation::Stash,
-            "pack" => Operation::Pack,
-            _ => Operation::Extract,
-        },
-    };
-    let operation = if operation == Operation::Scan && flags().any(|arg| arg == "--inspect-content")
-    {
-        Operation::ScanWithInspectContent
-    } else if operation == Operation::Status && flags().any(|arg| arg == "--all") {
-        Operation::StatusAll
-    } else {
-        operation
-    };
-    let operation = if operation == Operation::Propose {
-        operation
-    } else if tool == "sweep"
-        && operation == Operation::Apply
-        && flags().any(|arg| arg == "--plan-id")
-    {
-        Operation::ApplySavedPlan
-    } else if tool == "sweep"
-        && matches!(
-            operation,
-            Operation::Scan | Operation::ScanWithInspectContent
-        )
-        && flags().any(|arg| arg == "--plan")
-    {
-        Operation::SavePlan
-    } else if matches!(tool, "sweep" | "stash") && flags().any(|arg| arg == "--export-plan") {
-        Operation::ExportPlan
-    } else if matches!(tool, "sweep" | "stash") && flags().any(|arg| arg == "--plan") {
-        Operation::ApplyExportedPlan
-    } else {
-        operation
-    };
+    let operation = invocation.operation;
     let tool_kind = match tool {
         "sweep" => crate::contract::Tool::Sweep,
         "stash" => crate::contract::Tool::Stash,
@@ -263,7 +231,7 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
     let scope = crate::contract::invocation_scope(tool_kind, operation.as_str());
     RESULT.with(|state| {
         *state.borrow_mut() = ResultState {
-            enabled: flags().any(|arg| arg == "--json") || operation == Operation::Contract,
+            enabled: invocation.json || operation == Operation::Contract,
             tool: tool.into(),
             version: version.into(),
             operation,
@@ -281,9 +249,9 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
             move_notices: Vec::new(),
             status: None,
             scope,
-            journal_enabled: !flags().any(|arg| arg == "--no-journal"),
+            journal_enabled: !invocation.no_journal,
             no_undo_needed: false,
-            progress_json: flags().any(|arg| arg == crate::progress::FLAG),
+            progress_json: invocation.progress_json,
             effects: std::collections::BTreeMap::new(),
             reason: None,
         }
@@ -525,35 +493,41 @@ pub fn finish(code: ExitCode) {
 
 #[cfg(test)]
 mod tests {
+    use super::{Invocation, Operation};
+
     #[test]
     fn sweep_status_has_status_scope() {
-        super::begin("sweep", "0.5.4", &["status".into(), "--json".into()]);
+        super::begin(
+            "sweep",
+            "0.5.4",
+            Invocation {
+                operation: Operation::Status,
+                json: true,
+                ..Invocation::default()
+            },
+        );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, super::Operation::Status);
+            assert_eq!(state.operation, Operation::Status);
             assert!(state.scope.contains("status"));
         });
     }
 
     #[test]
     fn apply_saved_plan_reports_journal_recovery_with_and_without_no_journal() {
-        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-
         // Journalled apply_saved_plan: conditional_journal_restore with conditions.
         super::begin(
             "sweep",
             "0.6.0",
-            &args(&[
-                "apply",
-                "--plan-id",
-                "p-0123456789abcdef",
-                "--yes",
-                "--json",
-            ]),
+            Invocation {
+                operation: Operation::ApplySavedPlan,
+                json: true,
+                ..Invocation::default()
+            },
         );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, super::Operation::ApplySavedPlan);
+            assert_eq!(state.operation, Operation::ApplySavedPlan);
             assert!(state.journal_enabled);
             let (mode, conditions) = super::recovery_classification(
                 state.operation,
@@ -577,18 +551,16 @@ mod tests {
         super::begin(
             "sweep",
             "0.6.0",
-            &args(&[
-                "apply",
-                "--plan-id",
-                "p-0123456789abcdef",
-                "--yes",
-                "--no-journal",
-                "--json",
-            ]),
+            Invocation {
+                operation: Operation::ApplySavedPlan,
+                json: true,
+                no_journal: true,
+                ..Invocation::default()
+            },
         );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, super::Operation::ApplySavedPlan);
+            assert_eq!(state.operation, Operation::ApplySavedPlan);
             assert!(!state.journal_enabled);
             let (mode, conditions) = super::recovery_classification(
                 state.operation,
@@ -618,21 +590,50 @@ mod tests {
     }
 
     #[test]
-    fn flags_after_double_dash_do_not_change_operation_or_envelope_mode() {
-        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
-        super::begin("unpack", "0.6.0", &args(&["--", "--list", "--json"]));
+    fn invocation_flags_control_envelope_mode_directly() {
+        super::begin(
+            "unpack",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Extract,
+                json: false,
+                no_journal: false,
+                progress_json: false,
+            },
+        );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, super::Operation::Extract);
+            assert_eq!(state.operation, Operation::Extract);
             assert!(!state.enabled);
+            assert!(!state.progress_json);
         });
-        super::begin("pack", "0.6.0", &args(&["--json", "--", "--no-journal"]));
+        super::begin(
+            "pack",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Pack,
+                json: true,
+                no_journal: false,
+                progress_json: false,
+            },
+        );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, super::Operation::Pack);
+            assert_eq!(state.operation, Operation::Pack);
             assert!(state.enabled);
             assert!(state.journal_enabled);
         });
+        super::begin(
+            "stash",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Stash,
+                json: false,
+                no_journal: false,
+                progress_json: true,
+            },
+        );
+        assert!(super::progress_json());
     }
 
     #[test]
@@ -659,7 +660,15 @@ mod tests {
 
     #[test]
     fn recovery_carries_a_durable_operation_id_separately() {
-        super::begin("sweep", "0.5.4", &["apply".into(), "--json".into()]);
+        super::begin(
+            "sweep",
+            "0.5.4",
+            Invocation {
+                operation: Operation::Apply,
+                json: true,
+                ..Invocation::default()
+            },
+        );
         super::recovery_operation("sweep-journal-123");
         super::RESULT.with(|state| {
             let state = state.borrow();
@@ -669,28 +678,6 @@ mod tests {
                 Some("sweep-journal-123")
             );
         });
-    }
-
-    #[test]
-    fn the_progress_flag_after_a_double_dash_is_a_name_and_not_a_request() {
-        let args = |words: &[&str]| {
-            words
-                .iter()
-                .map(|word| word.to_string())
-                .collect::<Vec<_>>()
-        };
-        super::begin(
-            "stash",
-            "0.5.4",
-            &args(&["select", "--progress-json", "--", "a"]),
-        );
-        assert!(super::progress_json());
-        super::begin(
-            "stash",
-            "0.5.4",
-            &args(&["select", "--", "--progress-json"]),
-        );
-        assert!(!super::progress_json());
     }
 
     #[test]

@@ -79,12 +79,15 @@ macro_rules! println {
 }
 
 pub fn run_cli(args: Vec<OsString>) -> ExitCode {
-    let args = match etude_cli_support::args::collect_from("pack", VERSION, args) {
-        Ok(args) => args,
-        Err(code) => return code,
-    };
-    etude_cli_support::envelope::begin("pack", VERSION, &args);
-    let code = std::panic::catch_unwind(|| run_main(args))
+    let (args, bad) = etude_cli_support::args::decode(args);
+    let parsed = parse_cli(&args);
+    etude_cli_support::envelope::begin("pack", VERSION, parsed.invocation);
+    if let Some(bad) = bad {
+        let code = bad.refuse("pack");
+        etude_cli_support::envelope::finish(code);
+        return code;
+    }
+    let code = std::panic::catch_unwind(|| execute(parsed.action))
         .unwrap_or_else(|_| failure(Code::InternalError, None));
     etude_cli_support::envelope::finish(code);
     code
@@ -120,130 +123,151 @@ struct Request {
     dry_run: bool,
     no_gitignore: bool,
     no_journal: bool,
-    json: bool,
 }
 
-fn run_main(args: Vec<String>) -> ExitCode {
-    match args.first().map(String::as_str) {
-        Some("contract") => {
-            return etude_cli_support::contract::command(
-                etude_cli_support::contract::Tool::Pack,
-                VERSION,
-                &args,
-                &[],
-                None,
-            );
-        }
-        Some("help") => {
+enum Command {
+    Contract(Vec<String>),
+    Help,
+    Version,
+    Run(Request),
+}
+
+struct ParsedCli {
+    invocation: etude_cli_support::envelope::Invocation,
+    action: Result<Command, (Code, String)>,
+}
+
+fn execute(action: Result<Command, (Code, String)>) -> ExitCode {
+    match action {
+        Ok(Command::Contract(args)) => etude_cli_support::contract::command(
+            etude_cli_support::contract::Tool::Pack,
+            VERSION,
+            &args,
+            &[],
+            None,
+        ),
+        Ok(Command::Help) => {
             println!("{USAGE}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        Some("version") => {
+        Ok(Command::Version) => {
             println!("pack {VERSION}");
-            return ExitCode::SUCCESS;
+            ExitCode::SUCCESS
         }
-        _ => {}
-    }
-    if etude_cli_support::wants_help(&args) {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-    if args
-        .iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--version" || arg == "-V")
-    {
-        println!("pack {VERSION}");
-        return ExitCode::SUCCESS;
-    }
-    let request = match parse(&args) {
-        Ok(request) => request,
+        Ok(Command::Run(request)) => run(&request),
         Err((code, message)) => {
             eprintln!("pack: {message} Nothing was written.\n      pack SOURCE [-o FILE]");
-            return refusal(code, None);
+            refusal(code, None)
         }
-    };
-    run(&request)
+    }
 }
 
-fn parse(args: &[String]) -> Result<Request, (Code, String)> {
-    let mut request = Request::default();
-    let mut words = args.iter();
-    let mut options_done = false;
-    let invalid = |message: String| (Code::InvalidArguments, message);
-    while let Some(arg) = words.next() {
-        if options_done || !arg.starts_with('-') || arg == "-" {
-            if request.source.is_some() {
-                return Err(invalid(format!(
-                    "takes one SOURCE folder; {} is a second.",
-                    shown_text(arg)
-                )));
-            }
-            if arg.is_empty() {
-                return Err(invalid("the SOURCE name is empty.".into()));
-            }
-            request.source = Some(arg.clone());
-            continue;
-        }
-        let mut value = |flag: &str| -> Result<String, (Code, String)> {
-            match words.next() {
-                Some(value) if !value.is_empty() => Ok(value.clone()),
-                Some(_) => Err(invalid(format!("{flag} needs a value, and it is empty."))),
-                None => Err(invalid(format!("{flag} needs a value."))),
-            }
+fn parse_cli(args: &[String]) -> ParsedCli {
+    use etude_cli_support::args::split_long_option;
+    use etude_cli_support::envelope::{Invocation, Operation};
+
+    if args.first().is_some_and(|word| word == "contract") {
+        return ParsedCli {
+            invocation: Invocation::new(Operation::Contract),
+            action: Ok(Command::Contract(args.to_vec())),
         };
-        match arg.as_str() {
-            "--" => options_done = true,
-            "-o" | "--output" => {
-                if request.output.replace(value("--output")?).is_some() {
-                    return Err(invalid("--output is given twice.".into()));
-                }
+    }
+
+    use etude_cli_support::args::{OptionError, ParsedArgs, parse_options};
+    const OPTIONS: &[(&str, bool)] = &[
+        ("--output", true),
+        ("-o", true),
+        ("--manifest", true),
+        ("--exclude", true),
+        ("--json", false),
+        ("--dry-run", false),
+        ("--no-gitignore", false),
+        ("--no-journal", false),
+    ];
+    let (mut parsed, args) = ParsedArgs::help_or_version(args);
+    let result = parse_options(
+        &mut parsed,
+        args,
+        OPTIONS,
+        &[
+            "--exclude",
+            "--json",
+            "--dry-run",
+            "--no-gitignore",
+            "--no-journal",
+        ],
+        |_, value| {
+            let name = split_long_option(value).map_or(value, |(name, _)| name);
+            !OPTIONS.iter().any(|(flag, _)| *flag == name)
+                && !matches!(name, "-V" | "-h" | "--help" | "--version")
+        },
+    );
+    let operation = if parsed.help {
+        Operation::Help
+    } else if parsed.version {
+        Operation::Version
+    } else if parsed.has("--dry-run") {
+        Operation::DryRun
+    } else {
+        Operation::Pack
+    };
+    let invocation = parsed.invocation(operation);
+    let action = result
+        .map_err(|error| match error {
+            OptionError::Unknown(word) => (
+                Code::UnknownOption,
+                format!("{} is not an option of pack.", shown_text(word)),
+            ),
+            _ => (Code::InvalidArguments, error.message()),
+        })
+        .and_then(|()| {
+            let invalid = |msg: &str| (Code::InvalidArguments, msg.to_owned());
+            if parsed.help {
+                return Ok(Command::Help);
             }
-            "--manifest" => {
-                if request.manifest.replace(value("--manifest")?).is_some() {
-                    return Err(invalid("--manifest is given twice.".into()));
-                }
+            if parsed.version {
+                return Ok(Command::Version);
             }
-            "--exclude" => {
-                let glob = value("--exclude")?;
-                if ignore::Rule::exclude(&glob).is_none() {
-                    return Err(invalid(format!(
-                        "--exclude {} matches nothing.",
-                        shown_text(&glob)
+            if parsed.has("-o") && parsed.has("--output") {
+                return Err(invalid("--output is given twice."));
+            }
+            let source = match parsed.positionals.as_slice() {
+                [] => return Err(invalid("needs the folder to pack.")),
+                [s] if s.is_empty() => return Err(invalid("the SOURCE name is empty.")),
+                [s] => s.clone(),
+                [_, second, ..] => {
+                    return Err(invalid(&format!(
+                        "takes one SOURCE folder; {} is a second.",
+                        shown_text(second)
                     )));
                 }
-                request.excludes.push(glob);
+            };
+            let excludes = parsed.values("--exclude");
+            if let Some(glob) = excludes
+                .iter()
+                .find(|glob| ignore::Rule::exclude(glob).is_none())
+            {
+                return Err(invalid(&format!(
+                    "--exclude {} matches nothing.",
+                    shown_text(glob)
+                )));
             }
-            "--dry-run" => request.dry_run = true,
-            "--no-gitignore" => request.no_gitignore = true,
-            "--no-journal" => request.no_journal = true,
-            "--json" => request.json = true,
-            other => {
-                if let Some(output) = other.strip_prefix("--output=") {
-                    if output.is_empty() {
-                        return Err(invalid("--output needs a value, and it is empty.".into()));
-                    }
-                    if request.output.replace(output.to_owned()).is_some() {
-                        return Err(invalid("--output is given twice.".into()));
-                    }
-                    continue;
-                }
-                return Err((
-                    Code::UnknownOption,
-                    format!("{} is not an option of pack.", shown_text(other)),
+            if parsed.has("--dry-run") && parsed.has("--manifest") {
+                return Err(invalid(
+                    "--dry-run writes nothing, so it cannot write --manifest.",
                 ));
             }
-        }
-    }
-    if request.source.is_none() {
-        return Err(invalid("needs the folder to pack.".into()));
-    }
-    if request.dry_run && request.manifest.is_some() {
-        return Err(invalid(
-            "--dry-run writes nothing, so it cannot write --manifest.".into(),
-        ));
-    }
-    Ok(request)
+            Ok(Command::Run(Request {
+                source: Some(source),
+                output: parsed.value("--output").or_else(|| parsed.value("-o")),
+                manifest: parsed.value("--manifest"),
+                excludes,
+                dry_run: parsed.has("--dry-run"),
+                no_journal: invocation.no_journal,
+                no_gitignore: parsed.has("--no-gitignore"),
+            }))
+        });
+    ParsedCli { invocation, action }
 }
 
 fn expand_tilde(path: &str) -> PathBuf {
@@ -1016,6 +1040,14 @@ mod tests {
         text.split_whitespace().map(str::to_owned).collect()
     }
 
+    fn parse(args: &[String]) -> Result<Request, (Code, String)> {
+        match parse_cli(args).action {
+            Ok(Command::Run(request)) => Ok(request),
+            Ok(_) => panic!("expected Command::Run"),
+            Err(err) => Err(err),
+        }
+    }
+
     #[test]
     fn arguments_parse_in_any_order() {
         let request = parse(&words(
@@ -1025,7 +1057,7 @@ mod tests {
         assert_eq!(request.source.as_deref(), Some("src"));
         assert_eq!(request.output.as_deref(), Some("out.tar"));
         assert_eq!(request.excludes, ["a", "b/*"]);
-        assert!(request.no_gitignore && request.json && !request.dry_run);
+        assert!(request.no_gitignore && !request.dry_run);
         let request = parse(&words("-- --odd-name")).unwrap();
         assert_eq!(request.source.as_deref(), Some("--odd-name"));
     }

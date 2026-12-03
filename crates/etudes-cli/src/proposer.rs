@@ -50,26 +50,59 @@ fn list<'a>(value: &'a Value, key: &str) -> &'a [Value] {
 }
 
 pub fn run(args: &[OsString]) -> ExitCode {
-    let mut root: Option<PathBuf> = None;
-    let mut words = args.iter();
+    // --root is an OS path and may contain bytes that are not UTF-8.
+    use std::os::unix::ffi::OsStrExt;
+    let mut root = None;
+    let mut help = false;
+    let mut json = false;
+    let mut error = None;
+    let mut words = args.iter().peekable();
     while let Some(arg) = words.next() {
-        match arg.to_str() {
-            Some("--help" | "-h") => {
-                println!("{USAGE}");
-                return ExitCode::SUCCESS;
+        let bytes = arg.as_os_str().as_bytes();
+        let dir = match bytes {
+            b"--" => {
+                if words.peek().is_some() {
+                    error.get_or_insert("proposer takes no positional arguments.");
+                }
+                break;
             }
-            Some("--root") => match words.next() {
-                Some(dir) if root.is_none() && !dir.is_empty() => root = Some(PathBuf::from(dir)),
-                _ => return fail("--root takes one folder, once"),
+            b"--help" | b"-h" => {
+                help = true;
+                continue;
+            }
+            b"--json" => {
+                json = true;
+                error.get_or_insert("proposer does not take --json.");
+                continue;
+            }
+            b"--root" => words
+                .next_if(|word| {
+                    let bytes = word.as_os_str().as_bytes();
+                    !matches!(bytes, b"--" | b"--root" | b"--json" | b"--help" | b"-h")
+                        && !bytes.starts_with(b"--root=")
+                })
+                .map(|word| word.as_os_str()),
+            _ => match bytes.strip_prefix(b"--root=") {
+                Some(path) => Some(std::ffi::OsStr::from_bytes(path)),
+                None => {
+                    error.get_or_insert("proposer takes only --root DIR.");
+                    continue;
+                }
             },
+        };
+        match dir {
+            Some(path) if !path.is_empty() && root.is_none() => root = Some(PathBuf::from(path)),
             _ => {
-                eprintln!(
-                    "etudes proposer: takes no '{}'. Nothing was proposed.\n\nUSAGE\n{USAGE}",
-                    arg.to_string_lossy().escape_debug()
-                );
-                return ExitCode::from(2);
+                error.get_or_insert("--root takes one folder, once.");
             }
         }
+    }
+    if let Some(error) = error {
+        return super::argument_error(json, "etudes/1", error, USAGE);
+    }
+    if help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
     }
     let mut input = Vec::new();
     if std::io::stdin()

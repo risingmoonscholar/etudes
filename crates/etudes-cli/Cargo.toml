@@ -18,6 +18,7 @@ path = "src/main.rs"
 # wrote it; `mcp` and `--tool-schema` re-run this binary with typed arguments.
 # Every dependency is a workspace crate: no third-party code is added here.
 [dependencies]
+etude-cli-support = { path = "../etude-cli-support", version = "0.6.0" }
 etude-core = { path = "../etude-core", version = "0.6.0" }
 etude-keep = { path = "../etude-keep", version = "0.6.0" }
 sweep-cli = { path = "../sweep-cli", version = "0.6.0" }

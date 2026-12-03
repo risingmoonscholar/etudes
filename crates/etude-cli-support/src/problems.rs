@@ -730,9 +730,8 @@ pub fn scan_problem(tool: &str, typed: &Path, error: &ScanError) -> String {
                 // `NamedFolder("Trash")` is returned only for the Freedesktop
                 // home Trash (`$XDG_DATA_HOME/Trash` or `~/.local/share/Trash`),
                 // never for an ordinary folder named `Trash`.
-                let place = if found
-                    .file_name()
-                    .is_some_and(|last| last.to_string_lossy() == "Trash")
+                let place = if found.parent().and_then(scan::refused_location)
+                    != Some(RefusedLocation::NamedFolder(name))
                 {
                     "is the desktop Trash"
                 } else {
@@ -743,14 +742,13 @@ pub fn scan_problem(tool: &str, typed: &Path, error: &ScanError) -> String {
                 )
             }
             Some(RefusedLocation::NamedFolder(name)) => {
+                let inside = found.parent().and_then(scan::refused_location)
+                    == Some(RefusedLocation::NamedFolder(name.clone()));
                 let name = shown_text(&name);
-                let place = if found
-                    .file_name()
-                    .is_some_and(|last| last.to_string_lossy() == name)
-                {
-                    "is a folder named"
-                } else {
+                let place = if inside {
                     "is inside a folder named"
+                } else {
+                    "is a folder named"
                 };
                 format!(
                     "{tool}: refused: {folder} {place} {name}, which these tools never organise. Move the files elsewhere to tidy them."
@@ -1083,14 +1081,30 @@ mod tests {
             (true, false, r#""copy_left":"/no where/it.txt""#),
             (true, true, r#""copy_left":"<redacted>""#),
         ] {
-            crate::envelope::begin("sweep", "0.5.4", &["apply".into(), "--json".into()]);
+            crate::envelope::begin(
+                "sweep",
+                "0.5.4",
+                crate::envelope::Invocation {
+                    operation: crate::envelope::Operation::Apply,
+                    json: true,
+                    ..crate::envelope::Invocation::default()
+                },
+            );
             let text = super::report_copy_left(Some(copy), moved_any, redacted).expect("text");
             assert!(text.contains("left a copy at"), "{text}");
             let details = crate::envelope::payloads_for_tests();
             assert_eq!(details.len(), 1, "{details:?}");
             assert!(details[0].contains(field), "{details:?}");
         }
-        crate::envelope::begin("sweep", "0.5.4", &["apply".into(), "--json".into()]);
+        crate::envelope::begin(
+            "sweep",
+            "0.5.4",
+            crate::envelope::Invocation {
+                operation: crate::envelope::Operation::Apply,
+                json: true,
+                ..crate::envelope::Invocation::default()
+            },
+        );
         assert!(super::report_copy_left(None, true, false).is_none());
         assert!(crate::envelope::payloads_for_tests().is_empty());
     }
@@ -1425,6 +1439,13 @@ mod tests {
         {
             assert!(line("/a/.local/share/Trash/files").contains("is inside the desktop Trash"));
             assert!(line("/a/.local/share/Trash").contains("is the desktop Trash"));
+            assert!(
+                line("/a/.local/share/Trash/files/Trash").contains("is inside the desktop Trash")
+            );
+            assert!(
+                line("/mnt/usb/.Trash-1000/files/.Trash-1000")
+                    .contains("is inside a folder named .Trash-1000")
+            );
             assert!(!line("/a/.local/share/Trash").contains("a folder named Trash"));
             assert!(!line("/a/.local/share/Trash/files").contains("a folder named Trash"));
             assert!(

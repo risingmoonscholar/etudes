@@ -286,12 +286,12 @@ const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
 
 // Category (d): network / FUSE / host-shared filesystems where server/daemon locks
 // cannot be inspected locally (FUSE is tried with FS_IOC_GETFLAGS first).
-const NFS_SUPER_MAGIC: u64 = 0x6969;
-const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
-const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
-const SMB_SUPER_MAGIC: u64 = 0x517b;
-const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
-const V9FS_MAGIC: u64 = 0x0102_1997;
+pub(crate) const NFS_SUPER_MAGIC: u64 = 0x6969;
+pub(crate) const CIFS_SUPER_MAGIC: u64 = 0xff53_4d42;
+pub(crate) const SMB2_SUPER_MAGIC: u64 = 0xfe53_4d42;
+pub(crate) const SMB_SUPER_MAGIC: u64 = 0x517b;
+pub(crate) const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+pub(crate) const V9FS_MAGIC: u64 = 0x0102_1997;
 const CEPH_SUPER_MAGIC: u64 = 0x00c3_6400;
 const AFS_FS_MAGIC: u64 = 0x6b41_4653;
 const AFS_SUPER_MAGIC: u64 = 0x5346_414f;

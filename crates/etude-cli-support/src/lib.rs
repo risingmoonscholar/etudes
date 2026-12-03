@@ -9,14 +9,6 @@ pub mod progress;
 pub mod reason;
 pub mod system_tool;
 
-/// Whether help was asked for anywhere before a `--`. `sweep apply --help` is a
-/// question, so it is answered instead of being refused as an unknown option.
-pub fn wants_help(args: &[String]) -> bool {
-    args.iter()
-        .take_while(|arg| *arg != "--")
-        .any(|arg| arg == "--help" || arg == "-h")
-}
-
 /// `text` in a form a shell reads back as one word, for commands the tools print
 /// for someone to run next. None when it cannot be pasted safely: a control
 /// character must not reach the terminal through a suggested command.

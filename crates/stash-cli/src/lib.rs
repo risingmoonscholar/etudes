@@ -168,18 +168,27 @@ macro_rules! println {
 /// The standalone `stash` binary and the `etudes` multi-call binary both enter
 /// here, so the two behave identically.
 pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
-    let args = match etude_cli_support::args::collect_from("stash", env!("CARGO_PKG_VERSION"), args)
-    {
-        Ok(args) => args,
-        Err(code) => return code,
-    };
-    let receipt_args = if args.first().is_some_and(|arg| arg == "select") {
-        selection::receipt_arguments(&args)
-    } else {
-        args.clone()
-    };
-    etude_cli_support::envelope::begin("stash", env!("CARGO_PKG_VERSION"), &receipt_args);
-    let code = std::panic::catch_unwind(|| run_main(args)).unwrap_or_else(|_| {
+    let (args, bad) = etude_cli_support::args::decode(args);
+    let (parsed, problem) = parse_cli(&args);
+    let operation = operation(&parsed);
+    etude_cli_support::envelope::begin(
+        "stash",
+        env!("CARGO_PKG_VERSION"),
+        parsed.invocation(operation),
+    );
+    if let Some(bad) = bad {
+        let code = bad.refuse("stash");
+        etude_cli_support::envelope::finish(code);
+        return code;
+    }
+    let code = std::panic::catch_unwind(|| {
+        if let Err((code, message)) = problem {
+            eprintln!("stash: {message}");
+            return refuse(code);
+        }
+        run_main(&parsed, &args)
+    })
+    .unwrap_or_else(|_| {
         refusal_reason(etude_cli_support::reason::Code::InternalError);
         etude_cli_support::envelope::status("error");
         ExitCode::from(3)
@@ -188,218 +197,211 @@ pub fn run_cli(args: Vec<std::ffi::OsString>) -> ExitCode {
     code
 }
 
-fn run_main(args: Vec<String>) -> ExitCode {
-    if args.first().is_some_and(|arg| arg == "contract") {
-        return etude_cli_support::contract::command(
-            etude_cli_support::contract::Tool::Stash,
-            env!("CARGO_PKG_VERSION"),
-            &args,
-            &[],
-            None,
-        );
-    }
+use etude_cli_support::args::{OptionError, ParsedArgs, parse_options};
+use etude_cli_support::envelope::Operation;
+use etude_cli_support::reason::Code;
 
-    if etude_cli_support::wants_help(&args) {
-        println!("{USAGE}");
-        return ExitCode::SUCCESS;
-    }
-
-    if !args.first().is_some_and(|arg| {
-        matches!(
-            arg.as_str(),
-            "version" | "--version" | "-V" | "help" | "lesson"
-        )
-    }) && !flag(&args, "--no-journal")
-        && let Err(error) = etude_core::journal::state_dir()
-    {
-        return etude_cli_support::missing_state_folder("stash", error);
-    }
-
-    // The operation lookup must not run the legacy migration used by normal
-    // commands: it is a strictly read-only query against the named journal.
-    if args
-        .first()
-        .is_some_and(|arg| matches!(arg.as_str(), "status" | "list"))
-        && flag(&args, "--id")
-    {
-        return match check_flags("status", &args) {
-            Ok(()) => cmd_status_id(&args),
-            Err(message) => {
-                eprintln!("stash: {message}");
-                refuse(if message.contains("unknown option") {
-                    etude_cli_support::reason::Code::UnknownOption
-                } else {
-                    etude_cli_support::reason::Code::InvalidArguments
-                })
-            }
-        };
-    }
-
-    // One-time move from the old XDG-style state directory to the correct
-    // macOS one (issue #23), before anything reads state_dir(). Journals in
-    // the shared state directory are namespaced by tool prefix within one
-    // directory, not split per tool, so stash's own history needs this same
-    // migration whether or not sweep has ever run on this machine.
-    etude_core::journal::migrate_legacy_state_dir();
-
-    match args.first().map(String::as_str) {
-        Some("help" | "--help" | "-h") => {
-            println!("{USAGE}");
-            ExitCode::SUCCESS
-        }
-        Some("version" | "--version" | "-V") => {
-            println!("stash {}", env!("CARGO_PKG_VERSION"));
-            ExitCode::SUCCESS
-        }
-        Some("select") => after_stash(&args, cmd_select(&args)),
-        Some("pop" | "restore") => match check_flags("pop", &args) {
-            Ok(()) => cmd_pop(&args),
-            Err(m) => {
-                eprintln!("stash: {m}");
-                refuse(if m.contains("unknown option") {
-                    etude_cli_support::reason::Code::UnknownOption
-                } else {
-                    etude_cli_support::reason::Code::InvalidArguments
-                })
-            }
-        },
-        Some("gc") => match check_flags("gc", &args) {
-            Ok(()) => cmd_gc(&args),
-            Err(m) => {
-                eprintln!("stash: {m}");
-                refuse(if m.contains("unknown option") {
-                    etude_cli_support::reason::Code::UnknownOption
-                } else {
-                    etude_cli_support::reason::Code::InvalidArguments
-                })
-            }
-        },
-        Some("inspect") => match check_flags("inspect", &args) {
-            Ok(()) => cmd_inspect(&args),
-            Err(m) => {
-                eprintln!("stash: {m}");
-                refuse(if m.contains("unknown option") {
-                    etude_cli_support::reason::Code::UnknownOption
-                } else {
-                    etude_cli_support::reason::Code::InvalidArguments
-                })
-            }
-        },
-        Some("status" | "list") => match check_flags("status", &args) {
-            Ok(()) => cmd_status(&args),
-            Err(m) => {
-                eprintln!("stash: {m}");
-                refuse(if m.contains("unknown option") {
-                    etude_cli_support::reason::Code::UnknownOption
-                } else {
-                    etude_cli_support::reason::Code::InvalidArguments
-                })
-            }
-        },
-        None => after_stash(
-            &args,
-            cmd_stash(&std::env::current_dir().unwrap_or_default(), &args),
-        ),
-        // A leading flag means "stash the current directory", which is the most
-        // destructive thing this tool does. An unrecognised one must therefore
-        // be refused, not treated as consent: `stash --dry-run` used to empty
-        // the folder the user was standing in.
-        Some(p) if p.starts_with('-') => {
-            if STASH_FLAGS.contains(&p) {
-                let path = positional_path(&args)
-                    .map(|s| PathBuf::from(expand_tilde(s)))
-                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                after_stash(&args, stash_checked(&path, &args))
-            } else {
-                eprintln!("stash: unknown option {p}. Run `stash help`.");
-                refuse(etude_cli_support::reason::Code::UnknownOption)
-            }
-        }
-        Some("") => {
-            eprintln!(
-                "stash: the folder name is empty. Give the folder to stash. Nothing was moved."
-            );
-            refuse(etude_cli_support::reason::Code::InvalidArguments)
-        }
-        Some(p) => after_stash(&args, stash_checked(&PathBuf::from(expand_tilde(p)), &args)),
+fn operation(args: &ParsedArgs) -> Operation {
+    match args.command {
+        "contract" => Operation::Contract,
+        _ if args.help => Operation::Help,
+        _ if args.version => Operation::Version,
+        "pop" => Operation::Pop,
+        "gc" => Operation::Gc,
+        "inspect" => Operation::Inspect,
+        "status" if args.has("--all") => Operation::StatusAll,
+        "status" => Operation::Status,
+        _ if args.has("--export-plan") => Operation::ExportPlan,
+        _ if args.has("--plan") => Operation::ApplyExportedPlan,
+        _ => Operation::Stash,
     }
 }
 
-/// Every route that ends in moving a folder passes here. Checking only the
-/// leading flag let `stash ~/Desktop --dry-run` empty the folder it was asked
-/// to leave alone.
-fn stash_checked(path: &Path, args: &[String]) -> ExitCode {
-    match check_flags("", args) {
-        Ok(()) => cmd_stash(path, args),
-        Err(message) => {
-            eprintln!("stash: {message}");
-            refuse(if message.contains("unknown option") {
-                etude_cli_support::reason::Code::UnknownOption
-            } else {
-                etude_cli_support::reason::Code::InvalidArguments
-            })
-        }
-    }
-}
-
-/// Flags that may lead the argument list. Anything else there is a typo, and a
-/// typo must not stash the current directory.
-const STASH_FLAGS: &[&str] = &[
-    "--for",
-    "--reason",
-    "--ttl",
-    "--json",
-    "--no-journal",
-    "--no-gc",
-    "--allow-home",
-    "--export-plan",
-    "--plan",
-    "--plan-digest",
-    "--progress-json",
+const STASH_FLAGS: &[(&str, bool)] = &[
+    ("--for", true),
+    ("--reason", true),
+    ("--ttl", true),
+    ("--json", false),
+    ("--no-journal", false),
+    ("--no-gc", false),
+    ("--allow-home", false),
+    ("--export-plan", true),
+    ("--plan", true),
+    ("--plan-digest", true),
+    ("--progress-json", false),
 ];
-
-/// Every command, and every flag reachable from it. Same construction as
-/// sweep's COMMAND_FLAGS and for the same reason: the leading-flag guard
-/// above protected exactly one position, so `stash pop --ifdue` -- a typo of
-/// the flag that makes the deadline binding -- sailed through and popped
-/// early. A tool cannot offer automation a contract while accepting any
-/// misspelling of it.
-const COMMAND_FLAGS: &[(&str, &[&str])] = &[
+const COMMAND_FLAGS: &[(&str, &[(&str, bool)])] = &[
+    ("", STASH_FLAGS),
     (
-        "",
+        "select",
         &[
-            "--for",
-            "--reason",
-            "--ttl",
-            "--json",
-            "--no-journal",
-            "--no-gc",
-            "--allow-home",
-            "--export-plan",
-            "--plan",
-            "--plan-digest",
-            "--progress-json",
+            ("--into", true),
+            ("--for", true),
+            ("--reason", true),
+            ("--ttl", true),
+            ("--from0", true),
+            ("--json", false),
+            ("--no-gc", false),
+            ("--no-journal", false),
+            ("--progress-json", false),
         ],
     ),
     (
         "pop",
         &[
-            "--id",
-            "--item",
-            "--file",
-            "--latest",
-            "--if-due",
-            "--json",
-            "--progress-json",
+            ("--id", true),
+            ("--item", true),
+            ("--file", true),
+            ("--latest", false),
+            ("--if-due", false),
+            ("--json", false),
+            ("--progress-json", false),
         ],
     ),
-    ("inspect", &["--id", "--json"]),
-    ("gc", &["--dry-run", "--json"]),
+    ("inspect", &[("--id", true), ("--json", false)]),
+    ("gc", &[("--dry-run", false), ("--json", false)]),
     (
         "status",
-        &["--json", "--all", "--paths", "--show-origins", "--id"],
+        &[
+            ("--json", false),
+            ("--all", false),
+            ("--paths", false),
+            ("--show-origins", false),
+            ("--id", true),
+        ],
     ),
 ];
+
+fn parse_cli(words: &[String]) -> (ParsedArgs, Result<(), (Code, String)>) {
+    let first = words.first().map(String::as_str);
+    let command = match first {
+        Some("restore") => "pop",
+        Some("list") => "status",
+        Some("contract") => "contract",
+        Some("help") => "help",
+        Some("version") => "version",
+        _ => COMMAND_FLAGS
+            .iter()
+            .find(|(cmd, _)| Some(*cmd) == first)
+            .map_or("", |(cmd, _)| cmd),
+    };
+    let mut args = ParsedArgs {
+        command,
+        help: command == "help",
+        version: command == "version",
+        ..ParsedArgs::default()
+    };
+    if command == "contract" {
+        return (args, Ok(()));
+    }
+    let options = COMMAND_FLAGS
+        .iter()
+        .find(|(cmd, _)| *cmd == command)
+        .map_or(&[("--json", false)][..], |(_, opts)| *opts);
+    let repeatable = if command == "select" {
+        &["--json", "--progress-json", "--no-gc"][..]
+    } else {
+        &[]
+    };
+    let result = parse_options(
+        &mut args,
+        &words[usize::from(!command.is_empty())..],
+        options,
+        repeatable,
+        |flag, v| !v.starts_with('-') || (flag == "--from0" && v == "-"),
+    )
+    .map_err(|error| match error {
+        OptionError::Unknown(name) => {
+            let name = etude_cli_support::shown_text(name);
+            let context = if command == "select" || first == Some(name.as_str()) {
+                ""
+            } else {
+                " for this command"
+            };
+            (
+                Code::UnknownOption,
+                format!("unknown option {name}{context}. Run `stash help`."),
+            )
+        }
+        OptionError::Missing(name, next) => {
+            (Code::InvalidArguments, missing_value_text(name, next))
+        }
+        _ => (Code::InvalidArguments, error.message()),
+    });
+    (args, result)
+}
+
+fn run_main(args: &ParsedArgs, words: &[String]) -> ExitCode {
+    if args.command == "contract" {
+        return etude_cli_support::contract::command(
+            etude_cli_support::contract::Tool::Stash,
+            env!("CARGO_PKG_VERSION"),
+            words,
+            &[],
+            None,
+        );
+    }
+    if args.help {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if args.version {
+        println!("stash {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
+    if matches!(args.command, "" | "status")
+        && let Some(second) = args.positionals.get(1)
+    {
+        let word = etude_cli_support::shown_text(second);
+        if args.command.is_empty() {
+            eprintln!(
+                "stash: stash takes one folder, and `{word}` is a second. To stash chosen items, use `stash select PATH...`."
+            );
+        } else {
+            eprintln!("stash: status takes one folder, and `{word}` is a second.");
+        }
+        return refuse(Code::InvalidArguments);
+    }
+    if args.has("--paths") && !args.has("--all") {
+        eprintln!("stash: --paths needs --all.");
+        return refuse(Code::InvalidArguments);
+    }
+    if args.command == "select" && args.has("--no-journal") {
+        eprintln!(
+            "stash: stash select cannot run without undo, so remove --no-journal. Nothing was moved."
+        );
+        return refuse(Code::UnsafeInput);
+    }
+    if !args.has("--no-journal")
+        && let Err(error) = etude_core::journal::state_dir()
+    {
+        return etude_cli_support::missing_state_folder("stash", error);
+    }
+    // An explicit record lookup must not migrate or prune state.
+    if args.command == "status" && args.has("--id") {
+        return cmd_status_id(args);
+    }
+    etude_core::journal::migrate_legacy_state_dir();
+    match args.command {
+        "select" => after_stash(args, cmd_select(args, words)),
+        "pop" => cmd_pop(args),
+        "gc" => cmd_gc(args),
+        "inspect" => cmd_inspect(args),
+        "status" => cmd_status(args),
+        _ => {
+            if positional_path(args) == Some("") {
+                eprintln!(
+                    "stash: the folder name is empty. Give the folder to stash. Nothing was moved."
+                );
+                return refuse(Code::InvalidArguments);
+            }
+            let path = positional_path(args)
+                .map(|s| PathBuf::from(expand_tilde(s)))
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            after_stash(args, cmd_stash(&path, args))
+        }
+    }
+}
 
 fn refusal_reason(code: etude_cli_support::reason::Code) {
     etude_cli_support::envelope::reason(etude_cli_support::reason::Reason::of(code));
@@ -484,7 +486,7 @@ fn apply_reason(error: &etude_core::apply::ApplyError) -> etude_cli_support::rea
 /// A folder pop that matches several batches is a choice for the caller, not a
 /// damaged journal. Nothing moved, so it is a refusal that names the choices.
 fn refuse_ambiguous_pop(
-    selector_args: &[String],
+    selector_args: &ParsedArgs,
     sealer: &dyn etude_core::journal::Sealer,
 ) -> ExitCode {
     let root = match batches::selector(selector_args) {
@@ -564,86 +566,6 @@ fn missing_value_text(flag: &str, next: Option<&str>) -> String {
     }
 }
 
-/// Refuse any flag the command does not read. `--for` takes a value, which is
-/// skipped, not judged.
-fn check_flags(cmd: &str, args: &[String]) -> Result<(), String> {
-    let allowed = COMMAND_FLAGS
-        .iter()
-        .find(|(c, _)| *c == cmd)
-        .map(|(_, f)| *f)
-        .unwrap_or(&[]);
-    let mut i = 1; // skip the subcommand itself (or index 0 for bare)
-    if cmd.is_empty() {
-        i = 0;
-    }
-    let mut folders = 0;
-    let mut seen: Vec<&str> = Vec::new();
-    while i < args.len() {
-        let a = &args[i];
-        // --item is the one flag that accumulates. A repeat of any other would
-        // silently drop a value the caller believes is in force.
-        if a.starts_with('-') && allowed.contains(&a.as_str()) && a != "--item" {
-            if seen.contains(&a.as_str()) {
-                return Err(format!(
-                    "{a} was given more than once, and only the first would have been used. \
-                     Remove the ones you do not mean."
-                ));
-            }
-            seen.push(a);
-        }
-        if matches!(
-            a.as_str(),
-            "--for"
-                | "--reason"
-                | "--ttl"
-                | "--export-plan"
-                | "--plan"
-                | "--plan-digest"
-                | "--id"
-                | "--item"
-                | "--file"
-        ) && allowed.contains(&a.as_str())
-        {
-            if args
-                .get(i + 1)
-                .is_none_or(|value| value.is_empty() || value.starts_with('-'))
-            {
-                return Err(missing_value_text(a, args.get(i + 1).map(String::as_str)));
-            }
-            i += 2;
-            continue;
-        }
-        if a.starts_with('-') && !allowed.contains(&a.as_str()) {
-            return Err(format!(
-                "unknown option {a} for this command. Run `stash help`."
-            ));
-        }
-        if cmd.is_empty() && !a.starts_with('-') {
-            folders += 1;
-            if folders > 1 {
-                return Err(format!(
-                    "stash takes one folder, and `{a}` is a second. \
-                     To stash chosen items, use `stash select PATH...`."
-                ));
-            }
-        }
-        if cmd == "status" && !a.starts_with('-') {
-            folders += 1;
-            if folders > 1 {
-                return Err(format!(
-                    "status takes one folder, and `{}` is a second.",
-                    etude_cli_support::shown_text(a)
-                ));
-            }
-        }
-        i += 1;
-    }
-    if cmd == "status" && seen.contains(&"--paths") && !seen.contains(&"--all") {
-        return Err("--paths needs --all.".to_owned());
-    }
-    Ok(())
-}
-
 fn expand_tilde(p: &str) -> String {
     if p == "~" {
         return std::env::var("HOME").unwrap_or_else(|_| p.into());
@@ -656,29 +578,8 @@ fn expand_tilde(p: &str) -> String {
     }
 }
 
-fn flag(args: &[String], f: &str) -> bool {
-    args.iter().any(|a| a == f)
-}
-
-fn value(args: &[String], flag: &str) -> Option<String> {
-    let i = args.iter().position(|a| a == flag)?;
-    args.get(i + 1).cloned()
-}
-
-/// The positional PATH in `args`, skipping known leading/interspersed flags
-/// and their values. `--for`'s value is the token right after it; `--json`
-/// takes no value.
-fn positional_path(args: &[String]) -> Option<&str> {
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--for" | "--reason" | "--ttl" | "--export-plan" | "--plan" | "--plan-digest" => i += 2,
-            "--json" => i += 1,
-            a if a.starts_with('-') => i += 1,
-            a => return Some(a),
-        }
-    }
-    None
+fn positional_path(args: &ParsedArgs) -> Option<&str> {
+    args.positionals.first().map(String::as_str)
 }
 
 /// `30m`, `2h`, `3d`, `1w` → seconds.
@@ -853,7 +754,7 @@ fn refuse_home_folder(path: &Path) -> ExitCode {
     refuse(etude_cli_support::reason::Code::UnsafeInput)
 }
 
-fn replay_stash(args: &[String], file: &str) -> ExitCode {
+fn replay_stash(args: &ParsedArgs, file: &str) -> ExitCode {
     use etude_cli_support::problems;
     if positional_path(args).is_some() {
         etude_cli_support::envelope::status("refused");
@@ -861,12 +762,12 @@ fn replay_stash(args: &[String], file: &str) -> ExitCode {
     }
     if let Some(name) = ["--for", "--reason", "--ttl", "--export-plan"]
         .into_iter()
-        .find(|name| flag(args, name))
+        .find(|name| args.has(name))
     {
         etude_cli_support::envelope::status("refused");
         return problems::plan_flag_problem("stash", name).report();
     }
-    let Some(digest) = value(args, "--plan-digest") else {
+    let Some(digest) = args.value("--plan-digest") else {
         eprintln!("stash: --plan requires the digest printed with the exported plan");
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     };
@@ -887,35 +788,35 @@ fn replay_stash(args: &[String], file: &str) -> ExitCode {
         eprintln!("{}", problems::plan_stale_text("stash", &bound.root));
         return refuse(etude_cli_support::reason::Code::PlanStale);
     }
-    if is_home_folder(&bound.root) && !flag(args, "--allow-home") {
+    if is_home_folder(&bound.root) && !args.has("--allow-home") {
         return refuse_home_folder(&bound.root);
     }
     let context = current_binding_context(&bound.context().profile);
     execute_stash(bound, context, args)
 }
 
-fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
-    if let Some(file) = value(args, "--plan") {
+fn cmd_stash(path: &Path, args: &ParsedArgs) -> ExitCode {
+    if let Some(file) = args.value("--plan") {
         return replay_stash(args, &file);
     }
-    if flag(args, "--plan-digest") {
+    if args.has("--plan-digest") {
         eprintln!("stash: --plan-digest requires --plan FILE");
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     }
-    if is_home_folder(path) && !flag(args, "--allow-home") {
+    if is_home_folder(path) && !args.has("--allow-home") {
         return refuse_home_folder(path);
     }
     let metadata = match journal_metadata(
-        value(args, "--reason").as_deref(),
-        value(args, "--ttl").as_deref(),
+        args.value("--reason").as_deref(),
+        args.value("--ttl").as_deref(),
     ) {
         Ok(metadata) => metadata,
         Err(code) => return code,
     };
     if metadata != etude_core::journal::Metadata::default() {
-        let conflict = if flag(args, "--no-journal") {
+        let conflict = if args.has("--no-journal") {
             Some("--no-journal keeps no undo record, so there is nowhere to keep --reason or --ttl")
-        } else if flag(args, "--export-plan") {
+        } else if args.has("--export-plan") {
             Some(
                 "an exported plan does not carry --reason or --ttl; give them when nothing is exported",
             )
@@ -927,7 +828,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
             return refuse(etude_cli_support::reason::Code::InvalidArguments);
         }
     }
-    let deadline = match value(args, "--for") {
+    let deadline = match args.value("--for") {
         Some(d) => match parse_duration(&d) {
             Some(secs) => Some(now_secs() + secs),
             None => {
@@ -1082,7 +983,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
             return refuse(etude_cli_support::reason::Code::PlanStale);
         }
     };
-    if let Some(file) = value(args, "--export-plan") {
+    if let Some(file) = args.value("--export-plan") {
         if let Err(error) = bound.export(Path::new(&file)) {
             return etude_cli_support::problems::plan_export_problem(
                 "stash",
@@ -1092,7 +993,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
             )
             .report();
         }
-        if flag(args, "--json") {
+        if args.has("--json") {
             let mut detail = bound.plan.to_json();
             detail.pop();
             detail.push_str(&format!(",\"binding\":{}}}", bound.binding_json()));
@@ -1111,7 +1012,7 @@ fn cmd_stash(path: &Path, args: &[String]) -> ExitCode {
 fn execute_stash(
     bound: etude_core::plan::BoundPlan,
     context: etude_core::plan::BindingContext,
-    args: &[String],
+    args: &ParsedArgs,
 ) -> ExitCode {
     if let Err(error) = bound.validate(&context) {
         return etude_cli_support::problems::plan_check_problem("stash", &bound.root, &error)
@@ -1122,8 +1023,8 @@ fn execute_stash(
         .first()
         .and_then(|group| deadline_of(&group.name));
 
-    let json = flag(args, "--json");
-    let sl = if flag(args, "--no-journal") {
+    let json = args.has("--json");
+    let sl = if args.has("--no-journal") {
         eprintln!("stash: --no-journal removes undo. stash pop cannot restore this operation.");
         None
     } else {
@@ -1270,7 +1171,7 @@ fn execute_stash(
                 // Only a plan saved with --export-plan and run with --plan can
                 // be old. A plain `stash FOLDER` scanned just now, so another
                 // run changed the folder, and running it again scans again.
-                if bound.is_live() || value(args, "--plan").is_none() {
+                if bound.is_live() || args.value("--plan").is_none() {
                     eprintln!(
                         "{}",
                         etude_cli_support::problems::folder_changed_just_now("stash", root)
@@ -1411,9 +1312,9 @@ fn print_stash_failure(
 /// The select command as it was typed, so it can be run again.
 fn select_command(args: &[String]) -> String {
     let mut command = String::from("stash select");
-    for arg in args.iter().filter(|arg| *arg != "select") {
+    for arg in args.iter().skip(1) {
         command.push(' ');
-        if arg.starts_with('-') {
+        if arg.starts_with('-') && arg.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
             command.push_str(arg);
         } else {
             command.push_str(&etude_cli_support::quoted_path(Path::new(arg)));
@@ -1422,7 +1323,7 @@ fn select_command(args: &[String]) -> String {
     command
 }
 
-fn cmd_select(args: &[String]) -> ExitCode {
+fn cmd_select(args: &ParsedArgs, words: &[String]) -> ExitCode {
     // Nothing has moved at any of these, whatever the exit.
     let refused = |problem: etude_cli_support::problems::Problem| {
         etude_cli_support::envelope::status("refused");
@@ -1559,7 +1460,7 @@ fn cmd_select(args: &[String]) -> ExitCode {
                 },
                 &plan,
                 &prepared.parent,
-                &select_command(args),
+                &select_command(words),
             );
             // Decided from the count of moves, never from the kind of failure.
             if moved == 0 {
@@ -2147,16 +2048,8 @@ fn print_pop_left(
 
 /// True when the folder word of `pop` or `status` is an empty string. The value
 /// of a flag that takes one is not the folder.
-fn empty_folder_word(args: &[String]) -> bool {
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--id" | "--item" | "--for" => i += 2,
-            a if a.starts_with('-') => i += 1,
-            a => return a.is_empty(),
-        }
-    }
-    false
+fn empty_folder_word(args: &ParsedArgs) -> bool {
+    positional_path(args) == Some("")
 }
 
 fn refuse_empty_folder_word() -> ExitCode {
@@ -2428,7 +2321,7 @@ fn restored_by_another_pop() -> ExitCode {
     ExitCode::from(1)
 }
 
-fn cmd_pop(args: &[String]) -> ExitCode {
+fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // Before any wait: a stash made after this moment is not one this pop was
     // asked for.
     let started = std::time::SystemTime::now()
@@ -2548,7 +2441,7 @@ fn cmd_pop(args: &[String]) -> ExitCode {
         Ok(value) => value,
         Err(error) => return refuse_unopened_pop(Some(&j.id), &error, &sl),
     };
-    match pop_clock(due, now_secs(), flag(args, "--if-due")) {
+    match pop_clock(due, now_secs(), args.has("--if-due")) {
         ClockDecision::RefuseEarly { human } => {
             eprintln!(
                 "stash: due in {human}, so nothing was restored. To restore now, run it without --if-due."
@@ -2561,7 +2454,7 @@ fn cmd_pop(args: &[String]) -> ExitCode {
         ClockDecision::Pop => {}
     }
     // --if-due on a stash with no deadline restores: no deadline is left to wait for.
-    let no_deadline = flag(args, "--if-due") && due.is_none();
+    let no_deadline = args.has("--if-due") && due.is_none();
     const NO_DEADLINE: &str = "This stash had no deadline, so it was restored.";
     if let Some(file) = &file {
         match resolve_file(&j, file) {
@@ -2753,71 +2646,32 @@ fn cmd_pop(args: &[String]) -> ExitCode {
 /// Split `--item ITEM` and `--file FILE` out of a pop's arguments, and read
 /// the positional `pop ID FILE` (and `restore ID FILE`) form as `--id ID
 /// --file FILE`. What is left goes to the batch selector unchanged.
-type PopArgs = (Vec<String>, Option<String>, Option<String>);
-fn pop_item_args(args: &[String]) -> Result<PopArgs, &'static str> {
-    let mut cleaned = Vec::with_capacity(args.len());
-    let mut item = None;
-    let mut file = None;
-    let mut index = 0;
-    while index < args.len() {
-        let slot = match args[index].as_str() {
-            "--item" => Some((
-                &mut item,
-                "--item may be supplied once",
-                "--item requires an item id",
-            )),
-            "--file" => Some((
-                &mut file,
-                "--file may be supplied once",
-                "--file requires a file name or relative path",
-            )),
-            _ => None,
-        };
-        if let Some((slot, repeated, missing)) = slot {
-            if slot.is_some() {
-                return Err(repeated);
-            }
-            let value = args.get(index + 1).ok_or(missing)?;
-            if value.is_empty() || value.starts_with('-') {
-                return Err(missing);
-            }
-            *slot = Some(value.clone());
-            index += 2;
-        } else {
-            cleaned.push(args[index].clone());
-            index += 1;
-        }
-    }
-    // `pop ID FILE`: exactly two words, and the first is a current operation id.
-    let mut words = Vec::new();
-    let mut position = 1;
-    while position < cleaned.len() {
-        match cleaned[position].as_str() {
-            "--id" => position += 2,
-            word if word.starts_with('-') => position += 1,
-            _ => {
-                words.push(position);
-                position += 1;
-            }
-        }
-    }
-    if words.len() == 2
-        && batches::creation(&cleaned[words[0]]).is_some()
-        && !cleaned.iter().any(|arg| arg == "--id")
+type PopArgs = (ParsedArgs, Option<String>, Option<String>);
+fn pop_item_args(args: &ParsedArgs) -> Result<PopArgs, &'static str> {
+    let item = args.value("--item");
+    let mut file = args.value("--file");
+    let mut cleaned = args.clone();
+    cleaned
+        .flags
+        .retain(|(flag, _)| flag != "--item" && flag != "--file");
+    if let [id, name] = args.positionals.as_slice()
+        && batches::creation(id).is_some()
+        && !args.has("--id")
     {
         if file.is_some() || item.is_some() {
             return Err("give the file once: stash pop ID FILE, or --id ID --file FILE");
         }
-        file = Some(cleaned.remove(words[1]));
-        cleaned.insert(words[0], "--id".into());
+        file = Some(name.clone());
+        cleaned.positionals.clear();
+        cleaned.flags.push(("--id".into(), Some(id.clone())));
     }
     if item.is_some() && file.is_some() {
         return Err("--item and --file both name one item; give only one");
     }
-    if item.is_some() && !cleaned.iter().any(|arg| arg == "--id") {
+    if item.is_some() && !cleaned.has("--id") {
         return Err("--item requires --id OPERATION");
     }
-    if file.is_some() && !cleaned.iter().any(|arg| arg == "--id") {
+    if file.is_some() && !cleaned.has("--id") {
         return Err("--file requires --id OPERATION");
     }
     Ok((cleaned, item, file))
@@ -3327,18 +3181,16 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
 /// The end of every stash and `stash select` that moved something: purge what
 /// expired `--ttl` batches hold, unless `--no-gc`, and say so in the result.
 /// Not after a refusal, an export, or `--no-journal` (which touches no record).
-fn after_stash(args: &[String], code: ExitCode) -> ExitCode {
+fn after_stash(args: &ParsedArgs, code: ExitCode) -> ExitCode {
     use etude_core::json as j;
-    let words = || args.iter().take_while(|arg| *arg != "--");
-    let has = |name: &str| words().any(|arg| arg == name);
-    if code != ExitCode::SUCCESS || has("--export-plan") || has("--no-journal") {
+    if code != ExitCode::SUCCESS || args.has("--export-plan") || args.has("--no-journal") {
         return code;
     }
     // Help, version and the like end here too: they recorded no stash.
     let Some(made) = etude_cli_support::envelope::recovery_id() else {
         return code;
     };
-    let ran = !has("--no-gc");
+    let ran = !args.has("--no-gc");
     let purged = if ran {
         purge_expired_lazily(Some(&made)).unwrap_or_default()
     } else {
@@ -3377,16 +3229,16 @@ fn after_stash(args: &[String], code: ExitCode) -> ExitCode {
 ///
 /// Lazy and explicit: nothing runs in the background, and only batches the
 /// person stashed with `--ttl` can ever expire. `--dry-run` reads and reports.
-fn cmd_gc(args: &[String]) -> ExitCode {
+fn cmd_gc(args: &ParsedArgs) -> ExitCode {
     use etude_core::json as j;
-    if let Some(word) = args.iter().skip(1).find(|arg| !arg.starts_with('-')) {
+    if let Some(word) = args.positionals.first() {
         eprintln!(
             "stash: gc takes no folder, and `{}` is one. It looks at every stash this machine's records know.",
             etude_cli_support::shown_text(word)
         );
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     }
-    let dry_run = flag(args, "--dry-run");
+    let dry_run = args.has("--dry-run");
     if dry_run {
         etude_cli_support::envelope::no_undo_needed();
     }
@@ -3469,7 +3321,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
             ("complete", j::bool(complete)),
             ("changed_items", j::arr(changed.into_iter().map(j::num))),
         ]));
-        if !flag(args, "--json") {
+        if !args.has("--json") {
             let verb = if dry_run { "would delete" } else { "deleted" };
             println!(
                 "  {}: {verb} {} ({}), expired {}",
@@ -3510,7 +3362,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
             j::arr(unreadable_ids.iter().map(|id| j::str(id))),
         ),
     ]);
-    if flag(args, "--json") {
+    if args.has("--json") {
         println!("{summary}");
     }
     if planned.is_empty() && !skipped.is_empty() {
@@ -3518,7 +3370,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
         return refuse(etude_cli_support::reason::Code::UnsafeInput);
     }
     if planned.is_empty() {
-        if !flag(args, "--json") {
+        if !args.has("--json") {
             println!(
                 "Nothing has expired. Only stashes made with --ttl expire; nothing was deleted."
             );
@@ -3527,7 +3379,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
         etude_cli_support::envelope::status("nothing_to_do");
         return ExitCode::from(1);
     }
-    if !flag(args, "--json") {
+    if !args.has("--json") {
         if dry_run {
             println!(
                 "Would delete {} ({}) from {}. Nothing was deleted; run `stash gc` to do it.",
@@ -3551,7 +3403,7 @@ fn cmd_gc(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn cmd_inspect(args: &[String]) -> ExitCode {
+fn cmd_inspect(args: &ParsedArgs) -> ExitCode {
     let (selector, id) = match batches::selector(args) {
         Ok(batches::Selector::Id(id)) => (batches::Selector::Id(id.clone()), id),
         Ok(_) => {
@@ -3602,7 +3454,7 @@ fn cmd_inspect(args: &[String]) -> ExitCode {
         held += usize::from(state == "held");
         items.push((opaque_item_id(&journal, index), state));
     }
-    if flag(args, "--json") {
+    if args.has("--json") {
         use etude_core::json as j;
         let rows = items
             .iter()
@@ -3662,11 +3514,11 @@ fn paths_gate(show_paths: bool, is_tty: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_status_all(args: &[String]) -> ExitCode {
+fn cmd_status_all(args: &ParsedArgs) -> ExitCode {
     // --show-origins is the explicit opt-in any caller may make, an agent
     // included. --paths stays what it was: for a person at a terminal.
-    let show_origins = flag(args, "--show-origins");
-    let show_paths = flag(args, "--paths") || show_origins;
+    let show_origins = args.has("--show-origins");
+    let show_paths = args.has("--paths") || show_origins;
     // Disclosure gate BEFORE the keychain: a machine-wide-read refusal must
     // not be pre-empted by an unrelated key error, or the reason is wrong.
     if let Err(msg) = paths_gate(
@@ -3689,7 +3541,7 @@ fn cmd_status_all(args: &[String]) -> ExitCode {
             return fail(journal_reason(&error));
         }
     };
-    if flag(args, "--json") {
+    if args.has("--json") {
         use etude_core::json as j;
         let rows = match stashes
             .iter()
@@ -3903,20 +3755,19 @@ fn damage_note(batch: &etude_core::Journal) -> Option<String> {
     })
 }
 
-fn cmd_status(args: &[String]) -> ExitCode {
+fn cmd_status(args: &ParsedArgs) -> ExitCode {
     if empty_folder_word(args) {
         return refuse_empty_folder_word();
     }
-    if flag(args, "--id") {
+    if args.has("--id") {
         return cmd_status_id(args);
     }
-    if flag(args, "--all") {
+    if args.has("--all") {
         return cmd_status_all(args);
     }
     let root = args
-        .iter()
-        .skip(1)
-        .find(|a| !a.starts_with('-'))
+        .positionals
+        .first()
         .map(|p| PathBuf::from(expand_tilde(p)))
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
 
@@ -3973,8 +3824,8 @@ fn cmd_status(args: &[String]) -> ExitCode {
                 .map(|batch| {
                     batches::row(
                         batch,
-                        flag(args, "--show-origins"),
-                        flag(args, "--show-origins"),
+                        args.has("--show-origins"),
+                        args.has("--show-origins"),
                     )
                 })
                 .collect::<Result<Vec<_>, _>>()
@@ -4021,7 +3872,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
             } else {
                 None
             };
-            if flag(args, "--json") {
+            if args.has("--json") {
                 use etude_core::json as j;
                 println!(
                     "{}",
@@ -4125,7 +3976,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
 
     // Was a folder named on the command line? If so the user asked about that
     // one folder and an answer about a different one would be noise.
-    let asked_for_a_folder = args.iter().skip(1).any(|a| !a.starts_with('-'));
+    let asked_for_a_folder = !args.positionals.is_empty();
 
     match find_holding(&root) {
         None => {
@@ -4134,7 +3985,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
             } else {
                 stash_elsewhere(&root)
             };
-            if flag(args, "--json") {
+            if args.has("--json") {
                 use etude_core::json as j;
                 println!(
                     "{}",
@@ -4170,7 +4021,7 @@ fn cmd_status(args: &[String]) -> ExitCode {
                 Found::Moved(record) | Found::HoldingOnly(record) => Some(record),
                 _ => None,
             };
-            if flag(args, "--json") {
+            if args.has("--json") {
                 use etude_core::json as j;
                 let due = deadline_of(name);
                 println!(
@@ -4270,21 +4121,12 @@ fn status_id_payload(journal: &etude_core::Journal, restorable: bool) -> String 
     ])
 }
 
-fn cmd_status_id(args: &[String]) -> ExitCode {
-    if args.iter().filter(|arg| arg.as_str() == "--id").count() != 1
-        || flag(args, "--all")
-        || flag(args, "--paths")
-        || args
-            .iter()
-            .skip(1)
-            .filter(|arg| !arg.starts_with('-'))
-            .count()
-            != 1
-    {
+fn cmd_status_id(args: &ParsedArgs) -> ExitCode {
+    if args.has("--all") || args.has("--paths") || !args.positionals.is_empty() {
         eprintln!("stash: status --id accepts one operation id and --json");
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     }
-    let Some(id) = value(args, "--id") else {
+    let Some(id) = args.value("--id") else {
         eprintln!("stash: status --id requires an operation id");
         return refuse(etude_cli_support::reason::Code::InvalidArguments);
     };
@@ -4344,7 +4186,7 @@ fn cmd_status_id(args: &[String]) -> ExitCode {
         }
     };
     let sealer = KeychainSeal { key };
-    let json = flag(args, "--json");
+    let json = args.has("--json");
     // A record a run holds is still being written. Words can say so; the JSON
     // states cannot, so --json waits for the run to finish.
     let running = record_in_use(&id);
@@ -5157,33 +4999,39 @@ mod tests {
     fn a_mistyped_leading_flag_is_not_treated_as_consent_to_stash() {
         // `stash --version` used to empty the current directory, because any
         // leading flag meant "stash here". Only these declared flags may lead.
-        assert_eq!(
-            STASH_FLAGS,
-            &[
-                "--for",
-                "--reason",
-                "--ttl",
-                "--json",
-                "--no-journal",
-                "--no-gc",
-                "--allow-home",
-                "--export-plan",
-                "--plan",
-                "--plan-digest",
-                "--progress-json"
-            ]
-        );
         for typo in ["--dry-run", "--yes", "-n", "--all", "--force"] {
             assert!(
-                !STASH_FLAGS.contains(&typo),
+                !STASH_FLAGS.iter().any(|(name, _)| *name == typo),
                 "{typo} would stash the current directory"
             );
         }
     }
 
     #[test]
+    fn select_progress_and_recovery_flags_after_the_terminator_are_item_names() {
+        let words = [
+            "select",
+            "--json",
+            "--",
+            "--progress-json",
+            "--no-journal",
+            "--",
+        ]
+        .map(String::from);
+        let (args, result) = parse_cli(&words);
+        result.unwrap();
+        assert_eq!(args.positionals, ["--progress-json", "--no-journal", "--"]);
+        let invocation = args.invocation(operation(&args));
+        assert!(invocation.json);
+        assert!(!invocation.progress_json && !invocation.no_journal);
+        assert_eq!(invocation.operation, Operation::Stash);
+    }
+
+    #[test]
     fn a_path_after_leading_flags_is_not_silently_discarded() {
-        let args = |parts: &[&str]| parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+        let args = |parts: &[&str]| {
+            parse_cli(&parts.iter().map(|s| (*s).to_string()).collect::<Vec<_>>()).0
+        };
         assert_eq!(
             positional_path(&args(&["--for", "3d", "/tmp/there"])),
             Some("/tmp/there")
@@ -5644,13 +5492,14 @@ mod tests {
     #[test]
     fn every_stash_flag_is_documented_and_typos_refuse() {
         for (_, flags) in COMMAND_FLAGS {
-            for f in *flags {
+            for (f, _) in *flags {
                 assert!(
-                    USAGE.contains(f),
+                    USAGE.contains(*f),
                     "{f} is accepted but undocumented in `stash help`"
                 );
             }
         }
+        let check_flags = |_: &str, words: &[String]| parse_cli(words).1;
         assert!(check_flags("pop", &["pop".into(), "--ifdue".into()]).is_err());
         assert!(check_flags("status", &["status".into(), "--al".into()]).is_err());
         assert!(check_flags("pop", &["pop".into(), "--if-due".into()]).is_ok());
@@ -5786,24 +5635,28 @@ mod select_command_tests {
 mod ergonomics_tests {
     use super::*;
 
-    fn words(line: &str) -> Vec<String> {
-        line.split(' ').map(str::to_owned).collect()
+    fn parsed(line: &str) -> Result<ParsedArgs, String> {
+        let words = line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        let (args, result) = parse_cli(&words);
+        result.map(|()| args).map_err(|(_, msg)| msg)
     }
 
     const ID: &str = "1795900000000000000-1-0-ab";
 
     #[test]
     fn pop_id_file_reads_as_id_and_file() {
-        let (cleaned, item, file) = pop_item_args(&words(&format!("restore {ID} a.txt"))).unwrap();
-        assert_eq!(cleaned, words(&format!("restore --id {ID}")));
+        let (cleaned, item, file) =
+            pop_item_args(&parsed(&format!("restore {ID} a.txt")).unwrap()).unwrap();
+        assert_eq!(cleaned, parsed(&format!("restore --id {ID}")).unwrap());
         assert_eq!((item, file.as_deref()), (None, Some("a.txt")));
         let (cleaned, _, file) =
-            pop_item_args(&words(&format!("pop --id {ID} --file sub/a.txt --json"))).unwrap();
-        assert_eq!(cleaned, words(&format!("pop --id {ID} --json")));
+            pop_item_args(&parsed(&format!("pop --id {ID} --file sub/a.txt --json")).unwrap())
+                .unwrap();
+        assert_eq!(cleaned, parsed(&format!("pop --id {ID} --json")).unwrap());
         assert_eq!(file.as_deref(), Some("sub/a.txt"));
         // Two folder words are still two folders, not an id and a file.
-        let (cleaned, _, file) = pop_item_args(&words("pop ~/Desktop a.txt")).unwrap();
-        assert_eq!(cleaned, words("pop ~/Desktop a.txt"));
+        let (cleaned, _, file) = pop_item_args(&parsed("pop ~/Desktop a.txt").unwrap()).unwrap();
+        assert_eq!(cleaned, parsed("pop ~/Desktop a.txt").unwrap());
         assert_eq!(file, None);
         for bad in [
             "pop --file a.txt".to_string(),
@@ -5812,7 +5665,12 @@ mod ergonomics_tests {
             format!("pop {ID} a.txt --file b"),
             format!("pop --id {ID} --file --json"),
         ] {
-            assert!(pop_item_args(&words(&bad)).is_err(), "{bad}");
+            assert!(
+                parsed(&bad)
+                    .and_then(|args| pop_item_args(&args).map_err(str::to_owned))
+                    .is_err(),
+                "{bad}"
+            );
         }
     }
 

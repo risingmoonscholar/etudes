@@ -240,7 +240,7 @@ pub fn finish_apply(r: &ApplyReport, binding: &str, undo: &str, root: &Path) -> 
                 if let Some(id) = crate::undo_record_id(path) {
                     println!("Undo record id: {id}");
                 }
-                println!("Encrypted journal: {}", path.display());
+                println!("Encrypted journal: {}", etude_cli_support::shown(path));
             }
             None => println!("No journal was written. This cannot be undone."),
         }

@@ -234,54 +234,69 @@ fn age(nanos: u128, now: u128) -> String {
     }
 }
 
-fn usage_error(what: &str, usage: &str) -> ExitCode {
-    eprintln!("etudes: {what}. Nothing was changed.\n\nUSAGE\n{usage}");
-    ExitCode::from(2)
+fn record_args(
+    words: &[OsString],
+    options: &[(&str, bool)],
+    schema: &str,
+    usage: &str,
+) -> Result<etude_cli_support::args::ParsedArgs, ExitCode> {
+    use etude_cli_support::args::{ParsedArgs, decode, parse_options};
+    let (words, bad) = decode(words.iter().cloned());
+    let mut args = ParsedArgs::default();
+    let result = parse_options(&mut args, &words, options, &["--json"], |_, v| {
+        !v.starts_with('-')
+    });
+    let error = bad
+        .map(|bad| etude_cli_support::args::message("etudes", &bad))
+        .or_else(|| result.err().map(|error| error.message()))
+        .or_else(|| args.version.then(|| "unknown option --version.".to_owned()));
+    if let Some(error) = error {
+        return Err(super::argument_error(
+            args.has("--json"),
+            schema,
+            &error,
+            usage,
+        ));
+    }
+    if args.help {
+        super::show_text(args.has("--json"), "help", usage);
+        return Err(ExitCode::SUCCESS);
+    }
+    Ok(args)
 }
 
 /// `etudes history`.
-pub fn history(args: &[OsString]) -> ExitCode {
-    let mut json = false;
-    let mut limit: Option<usize> = None;
-    let mut only: Option<&'static str> = None;
-    let mut args = args.iter().map(|a| a.to_str());
-    while let Some(arg) = args.next() {
-        match arg {
-            Some("--json") => json = true,
-            Some("--help" | "-h") => {
-                println!("{HISTORY_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            Some("--limit") => match args.next().flatten().and_then(|n| n.parse().ok()) {
-                Some(n) if limit.is_none() => limit = Some(n),
-                _ => return usage_error("--limit takes a whole number, once", HISTORY_USAGE),
-            },
-            Some("--tool") => match args.next().flatten() {
-                Some(name) if only.is_none() => match TOOLS.iter().find(|t| **t == name) {
-                    Some(tool) => only = Some(tool),
-                    None => {
-                        return usage_error(
-                            "--tool is sweep, stash, unpack or pack",
-                            HISTORY_USAGE,
-                        );
-                    }
-                },
-                _ => {
-                    return usage_error(
-                        "--tool is sweep, stash, unpack or pack, once",
-                        HISTORY_USAGE,
-                    );
-                }
-            },
-            Some(other) => {
-                return usage_error(
-                    &format!("history takes no '{}'", other.escape_debug()),
-                    HISTORY_USAGE,
-                );
-            }
-            None => return usage_error("an argument is not UTF-8", HISTORY_USAGE),
-        }
+pub fn history(words: &[OsString]) -> ExitCode {
+    const SCHEMA: &str = "etudes.history/1";
+    let args = match record_args(
+        words,
+        &[("--limit", true), ("--tool", true), ("--json", false)],
+        SCHEMA,
+        HISTORY_USAGE,
+    ) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    let json = args.has("--json");
+    let invalid = |what: &str| super::argument_error(json, SCHEMA, what, HISTORY_USAGE);
+    if let Some(extra) = args.positionals.first() {
+        return invalid(&format!("history takes no '{}'", extra.escape_debug()));
     }
+    let limit = match args
+        .value_ref("--limit")
+        .map(str::parse::<usize>)
+        .transpose()
+    {
+        Ok(limit) => limit,
+        Err(_) => return invalid("--limit takes a whole number, once"),
+    };
+    let only = match args.value_ref("--tool") {
+        Some(name) => match TOOLS.iter().find(|t| **t == name) {
+            Some(&tool) => Some(tool),
+            None => return invalid("--tool is sweep, stash, unpack or pack"),
+        },
+        None => None,
+    };
     if let Err(error) = journal::state_dir() {
         eprintln!("etudes: {error}");
         if json {
@@ -611,30 +626,22 @@ fn dispatch(tool: &str, id: &str, json: bool) -> ExitCode {
 
 /// `etudes undo`.
 pub fn undo(args: &[OsString]) -> ExitCode {
-    let mut json = false;
-    let mut id: Option<&str> = None;
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        match arg.to_str() {
-            Some("--json") => json = true,
-            Some("--help" | "-h") => {
-                println!("{UNDO_USAGE}");
-                return ExitCode::SUCCESS;
-            }
-            Some("--id") => match rest.next().and_then(|a| a.to_str()) {
-                Some(value) if id.is_none() => id = Some(value),
-                _ => return usage_error("--id takes one operation id", UNDO_USAGE),
-            },
-            Some(value) if !value.starts_with('-') && id.is_none() => id = Some(value),
-            Some(other) => {
-                return usage_error(
-                    &format!("undo takes no '{}'", other.escape_debug()),
-                    UNDO_USAGE,
-                );
-            }
-            None => return usage_error("an argument is not UTF-8", UNDO_USAGE),
-        }
-    }
+    const SCHEMA: &str = "etudes.undo/1";
+    let args = match record_args(
+        args,
+        &[("--id", true), ("--json", false)],
+        SCHEMA,
+        UNDO_USAGE,
+    ) {
+        Ok(args) => args,
+        Err(code) => return code,
+    };
+    let json = args.has("--json");
+    let id = match (args.value_ref("--id"), args.positionals.as_slice()) {
+        (id, []) => id,
+        (None, [id]) => Some(id.as_str()),
+        _ => return super::argument_error(json, SCHEMA, "undo takes one operation id", UNDO_USAGE),
+    };
     match id {
         Some(id) => undo_id(id, json),
         None => undo_newest(json),

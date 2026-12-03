@@ -2,7 +2,7 @@
 
 use std::ffi::OsStr;
 use std::io;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::Path;
 
 /// Atomically publish a path only when the destination name is free.
@@ -46,9 +46,8 @@ pub fn unavailable(error: &io::Error) -> bool {
 /// directory into its own subtree (`old_dentry == trap`, lines 5204–5206).
 /// Requiring `from` and `to` to share the same parent directory by `(dev, ino)`
 /// rules out the self-subtree case, and `CString::new` NUL errors carry no OS
-/// errno. A filesystem-specific `EINVAL` for an invalid filename character in
-/// `to` returns the same errno 22 and cannot be distinguished from unsupported
-/// `RENAME_NOREPLACE` without an extra filesystem mutation.
+/// errno. On other filesystems preserve EINVAL, e.g. for a trailing space on VFAT.
+/// https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_vfat.c (vfat_is_used_badchars)
 pub fn unavailable_for_publish(from: &Path, to: &Path, error: &io::Error) -> bool {
     if unavailable(error) {
         return true;
@@ -56,24 +55,40 @@ pub fn unavailable_for_publish(from: &Path, to: &Path, error: &io::Error) -> boo
     if error.raw_os_error() != Some(22) {
         return false;
     }
-    same_parent_dir(from, to)
-}
-
-fn same_parent_dir(from: &Path, to: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    fn parent_of(p: &Path) -> &Path {
-        match p.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => parent,
-            _ => Path::new("."),
-        }
+    fn parent(p: &Path) -> &Path {
+        p.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
     }
-    let (Ok(a), Ok(b)) = (
-        std::fs::metadata(parent_of(from)),
-        std::fs::metadata(parent_of(to)),
-    ) else {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(dir) = crate::open_flags::open_path(parent(to), crate::open_flags::O_DIRECTORY) else {
         return false;
     };
-    a.is_dir() && b.is_dir() && a.dev() == b.dev() && a.ino() == b.ino()
+    let (Ok(a), Ok(b)) = (std::fs::metadata(parent(from)), dir.metadata()) else {
+        return false;
+    };
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && crate::linux_iflags::fstatfs_type(dir.as_raw_fd()).is_ok_and(einval_can_mean_unsupported)
+}
+
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h
+// The SMB client also propagates server-dependent rename errors:
+// https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/inode.c (cifs_rename2)
+fn einval_can_mean_unsupported(fs_type: u64) -> bool {
+    use crate::linux_iflags::{
+        CIFS_SUPER_MAGIC, FUSE_SUPER_MAGIC, NFS_SUPER_MAGIC, SMB_SUPER_MAGIC, SMB2_SUPER_MAGIC,
+        V9FS_MAGIC,
+    };
+    matches!(
+        fs_type,
+        V9FS_MAGIC
+            | FUSE_SUPER_MAGIC
+            | NFS_SUPER_MAGIC
+            | SMB_SUPER_MAGIC
+            | CIFS_SUPER_MAGIC
+            | SMB2_SUPER_MAGIC
+    )
 }
 
 /// Some filesystems return EINVAL for the flag. A regular file can still
@@ -166,7 +181,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn unavailable_for_publish_maps_sibling_einval_but_not_cross_parent_or_nul() {
+    fn publish_einval_depends_on_filesystem_and_parent_identity() {
         let dir =
             std::env::temp_dir().join(format!("etude-linux-rename-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -179,8 +194,25 @@ mod tests {
         let enosys = io::Error::from_raw_os_error(38);
         let nul_err = io::Error::new(io::ErrorKind::InvalidInput, "nul byte");
 
-        // Siblings in same parent: EINVAL means filesystem lacks RENAME_NOREPLACE.
-        assert!(unavailable_for_publish(&staging, &dest, &einval));
+        for magic in [
+            0x0102_1997,
+            0x6573_5546,
+            0x6969,
+            0x517b,
+            0xff53_4d42,
+            0xfe53_4d42,
+        ] {
+            assert!(einval_can_mean_unsupported(magic));
+        }
+        for magic in [0x4d44, 0x2011_bab0, 0xef53, 0] {
+            assert!(!einval_can_mean_unsupported(magic));
+        }
+        let parent = std::fs::File::open(&dir).unwrap();
+        let fs_type = crate::linux_iflags::fstatfs_type(parent.as_raw_fd()).unwrap();
+        assert_eq!(
+            unavailable_for_publish(&staging, &dir.join("out "), &einval),
+            einval_can_mean_unsupported(fs_type)
+        );
         assert!(unavailable_for_publish(&staging, &dest, &enosys));
         // NUL error has no OS errno and is never misclassified.
         assert!(!unavailable_for_publish(&staging, &dest, &nul_err));

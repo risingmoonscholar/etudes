@@ -71,6 +71,34 @@ fn main() -> ExitCode {
     dispatch(&argv0, argv.collect())
 }
 
+fn show_text(json: bool, key: &str, value: &str) {
+    if json {
+        println!(
+            "{}",
+            etude_core::json::obj(&[(key, etude_core::json::str(value))])
+        );
+    } else {
+        println!("{value}");
+    }
+}
+
+fn argument_error(json: bool, schema: &str, message: &str, usage: &str) -> ExitCode {
+    eprintln!("etudes: {message}\n\n{usage}");
+    if json {
+        use etude_core::json as j;
+        println!(
+            "{}",
+            j::obj(&[
+                ("schema", j::str(schema)),
+                ("status", j::str("refused")),
+                ("reason", j::str("invalid_arguments")),
+                ("message", j::str(message))
+            ])
+        );
+    }
+    ExitCode::from(2)
+}
+
 fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
     if let Some(run) = Path::new(argv0).file_name().and_then(tool) {
         return run(args);
@@ -88,26 +116,37 @@ fn dispatch(argv0: &OsStr, mut args: Vec<OsString>) -> ExitCode {
     if let Some(run) = tool(&sub) {
         return run(args);
     }
+    // These commands accept no options of their own. Protocol commands that
+    // reject --json still return a machine-readable argument error for it.
+    let json = || etude_cli_support::args::json_before_terminator_os(&args);
     match sub.to_str() {
         Some("history") => history::history(&args),
         Some("undo") => history::undo(&args),
         Some("proposer") => proposer::run(&args),
+        Some(cmd @ ("mcp" | "--tool-schema" | "tool-schema")) if json() => argument_error(
+            true,
+            "etudes/1",
+            &format!("{cmd} takes no arguments."),
+            USAGE,
+        ),
         Some("mcp") => mcp::serve(&args),
         Some("--tool-schema" | "tool-schema") => mcp::print_schema(&args),
         Some("help" | "--help" | "-h") => {
-            println!("{USAGE}");
+            show_text(json(), "help", USAGE);
             ExitCode::SUCCESS
         }
         Some("version" | "--version" | "-V") => {
-            println!("etudes {VERSION}");
+            show_text(json(), "version", &format!("etudes {VERSION}"));
             ExitCode::SUCCESS
         }
-        _ => {
-            eprintln!(
-                "etudes: unknown command '{}'. Nothing was changed. The commands are sweep, stash, unpack, pack, history, undo, proposer, mcp, --tool-schema, help and version.",
+        _ => argument_error(
+            sub == "--json" || (sub != "--" && json()),
+            "etudes/1",
+            &format!(
+                "unknown command '{}'. Nothing was changed.",
                 sub.to_string_lossy().escape_debug()
-            );
-            ExitCode::from(2)
-        }
+            ),
+            USAGE,
+        ),
     }
 }

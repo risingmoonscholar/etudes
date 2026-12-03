@@ -149,7 +149,7 @@ pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
                 |path| {
                     eprintln!(
                         "etudes: created local journal key at {} (0600)",
-                        path.display()
+                        etude_core::shown_text(&path.to_string_lossy())
                     );
                     created(path);
                 },
@@ -168,7 +168,7 @@ pub fn key_noting(created: impl FnOnce(&Path)) -> Result<[u8; 32], KeepError> {
                 |path| {
                     eprintln!(
                         "etudes: created journal key at {} (mode 0600, readable only by you)",
-                        path.display()
+                        etude_core::shown_text(&path.to_string_lossy())
                     );
                     created(path);
                 },

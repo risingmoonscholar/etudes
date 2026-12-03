@@ -37,3 +37,5 @@ fn run_contract_witness(negative_controls: bool) {
 fn result_envelope_schema_and_refusals_are_versioned() {
     run_contract_witness(false);
 }
+
+include!("argument_probe.rs");
