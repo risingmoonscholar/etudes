@@ -17,6 +17,8 @@ pub mod classify;
 pub mod journal;
 pub mod json;
 #[cfg(target_os = "linux")]
+mod linux_permissions;
+#[cfg(target_os = "linux")]
 pub mod linux_rename;
 pub mod open_flags;
 pub mod output;

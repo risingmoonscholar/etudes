@@ -61,6 +61,11 @@ pub const O_NOFOLLOW: i32 = 1 << 15;
 ))]
 pub const O_NOFOLLOW: i32 = 1 << 17;
 
+/// Pin the Linux inode without opening it for I/O.
+// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+#[cfg(target_os = "linux")]
+pub(crate) const O_PATH: i32 = 0o10000000;
+
 /// Do not wait on a FIFO swapped in for the file.
 #[cfg(target_os = "macos")]
 pub const O_NONBLOCK: i32 = 0x0004; // Darwin SDK sys/fcntl.h
