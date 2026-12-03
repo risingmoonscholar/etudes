@@ -213,15 +213,30 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
         .status()
         .unwrap();
     assert!(unpack.success(), "benign ZIP was refused: {unpack}");
-    assert_eq!(
-        std::fs::read(dest.join("nested/ spaced  name.txt")).unwrap(),
-        b"nested"
-    );
-    assert_eq!(std::fs::read(dest.join("café.txt")).unwrap(), b"utf8");
-    assert_eq!(
-        std::fs::read(dest.join("literal -> arrow.txt")).unwrap(),
-        b"arrow"
-    );
+    // On a miss, say what is there and what the archive holds, as bytes.
+    let found = |name: &str| {
+        std::fs::read(dest.join(name)).unwrap_or_else(|error| {
+            let mut seen = Vec::new();
+            let mut stack = vec![dest.clone()];
+            while let Some(dir) = stack.pop() {
+                for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                    let path = entry.path();
+                    seen.push(format!("{:?}", path.strip_prefix(&dest).unwrap_or(&path)));
+                    if path.is_dir() {
+                        stack.push(path);
+                    }
+                }
+            }
+            let listing = Command::new("unzip").arg("-Z1").arg(&archive).output();
+            panic!(
+                "{name:?}: {error}; extracted: {seen:?}; unzip -Z1: {:?}",
+                listing.map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            )
+        })
+    };
+    assert_eq!(found("nested/ spaced  name.txt"), b"nested");
+    assert_eq!(found("café.txt"), b"utf8");
+    assert_eq!(found("literal -> arrow.txt"), b"arrow");
 }
 
 #[test]
