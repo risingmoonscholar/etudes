@@ -1120,13 +1120,13 @@ def install_section(tools, versions, count):
 <div class="after-install">
 <div>
 <h3 id="install-script">Or run the install script</h3>
-<p>It downloads the build for your machine from the GitHub release and checks its SHA-256 against the release's checksum file. If GitHub CLI 2.49 or later is installed and signed in, it also verifies the build's attestation, and says whether it did. It puts <code>etudes</code> in <code>~/.local/bin</code>, with <code>sweep</code>, <code>stash</code>, <code>unpack</code> and <code>pack</code> linked to it as Homebrew does, and never uses sudo.</p>
+<p>It needs curl. It downloads the build for your machine from the GitHub release and checks its SHA-256 against the release's checksum file. If GitHub CLI 2.51 or later is installed and signed in, it also verifies the build's attestation, and says whether it did. It puts <code>etudes</code> in <code>~/.local/bin</code>, with <code>sweep</code>, <code>stash</code>, <code>unpack</code> and <code>pack</code> linked to it as Homebrew does, and never uses sudo.</p>
 {copyable(f"curl -fsSL {SITE_URL}{INSTALL_SCRIPT} | sh", "the install script command")}
 <p>There are builds for macOS on Apple silicon and Intel, signed with a Developer ID and notarized by Apple, and for Linux on x86_64 and aarch64, as static binaries. On Windows, use the Linux build inside WSL.</p>
 </div>
 <div>
 <h3 id="download">Or download and check it by hand</h3>
-<p>Set <code>t</code> to {targets}. On Linux, use <code>sha256sum</code> in place of <code>shasum -a 256</code>. The <code>gh</code> line checks that the tarball has a build-provenance attestation from this repository, signed by its release workflow, <code>.github/workflows/release.yml</code>. The files are in the <a href="{esc_attr(release_page)}">{esc(tag)}</a> release.</p>
+<p>Set <code>t</code> to {targets}. On Linux, use <code>sha256sum</code> in place of <code>shasum -a 256</code>. Without curl, download the two files from the release page in a browser. The <code>gh</code> line, which needs GitHub CLI 2.51 or later, checks that the tarball has a build-provenance attestation from this repository, signed by its release workflow, <code>.github/workflows/release.yml</code>. The files are in the <a href="{esc_attr(release_page)}">{esc(tag)}</a> release.</p>
 {copyable(manual, "the download and check commands")}
 </div>
 <div>

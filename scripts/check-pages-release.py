@@ -23,9 +23,9 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 RELEASES_API = "https://api.github.com/repos/risingmoonscholar/etudes/releases"
-# The tools whose versions the page states. The etudes binary has a release
-# tag of its own, which may start a deploy, but the page states no version for
-# it, so no etudes release is required or compared.
+# The tools whose versions the page states. The etudes binary's release is
+# checked as well: the install commands name etudes-v<version>, so check_page
+# requires that release to be the newest published etudes one.
 TOOLS = ("sweep", "stash", "unpack", "pack")
 TAG = re.compile(r"^refs/tags/(?:(sweep|stash|unpack|pack|etudes)-v|v)(\d+)\.(\d+)\.(\d+)$")
 # v0.5.1 is the last confirmed shared workspace release. Later releases use

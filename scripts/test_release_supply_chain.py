@@ -2,8 +2,9 @@
 
 install.sh runs end to end against a fake release served from a temporary
 folder, with a stub `etudes` in the tarballs, so these run on any Unix with
-sh, tar and Python. Here wget and gh are stubs; real GNU Wget, BusyBox wget
-and an old gh need containers, and are run by hand, outside this suite.
+sh, tar and Python. Here gh is a stub, modelled on what gh 2.46.0, 2.50.0,
+2.51.0 and 2.83.1 print for `gh attestation verify --help`; the real ones and
+the Linux runs need containers, and are run by hand, outside this suite.
 """
 from contextlib import redirect_stderr, redirect_stdout
 import functools
@@ -104,6 +105,40 @@ def stub(folder, name, text):
     return path
 
 
+# `gh attestation verify --help` as each gh answers it. 2.46.0 has no
+# attestation command and exits 1; 2.50.0 has the command but not
+# --signer-workflow, which first appeared in cli/cli v2.51.0
+# (pkg/cmd/attestation/verify/verify.go), and refuses that flag.
+GH_HELP_FLAGS = """FLAGS
+      --cert-identity string         Enforce that the certificate's subject alternative name matches
+      --cert-oidc-issuer string      Issuer of the OIDC token (default "https://token.actions.githubusercontent.com")
+  -o, --owner string                 GitHub organization to scope attestation lookup by
+  -R, --repo string                  Repository name in the format <owner>/<repo>
+"""
+GH_NEW_FLAG = "      --signer-workflow string       Workflow that signed attestation in the format [host/]<owner>/<repo>/<path>/<to>/<workflow>\n"
+
+
+def gh_stub(version, record=None, verify_fails=False):
+    """A gh that answers like gh VERSION and is signed in."""
+    new = tuple(map(int, version.split("."))) >= (2, 51)
+    help_text = GH_HELP_FLAGS + (GH_NEW_FLAG if new else "")
+    lines = ["#!/bin/sh",
+             'if [ "$1" = auth ]; then exit 0; fi']
+    if tuple(map(int, version.split("."))) < (2, 49):
+        lines += ['if [ "$1" = attestation ]; then',
+                  '  printf \'unknown command "attestation" for "gh"\\n\\nUsage:  gh <command> <subcommand> [flags]\\n\' >&2',
+                  '  exit 1', 'fi']
+    lines += ['case "$*" in *--help*) cat <<\'EOF\'', help_text.rstrip("\n"), "EOF", "exit 0 ;; esac"]
+    if not new:
+        lines += ['case "$*" in *--signer-workflow*) echo "unknown flag: --signer-workflow" >&2; exit 1 ;; esac']
+    if record:
+        lines.append(f'echo "$*" > {record}')
+    if verify_fails:
+        lines += ['echo "no attestations found for subject" >&2', "exit 1"]
+    lines.append("exit 0")
+    return "\n".join(lines) + "\n"
+
+
 class InstallScriptTests(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="etudes-install-test-"))
@@ -150,6 +185,8 @@ class InstallScriptTests(unittest.TestCase):
             self.assertEqual(os.readlink(link), "etudes")
             ran = subprocess.run([str(link), "--version"], capture_output=True, text=True)
             self.assertEqual(ran.stdout.strip(), f"{tool} 0.6.0")
+        self.assertIn(f"installed etudes 0.6.0 at {self.dest}/etudes, with sweep, stash, unpack "
+                      "and pack linked to it", done.stdout)
 
     def test_a_file_that_is_not_a_link_is_left_alone(self):
         url = self.serve()
@@ -160,6 +197,18 @@ class InstallScriptTests(unittest.TestCase):
         self.assertEqual((self.dest / "sweep").read_text(), "mine\n")
         self.assertIn(f"left {self.dest}/sweep alone", done.stdout)
         self.assertTrue((self.dest / "stash").is_symlink())
+        # The summary names the links it made, and not the file it left alone.
+        self.assertIn("with stash, unpack and pack linked to it", done.stdout)
+        self.assertNotIn("with sweep", done.stdout)
+
+    def test_no_link_made_is_said(self):
+        url = self.serve()
+        self.dest.mkdir(parents=True)
+        for tool in ("sweep", "stash", "unpack", "pack"):
+            (self.dest / tool).write_text("mine\n")
+        done = self.run_install(self.local_env(url), self.path_with("curl"))
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertIn("with no tool linked to it", done.stdout)
 
     def test_checksum_mismatch_installs_nothing(self):
         url = self.serve(corrupt=True)
@@ -169,21 +218,24 @@ class InstallScriptTests(unittest.TestCase):
         self.assertIn("Nothing was installed", done.stderr)
         self.assertFalse(self.dest.exists())
 
-    def test_gh_older_than_2_49_is_named_and_the_install_continues(self):
+    def test_gh_without_signer_workflow_is_named_and_the_install_continues(self):
+        # 2.46 has no attestation command; 2.50 has it without --signer-workflow.
         url = self.serve()
-        stub(self.bin, "gh", '#!/bin/sh\n'
-             'if [ "$1" = attestation ]; then echo "unknown command \\"attestation\\" for \\"gh\\"" >&2; exit 1; fi\n'
-             'exit 0\n')
-        done = self.run_install(self.local_env(url), self.path_with("curl"))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("attestation not checked: gh is older than 2.49", done.stdout)
-        self.assertTrue((self.dest / "etudes").is_file())
+        for version in ("2.46.0", "2.50.0"):
+            with self.subTest(gh=version):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                record = self.tmp / f"gh-args-{version}"
+                stub(self.bin, "gh", gh_stub(version, record=record))
+                done = self.run_install(self.local_env(url), self.path_with("curl"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("attestation not checked: gh is older than 2.51, the first with "
+                              "gh attestation verify --signer-workflow", done.stdout)
+                self.assertTrue((self.dest / "etudes").is_file())
+                self.assertFalse(record.exists(), "gh attestation verify ran")
 
     def test_a_failed_attestation_shows_gh_and_installs_nothing(self):
         url = self.serve()
-        stub(self.bin, "gh", '#!/bin/sh\n'
-             'case "$*" in *--help*) exit 0 ;; "auth status") exit 0 ;; esac\n'
-             'echo "no attestations found for subject" >&2; exit 1\n')
+        stub(self.bin, "gh", gh_stub("2.51.0", verify_fails=True))
         done = self.run_install(self.local_env(url), self.path_with("curl"))
         self.assertEqual(done.returncode, 1)
         self.assertIn("no attestations found for subject", done.stderr)
@@ -192,61 +244,72 @@ class InstallScriptTests(unittest.TestCase):
 
     def test_a_verified_attestation_names_the_signer_workflow(self):
         url = self.serve()
-        stub(self.bin, "gh", '#!/bin/sh\n'
-             'case "$*" in *--help*) exit 0 ;; "auth status") exit 0 ;; esac\n'
-             f'echo "$*" > {self.tmp}/gh-args\nexit 0\n')
-        done = self.run_install(self.local_env(url), self.path_with("curl"))
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertIn("attestation verified", done.stdout)
-        args = (self.tmp / "gh-args").read_text()
-        self.assertIn("--repo risingmoonscholar/etudes", args)
-        self.assertIn("--signer-workflow risingmoonscholar/etudes/.github/workflows/release.yml", args)
+        for version in ("2.51.0", "2.83.1"):
+            with self.subTest(gh=version):
+                shutil.rmtree(self.dest, ignore_errors=True)
+                record = self.tmp / f"gh-args-{version}"
+                stub(self.bin, "gh", gh_stub(version, record=record))
+                done = self.run_install(self.local_env(url), self.path_with("curl"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("attestation verified", done.stdout)
+                args = record.read_text()
+                self.assertIn("--repo risingmoonscholar/etudes", args)
+                self.assertIn("--signer-workflow risingmoonscholar/etudes/.github/workflows/release.yml", args)
 
-    def wget_stub(self, extra_stderr=""):
-        """A wget that serves https://example.invalid/ from the fake release."""
-        site = self.tmp / "site"
-        return stub(self.bin, "wget", f'''#!/bin/sh
-out=""; url=""
-while [ $# -gt 0 ]; do
-  case "$1" in -O) out=$2; shift 2 ;; -*) shift ;; *) url=$1; shift ;; esac
-done
-path=${{url#https://example.invalid/}}
-path=${{path%%\\?*}}
-printf '  HTTP/1.1 302 Found\\n{extra_stderr}  HTTP/1.1 200 OK\\n' >&2
-[ -f "{site}/$path" ] || exit 8
-cp "{site}/$path" "$out"
-''')
-
-    def https_env(self):
-        return {"ETUDES_RELEASES_URL": "https://example.invalid",
-                "ETUDES_API_URL": "https://example.invalid/api"}
-
-    def test_wget_installs_when_redirects_stay_https(self):
+    def test_without_curl_it_says_how_to_get_curl_and_installs_nothing(self):
         (self.tmp / "site").mkdir()
         make_release(self.tmp / "site")
-        self.wget_stub("  Location: https://objects.example/x\\n")
-        done = self.run_install(self.https_env(), self.path_with())
-        self.assertEqual(done.returncode, 0, done.stderr)
-        self.assertNotIn("not limited to https", done.stdout)
-        self.assertTrue((self.dest / "etudes").is_file())
-
-    def test_wget_refuses_a_redirect_to_http(self):
-        (self.tmp / "site").mkdir()
-        make_release(self.tmp / "site")
-        self.wget_stub("  Location: http://objects.example/x\\n")
-        done = self.run_install(self.https_env(), self.path_with())
+        # A wget on PATH is never used.
+        marker = self.tmp / "wget-ran"
+        stub(self.bin, "wget", f"#!/bin/sh\ntouch {marker}\nexit 0\n")
+        path = self.path_with("touch")
+        self.assertIsNone(shutil.which("curl", path=path))
+        done = self.run_install({"ETUDES_RELEASES_URL": "https://example.invalid",
+                                 "ETUDES_API_URL": "https://example.invalid/api"}, path)
         self.assertEqual(done.returncode, 1)
-        self.assertIn("redirected to http://objects.example/x, which is not https", done.stderr)
-        self.assertFalse((self.dest / "etudes").exists())
+        self.assertEqual(done.stdout, "")
+        self.assertIn("needs curl to download the release, and curl is not installed", done.stderr)
+        for command in ("apt-get install curl", "dnf install curl", "apk add curl",
+                        "pacman -S curl", "zypper install curl"):
+            self.assertIn(command, done.stderr)
+        self.assertIn("https://github.com/risingmoonscholar/etudes#download-and-check-a-build-by-hand",
+                      done.stderr)
+        self.assertIn("Nothing was installed.", done.stderr)
+        self.assertFalse(marker.exists())
+        self.assertFalse(self.dest.exists())
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), [])
 
-    def test_wget_that_skips_tls_certificate_checks_is_refused(self):
-        (self.tmp / "site").mkdir()
-        make_release(self.tmp / "site")
-        self.wget_stub("wget: note: TLS certificate validation not implemented\\n")
-        done = self.run_install(self.https_env(), self.path_with())
-        self.assertEqual(done.returncode, 1)
-        self.assertIn("does not check TLS certificates", done.stderr)
-        self.assertFalse((self.dest / "etudes").exists())
+    def test_the_by_hand_link_names_a_readme_heading(self):
+        text = INSTALL.read_text()
+        anchor = re.search(r"#([a-z-]+)$", re.search(r"^BY_HAND=(\S+)$", text, re.M).group(1)).group(1)
+        headings = [re.sub(r"[^a-z0-9 -]", "", line.lstrip("#").strip().lower()).replace(" ", "-")
+                    for line in (ROOT / "README.md").read_text().splitlines() if line.startswith("#")]
+        self.assertIn(anchor, headings)
+
+    def test_member_order_and_nested_members_do_not_change_the_version(self):
+        # RFC 8259 leaves object members unordered. A prerelease whose draft and
+        # prerelease members come before tag_name, and a nested object with a
+        # tag_name of its own, must not be read as a published release.
+        def reordered(tag, draft, prerelease):
+            return {"prerelease": prerelease, "draft": draft,
+                    "assets": [{"tag_name": "etudes-v8.0.0", "draft": False, "prerelease": False}],
+                    "body": "x, {\"tag_name\": \"etudes-v7.0.0\"} \\",
+                    "tag_name": tag}
+        listing = [reordered("etudes-v0.9.0", False, True),
+                   reordered("etudes-v0.6.0", False, False),
+                   {"draft": "false", "prerelease": False, "tag_name": "etudes-v0.7.0"},
+                   reordered("etudes-v0.5.10", False, False)]
+        for indent in (None, 2):
+            with self.subTest(indent=indent):
+                site = self.tmp / f"site-{indent}"
+                site.mkdir()
+                make_release(site)
+                (site / "api/releases").write_text(json.dumps(listing, indent=indent))
+                server = Server(site)
+                self.addCleanup(server.close)
+                done = self.run_install(self.local_env(server.url), self.path_with("curl"))
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("installing etudes 0.6.0", done.stdout)
 
     def test_no_published_etudes_release_names_etudes_version(self):
         (self.tmp / "site").mkdir()
@@ -271,8 +334,9 @@ cp "{site}/$path" "$out"
 
     def test_curl_limits_redirects_to_https_for_an_https_source(self):
         text = INSTALL.read_text()
-        self.assertIn('curl --proto "$protos" --proto-redir "$protos"', text)
+        self.assertIn('curl --proto "$protos" --proto-redir "$protos" --tlsv1.2', text)
         self.assertIn('protos="=https"', text)
+        self.assertNotIn("wget", re.sub(r"^\s*#.*$", "", text, flags=re.M))
 
     def test_a_truncated_download_runs_nothing(self):
         # Everything runs from main(), called on the last line. Every prefix
