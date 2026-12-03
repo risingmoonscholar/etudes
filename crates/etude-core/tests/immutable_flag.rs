@@ -1,13 +1,12 @@
-//! The immutable flag (`chflags uchg`, `UF_IMMUTABLE`): a locked file or
-//! folder is held by the scan from the metadata it already has, apply checks
-//! the flag again just before each move, a locked destination folder refuses
-//! the plan before anything moves, and undo leaves a held item where it was.
-#![cfg(target_os = "macos")]
+//! The immutable flag (`chflags uchg`/`UF_IMMUTABLE` on macOS;
+//! `chattr +i`/`FS_IMMUTABLE_FL` and `chattr +a`/`FS_APPEND_FL` on Linux):
+//! a locked file or folder is held by the scan, apply checks the flag again
+//! just before each move, a locked root/destination folder refuses the plan
+//! before anything moves, and undo leaves a held item where it was.
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
-use std::ffi::CString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use etude_core::apply::{self, ApplyError};
@@ -15,41 +14,144 @@ use etude_core::journal::{EntryState, Journal, Sealer};
 use etude_core::plan::{self, Group, Plan, Signal};
 use etude_core::scan::{self, ScanConfig};
 
-unsafe extern "C" {
-    fn chflags(path: *const std::ffi::c_char, flags: u32) -> i32;
-}
+#[cfg(target_os = "macos")]
+mod platform_lock {
+    use std::ffi::CString;
+    use std::fs;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
 
-const UF_IMMUTABLE: u32 = 0x0000_0002;
+    unsafe extern "C" {
+        fn chflags(path: *const std::ffi::c_char, flags: u32) -> i32;
+    }
 
-fn set_flags(path: &Path, flags: u32) {
-    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
-    // SAFETY: a valid C string; chflags reads it and nothing else.
-    let rc = unsafe { chflags(c.as_ptr(), flags) };
-    assert_eq!(rc, 0, "could not change flags on {}", path.display());
-}
+    const UF_IMMUTABLE: u32 = 0x0000_0002;
 
-fn lock_path(path: &Path) {
-    set_flags(path, UF_IMMUTABLE);
-}
+    fn set_flags(path: &Path, flags: u32) {
+        let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+        // SAFETY: a valid C string; chflags reads it and nothing else.
+        let rc = unsafe { chflags(c.as_ptr(), flags) };
+        assert_eq!(rc, 0, "could not change flags on {}", path.display());
+    }
 
-/// Clear the flag everywhere under `dir`, so the fixture can be removed.
-fn unlock_tree(dir: &Path) {
-    let c = CString::new(dir.as_os_str().as_bytes()).unwrap();
-    // SAFETY: as above; a failure here only means the path is already gone.
-    unsafe { chflags(c.as_ptr(), 0) };
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                unlock_tree(&path);
-            } else {
-                let c = CString::new(path.as_os_str().as_bytes()).unwrap();
-                // SAFETY: as above.
-                unsafe { chflags(c.as_ptr(), 0) };
+    pub fn try_lock_path(path: &Path) -> bool {
+        set_flags(path, UF_IMMUTABLE);
+        true
+    }
+
+    /// Clear the flag everywhere under `dir`, so the fixture can be removed.
+    pub fn unlock_tree(dir: &Path) {
+        let c = CString::new(dir.as_os_str().as_bytes()).unwrap();
+        // SAFETY: as above; a failure here only means the path is already gone.
+        unsafe { chflags(c.as_ptr(), 0) };
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    unlock_tree(&path);
+                } else {
+                    let c = CString::new(path.as_os_str().as_bytes()).unwrap();
+                    // SAFETY: as above.
+                    unsafe { chflags(c.as_ptr(), 0) };
+                }
             }
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+mod platform_lock {
+    use etude_core::linux_iflags::{
+        FS_APPEND_FL, FS_IMMUTABLE_FL, FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, LOCK_FLAGS,
+    };
+    use std::ffi::c_int;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    #[cfg(not(any(target_env = "musl", target_os = "android")))]
+    type IoctlRequest = core::ffi::c_ulong;
+    #[cfg(any(target_env = "musl", target_os = "android"))]
+    type IoctlRequest = c_int;
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
+    }
+
+    fn set_flag_bits(path: &Path, add: u32, clear: u32) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let mut flags: c_int = 0;
+        // SAFETY: valid fd and 32-bit `c_int` buffer per ioctl_iflags(2).
+        if unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                FS_IOC_GETFLAGS as IoctlRequest,
+                &mut flags,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut updated = (((flags as u32) & !clear) | add) as c_int;
+        // SAFETY: valid fd and 32-bit `c_int` buffer per ioctl_iflags(2).
+        if unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                FS_IOC_SETFLAGS as IoctlRequest,
+                &mut updated,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn try_lock_with(path: &Path, flag: u32) -> bool {
+        match set_flag_bits(path, flag, 0) {
+            Ok(()) => true,
+            Err(err) => {
+                if std::env::var_os("ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS").is_some() {
+                    panic!(
+                        "ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS is set, but FS_IOC_SETFLAGS failed on {}: {err}",
+                        path.display()
+                    );
+                }
+                eprintln!(
+                    "skipping Linux immutable test (needs CAP_LINUX_IMMUTABLE on a supporting filesystem): {err}"
+                );
+                false
+            }
+        }
+    }
+
+    pub fn try_lock_path(path: &Path) -> bool {
+        try_lock_with(path, FS_IMMUTABLE_FL)
+    }
+
+    pub fn try_lock_append(path: &Path) -> bool {
+        try_lock_with(path, FS_APPEND_FL)
+    }
+
+    /// Clear immutable/append-only flags everywhere under `dir`, so the fixture
+    /// can be removed.
+    pub fn unlock_tree(dir: &Path) {
+        let _ = set_flag_bits(dir, 0, LOCK_FLAGS);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    unlock_tree(&path);
+                } else {
+                    let _ = set_flag_bits(&path, 0, LOCK_FLAGS);
+                }
+            }
+        }
+    }
+}
+
+use platform_lock::{try_lock_path, unlock_tree};
 
 fn lock() -> MutexGuard<'static, ()> {
     static L: OnceLock<Mutex<()>> = OnceLock::new();
@@ -147,7 +249,9 @@ fn state_of(journal: &Journal, name: &str) -> EntryState {
 fn the_scan_holds_a_locked_file_and_counts_it_without_its_name() {
     let _g = lock();
     let s = scene("scan", &["a.txt", "b.txt", "c.txt"]);
-    lock_path(&s.files[1]);
+    if !try_lock_path(&s.files[1]) {
+        return;
+    }
     for whole_units in [false, true] {
         let out = scan::scan(&s.root, &config(whole_units)).unwrap();
         assert_eq!(out.locked_skipped, 1, "whole_units={whole_units}");
@@ -166,7 +270,9 @@ fn the_scan_holds_a_locked_folder_whole_and_does_not_enter_it() {
     let folder = s.root.join("Keep");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("inside.txt"), b"inside").unwrap();
-    lock_path(&folder);
+    if !try_lock_path(&folder) {
+        return;
+    }
     let deep = ScanConfig {
         depth: 3,
         ..config(false)
@@ -193,7 +299,9 @@ fn a_file_locked_after_the_scan_is_held_at_move_time_and_undo_leaves_it() {
     let _g = lock();
     let s = scene("late", &["a.txt", "b.txt", "c.txt"]);
     let plan = collected(&s);
-    lock_path(&s.files[1]);
+    if !try_lock_path(&s.files[1]) {
+        return;
+    }
     let report =
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect("apply");
@@ -218,13 +326,35 @@ fn a_file_locked_after_the_scan_is_held_at_move_time_and_undo_leaves_it() {
 }
 
 #[test]
+fn a_root_folder_locked_after_planning_refuses_before_any_move() {
+    let _g = lock();
+    let s = scene("root-late", &["a.txt", "b.txt"]);
+    let plan = collected(&s);
+    if !try_lock_path(&s.root) {
+        return;
+    }
+    let failure =
+        apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
+            .expect_err("a locked root refuses");
+    assert!(
+        matches!(failure, ApplyError::DestinationLocked(_)),
+        "{failure:?}"
+    );
+    assert!(s.files.iter().all(|f| f.exists()), "nothing moved");
+    assert!(!s.root.join("Collected").exists());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn a_destination_folder_locked_after_planning_refuses_before_any_move() {
     let _g = lock();
     let s = scene("dest", &["a.txt", "b.txt"]);
     let destination = s.root.join("Collected");
     fs::create_dir(&destination).unwrap();
     let plan = collected(&s);
-    lock_path(&destination);
+    if !try_lock_path(&destination) {
+        return;
+    }
     let failure =
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect_err("a locked destination refuses");
@@ -247,7 +377,9 @@ fn a_destination_folder_locked_at_planning_holds_its_group() {
     let s = scene("planned", &names);
     let destination = s.root.join("Screenshots");
     fs::create_dir(&destination).unwrap();
-    lock_path(&destination);
+    if !try_lock_path(&destination) {
+        return;
+    }
     let out = scan::scan(&s.root, &config(false)).unwrap();
     let plan = plan::build(&out);
     assert!(
@@ -262,11 +394,14 @@ fn a_destination_folder_locked_at_planning_holds_its_group() {
     assert_eq!(plan.locked_skipped, 4);
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_tag_plan_never_tags_a_locked_file() {
     let _g = lock();
     let s = scene("tags", &["a.txt", "b.txt", "c.txt"]);
-    lock_path(&s.files[1]);
+    if !try_lock_path(&s.files[1]) {
+        return;
+    }
     let out = scan::scan(&s.root, &config(false)).unwrap();
     let specs = plan::validate_tag_maps(&[("txt".into(), "Notes".into())]).unwrap();
     let mut plan = plan::build_tags(&out, &specs, None);
@@ -280,10 +415,46 @@ fn a_tag_plan_never_tags_a_locked_file() {
             .all(|g| !g.members.iter().any(|m| m == &s.files[1])),
         "the locked file is not in any tag group"
     );
-    lock_path(&s.files[2]);
+    if !try_lock_path(&s.files[2]) {
+        return;
+    }
     let report =
         apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
             .expect("apply");
     assert_eq!(report.tagged, 1);
     assert_eq!(report.held_locked, 1);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn append_only_files_and_folders_are_held_like_immutable() {
+    let _g = lock();
+    let s = scene("append", &["a.txt", "b.txt", "c.txt"]);
+    let folder = s.root.join("AppendDir");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("inside.txt"), b"inside").unwrap();
+    if !platform_lock::try_lock_append(&s.files[1]) {
+        return;
+    }
+    assert!(platform_lock::try_lock_append(&folder));
+
+    let deep = ScanConfig {
+        depth: 3,
+        ..config(false)
+    };
+    let out = scan::scan(&s.root, &deep).unwrap();
+    assert_eq!(out.locked_skipped, 2);
+    let names: Vec<_> = out.entries.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(names, ["a.txt", "c.txt"]);
+
+    // Late append-only lock after scan is also held at move time.
+    let plan = collected(&s);
+    assert!(platform_lock::try_lock_append(&s.files[2]));
+    let report =
+        apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
+            .expect("apply");
+    assert_eq!(report.moved, 1);
+    assert_eq!(report.held_locked, 1);
+    assert!(s.files[1].exists() && s.files[2].exists());
+    assert!(s.root.join("Collected/a.txt").exists());
 }

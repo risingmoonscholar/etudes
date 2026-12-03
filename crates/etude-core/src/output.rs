@@ -174,7 +174,10 @@ fn reading<T>(path: &Path, read: impl Fn() -> io::Result<T>) -> io::Result<T> {
         outcome
     }
     #[cfg(not(target_os = "macos"))]
-    Err(denied)
+    {
+        let _ = path;
+        Err(denied)
+    }
 }
 
 /// Every path under `dir`, a folder before its contents, in name order.

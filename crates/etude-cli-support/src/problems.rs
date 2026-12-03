@@ -321,6 +321,12 @@ pub fn denied_advice(
     locked.sort();
     locked.dedup();
     let Some(first) = locked.first() else {
+        #[cfg(target_os = "linux")]
+        return Some(format!(
+            "A file may be locked. {UNLOCK}\n       See which with: lsattr -R {}\n       If none is locked, check file ownership, mount options, or security policy.",
+            crate::quoted_path(within),
+        ));
+        #[cfg(not(target_os = "linux"))]
         return Some(format!(
             "A file may be locked. {UNLOCK}\n       See which with: find {} -flags +uchg\n       If none is locked, macOS may be blocking the app running this command. Check System Settings > Privacy & Security > Files & Folders for that app.",
             crate::quoted_path(within),
@@ -361,10 +367,18 @@ fn locked_advice(count: usize, folder: &Path, system: bool, work: LockedWork) ->
     format!("{items} locked, and {why}. {}", unlock_step(folder))
 }
 
+#[cfg(not(target_os = "linux"))]
 pub const UNLOCK: &str =
     "In Finder, choose Get Info and clear Locked, or run chflags nouchg on the item.";
+#[cfg(target_os = "linux")]
+pub const UNLOCK: &str = "Run sudo chattr -i on the item (or sudo chattr -a if it is append-only).";
+
+#[cfg(not(target_os = "linux"))]
 pub const UNLOCK_FOLDER: &str =
     "In Finder, choose Get Info and clear Locked, or run chflags nouchg on the folder.";
+#[cfg(target_os = "linux")]
+pub const UNLOCK_FOLDER: &str =
+    "Run sudo chattr -i on the folder (or sudo chattr -a if it is append-only).";
 
 /// How to clear a lock. Scans count locked items without naming them, so the
 /// step also finds them.
@@ -375,23 +389,48 @@ pub fn unlock_step(folder: &Path) -> String {
 /// The same step for items that sit in several folders.
 pub fn unlock_step_in(folders: &[std::path::PathBuf]) -> String {
     let folders: Vec<String> = folders.iter().map(|f| crate::quoted_path(f)).collect();
-    format!(
-        "{UNLOCK}\n       See which with: find {} -flags +uchg",
-        folders.join(" ")
-    )
+    #[cfg(target_os = "linux")]
+    {
+        format!(
+            "{UNLOCK}\n       See which with: lsattr -R {}",
+            folders.join(" ")
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "{UNLOCK}\n       See which with: find {} -flags +uchg",
+            folders.join(" ")
+        )
+    }
 }
 
 /// The system flag: Finder and `nouchg` cannot clear it, and `+uchg` cannot find it.
+/// On Linux, both immutable and append-only require `CAP_LINUX_IMMUTABLE` (root),
+/// so `unlock_step` already gives the `sudo chattr` command.
 fn system_unlock_step(folder: &Path) -> String {
-    format!(
-        "An administrator can clear it with sudo chflags noschg on the item.\n       See which with: find {} -flags +schg",
-        crate::quoted_path(folder)
-    )
+    #[cfg(target_os = "linux")]
+    {
+        unlock_step(folder)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        format!(
+            "An administrator can clear it with sudo chflags noschg on the item.\n       See which with: find {} -flags +schg",
+            crate::quoted_path(folder)
+        )
+    }
 }
 
 /// The steps for what a scan held: `system` of the `count` items carry the
 /// system flag. Only the steps that apply are printed.
 pub fn locked_steps(folder: &Path, count: usize, system: usize) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = (count, system);
+        unlock_step(folder)
+    }
+    #[cfg(not(target_os = "linux"))]
     if system == 0 {
         unlock_step(folder)
     } else if system >= count {
@@ -835,17 +874,35 @@ mod tests {
         let eperm = std::io::Error::from_raw_os_error(1);
         let advice = move_denied_advice(&eperm, &[], Path::new("/nowhere")).unwrap();
         let locked = advice.find("may be locked").unwrap();
-        let privacy = advice.find("Privacy & Security").unwrap();
-        assert!(locked < privacy, "{advice}");
-        assert!(
-            advice.contains("find '/nowhere' -flags +uchg"),
-            "no locked item in the plan still gets the step that finds it: {advice}"
-        );
-        let quoted = move_denied_advice(&eperm, &[], Path::new("/no where/it's")).unwrap();
-        assert!(
-            quoted.contains("find '/no where/it'\\''s' -flags +uchg"),
-            "{quoted}"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(advice.contains("sudo chattr -i"), "{advice}");
+            assert!(advice.contains("lsattr -R '/nowhere'"), "{advice}");
+            assert!(!advice.contains("Finder"), "{advice}");
+            assert!(!advice.contains("chflags"), "{advice}");
+            assert!(!advice.contains("Privacy & Security"), "{advice}");
+            let fallback = advice.find("If none is locked").unwrap();
+            assert!(locked < fallback, "{advice}");
+            let quoted = move_denied_advice(&eperm, &[], Path::new("/no where/it's")).unwrap();
+            assert!(
+                quoted.contains("lsattr -R '/no where/it'\\''s'"),
+                "{quoted}"
+            );
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let privacy = advice.find("Privacy & Security").unwrap();
+            assert!(locked < privacy, "{advice}");
+            assert!(
+                advice.contains("find '/nowhere' -flags +uchg"),
+                "no locked item in the plan still gets the step that finds it: {advice}"
+            );
+            let quoted = move_denied_advice(&eperm, &[], Path::new("/no where/it's")).unwrap();
+            assert!(
+                quoted.contains("find '/no where/it'\\''s' -flags +uchg"),
+                "{quoted}"
+            );
+        }
         let eacces = std::io::Error::from_raw_os_error(13);
         let modes = move_denied_advice(&eacces, &[], Path::new("/nowhere")).unwrap();
         assert!(modes.contains("ls -ld"), "{modes}");
@@ -854,14 +911,24 @@ mod tests {
         assert!(move_denied_advice(&enoent, &[], Path::new("/nowhere")).is_none());
         let plain = locked_advice(2, Path::new("/nowhere"), false, LockedWork::Move);
         assert!(plain.starts_with("2 items are locked"), "{plain}");
-        assert!(plain.contains("chflags nouchg"), "{plain}");
-        assert!(plain.contains("-flags +uchg"), "{plain}");
-        // Finder and nouchg cannot clear the system flag, and +uchg cannot find it.
-        let system = locked_advice(1, Path::new("/nowhere"), true, LockedWork::Move);
-        assert!(system.contains("sudo chflags noschg"), "{system}");
-        assert!(system.contains("-flags +schg"), "{system}");
-        assert!(!system.contains("nouchg"), "{system}");
-        assert!(!system.contains("+uchg"), "{system}");
+        #[cfg(target_os = "linux")]
+        {
+            assert!(plain.contains("sudo chattr -i"), "{plain}");
+            assert!(plain.contains("lsattr -R '/nowhere'"), "{plain}");
+            assert!(!plain.contains("chflags"), "{plain}");
+            assert!(!plain.contains("Finder"), "{plain}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(plain.contains("chflags nouchg"), "{plain}");
+            assert!(plain.contains("-flags +uchg"), "{plain}");
+            // Finder and nouchg cannot clear the system flag, and +uchg cannot find it.
+            let system = locked_advice(1, Path::new("/nowhere"), true, LockedWork::Move);
+            assert!(system.contains("sudo chflags noschg"), "{system}");
+            assert!(system.contains("-flags +schg"), "{system}");
+            assert!(!system.contains("nouchg"), "{system}");
+            assert!(!system.contains("+uchg"), "{system}");
+        }
 
         let tag = locked_advice(1, Path::new("/nowhere"), false, LockedWork::TagApply);
         assert!(tag.starts_with("1 file is locked, and a locked file cannot take a new tag."));
@@ -870,12 +937,22 @@ mod tests {
         assert!(!tag.contains("moved"), "{tag}");
 
         let folder = Path::new("/nowhere");
-        let user_only = locked_steps(folder, 2, 0);
-        assert!(user_only.contains("nouchg") && !user_only.contains("noschg"));
-        let system_only = locked_steps(folder, 2, 2);
-        assert!(system_only.contains("noschg") && !system_only.contains("nouchg"));
-        let both = locked_steps(folder, 2, 1);
-        assert!(both.contains("+uchg") && both.contains("+schg"));
+        #[cfg(target_os = "linux")]
+        {
+            let step = locked_steps(folder, 2, 0);
+            assert!(step.contains("sudo chattr -i") && step.contains("lsattr -R"));
+            assert_eq!(locked_steps(folder, 2, 1), step);
+            assert_eq!(locked_steps(folder, 2, 2), step);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let user_only = locked_steps(folder, 2, 0);
+            assert!(user_only.contains("nouchg") && !user_only.contains("noschg"));
+            let system_only = locked_steps(folder, 2, 2);
+            assert!(system_only.contains("noschg") && !system_only.contains("nouchg"));
+            let both = locked_steps(folder, 2, 1);
+            assert!(both.contains("+uchg") && both.contains("+schg"));
+        }
     }
 
     use super::*;
