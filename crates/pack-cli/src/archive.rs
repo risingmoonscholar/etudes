@@ -1,13 +1,16 @@
 //! The archive bytes: a deterministic tar stream, compressed by
-//! a trusted system `gzip -n -6 -c` (resolved from `/usr/bin` then `/bin`,
-//! never `$PATH`) or not at all, hashed as it is written.
+//! a trusted system `gzip -n -6 -c` (resolved from `/usr/bin`, `/bin`, or
+//! `/run/current-system/sw/bin`, never `$PATH`) or not at all, hashed as it
+//! is written.
 //!
 //! Files are read on the command thread, so the read receipt counts them.
 //! For `.tar.gz` a second thread copies gzip's output to the file and hashes
-//! it; gzip runs with an empty environment (`GZIP` in it would change the
-//! level) and `-n`, so no name or time reaches the gzip header. Both GNU/BSD
-//! gzip and BusyBox gzip (verified in BusyBox 1.36.1 `archival/gzip.c`) accept
-//! `-n -6 -c` and omit filenames and timestamps (`mtime = 0`).
+//! it; gzip runs with the fixed child environment from `system_tool`
+//! (`PATH` set to the trusted system directories and `LC_ALL=C`, clearing
+//! `GZIP` and all other inherited variables) and `-n`, so no name or time
+//! reaches the gzip header. Both GNU/BSD gzip and BusyBox gzip (verified in
+//! BusyBox 1.36.1 `archival/gzip.c`) accept `-n -6 -c` and omit filenames
+//! and timestamps (`mtime = 0`).
 
 use crate::tar;
 use crate::walk::{Item, Kind};
@@ -15,7 +18,7 @@ use etude_core::sha256::Sha256;
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 use etude_cli_support::system_tool::{self, SystemTool};
 
@@ -201,13 +204,7 @@ fn gzip(items: &[Item], file: &mut File) -> Result<Written, WriteError> {
     let gzip_tool = system_tool::resolve(SystemTool::Gzip)
         .map_err(|error| WriteError::Compressor(error.to_string()))?;
     let gzip_label = etude_cli_support::shown(&gzip_tool.path);
-    let mut command = Command::new(&gzip_tool.path);
-    // gzip gets an empty environment: it reads options from one otherwise.
-    // Each variable is removed by name; the test-key check reserves the
-    // one-call form for runs of this project's own tools.
-    for (name, _) in std::env::vars_os() {
-        command.env_remove(name);
-    }
+    let mut command = gzip_tool.command();
     let mut child = command
         .args(["-n", "-6", "-c"])
         .stdin(Stdio::piped())

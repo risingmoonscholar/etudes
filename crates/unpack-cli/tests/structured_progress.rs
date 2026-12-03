@@ -13,11 +13,19 @@ use test_tool::keyed_tool;
 const UNPACK: &str = env!("CARGO_BIN_EXE_unpack");
 
 fn tool(program: &str, args: &[&str], cwd: &Path) {
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .unwrap();
+    let status = match Command::new(program).args(args).current_dir(cwd).status() {
+        Ok(status) => status,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && (program == "zip" || program == "/usr/bin/zip") =>
+        {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("fixture tool {program} failed to start: {err}"),
+    };
     assert!(status.success(), "{program} {args:?}");
 }
 
@@ -62,7 +70,7 @@ fn every_format_reports_exactly_the_members_it_listed_and_implicit_parents_add_n
         let mut args = vec![flags.to_string(), archive.display().to_string()];
         args.append(&mut names);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        tool("/usr/bin/tar", &args, &dir.join("source"));
+        tool("tar", &args, &dir.join("source"));
         let output = dir.join("out");
         let run = unpack(&[
             archive.to_str().unwrap(),
@@ -91,11 +99,7 @@ fn every_format_reports_exactly_the_members_it_listed_and_implicit_parents_add_n
 fn a_zip_counts_its_listed_directories_and_files() {
     let dir = ProbeDir::new("zip");
     tree(&dir, 5);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     let archive = dir.join("a.zip");
     let listed = unpack(&[archive.to_str().unwrap(), "--list", "--progress-json"]);
     // 5 files, plus deep/, deep/er/ and three numbered folders.
@@ -364,11 +368,7 @@ fn a_bare_gzip_is_one_member_and_not_complete_while_it_is_still_being_written() 
 fn stdout_and_the_result_keep_their_shape_with_the_flag() {
     let dir = ProbeDir::new("clean");
     tree(&dir, 3);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     let archive = dir.join("a.zip");
     let plain = |flag: &[&str], out: &str| {
         let mut args = vec![archive.to_str().unwrap().to_string()];
@@ -472,11 +472,7 @@ fn an_unknown_option_names_the_progress_flag_among_the_ones_that_work() {
 fn a_destination_that_exists_is_found_after_work_began_so_it_ends_in_error() {
     let dir = ProbeDir::new("destination-exists");
     tree(&dir, 1);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     std::fs::create_dir(dir.join("out")).unwrap();
     let run = unpack(&[
         dir.join("a.zip").to_str().unwrap(),
@@ -552,12 +548,22 @@ fn slow_zip(dir: &ProbeDir, members: usize) -> std::path::PathBuf {
         std::fs::write(source.join(&name), &chunk).unwrap();
         names.push(name);
     }
-    let mut command = Command::new("/usr/bin/zip");
+    let mut command = Command::new("zip");
     command
         .args(["-0", "-q", "../a.zip"])
         .args(&names)
         .current_dir(&source);
-    assert!(command.status().unwrap().success());
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("zip fixture failed to start: {err}"),
+    };
+    assert!(status.success());
     dir.join("a.zip")
 }
 

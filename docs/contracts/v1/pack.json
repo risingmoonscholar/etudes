@@ -212,7 +212,7 @@
         "XDG_STATE_HOME",
         "ETUDE_JOURNAL_KEY"
       ],
-      "subprocess_environment": "cleared_for_gzip;_inherited_by_/usr/bin/security_(macos_only)"
+      "subprocess_environment": "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_(macos_only)"
     },
     "mutation_scope": {
       "operations": [
@@ -257,7 +257,7 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin_or_/bin/gzip_for_tar.gz_and_tgz_only_(never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_for_tar.gz_and_tgz_only_(never_path)",
         "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)"
       ],
       "subprocess_network_verified": false
@@ -360,7 +360,7 @@
         "regular_file",
         "directory"
       ],
-      "compression": "tar.gz_and_tgz:_/usr/bin_or_/bin/gzip_-n_-6_-c_with_an_empty_environment_(never_path);_tar:_none",
+      "compression": "tar.gz_and_tgz:_/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-n_-6_-c_with_fixed_PATH_and_LC_ALL=C_(never_path);_tar:_none",
       "reproducible": "same_paths_bytes_and_execute_bits_give_the_same_archive_bytes_with_the_same_gzip",
       "digest": "sha256_of_the_published_bytes_computed_while_writing;_sha256_of_each_file_while_reading",
       "format_dispatch": "output_suffix_case_insensitive;_default_./SOURCE-NAME.tar.gz,_or_SOURCE/../SOURCE-NAME.tar.gz_when_the_working_folder_is_inside_SOURCE;_any_other_suffix_is_unsupported_format"

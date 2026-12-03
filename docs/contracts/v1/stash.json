@@ -318,7 +318,6 @@
       "default_user_content": "metadata_only",
       "content_exceptions": [
         "cross_device_copy",
-        "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
         "journal_fingerprint_prefixes",
         "explicit_selection_path_list_bytes"
       ],

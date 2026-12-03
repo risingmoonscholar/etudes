@@ -1394,8 +1394,20 @@ mod tests {
         let root = "/etc";
         assert!(line(root).contains(&format!("{root} is a system folder")));
         assert!(line(&format!("{root}/x")).contains(&format!("{root}/x is inside {root}")));
-        assert!(line("/a/Library/b").contains("is inside a folder named Library"));
-        assert!(line("/a/Library").contains("is a folder named Library"));
+        #[cfg(target_os = "macos")]
+        {
+            assert!(line("/a/Library/b").contains("is inside a folder named Library"));
+            assert!(line("/a/Library").contains("is a folder named Library"));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            assert!(line("/a/.local/share/Trash/files").contains("is inside a folder named Trash"));
+            assert!(line("/a/.local/share/Trash").contains("is a folder named Trash"));
+            assert!(
+                line("/mnt/usb/.Trash-1000/files").contains("is inside a folder named .Trash-1000")
+            );
+            assert!(line("/mnt/usb/.Trash-1000").contains("is a folder named .Trash-1000"));
+        }
         assert!(line("/a/node_modules/b").contains("a folder named node_modules"));
     }
 

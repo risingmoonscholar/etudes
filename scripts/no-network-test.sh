@@ -105,6 +105,7 @@ echo "==> building (outside the sandbox; the claim is about runtime)"
 cargo build --tests --quiet
 
 # ---------------------------------------------------------------- step 3 of 3
+status=0
 if [ "$OS" = Darwin ]; then
   echo "==> running the suite with networking denied (excluding process-control witness)"
   # Seatbelt hides child-process enumeration from this one process-control
@@ -132,9 +133,8 @@ if [ "$OS" = Darwin ]; then
     }
 else
   echo "==> running the full suite inside an isolated network namespace"
-  run_denied cargo test --offline --quiet
+  run_denied cargo test --offline --quiet || status=$?
 fi
-status=$?
 
 if [ $status -eq 0 ]; then
     echo

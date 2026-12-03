@@ -84,20 +84,29 @@ and the previous operation has stopped before removing it. A matching name
 alone cannot authorize automatic deletion.
 
 If publication finished before the kill, the original and destination can
-both exist. For the first unrecorded move, undo and pop compare the two
-regular files by size and then by every byte. They recheck their identities
-and timestamps before removing a redundant copy. If the files differ, the
-tools give both paths and a quoted `cmp --` command.
+both exist as regular files. Even identical files or two links to one inode
+could be an `EEXIST` collision, so the journal authorizes neither removal:
+undo and pop never delete either copy and do not compare their bytes. For
+that first unrecorded move, they keep both files, record a move notice
+(`Possible interrupted copy. Both files were kept.`), print both paths with
+a shell-quoted `rm --` command to run after manual verification, mark the
+unstarted suffix of planned entries as held, save the journal, and continue
+restoring earlier recorded moves.
 
 **Access checks.** The copy must preserve the Linux owner and group. Linux
 vfat, msdos and exFAT supply permissions from the mount. Moving to one of
 these volumes accepts that policy, including directory write access on mounts
-with mask 0000. If the effective mode adds group or other read access, the
-CLI and JSON identify the item as “readable by everyone on this computer at
-the destination”. The tools check the completed inode's effective mode, size
-and timestamps, and reread the source and copy before removing the original.
-The journal records the effective copied modification time when its seconds
-differ. [Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),
+with mask 0000. Whenever the effective mode grants new group or other read,
+write or execute bits, the CLI and JSON (`details.move_notices`) report the
+newly granted access (`readable`, `writable`, `executable`, or combinations
+of them) and who gained it (`everyone on this computer`, `the file's group`
+or `other users` at the destination). After copying, syncing and publishing,
+the tools check the completed inode's ownership, effective mode, link count,
+size and timestamps (without rereading source or copy bytes) before removing
+the original. The sealed `done` journal frame stays at its released three
+fields; recovery accounts for FAT and exFAT timestamp rounding, range limits
+and mount timezone offsets against the original recorded modification time.
+[Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),
 [FAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/fat/file.c#L421-L455),
 [exFAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/exfat/file.c#L107-L142),
 [FAT timestamps](https://github.com/torvalds/linux/blob/v6.14/fs/fat/misc.c#L259-L286)

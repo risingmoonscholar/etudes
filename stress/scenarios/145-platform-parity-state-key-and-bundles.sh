@@ -64,10 +64,10 @@ assert_eq True "$(field "$W/contract-sweep.json" '"XDG_DATA_HOME" in r["details"
   "sweep contract declares XDG_DATA_HOME for Linux Trash checks"
 assert_eq True "$(field "$W/contract-stash.json" '"XDG_DATA_HOME" in r["details"]["observation_scope"]["environment"]')" \
   "stash contract declares XDG_DATA_HOME for Linux Trash checks"
-assert_eq True "$(field "$W/contract-unpack.json" 'any("/usr/bin_or_/bin/tar" in s for s in r["details"]["network"]["subprocesses"])')" \
-  "unpack contract declares trusted /usr/bin or /bin tool resolution"
-assert_eq True "$(field "$W/contract-pack.json" 'any("/usr/bin_or_/bin/gzip" in s for s in r["details"]["network"]["subprocesses"])')" \
-  "pack contract declares trusted /usr/bin or /bin gzip resolution"
+assert_eq True "$(field "$W/contract-unpack.json" 'any("/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar" in s for s in r["details"]["network"]["subprocesses"])')" \
+  "unpack contract declares trusted /usr/bin, /bin, or /run/current-system/sw/bin tool resolution"
+assert_eq True "$(field "$W/contract-pack.json" 'any("/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip" in s for s in r["details"]["network"]["subprocesses"])')" \
+  "pack contract declares trusted /usr/bin, /bin, or /run/current-system/sw/bin gzip resolution"
 
 # 2. Copied macOS packages, bundles, and iWork directory packages stay whole at
 #    depth 2 and refuse as roots; regular .key files stay regular credentials.
@@ -130,9 +130,16 @@ assert_eq 0 "$code" "pack .tar.gz succeeds with PATH=/nonexistent (trusted gzip 
 PACK_ID="$(field "$W/pack.json" 'r["details"]["undo"]["id"]')"
 
 PATH="/nonexistent" "$UNPACK" "$W/parity.tar.gz" --into "$W/parity-out" --json >"$W/unpack.json" 2>"$W/unpack.err"; code=$?
-assert_eq 0 "$code" "unpack .tar.gz succeeds with PATH=/nonexistent (trusted tar resolution)"
+assert_eq 0 "$code" "unpack .tar.gz succeeds with PATH=/nonexistent (trusted tar and fixed child PATH)"
 UNPACK_ID="$(field "$W/unpack.json" 'r["details"]["undo"]["id"]')"
 assert_eq "hello parity" "$(cat "$W/parity-out/readme.txt")" "unpack extracted exact bytes"
+
+# Also verify bare .gz succeeds with PATH=/nonexistent (uses resolved gzip -d -c, never gunzip wrapper).
+printf 'hello bare gz\n' >"$W/bare.txt"
+gzip -c "$W/bare.txt" >"$W/bare.txt.gz"
+PATH="/nonexistent" "$UNPACK" "$W/bare.txt.gz" --into "$W/bare-out" --no-journal --json >"$W/unpack-gz.json" 2>"$W/unpack-gz.err"; code=$?
+assert_eq 0 "$code" "unpack .gz succeeds with PATH=/nonexistent (resolved gzip -d -c)"
+assert_eq "hello bare gz" "$(cat "$W/bare-out/bare.txt")" "unpack .gz extracted exact bytes"
 if [ "$(uname -s)" = "Darwin" ]; then
   assert_eq "absent_on_captured_archive" "$(field "$W/unpack.json" 'r["details"]["quarantine"]')" \
     "macOS unpack reports absent_on_captured_archive for unmarked archive"

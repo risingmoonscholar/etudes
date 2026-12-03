@@ -185,13 +185,11 @@ pub fn declaration(
                         Tool::Sweep => &[
                             "explicit_tty_consent_text_prefix",
                             "cross_device_copy",
-                            "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
                             "journal_fingerprint_prefixes",
                             "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin",
                         ],
                         Tool::Stash => &[
                             "cross_device_copy",
-                            "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
                             "journal_fingerprint_prefixes",
                             "explicit_selection_path_list_bytes",
                         ],
@@ -238,7 +236,14 @@ pub fn declaration(
                         ],
                     }),
                 ),
-                ("subprocess_environment", j::str("inherited")),
+                (
+                    "subprocess_environment",
+                    j::str(if custody {
+                        "inherited"
+                    } else {
+                        "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_(macos_only)"
+                    }),
+                ),
             ]),
         ),
         (
@@ -261,10 +266,10 @@ pub fn declaration(
                         &["/usr/bin/security_(macos_only)"]
                     } else {
                         &[
-                            "/usr/bin_or_/bin/unzip_(info-zip;_never_path)",
-                            "/usr/bin_or_/bin/tar_(never_path)",
-                            "/usr/bin_or_/bin/gunzip_(never_path)",
-                            "/usr/bin_or_/bin/df_(free_space;_never_path)",
+                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/unzip_(info-zip;_never_path)",
+                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar_(gnu_tar_or_bsdtar;_never_path)",
+                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-d_-c_(never_path)",
+                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/df_(free_space;_never_path)",
                             "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                         ]
                     }),
@@ -786,7 +791,9 @@ fn pack_declaration(version: &str) -> String {
                 ),
                 (
                     "subprocess_environment",
-                    j::str("cleared_for_gzip;_inherited_by_/usr/bin/security_(macos_only)"),
+                    j::str(
+                        "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_(macos_only)",
+                    ),
                 ),
             ]),
         ),
@@ -805,7 +812,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "subprocesses",
                     strings(&[
-                        "/usr/bin_or_/bin/gzip_for_tar.gz_and_tgz_only_(never_path)",
+                        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_for_tar.gz_and_tgz_only_(never_path)",
                         "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                     ]),
                 ),
@@ -963,7 +970,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "compression",
                     j::str(
-                        "tar.gz_and_tgz:_/usr/bin_or_/bin/gzip_-n_-6_-c_with_an_empty_environment_(never_path);_tar:_none",
+                        "tar.gz_and_tgz:_/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-n_-6_-c_with_fixed_PATH_and_LC_ALL=C_(never_path);_tar:_none",
                     ),
                 ),
                 (

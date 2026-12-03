@@ -240,7 +240,7 @@
         "XDG_STATE_HOME",
         "ETUDE_JOURNAL_KEY"
       ],
-      "subprocess_environment": "inherited"
+      "subprocess_environment": "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_(macos_only)"
     },
     "mutation_scope": {
       "operations": [
@@ -294,10 +294,10 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin_or_/bin/unzip_(info-zip;_never_path)",
-        "/usr/bin_or_/bin/tar_(never_path)",
-        "/usr/bin_or_/bin/gunzip_(never_path)",
-        "/usr/bin_or_/bin/df_(free_space;_never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/unzip_(info-zip;_never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar_(gnu_tar_or_bsdtar;_never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-d_-c_(never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/df_(free_space;_never_path)",
         "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)"
       ],
       "subprocess_network_verified": false

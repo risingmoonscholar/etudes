@@ -388,7 +388,6 @@
       "content_exceptions": [
         "explicit_tty_consent_text_prefix",
         "cross_device_copy",
-        "linux_full_byte_comparison_of_interrupted_move_and_mount_masked_copy",
         "journal_fingerprint_prefixes",
         "builtin_proposer_first_4096_bytes_of_eligible_text_files_with_--plan_and_--intent_or_--proposer_builtin"
       ],
