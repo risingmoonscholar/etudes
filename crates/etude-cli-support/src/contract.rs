@@ -241,7 +241,7 @@ pub fn declaration(
                     j::str(if custody {
                         "inherited"
                     } else {
-                        "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_(macos_only)"
+                        "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
                     }),
                 ),
             ]),
@@ -267,7 +267,7 @@ pub fn declaration(
                     } else {
                         &[
                             "/usr/bin_or_/bin_or_/run/current-system/sw/bin/unzip_(info-zip;_never_path)",
-                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar_(gnu_tar_or_bsdtar;_never_path)",
+                            "/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar_(gnu_tar_or_bsdtar_version_allowlist;_never_path)",
                             "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-d_-c_(never_path)",
                             "/usr/bin_or_/bin_or_/run/current-system/sw/bin/df_(free_space;_never_path)",
                             "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
@@ -792,7 +792,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "subprocess_environment",
                     j::str(
-                        "fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_(macos_only)",
+                        "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_gzip;_inherited_by_/usr/bin/security_for_keychain_(macos_only)",
                     ),
                 ),
             ]),

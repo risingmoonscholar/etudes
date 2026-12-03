@@ -63,10 +63,13 @@ timestamp, owner and group to zero, and omits extended attributes and ACLs.
 Directories and files with any executable bit get mode `0755`. Other files
 get `0644`. Pack writes the tar stream itself in Rust and resolves `gzip`
 only from `/usr/bin`, `/bin`, or NixOS `/run/current-system/sw/bin` (never
-`$PATH`). Gzip runs with `-n -6 -c` and a fixed child environment (`PATH` set
-to those trusted directories and `LC_ALL=C`, clearing `GZIP` and all other
-inherited variables) so the header omits the source name and time. Both
-GNU/BSD `gzip` and BusyBox `gzip` are supported.
+`$PATH`). Gzip runs with `-n -6 -c` and a cleared, fixed child environment
+(`env_clear()`, then `PATH` set to those trusted directories and `LC_ALL=C`,
+eliminating `GZIP` and all other inherited variables) so the header omits the
+source name and time. Both GNU/BSD `gzip` and BusyBox `gzip` are supported. On
+macOS, `/usr/bin/security` (invoked for the login keychain unless `--no-journal`,
+`ETUDE_JOURNAL_KEY`, or `journal.key` supplies the key) inherits the caller's
+environment.
 
 Pack writes a private temporary file beside the destination, then publishes
 the complete archive atomically. It never replaces an existing name, even

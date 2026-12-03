@@ -64,10 +64,14 @@ assert_eq True "$(field "$W/contract-sweep.json" '"XDG_DATA_HOME" in r["details"
   "sweep contract declares XDG_DATA_HOME for Linux Trash checks"
 assert_eq True "$(field "$W/contract-stash.json" '"XDG_DATA_HOME" in r["details"]["observation_scope"]["environment"]')" \
   "stash contract declares XDG_DATA_HOME for Linux Trash checks"
-assert_eq True "$(field "$W/contract-unpack.json" 'any("/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar" in s for s in r["details"]["network"]["subprocesses"])')" \
-  "unpack contract declares trusted /usr/bin, /bin, or /run/current-system/sw/bin tool resolution"
+assert_eq True "$(field "$W/contract-unpack.json" 'any("/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar" in s and "version_allowlist" in s for s in r["details"]["network"]["subprocesses"])')" \
+  "unpack contract declares trusted /usr/bin, /bin, or /run/current-system/sw/bin tar version allowlist"
+assert_eq True "$(field "$W/contract-unpack.json" '"env_clear_with_fixed_PATH" in r["details"]["observation_scope"]["subprocess_environment"] and "inherited_by_/usr/bin/security_for_keychain_(macos_only)" in r["details"]["observation_scope"]["subprocess_environment"]')" \
+  "unpack contract declares env_clear fixed env and macOS /usr/bin/security keychain exception"
 assert_eq True "$(field "$W/contract-pack.json" 'any("/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip" in s for s in r["details"]["network"]["subprocesses"])')" \
   "pack contract declares trusted /usr/bin, /bin, or /run/current-system/sw/bin gzip resolution"
+assert_eq True "$(field "$W/contract-pack.json" '"env_clear_with_fixed_PATH" in r["details"]["observation_scope"]["subprocess_environment"] and "inherited_by_/usr/bin/security_for_keychain_(macos_only)" in r["details"]["observation_scope"]["subprocess_environment"]')" \
+  "pack contract declares env_clear fixed env and macOS /usr/bin/security keychain exception"
 
 # 2. Copied macOS packages, bundles, and iWork directory packages stay whole at
 #    depth 2 and refuse as roots; regular .key files stay regular credentials.
@@ -123,16 +127,23 @@ assert_eq "keep me" "$(cat "$S/note.txt")" "stash round-trip preserves exact byt
 P="$W/pack-src"
 mkdir -p "$P"
 printf 'hello parity\n' >"$P/readme.txt"
+printf 'non-ascii parity\n' >"$P/café.txt"
 # Run pack (.tar.gz) and unpack with PATH empty/untrusted to prove neither tool
-# consults $PATH when resolving gzip or tar.
+# consults $PATH when resolving gzip or tar, and verify tar escape decoding
+# preserves non-ASCII member names under LC_ALL=C.
 PATH="/nonexistent" "$PACK" "$P" -o "$W/parity.tar.gz" --json >"$W/pack.json" 2>"$W/pack.err"; code=$?
 assert_eq 0 "$code" "pack .tar.gz succeeds with PATH=/nonexistent (trusted gzip resolution)"
 PACK_ID="$(field "$W/pack.json" 'r["details"]["undo"]["id"]')"
+
+PATH="/nonexistent" "$UNPACK" "$W/parity.tar.gz" --list --glob 'café.txt' --json >"$W/list-cafe.json" 2>"$W/list-cafe.err"; code=$?
+assert_eq 0 "$code" "unpack --list --glob café.txt matches decoded non-ASCII tar member"
+assert_eq 1 "$(field "$W/list-cafe.json" 'r["details"]["matched"]')" "unpack --list --glob matched café.txt"
 
 PATH="/nonexistent" "$UNPACK" "$W/parity.tar.gz" --into "$W/parity-out" --json >"$W/unpack.json" 2>"$W/unpack.err"; code=$?
 assert_eq 0 "$code" "unpack .tar.gz succeeds with PATH=/nonexistent (trusted tar and fixed child PATH)"
 UNPACK_ID="$(field "$W/unpack.json" 'r["details"]["undo"]["id"]')"
 assert_eq "hello parity" "$(cat "$W/parity-out/readme.txt")" "unpack extracted exact bytes"
+assert_eq "non-ascii parity" "$(cat "$W/parity-out/café.txt")" "unpack extracted non-ASCII café.txt bytes"
 
 # Also verify bare .gz succeeds with PATH=/nonexistent (uses resolved gzip -d -c, never gunzip wrapper).
 printf 'hello bare gz\n' >"$W/bare.txt"
