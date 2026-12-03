@@ -45,6 +45,32 @@ pub fn shown_text(text: &str) -> String {
         .collect()
 }
 
+/// A path as one shell word for a printed next step, always quoted. A name that
+/// holds a control character or invalid UTF-8 uses `$'...'` escapes, so the step
+/// still works when pasted and no raw control byte reaches the terminal.
+pub fn quoted_path(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+        _ => {
+            let mut word = String::from("$'");
+            for byte in bytes {
+                match byte {
+                    b'\'' => word.push_str("\\'"),
+                    b'\\' => word.push_str("\\\\"),
+                    0x20..=0x7e => word.push(char::from(*byte)),
+                    _ => word.push_str(&format!("\\x{byte:02x}")),
+                }
+            }
+            word.push('\'');
+            word
+        }
+    }
+}
+
 /// Why sweep declined to act on a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Untouched {

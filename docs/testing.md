@@ -31,17 +31,25 @@ anything is worse than no witness.
 The `etude-core` library declares **zero dependencies** for its classification
 and planning code. The tests use the workspace fixture generator.
 
-### Linux cross-filesystem selection
+### Linux cross-filesystem moves
 
-For Linux CI, provision a writable second filesystem outside the refused system
-roots. For example, mount a tmpfs at `/mnt/other` with mode `1777` (in Docker,
-`--tmpfs /mnt/other:rw,size=32m,mode=1777`) and run the suite as an ordinary
-user with `ETUDE_TEST_SECOND_FS=/mnt/other` and
-`ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS=1`. The selection test checks that its
-source and holding directory are on different devices and runs both stash and
-pop. Without a configured mount it tries `/mnt/other` and prints a skip reason
-if unusable. An explicit mount or the requirement flag makes setup failure a
-test failure.
+The current Ubuntu CI job runs `cargo test --all` with its ordinary runner
+identity. It supplies none of the four cross-filesystem test variables below.
+The selection test tries `/mnt/other` by default and prints a skip reason if
+it is unusable. The group and ENOSPC tests are ignored by the default suite.
+
+| Variable | Value to supply in a provisioned CI job |
+| --- | --- |
+| `ETUDE_TEST_SECOND_FS` | A writable second filesystem outside refused system roots, e.g. `/mnt/other` with Docker's `--tmpfs /mnt/other:rw,size=32m,mode=1777`. The selection test checks the device numbers and runs stash and pop. |
+| `ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS` | `1` to make an unusable default second filesystem fail the selection test. An explicitly configured second filesystem also makes setup failure fatal. |
+| `ETUDE_TEST_SECOND_GID` | A supplementary group different from the primary group. For example, run as `--user 1000:1000 --group-add 1001` and supply `1001`. This exercises actual ownership, setgid inheritance and interruption. |
+| `ETUDE_TEST_SMALL_TMPFS` | A dedicated writable tmpfs smaller than 12 MiB for the ENOSPC test, e.g. `/mnt/small` with `--tmpfs /mnt/small:rw,size=4m,mode=1777`. |
+
+Run as UID 1000 with a normal private-file creation mask, e.g. `umask 022`,
+and export the values above. Run `cargo test --all`, then
+`cargo test -p etude-core --lib apply::linux::tests -- --ignored` to include
+the provisioned tests. The crash tests set `ETUDE_TEST_KILL_COPY_IN` and
+`ETUDE_TEST_NAMED_COPY_IN` only for their child processes.
 
 ## Tests never use your keychain
 

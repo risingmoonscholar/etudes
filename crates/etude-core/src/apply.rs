@@ -33,7 +33,9 @@ use crate::plan::{BindingContext, BoundPlan, Plan};
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-use linux::{identity_at, move_into_validated, open_checked_folder, unlink_at};
+use linux::{identity_at, move_into_validated, open_checked_folder};
+#[cfg(target_os = "linux")]
+mod stage_notice;
 
 const COPY_MISMATCH: &str = "cross-device copy size mismatch";
 
@@ -738,6 +740,15 @@ fn apply_plan_with_structured_progress(
     let mut move_outcome_unknown = false;
     let mut nothing_taken = false;
     let result = (|| {
+        #[cfg(target_os = "linux")]
+        stage_notice::report(
+            &plan.root,
+            plan.groups
+                .iter()
+                .flat_map(|g| &g.members)
+                .map(PathBuf::as_path),
+            false,
+        );
         validate(&mut durable_journal_id)?;
         if let Some(hook) = faults.after_validate.as_mut() {
             hook(0, &plan.root);
@@ -985,6 +996,8 @@ fn apply_plan_with_structured_progress(
             // and lock checks. The move below takes the item out of that
             // folder only while both hold.
             let source = SourceCheck {
+                #[cfg(target_os = "linux")]
+                operation: &id,
                 path: &from,
                 folder: from
                     .parent()
@@ -1084,6 +1097,8 @@ fn apply_plan_with_structured_progress(
                     .parent()
                     .and_then(|parent| validated_identity(&j, parent));
                 let back = SourceCheck {
+                    #[cfg(target_os = "linux")]
+                    operation: &id,
                     path: &to,
                     folder: checked_folder,
                     item: file_identity(&to),
@@ -1755,6 +1770,8 @@ fn source_change(error: &io::Error) -> Option<SourceChanged> {
 /// it was last checked by path. `None` holds nothing.
 #[derive(Debug, Clone, Copy)]
 struct SourceCheck<'a> {
+    #[cfg(target_os = "linux")]
+    operation: &'a str,
     path: &'a Path,
     folder: Option<(u64, u64)>,
     item: Option<(u64, u64)>,
@@ -1765,6 +1782,8 @@ impl<'a> SourceCheck<'a> {
     /// Hold nothing: the folder is opened by path, as `move_one` always has.
     fn unchecked(path: &'a Path) -> Self {
         Self {
+            #[cfg(target_os = "linux")]
+            operation: "standalone",
             path,
             folder: None,
             item: None,
@@ -2093,7 +2112,7 @@ fn unlink_at(folder: &fs::File, leaf: &std::ffi::OsStr) -> io::Result<()> {
 /// If the name stays, say so in the error.
 /// The name `leaf` in `folder` must still be the file this move made, given
 /// by its device and inode; a file put there by anyone else is never removed.
-#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[cfg(target_os = "macos")]
 fn undo_copy(
     error: io::Error,
     source_exists: bool,
@@ -3037,6 +3056,14 @@ fn undo_selected_with_progress(
     mut progress: impl FnMut(StructuredProgress),
 ) -> UndoReport {
     let mut r = UndoReport::default();
+    #[cfg(target_os = "linux")]
+    stage_notice::report(
+        &j.root,
+        j.entries
+            .iter()
+            .flat_map(|e| [e.from.as_path(), e.to.as_path()]),
+        true,
+    );
 
     // Apply moves entries in order and seals a done record after each, so
     // after a crash exactly one entry can be mid-flight: the successor of the
@@ -3140,7 +3167,11 @@ fn undo_selected_with_progress(
             if e.to.exists() && e.from.exists() && same_file(&e.to, &e.from) {
                 // The interrupted link+unlink of the fallback path: one file,
                 // two names, and the journal says sweep made the second.
-                match fs::remove_file(&e.to) {
+                #[cfg(target_os = "linux")]
+                let removed = linux::undo_interrupted_link(j, &e);
+                #[cfg(not(target_os = "linux"))]
+                let removed = fs::remove_file(&e.to);
+                match removed {
                     Ok(()) => r.healed.push(e.to.clone()),
                     // Do not swallow it. Undo reporting a tidy it did not
                     // manage is the shape this whole fix exists to remove.
@@ -3505,7 +3536,7 @@ fn source_error(error: &io::Error, from: &Path) -> ApplyError {
 /// (a rename); a cross-disk copy has a new inode that the journal does not
 /// hold, so that item is held to its identity now.
 fn moved_source<'a>(
-    journal: &Journal,
+    journal: &'a Journal,
     moved: &'a Path,
     recorded_inode: Option<u64>,
 ) -> Result<SourceCheck<'a>, ApplyError> {
@@ -3526,6 +3557,8 @@ fn moved_source<'a>(
         None => now,
     };
     Ok(SourceCheck {
+        #[cfg(target_os = "linux")]
+        operation: &journal.id,
         path: moved,
         folder: Some(folder),
         item,

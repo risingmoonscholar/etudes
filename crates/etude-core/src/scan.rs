@@ -1285,7 +1285,7 @@ pub fn sync_marker(path: &Path) -> Option<&'static str> {
     SYNC_MARKERS.iter().copied().find(|m| s.contains(m))
 }
 
-fn is_package(name: &str) -> bool {
+pub(crate) fn is_package(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
