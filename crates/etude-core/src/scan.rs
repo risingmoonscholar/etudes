@@ -711,10 +711,7 @@ fn check_access(path: &Path, meta: &fs::Metadata) -> Result<(), Unreadable> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "macos")]
-            options.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
-            #[cfg(not(target_os = "macos"))]
-            options.custom_flags(0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
         }
         observe_read("file_open", options.open(path)).map_err(|_| Unreadable)?;
     }
@@ -1076,9 +1073,10 @@ impl std::fmt::Display for ScanError {
                 "refused: {} is inside a cloud-synced folder; pass --allow-sync to override",
                 crate::redact::path(p)
             ),
-            ScanError::RefusedRunningAsRoot => {
-                write!(f, "refused: will not run as root")
-            }
+            ScanError::RefusedRunningAsRoot => write!(
+                f,
+                "refused: will not run as root. To allow it, for example in a container, set ETUDE_ALLOW_ROOT=1; system folders stay refused"
+            ),
             ScanError::TooManyEntries { found, cap } => {
                 write!(f, "refused: {found} items exceeds the {cap} item cap")
             }
@@ -1424,7 +1422,39 @@ fn never_enter(name: &str) -> bool {
 /// is the system-wide counterpart to `$HOME/Library` (LaunchDaemons, root-
 /// owned Application Support, etc.). It is a different directory from any
 /// user's home Library, but no less sensitive.
+#[cfg(not(target_os = "linux"))]
 const SYSTEM_ROOTS: &[&str] = &["/System", "/Applications", "/Library"];
+/// The directories the system owns, from the Filesystem Hierarchy Standard
+/// 3.0 (https://refspecs.linuxfoundation.org/FHS_3.0/fhs-3.0.txt), section 3.2
+/// "Requirements" and 3.3 "Specific Options" for the root filesystem, and
+/// 6.1.5 and 6.1.7 for Linux's /proc and /sys. lib<qual> (3.10) covers the
+/// /lib32, /lib64 and /libx32 forms. Left open, because they hold people's
+/// and agents' own files: /home, /root, /tmp, /srv, /mnt and /media.
+#[cfg(target_os = "linux")]
+const SYSTEM_ROOTS: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc",
+    "/run", "/sbin", "/sys", "/usr", "/var",
+];
+
+/// Whether this process may organise files while running as root. Root is
+/// refused unless the person says otherwise with ETUDE_ALLOW_ROOT=1: a
+/// container or agent sandbox often runs as root and nothing else. The
+/// variable only lifts this one refusal; every system location above is
+/// refused for root exactly as for anyone else, and the check never reads
+/// HOME or any other variable to decide what is protected.
+pub fn root_refused(uid: u32, allow_root: Option<&std::ffi::OsStr>) -> bool {
+    uid == 0 && allow_root != Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(unix)]
+fn refuse_root() -> Result<(), ScanError> {
+    // SAFETY: getuid reads a process property and takes no pointers.
+    let uid = unsafe { libc_getuid() };
+    if root_refused(uid, std::env::var_os("ETUDE_ALLOW_ROOT").as_deref()) {
+        return Err(ScanError::RefusedRunningAsRoot);
+    }
+    Ok(())
+}
 
 /// Whether `path` is a system location that is never organised.
 ///
@@ -1444,6 +1474,10 @@ const SYSTEM_ROOTS: &[&str] = &["/System", "/Applications", "/Library"];
 /// folder is a small harm; organising `~/Library` because an environment
 /// variable lied is not.
 fn is_refused_system_location(path: &Path) -> bool {
+    // The filesystem root itself: every system folder is one level below it.
+    if path == Path::new("/") {
+        return true;
+    }
     if SYSTEM_ROOTS.iter().any(|r| path.starts_with(r)) {
         return true;
     }
@@ -1488,6 +1522,9 @@ pub fn refused_location(path: &Path) -> Option<RefusedLocation> {
     if let Some(name) = names().find(|name| never_enter(name)) {
         return Some(RefusedLocation::NamedFolder(name));
     }
+    if path == Path::new("/") {
+        return Some(RefusedLocation::SystemRoot("/"));
+    }
     if let Some(root) = SYSTEM_ROOTS.iter().find(|r| path.starts_with(r)) {
         return Some(RefusedLocation::SystemRoot(root));
     }
@@ -1502,12 +1539,7 @@ pub fn refused_location(path: &Path) -> Option<RefusedLocation> {
 /// Parent aliases resolve for overlap checks; a terminal symlink remains the chosen link.
 pub fn selected_object(path: &Path) -> Result<(PathBuf, fs::Metadata), ScanError> {
     #[cfg(unix)]
-    {
-        // SAFETY: getuid reads a process property and takes no pointers.
-        if unsafe { libc_getuid() } == 0 {
-            return Err(ScanError::RefusedRunningAsRoot);
-        }
-    }
+    refuse_root()?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1569,15 +1601,10 @@ pub fn scan_for_live_apply(root: &Path, cfg: &ScanConfig) -> Result<ScanOutcome,
 }
 
 fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, ScanError> {
+    // A filesystem-mutating tool running as root is a blast radius nobody
+    // asked for, unless they asked: see root_refused.
     #[cfg(unix)]
-    {
-        // Ownership preservation would need root, and a filesystem-mutating tool
-        // running as root is a blast radius nobody asked for.
-        // SAFETY: getuid is always safe; it reads a process property.
-        if unsafe { libc_getuid() } == 0 {
-            return Err(ScanError::RefusedRunningAsRoot);
-        }
-    }
+    refuse_root()?;
 
     let root = root.canonicalize().map_err(ScanError::Io)?;
     if !root.is_dir() {
@@ -2162,6 +2189,68 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn root_is_refused_unless_etudes_allow_root_is_exactly_1() {
+        use std::ffi::OsStr;
+        assert!(root_refused(0, None));
+        assert!(root_refused(0, Some(OsStr::new("0"))));
+        assert!(root_refused(0, Some(OsStr::new("yes"))));
+        assert!(root_refused(0, Some(OsStr::new(""))));
+        assert!(!root_refused(0, Some(OsStr::new("1"))));
+        // Anyone else is never refused for being root, whatever the variable says.
+        assert!(!root_refused(501, None));
+        assert!(!root_refused(1000, Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn the_filesystem_root_is_refused() {
+        assert!(is_refused_system_location(Path::new("/")));
+        assert_eq!(
+            refused_location(Path::new("/")),
+            Some(RefusedLocation::SystemRoot("/"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_folders_are_refused_and_home_tmp_srv_are_not() {
+        for p in [
+            "/etc",
+            "/etc/ssh",
+            "/usr/lib",
+            "/var/lib/postgresql",
+            "/proc/1",
+            "/sys/class",
+            "/boot",
+            "/opt/app",
+            "/lib64",
+            "/run/user/1000",
+            "/dev/shm",
+            "/bin",
+            "/sbin",
+        ] {
+            assert!(
+                is_refused_system_location(Path::new(p)),
+                "{p} must be refused"
+            );
+        }
+        for p in [
+            "/home/me/Downloads",
+            "/root/work",
+            "/tmp/scratch",
+            "/srv/data",
+            "/mnt/disk",
+            "/media/usb",
+            "/workspace",
+            "/usrlocal",
+            "/variables",
+        ] {
+            assert!(
+                !is_refused_system_location(Path::new(p)),
+                "{p} must stay open"
+            );
+        }
+    }
+    #[test]
     fn permission_advice_depends_on_which_errno_denied_it() {
         let privacy = permission_advice(&io::Error::from_raw_os_error(1)).unwrap();
         assert!(privacy.contains("Files & Folders"));
@@ -2661,6 +2750,11 @@ mod tests {
     #[test]
     fn is_refusal_separates_policy_from_io() {
         assert!(ScanError::RefusedRunningAsRoot.is_refusal());
+        assert!(
+            ScanError::RefusedRunningAsRoot
+                .to_string()
+                .contains("ETUDE_ALLOW_ROOT=1")
+        );
         assert!(!ScanError::NotADirectory(PathBuf::from("/tmp/x")).is_refusal());
     }
 

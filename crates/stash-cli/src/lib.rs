@@ -2230,24 +2230,10 @@ fn open_record(path: &Path) -> std::io::Result<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // Do not follow a replacement symlink or block on a replacement FIFO.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Darwin SDK sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
-        options.custom_flags(0x100 | 0x4);
-    }
-    // Linux asm-generic/fcntl.h: O_NONBLOCK, and O_NOFOLLOW, whose value
-    // differs by architecture. Elsewhere the regular-file check below still
-    // refuses a link.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x800);
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x8000 | 0x800);
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
     }
     scan::observe_read("file_open", options.open(path))
 }

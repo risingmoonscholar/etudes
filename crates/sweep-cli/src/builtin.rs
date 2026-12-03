@@ -501,11 +501,8 @@ fn stem_of_name(name: &str) -> &str {
 /// when it is not read: another kind of file, not a regular file, unreadable,
 /// or holding a NUL, which text does not.
 fn opening_text(path: &Path, name: &str) -> Option<String> {
+    use etude_core::open_flags::O_NOFOLLOW;
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x100;
-    #[cfg(not(target_os = "macos"))]
-    const O_NOFOLLOW: i32 = 0x20000;
     let ext = extension(name)?;
     if !TEXT_EXTENSIONS.contains(&ext.as_str()) {
         return None;

@@ -79,11 +79,8 @@ fn new_id(seed: &Path) -> String {
 
 /// SHA-256 of a regular file's bytes, opened without following a link.
 fn file_digest(path: &Path) -> io::Result<[u8; 32]> {
+    use crate::open_flags::O_NOFOLLOW;
     use std::os::unix::fs::OpenOptionsExt;
-    #[cfg(target_os = "macos")]
-    const O_NOFOLLOW: i32 = 0x100;
-    #[cfg(not(target_os = "macos"))]
-    const O_NOFOLLOW: i32 = 0x20000;
     let mut file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(O_NOFOLLOW)

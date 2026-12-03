@@ -94,10 +94,7 @@ pub enum PublishError {
     Io(std::io::Error),
 }
 
-#[cfg(target_os = "macos")]
-const O_NOFOLLOW: i32 = 0x0100;
-#[cfg(not(target_os = "macos"))]
-const O_NOFOLLOW: i32 = 0o400000;
+use etude_core::open_flags::O_NOFOLLOW;
 
 /// Flags for opening a file pack reads: never through a symlink.
 pub const fn nofollow() -> i32 {

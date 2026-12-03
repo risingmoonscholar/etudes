@@ -1546,18 +1546,10 @@ impl JournalCandidate {
         let mut options = fs::OpenOptions::new();
         options.read(true);
         // Do not follow a replacement symlink or block on a replacement FIFO.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            // Darwin SDK sys/fcntl.h.
-            const O_NOFOLLOW: i32 = 0x100;
-            const O_NONBLOCK: i32 = 0x4;
-            options.custom_flags(O_NOFOLLOW | O_NONBLOCK);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(0x20000 | 0x800);
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
         }
         let mut file = crate::scan::observe_read("file_open", options.open(&self.path))
             .map_err(JournalError::Io)?;

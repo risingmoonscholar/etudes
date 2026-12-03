@@ -2685,15 +2685,10 @@ impl BoundPlan {
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(0x100 | 0x4);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(0x20000 | 0x800);
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
         }
         let file = crate::scan::observe_read("plan_file_open", options.open(path))?;
         if !file.metadata()?.is_file() {

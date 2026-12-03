@@ -10,12 +10,9 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 const MARKER: &str = "unpack staging lock v1";
-// Source: the platform's sys/fcntl.h. O_NONBLOCK avoids waiting on a FIFO
-// substituted for the lock, and O_NOFOLLOW refuses a substituted symlink.
-#[cfg(target_os = "macos")]
-const OPEN_FLAGS: i32 = 0x100 | 0x4;
-#[cfg(not(target_os = "macos"))]
-const OPEN_FLAGS: i32 = 0x20000 | 0x800;
+// O_NONBLOCK avoids waiting on a FIFO substituted for the lock, and
+// O_NOFOLLOW refuses a substituted symlink.
+const OPEN_FLAGS: i32 = etude_core::open_flags::NOFOLLOW_NONBLOCK;
 // flock(2): a volume without advisory locks answers ENOTSUP, EOPNOTSUPP or
 // ENOLCK. Numbers from the platform's sys/errno.h.
 #[cfg(target_os = "macos")]

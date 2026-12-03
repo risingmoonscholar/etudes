@@ -557,21 +557,10 @@ fn record_held_by_another(id: &str) -> bool {
 fn open_record_for_lock(path: &Path) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Darwin SDK sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
-        options.custom_flags(0x100 | 0x4);
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x800);
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x8000 | 0x800);
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
     }
     let file = options.open(path).ok()?;
     file.metadata().ok()?.is_file().then_some(file)
@@ -5271,12 +5260,8 @@ fn read_proposal(path: &Path) -> std::io::Result<Vec<u8>> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK on macOS: never follow a link, never block
-        // on a pipe.
-        #[cfg(target_os = "macos")]
-        options.custom_flags(0x100 | 0x4);
-        #[cfg(target_os = "linux")]
-        options.custom_flags(0x20000 | 0x800);
+        // Never follow a link, never block on a pipe.
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
     }
     let file = scan::observe_read("proposal_file_open", options.open(path))?;
     if !file.metadata()?.is_file() {
@@ -5938,24 +5923,10 @@ fn hold_record(path: &Path, id: &str, doing: &str) -> Option<std::fs::File> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // Do not follow a replacement symlink or block on a replacement FIFO.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // Darwin SDK sys/fcntl.h: O_NOFOLLOW | O_NONBLOCK.
-        options.custom_flags(0x100 | 0x4);
-    }
-    // Linux asm-generic/fcntl.h: O_NONBLOCK, and O_NOFOLLOW, whose value
-    // differs by architecture. Elsewhere the regular-file check below still
-    // refuses a link.
-    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "x86")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20000 | 0x800);
-    }
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x8000 | 0x800);
+        options.custom_flags(etude_core::open_flags::NOFOLLOW_NONBLOCK);
     }
     // Each turn follows one save by the other undo, so a few are plenty.
     for _ in 0..100 {

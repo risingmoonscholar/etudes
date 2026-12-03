@@ -90,6 +90,20 @@ itself, and that run's result has the counter `journal_key_files_created` in
 Set `ETUDE_JOURNAL_KEY` in the tool's environment to keep it elsewhere.
 [Journal keys](undo-and-journals.md#when-no-keychain-can-be-used)
 
+## Running as root, such as in a container
+
+sweep and stash refuse to run as root: a tool that moves files should not
+have the whole machine within reach by accident. Many containers and agent
+sandboxes run everything as root, so the refusal can be lifted on purpose.
+Set `ETUDE_ALLOW_ROOT=1` in the tool's environment, or in the `env` of the
+MCP server's settings. Any other value keeps the refusal.
+
+The variable lifts only that refusal. System folders stay refused for root
+exactly as for anyone else: on Linux `/bin`, `/boot`, `/dev`, `/etc`, `/lib`
+(and `/lib32`, `/lib64`, `/libx32`), `/opt`, `/proc`, `/run`, `/sbin`,
+`/sys`, `/usr` and `/var`, and `/` itself, from the Filesystem Hierarchy
+Standard. `/home`, `/root`, `/tmp`, `/srv`, `/mnt` and `/media` stay open.
+
 ## Which paths a caller sees
 
 History gives IDs, counts and states without item paths. The machine-wide
