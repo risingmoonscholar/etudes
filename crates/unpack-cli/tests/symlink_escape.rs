@@ -254,8 +254,31 @@ fn a_benign_zip_with_directory_spaced_and_non_ascii_names_extracts() {
                 .filter(|l| l.contains("UnZip") || l.contains("UNICODE") || l.contains("ICONV"))
                 .map(str::to_owned)
                 .collect();
+            let raw = Command::new("python3")
+                .args(["-I", "-c", "import sys, zipfile\nfor i in zipfile.ZipFile(sys.argv[1]).infolist():\n    print(hex(i.flag_bits), i.create_system, i.extra.hex(), i.orig_filename.encode('utf-8', 'surrogateescape').hex(), repr(i.filename))", archive])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr))
+                .unwrap_or_default();
+            let packages = Command::new("dpkg-query")
+                .args(["-W", "zip", "unzip"])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            let mut direct = Command::new("unzip");
+            let probe = root.0.join("probe");
+            direct.env_clear().env("PATH", "/usr/bin:/bin").env("LC_ALL", "C");
+            direct.args(["-o", "-q", archive, "-d"]).arg(&probe);
+            let direct = direct.output().map(|out| out.status.success()).unwrap_or(false);
+            let probed: Vec<String> = std::fs::read_dir(&probe)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| format!("{:?}", e.file_name()))
+                .collect();
             panic!(
                 "{name:?}: {error}; extracted: {seen:?}; unzip -Z1: {:?}; entries: {fields:#?}; \
+                 raw (flags, system, extra, name bytes): {raw}; packages: {packages}; \
+                 plain `LC_ALL=C unzip -o -q` here (ok={direct}): {probed:?}; \
                  unzip build: {build:?}; LANG={:?} LC_ALL={:?}",
                 run(&["-Z1", archive]),
                 std::env::var("LANG").ok(),
