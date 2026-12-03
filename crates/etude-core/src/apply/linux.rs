@@ -22,22 +22,9 @@ const O_CREAT: c_int = 0o100;
 const O_EXCL: c_int = 0o200;
 const O_WRONLY: c_int = 1;
 
-// arm64 overrides the generic flags used on x86-64.
-// https://github.com/torvalds/linux/blob/v6.14/arch/arm/include/uapi/asm/fcntl.h
-// https://github.com/torvalds/linux/blob/v6.14/arch/arm64/include/uapi/asm/fcntl.h
-// https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/fcntl.h
+// O_NOFOLLOW differs by CPU; the one checked copy is in open_flags.
 fn nofollow() -> io::Result<c_int> {
-    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
-    return Ok(0o100000);
-    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-    return Ok(0o400000);
-    #[cfg(not(any(
-        target_arch = "arm",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "x86_64"
-    )))]
-    Err(io::ErrorKind::Unsupported.into())
+    Ok(crate::open_flags::O_NOFOLLOW)
 }
 
 // https://man7.org/linux/man-pages/man2/open.2.html
