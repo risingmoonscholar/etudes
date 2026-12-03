@@ -182,6 +182,24 @@ run_bounded() {
   python3 "$(dirname "${BASH_SOURCE[0]}")/bounded.py" --timeout-ms "$timeout_ms" --evidence "$evidence" "$@"
 }
 
+# Kernel process state. Read procfs on Linux and use proc_pidinfo on macOS,
+# where sandboxed ps may be unavailable.
+process_state() {
+  if [ "$(uname -s)" = Linux ]; then
+    awk '$1 == "State:" { print $2; exit }' "/proc/$1/status"
+    return
+  fi
+  python3 - "$1" <<'PY_STATE'
+import ctypes, sys
+libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
+if libc.proc_pidinfo(int(sys.argv[1]), 3, ctypes.c_uint64(0), info, 136) != 136:
+    sys.exit(1)  # PROC_PIDTBSDINFO; no such process
+# pbi_status is p_stat: SRUN 2, SSLEEP 3, SSTOP 4, SZOMB 5.
+print({2: "R", 3: "S", 4: "T", 5: "Z"}.get(int.from_bytes(info.raw[4:8], "little"), "U"))
+PY_STATE
+}
+
 # Linux chattr(1) requires CAP_LINUX_IMMUTABLE and filesystem support.
 # Probe on the fixture device. A job that requires the capability must fail
 # if its setup cannot exercise it.

@@ -14,7 +14,10 @@ TAGATTR=com.apple.metadata:_kMDItemUserTags
 COMMENTATTR=com.apple.metadata:kMDItemFinderComment
 
 if [ "$(uname -s)" = Linux ]; then
-  unproven "holding, including and rechecking Finder tags" "Finder tags require macOS"
+  for check in "holding Finder-tagged items by default" "including tagged items and preserving their tags" \
+      "preserving Finder comments" "detecting a new Finder tag after export" "detecting a new Finder tag during review"; do
+    unproven "$check" "Finder metadata requires macOS"
+  done
   F="$W/folder"; mkdir "$F"
   for i in 1 2 3; do printf 'report %s' "$i" > "$F/report-$i.pdf"; done
   python3 -c 'import os, sys; os.setxattr(sys.argv[1], "user." + sys.argv[2], sys.argv[3].encode())' "$F/report-1.pdf" "$TAGATTR" "$TAG" || { fail "could not set the user attribute"; exit 1; }
@@ -24,7 +27,7 @@ if [ "$(uname -s)" = Linux ]; then
 import json, sys
 plan = json.load(open(sys.argv[1]))
 details = plan["details"]
-assert details["skipped"]["tagged_skipped"] == 0
+assert details["left_alone"]["tagged_skipped"] == 0
 assert [(g["name"], g["count"]) for g in details["groups"]] == [("Documents", 3)]
 assert "finder_tag_presence" not in [c["category"] for c in plan["observations"]["categories"]]
 assert sys.argv[2] not in str(plan)

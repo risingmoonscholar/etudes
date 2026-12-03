@@ -33,19 +33,6 @@ for i in range(n):
 PY_TREE
 }
 
-# state PID: the process state as ps prints its first letter, from the kernel.
-# ps cannot start inside a sandbox, so this asks proc_pidinfo(2) directly.
-state() {
-  python3 - "$1" <<'PY_STATE'
-import ctypes, sys
-libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-info = ctypes.create_string_buffer(136)  # struct proc_bsdinfo
-if libc.proc_pidinfo(int(sys.argv[1]), 3, ctypes.c_uint64(0), info, 136) != 136:
-    sys.exit(1)  # PROC_PIDTBSDINFO; no such process
-# pbi_status is p_stat: SRUN 2, SSLEEP 3, SSTOP 4, SZOMB 5.
-print({2: "R", 3: "S", 4: "T", 5: "Z"}.get(int.from_bytes(info.raw[4:8], "little"), "U"))
-PY_STATE
-}
 home() { find "$1" -maxdepth 1 -type f | wc -l | tr -d ' '; }
 # pause_part_way DIR PID [MOST]: stop PID once some but at most MOST (default
 # all but one) files are home in DIR, confirm it is stopped, and count again.
@@ -56,7 +43,7 @@ pause_part_way() {
     n=$(home "$dir")
     if [ "$n" -gt 0 ] && [ "$n" -le "$most" ] && kill -STOP "$pid" 2>/dev/null; then
       for _ in $(seq 1 300); do
-        s=$(state "$pid") || { s=""; break; }
+        s=$(process_state "$pid") || { s=""; break; }
         [ "$s" != T ] || break
       done
       n=$(home "$dir")
@@ -109,7 +96,7 @@ trial() {  # trial MODE: MODE is text or json for the second pop
     unproven "$mode: two pops at once" "the first pop finished before it could be stopped, in four attempts"
     return
   fi
-  if [ "$(state "$A")" = T ]; then
+  if [ "$(process_state "$A")" = T ]; then
     pass "$mode: first pop is stopped with $restored of $TOTAL files home"
   else
     fail "$mode: first pop is not confirmed stopped part way ($restored of $TOTAL home)"

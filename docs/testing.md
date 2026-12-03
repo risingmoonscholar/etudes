@@ -38,6 +38,45 @@ where it cannot observe anything is worse than no witness.
 The `etude-core` library declares **zero dependencies** for its classification
 and planning code. The tests use the workspace fixture generator.
 
+### Linux stress fixtures
+
+Run `stress/run.sh` as an ordinary user. To require the lock scenarios in CI,
+give that user `CAP_LINUX_IMMUTABLE` on a filesystem supporting `chattr +i`,
+install `chattr` and `lsattr`, and set `ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS=1`.
+The suite sets and clears the flag on a scratch file first. A failed probe
+fails a required run. On an unprovisioned host the affected checks are
+unproven. The tools inspect immutable flags and print commands for identifying
+locked items. [chattr(1)](https://man7.org/linux/man-pages/man1/chattr.1.html),
+[lsattr(1)](https://man7.org/linux/man-pages/man1/lsattr.1.html),
+[statx(2)](https://man7.org/linux/man-pages/man2/statx.2.html).
+
+The collision fixtures check whether a second spelling resolves to the
+first file in the scratch tree. When both names can coexist, apply must
+move both payloads under their exact names and undo must restore both.
+Case folding can be configured per directory on ext4. The non-UTF-8
+fixture uses an actual filename where the filesystem permits its bytes.
+[ext4(5)](https://man7.org/linux/man-pages/man5/ext4.5.html),
+[pathname(7)](https://man7.org/linux/man-pages/man7/pathname.7.html).
+
+Finder scenarios record native Finder checks as unproven on Linux. They
+also plant ordinary `user.*` attributes to check metadata-only planning
+and preservation across moves. System-folder message checks use `/etc`.
+[xattr(7)](https://man7.org/linux/man-pages/man7/xattr.7.html),
+[hier(7)](https://man7.org/linux/man-pages/man7/hier.7.html).
+
+Size, inode, permission and modification-time fixtures use the same
+metadata fields on both systems. The unusual-name fixture sets its umask
+before creating directories, and scale measurements use a monotonic clock.
+[inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html),
+[mkdir(2)](https://man7.org/linux/man-pages/man2/mkdir.2.html),
+[utimensat(2)](https://man7.org/linux/man-pages/man2/utimensat.2.html),
+[clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html).
+
+The concurrent undo and pop scenarios read the kernel's process state to
+confirm the first process is stopped partway through restoration before
+checking the second process. [proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html),
+[flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html).
+
 ### Linux cross-filesystem moves
 
 Both Ubuntu CI jobs mount a second filesystem and require the selection test

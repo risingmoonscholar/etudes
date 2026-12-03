@@ -164,7 +164,7 @@ mv "$H"/* "$D/" && intact "$D" 3 "cut: moving them by hand works"
 fresh_state torn
 D="$W/torn"; files "$D"; ID=$(stashed "$D")
 RECORD="$ETUDE_STATE_DIR/stash-$ID.journal"
-SIZE=$(stat -f%z "$RECORD"); head -c $((SIZE - 3)) "$RECORD" > "$RECORD.cut"; mv "$RECORD.cut" "$RECORD"
+SIZE=$(file_size "$RECORD"); head -c $((SIZE - 3)) "$RECORD" > "$RECORD.cut"; mv "$RECORD.cut" "$RECORD"
 OUT=$("$STASH" status "$D" 2>&1 </dev/null)
 clean "torn: status" "$OUT"
 has "torn: status warns" "$OUT" "this undo record is damaged"
