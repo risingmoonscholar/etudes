@@ -204,10 +204,14 @@ PY_STATE
 # Probe on the fixture device. A job that requires the capability must fail
 # if its setup cannot exercise it.
 set_immutable() {
-  if [ "$(uname -s)" = Linux ]; then chattr +i "$1"; else chflags uchg "$1"; fi
+  if [ "$(uname -s)" = Linux ]; then chattr +i "$1"; else chflags uchg "$1"; fi || {
+    fail "could not set the immutable flag on $1"; return 1
+  }
 }
 clear_immutable() {
-  if [ "$(uname -s)" = Linux ]; then chattr -i "$1"; else chflags nouchg "$1"; fi
+  if [ "$(uname -s)" = Linux ]; then chattr -i "$1"; else chflags nouchg "$1"; fi || {
+    fail "could not clear the immutable flag on $1"; return 1
+  }
 }
 clear_immutable_tree() {
   if [ "$(uname -s)" = Linux ]; then
@@ -240,7 +244,11 @@ for path in sys.argv[1:]:
     print(format(stat.S_IMODE(os.stat(path).st_mode), "o"))' "$@"
 }
 
-monotonic_ns() { python3 -c 'import time; print(time.monotonic_ns())'; }
+# Separate Python 3.9 processes on macOS give time.monotonic_ns() different
+# origins. Request the system clock directly so both samples share an epoch.
+monotonic_ns() {
+  python3 -c 'import time; print(time.clock_gettime_ns(time.CLOCK_MONOTONIC))'
+}
 elapsed_seconds() {
   python3 -c 'import sys; print(f"{(int(sys.argv[2]) - int(sys.argv[1])) / 1e9:.9f}")' "$1" "$2"
 }

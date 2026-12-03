@@ -65,8 +65,8 @@ and preservation across moves. System-folder message checks use `/etc`.
 [hier(7)](https://man7.org/linux/man-pages/man7/hier.7.html).
 
 Size, inode, permission and modification-time fixtures use the same
-metadata fields on both systems. The unusual-name fixture sets its umask
-before creating directories, and scale measurements use a monotonic clock.
+metadata fields on both systems. The unusual-name fixture accounts for the
+inherited umask on Linux, and scale measurements use a monotonic clock.
 [inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html),
 [mkdir(2)](https://man7.org/linux/man-pages/man2/mkdir.2.html),
 [utimensat(2)](https://man7.org/linux/man-pages/man2/utimensat.2.html),

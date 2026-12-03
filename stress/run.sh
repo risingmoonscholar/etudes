@@ -105,7 +105,7 @@ PY
   fi
   echo ""
   echo "── $name"
-  started_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  started_ns=$(monotonic_ns)
   record=$(mktemp "${TMPDIR:-/tmp}/etudes-stress-run-record-XXXXXX")
   transcript=$(mktemp "${TMPDIR:-/tmp}/etudes-stress-transcript-XXXXXX")
   process_evidence="$RUN_DIR/$name.process.json"
@@ -150,7 +150,7 @@ PY
   if [ "$f" -gt "$visible_f" ]; then
     echo "    FAIL     $((f - visible_f)) failure(s) recorded outside visible assertion output"
   fi
-  finished_ns=$(python3 -c 'import time; print(time.monotonic_ns())')
+  finished_ns=$(monotonic_ns)
   duration_ms=$(( (finished_ns - started_ns) / 1000000 ))
   evidence=""
   if [ "$f" -gt 0 ]; then
