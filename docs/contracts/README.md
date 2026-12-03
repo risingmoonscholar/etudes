@@ -779,9 +779,11 @@ declaration.
 `persistent_state.journal_store` and `persistent_state.key` state the Linux XDG
 state folder (`$XDG_STATE_HOME/etudes` or `$HOME/.local/state/etudes`, keeping
 an existing `$HOME/Library/Application Support/etudes` until moved) and
-mode-0600 `journal.key` model; `network.subprocesses` marks `/usr/bin/security`
-as macOS only; `refusal_codes` for `journal_key_unavailable` names both macOS
-login keychain and Linux `journal.key`; and `quarantine` adds
+mode-0600 `journal.key` model; `network.subprocesses` resolves `unzip`, `tar`,
+`gunzip` and `df` from trusted system directories (`/usr/bin`, then `/bin`,
+never `$PATH`, refusing BusyBox `unzip` because it lacks `-Z`/`-Z1`) and marks
+`/usr/bin/security` as macOS only; `refusal_codes` for `journal_key_unavailable`
+names both macOS login keychain and Linux `journal.key`; and `quarantine` adds
 `platform: "macos_only;_reported_as_not_applicable_on_linux"`. `v13/unpack.json`
 pins this declaration and `v1/unpack.json` mirrors it; `v12/unpack.json` stays
 unchanged. The result envelope stays at version 4.
@@ -790,10 +792,10 @@ unchanged. The result envelope stays at version 4.
 
 `pack contract --json` declares schema version 4. Its operations are `pack`
 and `dry_run` (`--dry-run`); a dry run reads the same tree and writes nothing.
-The source is never changed. `network.subprocesses` names `/usr/bin/gzip`,
-which runs only for `.tar.gz` and `.tgz` output, with an empty environment,
-and `/usr/bin/security`, which reads the journal key unless `--no-journal` is
-given.
+The source is never changed. `network.subprocesses` names `gzip` resolved from
+`/usr/bin` then `/bin` (never `$PATH`), which runs only for `.tar.gz` and `.tgz`
+output with an empty environment, and `/usr/bin/security` (macOS only), which
+reads the journal key unless `--no-journal` is given.
 
 Version 2 adds the undo record and three smaller changes. Version 1 is kept
 in `history/v1/pack.json`.
@@ -838,10 +840,12 @@ This is breaking for a caller that relied on exit 0 with an unusable key.
 `persistent_state.journal_store` and `persistent_state.key` state the Linux XDG
 state folder (`$XDG_STATE_HOME/etudes` or `$HOME/.local/state/etudes`, keeping
 an existing `$HOME/Library/Application Support/etudes` until moved) and
-mode-0600 `journal.key` model; `network.subprocesses` and
-`observation_scope.subprocess_environment` mark `/usr/bin/security` as macOS
-only; and `refusal_codes` for `journal_key_unavailable` names both macOS login
-keychain and Linux `journal.key`. `v4/pack.json` pins this declaration and
+mode-0600 `journal.key` model; `network.subprocesses` and `archive.compression`
+resolve `gzip` from `/usr/bin` then `/bin` (never `$PATH`), and
+`network.subprocesses` and `observation_scope.subprocess_environment` mark
+`/usr/bin/security` as macOS only; and `refusal_codes` for
+`journal_key_unavailable` names both macOS login keychain and Linux
+`journal.key`. `v4/pack.json` pins this declaration and
 `v1/pack.json` mirrors it; `v3/pack.json` stays unchanged. The result envelope
 stays at version 4.
 

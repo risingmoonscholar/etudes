@@ -15,9 +15,10 @@ restore() {
 }
 trap restore EXIT
 
-# The absolute path is intentionally pinned in the product; fault exactly the
-# thing users run, not an unrelated PATH lookup.
-perl -0pi -e 's#/usr/bin/unzip#/usr/bin/unzip-nightwatch-missing#g' "$source_file"
+# The extractor name is resolved only inside trusted system directories
+# (`/usr/bin`, then `/bin`); fault that exact lookup so the stress witness
+# proves it reaches the pinned system extractor, not an unrelated PATH lookup.
+perl -0pi -e 's#const UNZIP_TOOL: &str = "unzip";#const UNZIP_TOOL: &str = "unzip-nightwatch-missing";#g' "$source_file"
 cargo build --release -p unpack-cli >/dev/null
 
 set +e

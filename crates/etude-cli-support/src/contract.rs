@@ -217,6 +217,7 @@ pub fn declaration(
                             "TMPDIR",
                             "ETUDE_STATE_DIR",
                             "XDG_STATE_HOME",
+                            "XDG_DATA_HOME",
                             "ETUDE_JOURNAL_KEY",
                             "SWEEP_GRACE_SECS",
                         ],
@@ -225,6 +226,7 @@ pub fn declaration(
                             "TMPDIR",
                             "ETUDE_STATE_DIR",
                             "XDG_STATE_HOME",
+                            "XDG_DATA_HOME",
                             "ETUDE_JOURNAL_KEY",
                         ],
                         Tool::Unpack | Tool::Pack => &[
@@ -259,9 +261,10 @@ pub fn declaration(
                         &["/usr/bin/security_(macos_only)"]
                     } else {
                         &[
-                            "/usr/bin/unzip",
-                            "/usr/bin/tar",
-                            "/usr/bin/gunzip",
+                            "/usr/bin_or_/bin/unzip_(info-zip;_never_path)",
+                            "/usr/bin_or_/bin/tar_(never_path)",
+                            "/usr/bin_or_/bin/gunzip_(never_path)",
+                            "/usr/bin_or_/bin/df_(free_space;_never_path)",
                             "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                         ]
                     }),
@@ -632,7 +635,7 @@ pub fn declaration(
         ])));
         fields.push(("tag_scheme", j::obj(&[
             ("flag", j::str("--scheme tags")),
-            ("platform", j::str("macos_only;_refused_by_name_elsewhere")),
+            ("platform", j::str("macos_only;_--scheme_tags_and_--include-tagged_refused_elsewhere")),
             ("tag_source", j::str("every_tag_name_comes_from_the_caller_through_--map_EXT=TAG;_sweep_invents_none")),
             ("applied_by", j::str("apply_--plan_FILE_--plan_digest_SHA_--yes_only;_the_live_apply_and_review_paths_refuse_tags")),
             ("writes", j::str("adds_one_tag_to_the_tag_list_of_planned_files;_existing_tags_kept_in_their_order;_nothing_moved_renamed_created_or_deleted")),
@@ -802,7 +805,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "subprocesses",
                     strings(&[
-                        "/usr/bin/gzip_for_tar.gz_and_tgz_only",
+                        "/usr/bin_or_/bin/gzip_for_tar.gz_and_tgz_only_(never_path)",
                         "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)",
                     ]),
                 ),
@@ -960,7 +963,7 @@ fn pack_declaration(version: &str) -> String {
                 (
                     "compression",
                     j::str(
-                        "tar.gz_and_tgz:_/usr/bin/gzip_-n_-6_-c_with_an_empty_environment;_tar:_none",
+                        "tar.gz_and_tgz:_/usr/bin_or_/bin/gzip_-n_-6_-c_with_an_empty_environment_(never_path);_tar:_none",
                     ),
                 ),
                 (

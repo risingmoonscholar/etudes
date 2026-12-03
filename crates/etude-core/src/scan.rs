@@ -340,7 +340,7 @@ impl TreeSnapshot {
             let inflight = IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix));
-            let bundle = name_matches(&name, BUNDLE_MARKERS);
+            let bundle = name_matches(&name, BUNDLE_MARKERS) || is_document_package(&name);
             let document_probe = !named_package && !bundle && !inflight;
             let project_probe = self.whole_units
                 || (!named_package && !inflight && !bundle && !os_says_package(&absolute));
@@ -472,6 +472,13 @@ const PACKAGE_SUFFIXES: &[&str] = &[
     ".xcodeproj",
     ".playground",
 ];
+
+/// Apple iWork document formats that macOS can store as directory packages
+/// rather than single files. Checked ONLY on directories so that regular files
+/// (`server.key`, single-file `note.pages`, `budget.numbers`) keep their normal
+/// file handling (credential refusal for `.key`, Documents/Data for single-file
+/// `.pages`/`.numbers`).
+const DOCUMENT_PACKAGE_SUFFIXES: &[&str] = &[".pages", ".numbers", ".key"];
 
 /// Suffixes a downloader writes while a transfer is still running.
 ///
@@ -788,6 +795,7 @@ fn member_document_scope(root: &Path, dir: &Path) -> DocumentScope {
             && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(true)
             && !is_package(&name)
             && !name_matches(&name, BUNDLE_MARKERS)
+            && !is_document_package(&name)
             && !IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
@@ -1385,6 +1393,11 @@ pub(crate) fn is_package(name: &str) -> bool {
     PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
+pub(crate) fn is_document_package(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DOCUMENT_PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
 /// Is this directory a package, asked of the OS?
 ///
 /// macOS answers generically: a `.logicx` reports a content-type tree
@@ -1509,8 +1522,10 @@ mod macos_package {
 /// LaunchServices (`kCFURLIsPackageKey` / `com.apple.package`): desktop apps
 /// and document containers are single files (ELF, AppImage, OpenDocument ZIP)
 /// rather than opaque directory bundles. `mdls` is never compiled or spawned
-/// on Linux. Suffix rules (`PACKAGE_SUFFIXES`, `BUNDLE_MARKERS`) still hold
-/// copied macOS bundles (e.g. `Foo.app`, `Track.logicx`) whole.
+/// on Linux. Suffix rules (`PACKAGE_SUFFIXES`, `DOCUMENT_PACKAGE_SUFFIXES`,
+/// `BUNDLE_MARKERS`) still hold copied macOS bundles and iWork directory
+/// packages (e.g. `Foo.app`, `Track.logicx`, `Report.pages/`, `Budget.numbers/`,
+/// `Deck.key/`) whole.
 #[cfg(not(target_os = "macos"))]
 fn os_says_package(_path: &Path) -> bool {
     false
@@ -1520,8 +1535,34 @@ fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
+/// Per-volume top-directory trash `<topdir>/.Trash-<uid>` from the FreeDesktop
+/// Trash Specification 1.0 (<https://specifications.freedesktop.org/trash/1.0/>,
+/// section "Trash directories" (2)), where `<uid>` is a numeric user ID.
+/// Matched case-insensitively so FAT/exFAT removable volumes are covered too.
+/// (`<topdir>/.Trash/<uid>` from section (1) is already covered by `.Trash` in
+/// `NEVER_ENTER`.)
+#[cfg(any(target_os = "linux", test))]
+fn is_freedesktop_volume_trash_name(name: &str) -> bool {
+    let Some(prefix) = name.as_bytes().get(..7) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(b".trash-") {
+        return false;
+    }
+    let uid = &name[7..];
+    !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn never_enter(name: &str) -> bool {
-    NEVER_ENTER.iter().any(|d| d.eq_ignore_ascii_case(name))
+    let common = NEVER_ENTER.iter().any(|d| d.eq_ignore_ascii_case(name));
+    #[cfg(target_os = "linux")]
+    {
+        common || is_freedesktop_volume_trash_name(name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        common
+    }
 }
 
 /// Absolute system roots refused outright, regardless of `$HOME`. `/Library`
@@ -1562,23 +1603,85 @@ fn refuse_root() -> Result<(), ScanError> {
     Ok(())
 }
 
+/// Home trash directory from the FreeDesktop Trash Specification 1.0
+/// (<https://specifications.freedesktop.org/trash/1.0/>, section "Trash
+/// directories"): `$XDG_DATA_HOME/Trash`, defaulting to
+/// `$HOME/.local/share/Trash` when `$XDG_DATA_HOME` is unset, empty, or
+/// relative (XDG Base Directory Specification v0.8,
+/// <https://specifications.freedesktop.org/basedir-spec/0.8/>).
+///
+/// The default `.local/share/Trash` consecutive component sequence is also
+/// matched fail-closed regardless of `$HOME` or `$XDG_DATA_HOME`, so an unset
+/// or redirected environment variable cannot expose a user's default Trash.
+#[cfg(any(target_os = "linux", test))]
+fn is_freedesktop_home_trash_with(
+    path: &Path,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> bool {
+    let comps: Vec<_> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(n) => Some(n.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if comps
+        .windows(3)
+        .any(|w| w[0] == ".local" && w[1] == "share" && w[2] == "Trash")
+    {
+        return true;
+    }
+    let matches_trash_dir = |base: &Path| {
+        let trash = base.join("Trash");
+        if path.starts_with(&trash) {
+            return true;
+        }
+        if let Ok(canon_base) = fs::canonicalize(base)
+            && path.starts_with(canon_base.join("Trash"))
+        {
+            return true;
+        }
+        false
+    };
+    if let Some(xdg) = xdg_data_home
+        && !xdg.is_empty()
+    {
+        let base = Path::new(xdg);
+        if base.is_absolute() && matches_trash_dir(base) {
+            return true;
+        }
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        let base = Path::new(home).join(".local").join("share");
+        if base.is_absolute() && matches_trash_dir(&base) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_freedesktop_home_trash(path: &Path) -> bool {
+    is_freedesktop_home_trash_with(
+        path,
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
 /// Whether `path` is a system location that is never organised.
 ///
-/// This deliberately does NOT consult `$HOME`. An earlier version did, and it
-/// meant a wrong `HOME` silently unprotected the real `~/Library`. The
-/// environment became a safety input. It failed open. There is no way to
-/// validate `HOME` from inside the process, so the honest fix is not to need it.
+/// On macOS, a `Library` component is refused wherever it appears (without
+/// consulting `$HOME`, which could lie and fail open), unless immediately
+/// followed by `Mobile Documents` (iCloud Drive). That rule is macOS-only: on
+/// Linux, `Library` is an ordinary user folder name.
 ///
-/// The rule instead: a `Library` component is refused wherever it appears,
-/// unless it is immediately followed by `Mobile Documents`. That pair is
-/// unmistakably iCloud Drive, which is user documents that Apple happens to
-/// store under Library, and it identifies itself without anyone having to say
-/// where home is.
-///
-/// The cost is that a folder of your own named `Library` is refused, which is
-/// what happened before this was ever split apart. Refusing to organise a
-/// folder is a small harm; organising `~/Library` because an environment
-/// variable lied is not.
+/// On Linux, FHS system roots and the FreeDesktop home trash
+/// (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) are refused here;
+/// per-volume `.Trash/$uid` and `.Trash-$uid` are refused via `never_enter`.
 fn is_refused_system_location(path: &Path) -> bool {
     // The filesystem root itself: every system folder is one level below it.
     if path == Path::new("/") {
@@ -1587,22 +1690,29 @@ fn is_refused_system_location(path: &Path) -> bool {
     if SYSTEM_ROOTS.iter().any(|r| path.starts_with(r)) {
         return true;
     }
-    let comps: Vec<_> = path
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(n) => Some(n.to_string_lossy().to_string()),
-            _ => None,
-        })
-        .collect();
-    for (i, c) in comps.iter().enumerate() {
-        if c.eq_ignore_ascii_case("Library") {
-            let is_icloud = comps
-                .get(i + 1)
-                .is_some_and(|n| n.eq_ignore_ascii_case("Mobile Documents"));
-            if !is_icloud {
-                return true;
+    #[cfg(target_os = "macos")]
+    {
+        let comps: Vec<_> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        for (i, c) in comps.iter().enumerate() {
+            if c.eq_ignore_ascii_case("Library") {
+                let is_icloud = comps
+                    .get(i + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Mobile Documents"));
+                if !is_icloud {
+                    return true;
+                }
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if is_freedesktop_home_trash(path) {
+        return true;
     }
     false
 }
@@ -1634,9 +1744,14 @@ pub fn refused_location(path: &Path) -> Option<RefusedLocation> {
     if let Some(root) = SYSTEM_ROOTS.iter().find(|r| path.starts_with(r)) {
         return Some(RefusedLocation::SystemRoot(root));
     }
+    #[cfg(target_os = "macos")]
     if is_refused_system_location(path) {
         let library = names().find(|name| name.eq_ignore_ascii_case("Library"))?;
         return Some(RefusedLocation::NamedFolder(library));
+    }
+    #[cfg(target_os = "linux")]
+    if is_freedesktop_home_trash(path) {
+        return Some(RefusedLocation::NamedFolder("Trash".to_owned()));
     }
     None
 }
@@ -1751,7 +1866,7 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
     {
         return Err(ScanError::RefusedInFlightRoot(root.clone()));
     }
-    if is_package(&root_name) || os_says_package(&root) {
+    if is_package(&root_name) || is_document_package(&root_name) || os_says_package(&root) {
         // The root's own name, not a synthetic label. The message decides
         // between "X is in it" and "it is a project bundle" by comparing the
         // marker against the root's name, and a synthetic string never
@@ -1902,6 +2017,7 @@ fn walk(
             && item.file_type().map(|t| t.is_dir()).unwrap_or(true)
             && !is_package(&name)
             && !name_matches(&name, BUNDLE_MARKERS)
+            && !is_document_package(&name)
             && !IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|s| name.to_ascii_lowercase().ends_with(s))
@@ -2062,7 +2178,7 @@ fn walk(
                 out.skipped_in_flight += 1;
                 continue;
             }
-            if os_says_package(&path) {
+            if os_says_package(&path) || is_document_package(&name) {
                 out.skipped_package += 1;
                 continue;
             }
@@ -3106,6 +3222,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_home_library_is_refused_except_the_icloud_carve_out() {
         let home = Path::new("/Users/fixture");
@@ -3117,6 +3234,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_of_your_own_named_library_is_refused_and_that_is_the_trade() {
         // Deliberate. Telling `~/Projects/Library` apart from `~/Library` needs
@@ -3130,6 +3248,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn icloud_drive_is_reachable_without_knowing_where_home_is() {
         // `Library/Mobile Documents` as consecutive components identifies iCloud
@@ -3142,6 +3261,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_lied_about_home_cannot_unprotect_a_library() {
         // The regression this replaced: the check took a home argument, and
@@ -3155,6 +3275,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn without_a_trustworthy_home_library_is_refused_anywhere_fail_closed() {
         // No known $HOME (unset, empty, or relative: home_dir() returns
@@ -3178,6 +3299,153 @@ mod tests {
         assert!(!is_refused_system_location(Path::new(
             "/Users/fixture/LibraryOfBabel"
         )));
+    }
+
+    #[test]
+    fn freedesktop_trash_matchers_cover_xdg_home_and_per_volume_layouts() {
+        use std::ffi::OsStr;
+
+        // Per-volume .Trash-<uid>
+        assert!(is_freedesktop_volume_trash_name(".Trash-1000"));
+        assert!(is_freedesktop_volume_trash_name(".Trash-0"));
+        assert!(is_freedesktop_volume_trash_name(".trash-1000"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-abc"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-1000-extra"));
+        assert!(!is_freedesktop_volume_trash_name("Trash-1000"));
+
+        // Home trash: $XDG_DATA_HOME/Trash and default ~/.local/share/Trash
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/home/me/.local/share/Trash"),
+            None,
+            Some(OsStr::new("/home/me"))
+        ));
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/home/me/.local/share/Trash/files/old.pdf"),
+            None,
+            None // fail-closed even when HOME is unset
+        ));
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/srv/data/Trash/files"),
+            Some(OsStr::new("/srv/data")),
+            Some(OsStr::new("/home/me"))
+        ));
+        // Relative XDG_DATA_HOME is invalid per XDG Base Directory Spec v0.8.
+        assert!(!is_freedesktop_home_trash_with(
+            Path::new("/home/me/rel/Trash"),
+            Some(OsStr::new("rel")),
+            Some(OsStr::new("/home/me"))
+        ));
+        // An ordinary folder named Trash elsewhere is not refused.
+        assert!(!is_freedesktop_home_trash_with(
+            Path::new("/home/me/Projects/Trash"),
+            None,
+            Some(OsStr::new("/home/me"))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_library_component_and_refuses_freedesktop_trash() {
+        assert!(!is_refused_system_location(Path::new("/home/me/Library")));
+        assert!(!is_refused_system_location(Path::new(
+            "/home/me/Projects/Library"
+        )));
+        assert!(is_refused_system_location(Path::new(
+            "/home/me/.local/share/Trash"
+        )));
+        assert!(is_refused_system_location(Path::new(
+            "/home/me/.local/share/Trash/files"
+        )));
+        assert_eq!(
+            refused_location(Path::new("/home/me/.local/share/Trash")),
+            Some(RefusedLocation::NamedFolder("Trash".to_owned()))
+        );
+        assert_eq!(
+            refused_location(Path::new("/mnt/usb/.Trash-1000/files")),
+            Some(RefusedLocation::NamedFolder(".Trash-1000".to_owned()))
+        );
+        assert_eq!(
+            refused_location(Path::new("/mnt/usb/.Trash/1000/files")),
+            Some(RefusedLocation::NamedFolder(".Trash".to_owned()))
+        );
+    }
+
+    /// iWork directory packages (`.pages`, `.numbers`, `.key` directories) must
+    /// stay whole (not entered, refused as roots) on every platform, while
+    /// regular files with the same suffixes—especially `.key` private keys—must
+    /// keep their normal regular-file handling.
+    #[test]
+    fn iwork_directory_packages_stay_whole_without_misfiring_on_regular_files() {
+        let root =
+            std::env::temp_dir().join(format!("etude-iwork-packages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let pages_dir = root.join("Report.pages");
+        let numbers_dir = root.join("Budget.numbers");
+        let key_dir = root.join("Deck.key");
+        for dir in [&pages_dir, &numbers_dir, &key_dir] {
+            fs::create_dir_all(dir.join("Data")).unwrap();
+            fs::write(dir.join("index.xml"), b"xml").unwrap();
+            fs::write(dir.join("Data/slide.png"), b"png").unwrap();
+        }
+
+        // Regular files with the same suffixes.
+        fs::write(root.join("server.key"), b"key-bytes").unwrap();
+        fs::write(root.join("note.pages"), b"single-file-pages").unwrap();
+        fs::write(root.join("sheet.numbers"), b"single-file-numbers").unwrap();
+        for i in 1..=3 {
+            fs::write(root.join(format!("doc{i}.pdf")), b"pdf").unwrap();
+        }
+
+        let cfg = ScanConfig {
+            depth: 2,
+            grace: None,
+            ..Default::default()
+        };
+        let out = scan(&root, &cfg).expect("scan root");
+        assert_eq!(
+            out.skipped_package, 3,
+            "all three iWork directory packages should be held whole"
+        );
+        let names: Vec<&str> = out.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| *n == "index.xml" || *n == "slide.png"),
+            "internals of iWork directory packages leaked into entries: {names:?}"
+        );
+        for regular in ["server.key", "note.pages", "sheet.numbers"] {
+            let entry = out
+                .entries
+                .iter()
+                .find(|e| e.name == regular)
+                .unwrap_or_else(|| {
+                    panic!("regular file {regular} missing from entries: {names:?}")
+                });
+            assert!(!entry.is_dir, "{regular} must stay a regular file");
+            assert!(
+                !entry.is_package,
+                "{regular} must not be marked as a package"
+            );
+        }
+
+        // Regular `.key` file must still be classified as a credential.
+        let key_entry = out.entries.iter().find(|e| e.name == "server.key").unwrap();
+        assert_eq!(
+            crate::classify::sensitive(key_entry),
+            Some(crate::Category::Credential)
+        );
+
+        // Each iWork directory package is refused as a scan root.
+        for dir in [&pages_dir, &numbers_dir, &key_dir] {
+            assert!(
+                matches!(scan(dir, &cfg), Err(ScanError::RefusedProjectRoot { .. })),
+                "scanning inside {} should refuse",
+                dir.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

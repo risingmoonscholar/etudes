@@ -8,7 +8,7 @@ The workspace tests cover sweep, stash, unpack, pack and the multi-call
 `etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 1169 tests
+cargo test --all                # 1176 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -23,10 +23,17 @@ keychain block, which cannot be set up inside another one; the keychain run
 covers them. The denied suite checks the code paths these fixtures exercise. A pass
 does not establish what an untested invocation of a system tool can do.
 
-It uses `sandbox-exec`, so it is macOS like everything else here. Run it
-anywhere else and it exits `2` saying the claim cannot be made on this host,
-rather than passing. A witness that quietly passes where it cannot observe
-anything is worse than no witness.
+On macOS it uses `sandbox-exec`. On Linux it uses
+`unshare --user --map-current-user --net` (`unshare(1)`, `user_namespaces(7)`,
+`network_namespaces(7)`), creating an unprivileged user namespace first so
+`CLONE_NEWNET` succeeds with an isolated empty network stack while keeping the
+caller's real non-root UID/GID (unlike `unshare -rn`, which maps to UID 0 and
+would trip the root guard and `CAP_DAC_OVERRIDE`). On Ubuntu 24.04 and similar
+kernels where AppArmor restricts unprivileged user namespaces by default
+(`kernel.apparmor_restrict_unprivileged_userns=1`), or inside containers whose
+seccomp profile blocks `unshare(2)`, the script exits `2` saying the claim
+cannot be made on this host, rather than passing. A witness that quietly passes
+where it cannot observe anything is worse than no witness.
 
 The `etude-core` library declares **zero dependencies** for its classification
 and planning code. The tests use the workspace fixture generator.

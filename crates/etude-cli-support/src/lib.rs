@@ -7,6 +7,7 @@ pub mod lock;
 pub mod problems;
 pub mod progress;
 pub mod reason;
+pub mod system_tool;
 
 /// Whether help was asked for anywhere before a `--`. `sweep apply --help` is a
 /// question, so it is answered instead of being refused as an unknown option.

@@ -328,6 +328,7 @@
         "TMPDIR",
         "ETUDE_STATE_DIR",
         "XDG_STATE_HOME",
+        "XDG_DATA_HOME",
         "ETUDE_JOURNAL_KEY"
       ],
       "subprocess_environment": "inherited"

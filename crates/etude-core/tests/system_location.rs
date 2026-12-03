@@ -104,6 +104,7 @@ fn icloud_desktop_is_reachable_with_allow_sync() {
     fs::remove_dir_all(&home).ok();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn home_library_preferences_stays_refused_even_with_allow_sync() {
     let _g = lock();
@@ -125,6 +126,7 @@ fn home_library_preferences_stays_refused_even_with_allow_sync() {
     fs::remove_dir_all(&home).ok();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn without_home_a_library_folder_anywhere_is_refused_not_silently_allowed() {
     let _g = lock();
@@ -150,6 +152,7 @@ fn without_home_a_library_folder_anywhere_is_refused_not_silently_allowed() {
     fs::remove_dir_all(&root).ok();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_folder_of_your_own_named_library_is_refused_and_that_is_the_trade() {
     let _g = lock();
@@ -171,6 +174,7 @@ fn a_folder_of_your_own_named_library_is_refused_and_that_is_the_trade() {
     fs::remove_dir_all(&home).ok();
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn a_lied_about_home_cannot_unprotect_a_library() {
     let _g = lock();
@@ -189,4 +193,159 @@ fn a_lied_about_home_cannot_unprotect_a_library() {
 
     fs::remove_dir_all(victim.parent().unwrap().parent().unwrap()).ok();
     fs::remove_dir_all(&wrong_home).ok();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_library_folder_is_not_refused_and_freedesktop_trash_is_never_entered() {
+    let _g = lock();
+    struct FakeXdgDataHome(Option<std::ffi::OsString>);
+    impl FakeXdgDataHome {
+        fn set(path: Option<&std::path::Path>) -> Self {
+            let prev = std::env::var_os("XDG_DATA_HOME");
+            match path {
+                Some(p) => unsafe { std::env::set_var("XDG_DATA_HOME", p) },
+                None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+            }
+            Self(prev)
+        }
+    }
+    impl Drop for FakeXdgDataHome {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => unsafe { std::env::set_var("XDG_DATA_HOME", v) },
+                None => unsafe { std::env::remove_var("XDG_DATA_HOME") },
+            }
+        }
+    }
+
+    let base = fresh_root("linux_trash");
+    let home = base.join("home");
+    let _fake_home = FakeHome::set(&home);
+
+    // 1. A folder named `Library` is ordinary on Linux.
+    let library = home.join("Projects/Library");
+    write_files(&library, &["a.pdf", "b.pdf", "c.pdf"]);
+    let out = scan::scan(
+        &library,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .expect("Library is an ordinary folder on Linux");
+    assert_eq!(out.entries.len(), 3);
+
+    // 2. Default ~/.local/share/Trash is refused as root and skipped during walk.
+    let default_trash = home.join(".local/share/Trash");
+    write_files(&default_trash.join("files"), &["deleted.pdf"]);
+    {
+        let _xdg = FakeXdgDataHome::set(None);
+        assert!(matches!(
+            scan::scan(&default_trash, &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+        assert!(matches!(
+            scan::scan(&default_trash.join("files"), &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+        // Walking ~/.local/share skips Trash without entering it.
+        write_files(&home.join(".local/share"), &["a.pdf", "b.pdf", "c.pdf"]);
+        let parent_out = scan::scan(
+            &home.join(".local/share"),
+            &ScanConfig {
+                depth: 2,
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .expect("scan parent of default Trash");
+        assert_eq!(parent_out.skipped_system, 1);
+        assert!(
+            parent_out.entries.iter().all(|e| e.name != "deleted.pdf"),
+            "Trash contents must not appear in entries"
+        );
+    }
+
+    // 2b. Default ~/.local/share/Trash stays refused even when HOME is unset.
+    {
+        let _no_home = FakeHome::unset();
+        let _xdg = FakeXdgDataHome::set(None);
+        assert!(matches!(
+            scan::scan(&default_trash, &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+    }
+
+    // 3. Custom $XDG_DATA_HOME/Trash is refused as root and skipped during walk.
+    let xdg_data = base.join("xdg-data");
+    let xdg_trash = xdg_data.join("Trash");
+    write_files(&xdg_trash.join("files"), &["gone.pdf"]);
+    write_files(&xdg_data, &["keep1.pdf", "keep2.pdf", "keep3.pdf"]);
+    {
+        let _xdg = FakeXdgDataHome::set(Some(&xdg_data));
+        assert!(matches!(
+            scan::scan(&xdg_trash, &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+        let parent_out = scan::scan(
+            &xdg_data,
+            &ScanConfig {
+                depth: 2,
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .expect("scan parent of XDG_DATA_HOME/Trash");
+        assert_eq!(parent_out.skipped_system, 1);
+        assert!(
+            parent_out.entries.iter().all(|e| e.name != "gone.pdf"),
+            "XDG Trash contents must not appear in entries"
+        );
+    }
+
+    // 4. Per-volume .Trash-$uid and .Trash/$uid are refused as roots and in selected_object.
+    let vol = base.join("volume");
+    let per_uid = vol.join(".Trash-1000/files");
+    let shared_uid = vol.join(".Trash/1000/files");
+    write_files(&per_uid, &["a.txt"]);
+    write_files(&shared_uid, &["b.txt"]);
+    assert!(matches!(
+        scan::scan(&vol.join(".Trash-1000"), &ScanConfig::default()),
+        Err(ScanError::RefusedSystemLocation(_))
+    ));
+    assert!(matches!(
+        scan::scan(&per_uid, &ScanConfig::default()),
+        Err(ScanError::RefusedSystemLocation(_))
+    ));
+    assert!(matches!(
+        scan::scan(&shared_uid, &ScanConfig::default()),
+        Err(ScanError::RefusedSystemLocation(_))
+    ));
+    assert!(matches!(
+        scan::selected_object(&per_uid.join("a.txt")),
+        Err(ScanError::RefusedSystemLocation(_))
+    ));
+    assert!(matches!(
+        scan::selected_object(&shared_uid.join("b.txt")),
+        Err(ScanError::RefusedSystemLocation(_))
+    ));
+
+    // 5. An ordinary folder named Trash elsewhere is NOT refused.
+    let ordinary_trash = home.join("Projects/Trash");
+    write_files(&ordinary_trash, &["x.pdf", "y.pdf", "z.pdf"]);
+    {
+        let _xdg = FakeXdgDataHome::set(None);
+        let out = scan::scan(
+            &ordinary_trash,
+            &ScanConfig {
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .expect("ordinary Trash folder outside XDG_DATA_HOME is allowed");
+        assert_eq!(out.entries.len(), 3);
+    }
+
+    let _ = fs::remove_dir_all(&base);
 }

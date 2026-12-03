@@ -1124,6 +1124,16 @@ fn parse_scheme(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// `--include-tagged` opts into organising Finder-tagged items on macOS.
+/// Consistent with `--scheme tags` above, it is refused on non-macOS hosts
+/// rather than silently ignored or emitting a misleading Finder warning.
+fn parse_include_tagged(args: &[String]) -> Result<(), String> {
+    if has(args, "--include-tagged") && !cfg!(target_os = "macos") {
+        return Err("`--include-tagged` needs macOS: Finder tags exist only on macOS".to_string());
+    }
+    Ok(())
+}
+
 /// Parses `--depth N`. Absent means the documented default of 1.
 /// Present-but-invalid (not a number, or outside 1..=8) is an explicit
 /// error, never a silent fallback -- a wrong depth changes what gets
@@ -1833,6 +1843,7 @@ fn scheme_refusal(error: SchemeError) -> ExitCode {
 
 fn resolve_scheme(args: &[String], root: &Path) -> Result<SchemeConfig, SchemeError> {
     parse_scheme(args)?;
+    parse_include_tagged(args)?;
     match value(args, "--scheme").as_deref().unwrap_or("folders") {
         "folders" => {
             let raw = map_flags(args)?;
@@ -3283,10 +3294,17 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
     } else if incomplete > 1 {
         println!("  {incomplete} folders are downloads still in progress and were left alone");
     }
+    #[cfg(target_os = "macos")]
     if packages == 1 {
         println!("  1 folder was left alone because macOS treats it as a single item");
     } else if packages > 1 {
         println!("  {packages} folders were left alone because macOS treats each as a single item");
+    }
+    #[cfg(not(target_os = "macos"))]
+    if packages == 1 {
+        println!("  1 folder was left alone because it is a single-item package");
+    } else if packages > 1 {
+        println!("  {packages} folders were left alone because each is a single-item package");
     }
     // A count only: the tag names are never read, so they cannot be shown.
     if tagged == 1 {
@@ -7866,6 +7884,10 @@ mod tests {
         // `tags` is built, on macOS only: it writes a macOS file attribute.
         assert_eq!(
             parse_scheme(&["--scheme".into(), "tags".into()]).is_ok(),
+            cfg!(target_os = "macos")
+        );
+        assert_eq!(
+            parse_include_tagged(&["--include-tagged".into()]).is_ok(),
             cfg!(target_os = "macos")
         );
         assert!(parse_scheme(&["--scheme".into(), "labels".into()]).is_err());
