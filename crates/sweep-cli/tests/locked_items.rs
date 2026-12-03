@@ -1,17 +1,149 @@
 //! The immutable flag at the command line: a locked item is held and counted,
 //! the count is in the plan JSON and the human summary, and apply holds an
 //! item locked after the scan.
-#![cfg(target_os = "macos")]
+#![cfg(any(target_os = "macos", target_os = "linux"))]
 
 use std::fs;
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::path::PathBuf;
+use std::process::Output;
 
 #[path = "../../etude-cli-support/test-support/test_tool.rs"]
 mod test_tool;
 use test_tool::keyed_tool;
 
 const KEY: &str = "0303030303030303030303030303030303030303030303030303030303030303";
+
+#[cfg(target_os = "macos")]
+mod platform_lock {
+    use std::path::Path;
+    use std::process::Command;
+
+    pub fn try_lock(path: &Path) -> bool {
+        assert!(
+            Command::new("chflags")
+                .arg("uchg")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+        true
+    }
+
+    pub fn unlock(path: &Path) {
+        assert!(
+            Command::new("chflags")
+                .arg("nouchg")
+                .arg(path)
+                .status()
+                .unwrap()
+                .success()
+        );
+    }
+
+    pub fn unlock_tree(root: &Path) {
+        let _ = Command::new("chflags")
+            .args(["-R", "nouchg"])
+            .arg(root)
+            .status();
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod platform_lock {
+    use etude_core::linux_iflags::{
+        FS_APPEND_FL, FS_IMMUTABLE_FL, FS_IOC_GETFLAGS, FS_IOC_SETFLAGS, LOCK_FLAGS,
+    };
+    use std::ffi::c_int;
+    use std::fs::{self, OpenOptions};
+    use std::io;
+    use std::os::fd::AsRawFd;
+    use std::path::Path;
+
+    #[cfg(not(any(target_env = "musl", target_os = "android")))]
+    type IoctlRequest = core::ffi::c_ulong;
+    #[cfg(any(target_env = "musl", target_os = "android"))]
+    type IoctlRequest = c_int;
+
+    unsafe extern "C" {
+        fn ioctl(fd: c_int, request: IoctlRequest, ...) -> c_int;
+    }
+
+    fn set_flag_bits(path: &Path, add: u32, clear: u32) -> io::Result<()> {
+        let file = OpenOptions::new().read(true).open(path)?;
+        let mut flags: c_int = 0;
+        // SAFETY: valid fd and 32-bit `c_int` buffer per ioctl_iflags(2).
+        if unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                FS_IOC_GETFLAGS as IoctlRequest,
+                &mut flags,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        let mut updated = (((flags as u32) & !clear) | add) as c_int;
+        // SAFETY: valid fd and 32-bit `c_int` buffer per ioctl_iflags(2).
+        if unsafe {
+            ioctl(
+                file.as_raw_fd(),
+                FS_IOC_SETFLAGS as IoctlRequest,
+                &mut updated,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn try_lock_with(path: &Path, flag: u32) -> bool {
+        match set_flag_bits(path, flag, 0) {
+            Ok(()) => true,
+            Err(err) => {
+                if std::env::var_os("ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS").is_some() {
+                    panic!(
+                        "ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS is set, but FS_IOC_SETFLAGS failed on {}: {err}",
+                        path.display()
+                    );
+                }
+                eprintln!(
+                    "skipping Linux immutable test (needs CAP_LINUX_IMMUTABLE on a supporting filesystem): {err}"
+                );
+                false
+            }
+        }
+    }
+
+    pub fn try_lock(path: &Path) -> bool {
+        try_lock_with(path, FS_IMMUTABLE_FL)
+    }
+
+    pub fn try_lock_append(path: &Path) -> bool {
+        try_lock_with(path, FS_APPEND_FL)
+    }
+
+    pub fn unlock(path: &Path) {
+        set_flag_bits(path, 0, LOCK_FLAGS).unwrap();
+    }
+
+    pub fn unlock_tree(dir: &Path) {
+        let _ = set_flag_bits(dir, 0, LOCK_FLAGS);
+        if let Ok(entries) = fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    unlock_tree(&path);
+                } else {
+                    let _ = set_flag_bits(&path, 0, LOCK_FLAGS);
+                }
+            }
+        }
+    }
+}
+
+use platform_lock::{try_lock, unlock, unlock_tree};
 
 struct Scene {
     root: PathBuf,
@@ -20,10 +152,7 @@ struct Scene {
 
 impl Drop for Scene {
     fn drop(&mut self) {
-        let _ = Command::new("chflags")
-            .args(["-R", "nouchg"])
-            .arg(&self.root)
-            .status();
+        unlock_tree(&self.root);
         let _ = fs::remove_dir_all(self.root.parent().unwrap());
     }
 }
@@ -50,17 +179,6 @@ fn scene(label: &str) -> Scene {
     }
 }
 
-fn lock(path: &Path) {
-    assert!(
-        Command::new("chflags")
-            .arg("uchg")
-            .arg(path)
-            .status()
-            .unwrap()
-            .success()
-    );
-}
-
 fn sweep(scene: &Scene, args: &[&str]) -> Output {
     keyed_tool(env!("CARGO_BIN_EXE_sweep"))
         .env("ETUDE_STATE_DIR", &scene.state)
@@ -81,7 +199,9 @@ fn both(o: &Output) -> String {
 #[test]
 fn a_locked_item_is_counted_without_its_name_and_never_moved() {
     let s = scene("count");
-    lock(&s.root.join("document-2.pdf"));
+    if !try_lock(&s.root.join("document-2.pdf")) {
+        return;
+    }
     let root = s.root.to_str().unwrap();
 
     let text = out(&sweep(&s, &[root, "--since", "0"]));
@@ -89,6 +209,15 @@ fn a_locked_item_is_counted_without_its_name_and_never_moved() {
         text.contains("1 item is locked or headed for a locked folder, and stays in place"),
         "{text}"
     );
+    #[cfg(target_os = "linux")]
+    {
+        assert!(text.contains("sudo chattr -i"), "{text}");
+        assert!(text.contains("lsattr -R"), "{text}");
+        assert!(!text.contains("chflags"), "{text}");
+        assert!(!text.contains("Get Info"), "{text}");
+    }
+    #[cfg(target_os = "macos")]
+    assert!(text.contains("chflags nouchg"), "{text}");
 
     let json = out(&sweep(&s, &[root, "--since", "0", "--json"]));
     assert!(json.contains("\"locked_skipped\":1"), "{json}");
@@ -135,7 +264,9 @@ fn an_item_locked_after_planning_refuses_the_exported_plan_and_moves_nothing() {
         .next()
         .unwrap()
         .to_string();
-    lock(&s.root.join("document-3.pdf"));
+    if !try_lock(&s.root.join("document-3.pdf")) {
+        return;
+    }
     let applied = sweep(
         &s,
         &[
@@ -160,6 +291,7 @@ fn an_item_locked_after_planning_refuses_the_exported_plan_and_moves_nothing() {
 }
 
 /// A tag undo moves nothing, so the lock message must not talk about moving.
+#[cfg(target_os = "macos")]
 #[test]
 fn a_tag_undo_on_a_locked_file_says_it_cannot_take_back_its_tags() {
     let s = scene("tag-undo");
@@ -202,7 +334,9 @@ fn a_tag_undo_on_a_locked_file_says_it_cannot_take_back_its_tags() {
         ],
     );
     assert!(applied.status.success(), "{}", out(&applied));
-    lock(&s.root.join("document-3.pdf"));
+    if !try_lock(&s.root.join("document-3.pdf")) {
+        return;
+    }
     let undone = sweep(&s, &["undo", root]);
     let text = both(&undone);
     assert_eq!(undone.status.code(), Some(3), "{text}");
@@ -217,10 +351,18 @@ fn a_tag_undo_on_a_locked_file_says_it_cannot_take_back_its_tags() {
 fn a_locked_root_prints_a_sweep_command_that_works_after_unlocking() {
     let s = scene("root-step");
     let root = s.root.to_str().unwrap();
-    lock(&s.root);
+    if !try_lock(&s.root) {
+        return;
+    }
     let refused = sweep(&s, &["apply", root, "--since", "0", "--yes"]);
     let text = both(&refused);
     assert_eq!(refused.status.code(), Some(2), "{text}");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(text.contains("sudo chattr -i"), "{text}");
+        assert!(!text.contains("chflags"), "{text}");
+        assert!(!text.contains("Finder"), "{text}");
+    }
     let step = text
         .split("Then plan again with: ")
         .nth(1)
@@ -229,11 +371,7 @@ fn a_locked_root_prints_a_sweep_command_that_works_after_unlocking() {
         .next()
         .unwrap();
     assert_eq!(step, format!("sweep '{root}'"));
-    Command::new("chflags")
-        .arg("nouchg")
-        .arg(&s.root)
-        .status()
-        .unwrap();
+    unlock(&s.root);
     let scanned = sweep(&s, &[root, "--since", "0"]);
     assert!(scanned.status.success(), "{}", out(&scanned));
 }
@@ -258,4 +396,29 @@ fn an_apply_with_nothing_to_move_needs_no_undo() {
     let text = out(&applied);
     assert_eq!(applied.status.code(), Some(1), "{text}");
     assert!(text.contains("no_operation_undo_needed"), "{text}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn an_append_only_item_is_held_and_gets_linux_advice() {
+    let s = scene("append");
+    if !platform_lock::try_lock_append(&s.root.join("document-4.pdf")) {
+        return;
+    }
+    let root = s.root.to_str().unwrap();
+    let text = out(&sweep(&s, &[root, "--since", "0"]));
+    assert!(
+        text.contains("1 item is locked or headed for a locked folder, and stays in place"),
+        "{text}"
+    );
+    assert!(text.contains("sudo chattr -a"), "{text}");
+    assert!(text.contains("lsattr -R"), "{text}");
+
+    let applied = sweep(&s, &["apply", root, "--since", "0", "--yes"]);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert!(
+        s.root.join("document-4.pdf").exists(),
+        "the append-only item stayed"
+    );
+    assert!(s.root.join("Documents/document-1.pdf").exists());
 }

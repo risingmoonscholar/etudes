@@ -976,11 +976,16 @@ pub fn downloads_in_progress<'a>(items: impl IntoIterator<Item = &'a PathBuf>) -
 }
 
 /// What a person can do about a denied read, by the errno that denied it. macOS
-/// privacy protection gives EPERM, and file modes give EACCES. The settings path
-/// is from Apple's "Control access to files and folders on Mac". A denied move
-/// has one more cause; see `problems::move_denied_advice` in etude-cli-support.
+/// privacy protection gives EPERM, and file modes give EACCES. On Linux, EPERM
+/// can come from immutable/append-only attributes or security policy. A denied
+/// move has one more cause; see `problems::move_denied_advice` in etude-cli-support.
 pub fn permission_advice(error: &io::Error) -> Option<&'static str> {
     match error.raw_os_error() {
+        #[cfg(target_os = "linux")]
+        Some(1) => Some(
+            "Check file attributes with `lsattr` and permissions with `ls -ld`, then run this again.",
+        ),
+        #[cfg(not(target_os = "linux"))]
         Some(1) => Some(
             "macOS may be blocking the app running this command. Check System Settings > \
              Privacy & Security > Files & Folders for that app, then run this again.",
@@ -1854,9 +1859,10 @@ fn walk(
             continue;
         }
         // A locked item cannot be renamed and a locked folder cannot have
-        // entries moved out of it, so neither is a candidate. The flag comes
-        // from the metadata already read above: no further syscall.
-        if has_lock_flag(&meta) {
+        // entries moved out of it, so neither is a candidate. On macOS the
+        // flag comes from metadata already read above; on Linux it is read
+        // from the inode with FS_IOC_GETFLAGS.
+        if is_locked_entry(&path, &meta) {
             out.locked_skipped += 1;
             if has_system_flag(&meta) {
                 out.locked_system += 1;
@@ -2042,10 +2048,29 @@ fn flags_system_lock(flags: u32) -> bool {
     flags & SF_IMMUTABLE != 0
 }
 
-/// Other platforms have no `st_flags`; nothing is ever locked by flag.
+/// Other platforms have no `st_flags` in `stat(2)`; Linux inode flags require
+/// an open descriptor via [`is_locked_at`].
 #[cfg(not(target_os = "macos"))]
 pub fn has_lock_flag(_: &fs::Metadata) -> bool {
     false
+}
+
+/// Whether the entry at `path` (with already-fetched `meta`) is locked.
+fn is_locked_entry(path: &Path, meta: &fs::Metadata) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        has_lock_flag(meta)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_iflags::is_locked_with_meta(path, meta).unwrap_or(false)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (path, meta);
+        false
+    }
 }
 
 /// Whether the entry at `path` carries the system flag, which only an
@@ -2066,9 +2091,23 @@ fn has_system_flag(_: &fs::Metadata) -> bool {
 }
 
 /// Whether the entry at `path` is locked by flag, without following links.
-/// One `lstat`; apply uses it to check again just before each move.
+/// On macOS this is one `lstat`; on Linux it checks `FS_IOC_GETFLAGS` on an
+/// `O_NOFOLLOW | O_NONBLOCK` descriptor. Apply uses it just before each move.
 pub fn is_locked_at(path: &Path) -> io::Result<bool> {
-    fs::symlink_metadata(path).map(|meta| has_lock_flag(&meta))
+    let meta = fs::symlink_metadata(path)?;
+    #[cfg(target_os = "macos")]
+    {
+        Ok(has_lock_flag(&meta))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_iflags::is_locked_with_meta(path, &meta)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = meta;
+        Ok(false)
+    }
 }
 
 /// Read only FinderInfo, never the alias payload or its target. Finder's
@@ -2252,8 +2291,15 @@ mod tests {
     }
     #[test]
     fn permission_advice_depends_on_which_errno_denied_it() {
-        let privacy = permission_advice(&io::Error::from_raw_os_error(1)).unwrap();
-        assert!(privacy.contains("Files & Folders"));
+        let eperm = permission_advice(&io::Error::from_raw_os_error(1)).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(eperm.contains("lsattr"), "{eperm}");
+            assert!(!eperm.contains("macOS"), "{eperm}");
+            assert!(!eperm.contains("Files & Folders"), "{eperm}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(eperm.contains("Files & Folders"), "{eperm}");
         let modes = permission_advice(&io::Error::from_raw_os_error(13)).unwrap();
         assert!(modes.contains("ls -ld"));
         assert!(permission_advice(&io::Error::from_raw_os_error(2)).is_none());

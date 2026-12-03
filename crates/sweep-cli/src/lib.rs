@@ -8678,11 +8678,24 @@ mod tag_report_tests {
     fn the_locked_after_the_scan_line_gives_the_step_that_finds_the_item() {
         let one = locked_after_scan_note(1, Path::new("/nowhere"));
         assert!(one.starts_with("1 item was locked after the scan and stays in place."));
-        assert!(one.contains("chflags nouchg"), "{one}");
-        assert!(
-            one.contains("See which with: find '/nowhere' -flags +uchg"),
-            "{one}"
-        );
+        #[cfg(target_os = "linux")]
+        {
+            assert!(one.contains("sudo chattr -i"), "{one}");
+            assert!(
+                one.contains("See which with: lsattr -R '/nowhere'"),
+                "{one}"
+            );
+            assert!(!one.contains("chflags"), "{one}");
+            assert!(!one.contains("Finder"), "{one}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(one.contains("chflags nouchg"), "{one}");
+            assert!(
+                one.contains("See which with: find '/nowhere' -flags +uchg"),
+                "{one}"
+            );
+        }
         let two = locked_after_scan_note(2, Path::new("/nowhere"));
         assert!(two.starts_with("2 items were locked after the scan and stay in place."));
     }
