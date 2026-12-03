@@ -519,6 +519,42 @@ fn apply_eligibility_refuses_sibling_assets_when_a_child_folder_is_locked_late()
 }
 
 #[test]
+fn a_member_nested_inside_a_folder_locked_late_is_not_moved_out_of_it() {
+    let _g = lock();
+    let mut s = scene("late-locked-ancestor", &[]);
+    let archive = s.root.join("Archive");
+    let sub = archive.join("sub");
+    fs::create_dir_all(&sub).unwrap();
+    let report = sub.join("report.pdf");
+    fs::write(&report, "report").unwrap();
+    let out = scan::scan(&s.root, &config(false)).unwrap();
+    let plan = Plan::with_groups(
+        &out,
+        vec![Group {
+            name: "Documents".into(),
+            signal: Signal::Collected { count: 1 },
+            members: vec![report.clone()],
+            accepted: true,
+        }],
+    );
+    // Lock `Archive` after planning. The kernel would still allow a rename
+    // out of the unlocked `sub`, but a locked folder is held whole: nothing
+    // inside it moves, however deep.
+    if !s.try_lock(&archive) {
+        return;
+    }
+    let failure =
+        apply::apply_with_structured_progress(&plan, "test", Some(&TestSeal), None, |_| {})
+            .expect_err("a member inside a locked folder must not move");
+    assert!(matches!(failure, ApplyError::StalePlan(_)), "{failure:?}");
+    assert!(
+        report.exists(),
+        "the nested file stays inside the locked folder"
+    );
+    assert!(!s.root.join("Documents").exists());
+}
+
+#[test]
 fn source_preflight_propagates_lock_probe_error_before_any_move() {
     let _g = lock();
     let s = scene("src-probe-err", &["first.txt", "second.txt"]);

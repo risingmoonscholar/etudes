@@ -29,6 +29,14 @@ already have permission to write the destination file fall outside this threat
 model. A writer with that permission can change the file as soon as the move
 finishes.
 
+New destination folders are made one level at a time from folders already
+opened beneath the root, never by following a path or a symbolic link. If
+another process renames one of those open folders out of the root mid-move,
+the next new subfolder is made at its new location. That subfolder stays
+empty: each file move checks the destination folder's identity first and
+refuses. Renaming the folder needs write permission on the folders involved,
+so such a process is outside the threat model above.
+
 A cross-filesystem move copies the file's logical bytes. A sparse file may
 need space for its full length. The tools stage the copy, check its ownership
 and permissions, sync its contents, and publish it under the final name in one

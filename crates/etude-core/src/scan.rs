@@ -1314,7 +1314,18 @@ impl MemberEligibility {
                             .iter()
                             .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
                         && !os_says_package(dir);
-                    structural && matches!(root_marker_in(dir), Ok(None))
+                    // A locked folder is held whole, like the scan, which
+                    // never enters one. The kernel only guards a locked
+                    // folder's own entries, so a member deeper inside could
+                    // otherwise be renamed out of an unlocked subfolder.
+                    // Anything but a confirmed or uninspectable-but-unlocked
+                    // state holds it.
+                    let unlocked = dir == boundary
+                        || matches!(
+                            check_lock_at(dir),
+                            Ok(LockState::Unlocked | LockState::NotInspectable)
+                        );
+                    structural && unlocked && matches!(root_marker_in(dir), Ok(None))
                 });
             if !safe {
                 return Err(io::Error::other(
