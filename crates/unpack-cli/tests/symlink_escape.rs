@@ -249,6 +249,9 @@ struct Member<'a> {
     host: u8,
     /// Whether it carries the 9-byte UT extra field Info-ZIP `zip` 3.0 writes.
     extra: bool,
+    /// The UTF-8 name of an Info-ZIP Unicode Path extra field (0x7075), after
+    /// the UT field when there is one.
+    unicode_path: Option<&'a str>,
     data: &'a [u8],
 }
 
@@ -280,10 +283,21 @@ fn raw_zip(members: &[Member]) -> Vec<u8> {
         flags,
         host,
         extra,
+        unicode_path,
         data,
     } in members
     {
-        let ut: &[u8] = if extra { ut } else { &[] };
+        let mut fields = if extra { ut.to_vec() } else { Vec::new() };
+        if let Some(path) = unicode_path {
+            // APPNOTE 4.6.9: version 1, the CRC-32 of the standard name, then
+            // the UTF-8 name.
+            fields.extend(0x7075u16.to_le_bytes());
+            fields.extend(u16::try_from(5 + path.len()).unwrap().to_le_bytes());
+            fields.push(1);
+            fields.extend(crc32(name).to_le_bytes());
+            fields.extend(path.as_bytes());
+        }
+        let ut = fields.as_slice();
         let offset = u32::try_from(out.len()).unwrap();
         let (crc, size) = (crc32(data), u32::try_from(data.len()).unwrap());
         let name_len = u16::try_from(name.len()).unwrap();
@@ -351,6 +365,7 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
             flags: 0x800,
             host: 3,
             extra: true,
+            unicode_path: None,
             data: b"marked",
         },
         Member {
@@ -358,6 +373,7 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
             flags: 0x800,
             host: 3,
             extra: true,
+            unicode_path: None,
             data: b"astral",
         },
         Member {
@@ -365,7 +381,20 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
             flags: 0,
             host: 3,
             extra: true,
+            unicode_path: None,
             data: b"unmarked",
+        },
+        // A UTF-8 name only in a Unicode Path field. `-UU` ignores that field,
+        // as macOS `unzip`, built without UNICODE_SUPPORT, always does, so the
+        // standard name is the one listed and written. Without `-UU`, in `C`,
+        // UnZip took the field's name and wrote `caf#U00e9.txt`.
+        Member {
+            name: b"cafe path.txt",
+            flags: 0,
+            host: 3,
+            extra: true,
+            unicode_path: Some("café path.txt"),
+            data: b"unicode path",
         },
     ];
     // A DOS member marked UTF-8, with and without an extra field: only where
@@ -383,6 +412,7 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
             flags: 0x800,
             host: 0,
             extra: false,
+            unicode_path: None,
             data: b"dos",
         });
         members.push(Member {
@@ -390,6 +420,7 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
             flags: 0x800,
             host: 0,
             extra: true,
+            unicode_path: None,
             data: b"dos extra",
         });
     }
@@ -410,6 +441,7 @@ fn utf8_marked_zip_names_extract_with_their_own_bytes() {
     assert_eq!(read_or_show_tree(&dest, "café.txt"), b"marked");
     assert_eq!(read_or_show_tree(&dest, "music \u{1f3b5}.txt"), b"astral");
     assert_eq!(read_or_show_tree(&dest, "plain é.txt"), b"unmarked");
+    assert_eq!(read_or_show_tree(&dest, "cafe path.txt"), b"unicode path");
     if iconv_patch {
         assert_eq!(read_or_show_tree(&dest, "windows é.txt"), b"dos");
         assert_eq!(

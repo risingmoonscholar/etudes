@@ -1041,6 +1041,19 @@ impl Journal {
         self.save_base(sealer, false).map(drop)
     }
 
+    /// Rewrite the journal as [`Self::save_sealed`] does, but publish the new
+    /// file already locked and return the locked descriptor. An undo that
+    /// rewrites the record it holds must keep it held: its hold is a `flock`
+    /// on the file it opened, and the rename publishes a different file at
+    /// the path, which another undo could otherwise lock at once. A lock
+    /// belongs to the open file description, so it stays with the file the
+    /// old name no longer reaches (<https://man7.org/linux/man-pages/man2/flock.2.html>,
+    /// <https://man7.org/linux/man-pages/man2/rename.2.html>). Keep the
+    /// returned file open until the undo is finished.
+    pub fn save_sealed_held(&self, sealer: &dyn Sealer) -> Result<fs::File, JournalError> {
+        self.save_base(sealer, true)
+    }
+
     /// Append one sealed "entry i finished via method" frame to the journal
     /// file. Apply walks entries in index order, so an in-order prefix of
     /// these frames is exactly the done-prefix of the entry list.

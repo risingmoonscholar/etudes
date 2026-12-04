@@ -166,10 +166,19 @@ impl ResolvedTool {
     /// Running in `C.UTF-8` instead is wrong on Ubuntu 22.04 and 24.04: their
     /// iconv patch maps a UTF-8 codeset to CP866 for names from DOS, OS/2 and
     /// NTFS hosts (`unix/unix.c` `dos_charset_map` in 6.0-28ubuntu4.1), so
-    /// `café.txt` from Windows became `caf├й.txt`. Measured on Ubuntu 22.04,
-    /// 24.04 and 26.04, Debian 13, Alpine 3.22 and Fedora 45: under `C`, `-UU`
-    /// gave the stored bytes, or the same result as without it, in every case.
-    /// macOS `unzip` is built without `UNICODE_SUPPORT` and has no `-U`.
+    /// `café.txt` from Windows became `caf├й.txt` (22.04 ships 6.0-26ubuntu3.2
+    /// with the same mapping). Measured under `C` with `-UU`: Ubuntu 22.04,
+    /// 24.04 and 26.04 gave the stored bytes for Unix, DOS and NTFS hosts.
+    /// Debian 13 and Alpine 3.22 still map DOS and OS/2 names through their
+    /// own code-page tables, so a DOS member marked UTF-8 with an extra field
+    /// is written `caf+\xae.txt` instead of `caf#U00e9.txt`. Fedora 45 lists
+    /// every non-ASCII byte as `?` with or without it. In every case the
+    /// listing and the extracted tree agreed.
+    ///
+    /// `-UU` also ignores a UTF-8 name carried only in an Info-ZIP Unicode
+    /// Path extra field (0x7075; APPNOTE 4.6.9): the member keeps its standard
+    /// name, as it does with macOS `unzip`, which is built without
+    /// `UNICODE_SUPPORT` and has no `-U`.
     pub fn unzip_name_args(&self) -> &'static [&'static str] {
         if self.unzip_unicode { &["-UU"] } else { &[] }
     }

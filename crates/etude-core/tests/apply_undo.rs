@@ -3010,3 +3010,96 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
     assert_eq!(again.metadata, j.metadata, "a rewrite dropped the metadata");
     cleanup(&root);
 }
+
+/// When undo finds a file left at both ends of the first unrecorded move, it
+/// retires the rest of the plan by rewriting the record, then goes on to put
+/// earlier moves back. The rewrite is a new file at the record's path, and the
+/// caller's hold is a `flock` on the old one, so the new file must be locked
+/// before it is published and stay locked until undo returns. Otherwise a
+/// second `sweep undo` locks it, reads the earlier move as still to do, and
+/// restores it alongside this one.
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
+    let _g = lock();
+    let (_cleanup, root, _outside) = swap_scene("undo_rewrite_hold");
+    let origin = root.join("Inbox");
+    let group = root.join("Reading");
+    fs::create_dir(&origin).expect("create origin folder");
+    fs::create_dir(&group).expect("create destination");
+    // Entry 0 moved and recorded; entry 1 is at both ends, unrecorded.
+    fs::write(group.join("a.qoi"), b"moved").expect("write moved file");
+    fs::write(origin.join("b.qoi"), b"origin").expect("write origin copy");
+    fs::write(group.join("b.qoi"), b"copy").expect("write destination copy");
+    let entry = |name: &str, at: &std::path::Path, state| {
+        let (size, mtime_secs, inode, edge_hash) =
+            etude_core::journal::fingerprint(at).expect("fingerprint");
+        Entry {
+            from: origin.join(name),
+            to: group.join(name),
+            method: Method::Rename,
+            size,
+            mtime_secs,
+            inode,
+            edge_hash,
+            state,
+            tag: None,
+        }
+    };
+    let mut j = Journal {
+        id: "undo-rewrite-hold".into(),
+        tool: "test".into(),
+        root: root.clone(),
+        entries: vec![
+            entry(
+                "a.qoi",
+                &group.join("a.qoi"),
+                etude_core::journal::EntryState::Moved,
+            ),
+            entry(
+                "b.qoi",
+                &origin.join("b.qoi"),
+                etude_core::journal::EntryState::Planned,
+            ),
+        ],
+        created_directories: Vec::new(),
+        validated_directories: vec![directory_guard(&origin), directory_guard(&group)],
+        progress_tail_damaged: false,
+        metadata: Default::default(),
+    };
+    j.save_sealed(&TestSeal).expect("save journal");
+    let record = j.path().expect("record path");
+
+    let mut checked = false;
+    let mut try_second_hold = |index: usize, _: &std::path::Path| {
+        assert_eq!(index, 0, "only the recorded move is put back");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open the record at its path");
+        assert!(
+            matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "another undo could hold the rewritten record while this one restores"
+        );
+        checked = true;
+    };
+    let undo = apply::undo_with_faults_for_tests(&mut j, &TestSeal, &mut try_second_hold);
+
+    assert!(checked, "the restore of the recorded move was not reached");
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(fs::read(origin.join("a.qoi")).expect("restored"), b"moved");
+    assert_eq!(
+        fs::read(origin.join("b.qoi")).expect("origin kept"),
+        b"origin"
+    );
+    assert_eq!(fs::read(group.join("b.qoi")).expect("copy kept"), b"copy");
+    // Once undo returns, the record is free for the next one.
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&record)
+        .expect("open the record");
+    file.try_lock()
+        .expect("the record is released when undo returns");
+}

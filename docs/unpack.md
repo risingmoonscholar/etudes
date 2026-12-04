@@ -74,9 +74,14 @@ and `LC_ALL=C`), eliminating inherited variables such as `TAR_OPTIONS`, `GZIP`,
 `GZIP_BINDIR`, `BZIP`, `BZIP2`, `XZ_OPT`, `XZ_DEFAULTS`, `UNZIP`, `UNZIPOPT`,
 `ZIPINFO`, and `ZIPINFOOPT` and preventing `ETUDE_JOURNAL_KEY` from leaking to
 external tools. An Info-ZIP `unzip` built with Unicode support, as on
-Linux, is run with `-UU`, so each member keeps the name bytes stored in the
-archive: in the `C` locale it would otherwise write a name marked UTF-8, such
-as `café.txt`, as `caf#U00e9.txt`. On macOS, `/usr/bin/security` (invoked for the login keychain
+Linux, is run with `-UU`: in the `C` locale it would otherwise write a name
+marked UTF-8, such as `café.txt`, as `caf#U00e9.txt`. With `-UU` it uses each
+member's standard name, as macOS `unzip` always does. A name marked UTF-8 keeps
+its stored bytes, except that UnZip still converts names from DOS and OS/2
+hosts by its own code-page tables on Debian and Alpine. A UTF-8 name carried
+only in an Info-ZIP Unicode Path extra field is not used: the member is listed
+and written under its standard name. The listing unpack audits and the files
+`unzip` writes come from the same options, so they agree either way. On macOS, `/usr/bin/security` (invoked for the login keychain
 unless `--no-journal`, `ETUDE_JOURNAL_KEY`, or `journal.key` supplies the key)
 is the sole child exception and inherits the caller's environment.
 
