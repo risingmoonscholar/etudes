@@ -2358,6 +2358,47 @@ fn restored_by_another_pop(waited: Waited) -> ExitCode {
     ExitCode::from(1)
 }
 
+/// Remove the empty holding folder a record still names, for a record with
+/// nothing left to restore. `None` when it is gone and the record says so;
+/// otherwise the exit code after saying why. Undo leaves a folder it cannot
+/// remove in place without an error; the record still naming it is how this
+/// run knows.
+fn remove_left_folder(
+    j: &mut etude_core::Journal,
+    sl: &dyn etude_core::journal::Sealer,
+    lead: &str,
+) -> Option<ExitCode> {
+    let mut r = etude_core::apply::undo(j, sl);
+    let saved = j.save_sealed_keeping(sl, &mut r.record_hold);
+    let left = etude_core::apply::has_undo_work(j, sl);
+    if r.error.is_some() || left {
+        let why = r
+            .error
+            .as_ref()
+            .map_or_else(String::new, |error| format!(": {error}"));
+        let folders: Vec<String> = j
+            .created_directories
+            .iter()
+            .map(|directory| etude_cli_support::shown(&directory.path))
+            .collect();
+        eprintln!(
+            "stash: {lead} the empty folder it made could not be removed{why}.\n\
+             It is still at {}. Fix what keeps it there, then run: stash pop --id {}",
+            folders.join(", "),
+            j.id
+        );
+        return Some(fail(etude_cli_support::reason::Code::OperationIncomplete));
+    }
+    if let Err(save_err) = saved {
+        eprintln!(
+            "stash: the folder that `stash` made is removed, but the undo record could not be updated: {}",
+            etude_cli_support::plain_journal_error(&save_err)
+        );
+        return Some(fail(etude_cli_support::reason::Code::JournalWriteFailed));
+    }
+    None
+}
+
 fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // Before any wait: a stash made after this moment is not one this pop was
     // asked for.
@@ -2485,37 +2526,10 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // holding entry to read. It can still name the empty holding folder that
     // stash made; undo removes that folder, as for any other record.
     if j.summary().state == etude_core::journal::JournalState::Refused {
-        if etude_core::apply::has_undo_work(&j, &sl) {
-            let mut r = etude_core::apply::undo(&mut j, &sl);
-            let saved = j.save_sealed_keeping(&sl, &mut r.record_hold);
-            // Undo leaves a folder it cannot remove in place without an
-            // error; the record still naming it is how this run knows.
-            let left = etude_core::apply::has_undo_work(&j, &sl);
-            if r.error.is_some() || left {
-                let why = r
-                    .error
-                    .as_ref()
-                    .map_or_else(String::new, |error| format!(": {error}"));
-                let folders: Vec<String> = j
-                    .created_directories
-                    .iter()
-                    .map(|directory| etude_cli_support::shown(&directory.path))
-                    .collect();
-                eprintln!(
-                    "stash: that `stash` moved nothing, but the empty folder it made could not be removed{why}.\n\
-                     It is still at {}. Fix what keeps it there, then run: stash pop --id {}",
-                    folders.join(", "),
-                    j.id
-                );
-                return fail(etude_cli_support::reason::Code::OperationIncomplete);
-            }
-            if let Err(save_err) = saved {
-                eprintln!(
-                    "stash: the folder that `stash` made is removed, but the undo record could not be updated: {}",
-                    etude_cli_support::plain_journal_error(&save_err)
-                );
-                return fail(etude_cli_support::reason::Code::JournalWriteFailed);
-            }
+        if etude_core::apply::has_undo_work(&j, &sl)
+            && let Some(code) = remove_left_folder(&mut j, &sl, "that `stash` moved nothing, but")
+        {
+            return code;
         }
         return restored_by_another_pop(Waited::Refused {
             folder_left_by: None,
@@ -2554,6 +2568,16 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         return code;
     }
     if journal_is_fully_undone(&j) {
+        // Every item is back or was never moved (a refusal that could only be
+        // recorded as held items), yet the empty holding folder may remain.
+        if etude_core::apply::has_undo_work(&j, &sl) {
+            if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
+                return code;
+            }
+            println!("\nNothing to restore. The empty folder this stash made is removed.");
+            etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
+            return ExitCode::from(1);
+        }
         if had_work {
             return restored_by_another_pop(Waited::Restored);
         } else {
@@ -5263,6 +5287,58 @@ mod tests {
         }
         refused.entries.clear();
         refused.save_sealed(&sl).expect("rewritten as refused");
+        assert!(etude_core::apply::has_undo_work(&refused, &sl));
+        let words = ["pop", "--id", report.journal_id.as_str()].map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        let code = cmd_pop(&args);
+        let folder_left = holding.exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(code, ExitCode::from(1));
+        assert!(!folder_left, "the empty holding folder was left");
+    }
+
+    /// A refusal that could be recorded only as held items reads as finished;
+    /// pop still removes the empty holding folder instead of calling the stash
+    /// already popped.
+    #[test]
+    fn popping_a_stash_whose_items_are_all_held_removes_its_empty_folder() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_held_folder_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        assert_eq!(refused.created_directories.len(), 1);
+        let holding = refused.created_directories[0].path.clone();
+        // As if another run took every file before this stash moved any.
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        for entry in &mut refused.entries {
+            entry.state = etude_core::journal::EntryState::Held;
+        }
+        refused
+            .save_sealed(&sl)
+            .expect("rewritten with every item held");
+        assert!(journal_is_fully_undone(&refused));
         assert!(etude_core::apply::has_undo_work(&refused, &sl));
         let words = ["pop", "--id", report.journal_id.as_str()].map(str::to_owned);
         let (args, parsed) = parse_cli(&words);

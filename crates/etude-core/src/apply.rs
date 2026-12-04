@@ -867,6 +867,10 @@ fn apply_plan_with_structured_progress(
     // Set when a move failed in a way that does not prove the item stayed.
     // Such a journal keeps its entries, so undo can still find the item.
     let mut move_outcome_unknown = false;
+    // Set from the start of a move until its done frame is written, or until
+    // the move fails in a way that proves the item stayed. While it is set,
+    // the entry may have moved without a record.
+    let mut move_in_flight = false;
     let mut nothing_taken = false;
     let mut record_removed = false;
     // The run's record stays locked past the run, through a failed attempt's
@@ -1216,6 +1220,7 @@ fn apply_plan_with_structured_progress(
                     Some(&mut record_hold),
                 ));
             }
+            move_in_flight = true;
             let result = if let Some(err) = faults
                 .inject_move_error
                 .as_mut()
@@ -1255,6 +1260,7 @@ fn apply_plan_with_structured_progress(
                 // A tagged item that would have to cross volumes stays put.
                 // Nothing was copied, or the copy was removed.
                 Err(error) if is_tagged_across_volumes(&error) => {
+                    move_in_flight = false;
                     j.entries[i].state = EntryState::Held;
                     held_cross_volume += 1;
                     if let Some(sl) = sealer {
@@ -1267,10 +1273,12 @@ fn apply_plan_with_structured_progress(
                     // item never left. Any other error from the move itself
                     // (a network volume that timed out, say) may hide a move
                     // that took effect, so the record must keep its entries.
-                    if !matches!(
+                    if matches!(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
                     ) {
+                        move_in_flight = false;
+                    } else {
                         move_outcome_unknown = true;
                     }
                     return Err(ApplyError::Io(error));
@@ -1293,6 +1301,7 @@ fn apply_plan_with_structured_progress(
                     .map_err(ApplyError::Journal)?;
                 event.journalled += 1;
             }
+            move_in_flight = false;
             if let Some(hook) = faults.after_rename.as_mut() {
                 hook(i, &to);
             }
@@ -1429,6 +1438,26 @@ fn apply_plan_with_structured_progress(
                 }
             }
         }
+    }
+    // A run that moved something and then stopped, with no move of unknown
+    // outcome, never started the entries still planned. Unmarked, the first
+    // of them would get undo's crash recovery, which would move back or
+    // remove a file another run or person put at its destination. With the
+    // stop on record, undo leaves them all where they are and reverses only
+    // the moves on record; the record still reads interrupted.
+    if result.is_err()
+        && any_moved
+        && !move_in_flight
+        && !move_outcome_unknown
+        && copy_left.is_none()
+        && !plan.applies_tags()
+        && let (Some(sl), Some(id), Some(file)) =
+            (sealer, durable_journal_id.as_deref(), record_hold.as_ref())
+        && let Err(error) = crate::journal::record_stopped_through(tool, id, sl, file)
+    {
+        // The record still lists them as planned. Say so, rather than the
+        // conflict.
+        result = Err(ApplyError::Journal(error));
     }
     let mut created_folders: Vec<PathBuf> = if result.is_err() && moved > 0 {
         created_directories
@@ -3678,8 +3707,13 @@ fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
         .entries
         .iter()
         .position(|e| e.state == EntryState::Planned);
+    let stopped = j.metadata.stopped_before;
     j.entries.iter().enumerate().filter_map(move |(i, e)| {
-        if e.state != EntryState::Planned || e.tag.is_some() {
+        // The run stopped before this entry: it never started.
+        if e.state != EntryState::Planned
+            || e.tag.is_some()
+            || stopped.is_some_and(|stopped| i >= stopped)
+        {
             return None;
         }
         let dest = e.to.symlink_metadata().ok()?;
@@ -3986,10 +4020,12 @@ fn undo_selected_with_progress(
 
     // Apply can be interrupted between moving the first planned item and
     // appending its done frame. Later planned items never started.
+    // No recovery for an entry the run is on record as never starting.
     let first_planned = j
         .entries
         .iter()
-        .position(|e| e.state == EntryState::Planned);
+        .position(|e| e.state == EntryState::Planned)
+        .filter(|&i| j.metadata.stopped_before.is_none_or(|stopped| i < stopped));
 
     // How many entries say "not moved" while the file is sitting at the
     // destination anyway? Exactly one is the signature of a crash between a

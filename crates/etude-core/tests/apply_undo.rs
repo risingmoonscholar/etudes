@@ -1628,7 +1628,9 @@ fn undo_restores_earlier_move_after_an_identical_or_different_eexist_collision()
         let undo = apply::undo(&mut journal, &TestSeal);
         assert!(undo.error.is_none(), "{:?}", undo.error);
         assert_eq!(undo.restored, 1);
-        assert_eq!(undo.move_notices[0].path, to);
+        // The record says the run stopped before the second move, so undo
+        // leaves the colliding file without asking whether that move happened.
+        assert!(undo.move_notices.is_empty(), "{:?}", undo.move_notices);
         assert_eq!(fs::read(&files[0]).unwrap(), b"first");
         assert_eq!(fs::read(&files[1]).unwrap(), b"second");
         assert_eq!(fs::read(&to).unwrap(), collision);

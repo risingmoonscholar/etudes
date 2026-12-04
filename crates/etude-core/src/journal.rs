@@ -215,6 +215,11 @@ pub struct Metadata {
     pub created: Vec<CreatedDigest>,
     /// Original permissions by move index, before a mount can mask them.
     pub original_modes: std::collections::BTreeMap<usize, u32>,
+    /// The index of the first entry an apply never started, written when it
+    /// stopped with an error after moving something. Undo infers no
+    /// unrecorded move at or after it: whatever sits at those destinations
+    /// was put there by someone else.
+    pub stopped_before: Option<usize>,
 }
 
 /// The whole-content identity of one created entry, by its index.
@@ -847,18 +852,7 @@ pub(crate) fn retire_planned_through(
     sealer: &dyn Sealer,
     held: &fs::File,
 ) -> Result<(), JournalError> {
-    let journal = Journal::load_sealed_exact(tool, id, sealer)?;
-    if journal.progress_tail_damaged {
-        // A frame cut short at the end would swallow the frames written
-        // after it: cut the record back to its last whole frame first. The
-        // name is this run's while it holds the record, so the bytes read
-        // through it are the open file's.
-        let raw = fs::read(journal.path()?).map_err(JournalError::Io)?;
-        let end = intact_frames_end(&raw).ok_or(JournalError::Malformed(
-            "journal damaged: base record cut short",
-        ))?;
-        held.set_len(end as u64).map_err(JournalError::Io)?;
-    }
+    let journal = load_for_append(tool, id, sealer, held)?;
     let mut writer = ProgressWriter {
         file: held.try_clone().map_err(JournalError::Io)?,
     };
@@ -885,6 +879,53 @@ fn intact_frames_end(raw: &[u8]) -> Option<usize> {
         offset = end;
     }
     Some(offset)
+}
+
+/// Record that this run stopped before its first planned entry, appending
+/// through `held`, the open descriptor this run still holds. Called after a
+/// run moved something and then stopped with an error, with no move of
+/// unknown outcome: the entries from there on never started.
+pub(crate) fn record_stopped_through(
+    tool: &str,
+    id: &str,
+    sealer: &dyn Sealer,
+    held: &fs::File,
+) -> Result<(), JournalError> {
+    let journal = load_for_append(tool, id, sealer, held)?;
+    let Some(index) = journal
+        .entries
+        .iter()
+        .position(|entry| entry.state == EntryState::Planned)
+    else {
+        return Ok(());
+    };
+    let mut writer = ProgressWriter {
+        file: held.try_clone().map_err(JournalError::Io)?,
+    };
+    writer.append(format!("stopped\t{index}\n").as_bytes(), sealer)?;
+    writer.finish()
+}
+
+/// Load this run's own record to append to it through `held`. A frame cut
+/// short at the end would swallow the frames written after it, so the
+/// record is first cut back to its last whole frame. The name is this run's
+/// while it holds the record, so the bytes read through it are the open
+/// file's.
+fn load_for_append(
+    tool: &str,
+    id: &str,
+    sealer: &dyn Sealer,
+    held: &fs::File,
+) -> Result<Journal, JournalError> {
+    let journal = Journal::load_sealed_exact(tool, id, sealer)?;
+    if journal.progress_tail_damaged {
+        let raw = fs::read(journal.path()?).map_err(JournalError::Io)?;
+        let end = intact_frames_end(&raw).ok_or(JournalError::Malformed(
+            "journal damaged: base record cut short",
+        ))?;
+        held.set_len(end as u64).map_err(JournalError::Io)?;
+    }
+    Ok(journal)
 }
 
 fn append_progress(
@@ -931,6 +972,9 @@ impl Journal {
         }
         for (index, mode) in &self.metadata.original_modes {
             s.push_str(&format!("mode\t{index}\t{mode:o}\n"));
+        }
+        if let Some(index) = self.metadata.stopped_before {
+            s.push_str(&format!("stopped\t{index}\n"));
         }
         for digest in &self.metadata.created {
             s.push_str(&format!(
@@ -1057,6 +1101,12 @@ impl Journal {
                         .ok()
                         .filter(|s| *s < 0)
                         .ok_or(JournalError::Malformed("signed mtime"))?;
+                }
+                Some("stopped") if f.len() == 2 => {
+                    j.metadata.stopped_before = Some(
+                        f[1].parse()
+                            .map_err(|_| JournalError::Malformed("stopped index"))?,
+                    );
                 }
                 Some("mode") => {
                     let ["mode", index, mode] = f.as_slice() else {
@@ -1565,6 +1615,19 @@ impl Journal {
                     self.entries[index].state = EntryState::Moved;
                     self.entries[index].method = method;
                     expected_done += 1;
+                }
+                // Apply's last frame when it stopped with an error after a
+                // move: the entries from this index on never started.
+                Some("stopped") if f.len() == 2 => {
+                    let index: usize = f[1].parse().map_err(|_| {
+                        JournalError::Malformed("journal damaged: progress record index")
+                    })?;
+                    if index != expected_done || index > self.entries.len() {
+                        return Err(JournalError::Malformed(
+                            "journal damaged: progress record out of order",
+                        ));
+                    }
+                    self.metadata.stopped_before = Some(index);
                 }
                 // Apply's frames for an entry it did not leave moved. `held`
                 // stands in for the done frame; `returned` and `stranded`
@@ -2824,7 +2887,8 @@ mod tests {
     }
 
     /// A move apply that stops with an error after it wrote a record still
-    /// makes its records durable, exactly once.
+    /// makes its records durable once, and once more for the frame that
+    /// records where it stopped.
     #[test]
     fn a_failed_apply_flushes_its_records_once() {
         let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -2841,8 +2905,8 @@ mod tests {
         assert!(matches!(error, crate::apply::ApplyError::Injected(1)));
         assert_eq!(
             test_hooks::FINISHES.get() - before,
-            1,
-            "one flush on the error path"
+            2,
+            "one flush on the error path, and one for the stop frame"
         );
         let id = candidates_by_recency("flushtest").unwrap().remove(0);
         let mut journal = id.load("flushtest", &PlainSeal).unwrap();
