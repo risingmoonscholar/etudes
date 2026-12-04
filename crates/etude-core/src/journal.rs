@@ -2950,6 +2950,107 @@ mod tests {
         assert!(journal.entries.is_empty());
     }
 
+    /// When the refusal cannot be written at all, the record is removed while
+    /// this run still holds it. Left planned, an undo of it would move back a
+    /// file that another run moved.
+    #[test]
+    fn a_refusal_that_cannot_be_written_removes_the_held_record() {
+        struct SwitchSeal(std::sync::atomic::AtomicBool);
+        impl Sealer for SwitchSeal {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                    Err("injected seal failure")
+                } else {
+                    Ok(plain.to_vec())
+                }
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("refusal_unwritable", "txt");
+        let plan = scene.move_plan();
+        let folder = plan.root.join("Collected");
+        let won = folder.join(scene.sources[0].file_name().unwrap());
+        let seal = SwitchSeal(std::sync::atomic::AtomicBool::new(false));
+        let mut winner = |index: usize, path: &Path| {
+            if index == 0 {
+                // Another run moves the file first; every seal after that fails.
+                fs::rename(path, &won).unwrap();
+                seal.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &plan,
+            "refusalunwritable",
+            Some(&seal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut winner),
+                ..Default::default()
+            },
+        )
+        .expect_err("the beaten apply must not succeed");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        assert_eq!(
+            failure.durable_journal_id, None,
+            "a removed record has no ID"
+        );
+        drop(failure);
+        assert!(
+            match ids_by_recency("refusalunwritable") {
+                Ok(ids) => ids.is_empty(),
+                Err(error) => matches!(error, JournalError::NotFound),
+            },
+            "a planned record was left for undo"
+        );
+        assert!(won.is_file(), "the winner's file left its place");
+    }
+
+    /// A held tag entry changed nothing, so a later member that stops being
+    /// eligible before any write still ends the run as a refusal.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_held_tag_entry_before_an_ineligible_member_is_still_a_refusal() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("tag_held_ineligible", "pdf");
+        let saved = scene.dir.join("saved.pdf");
+        let mut change = |index: usize, path: &Path| match index {
+            // Another tag on the first file since planning: it is held.
+            0 => crate::tags::write(path, &crate::tags::encode(&["Elsewhere".into()]).unwrap())
+                .unwrap(),
+            1 => {
+                fs::rename(path, &saved).unwrap();
+                std::os::unix::fs::symlink(&saved, path).unwrap();
+            }
+            _ => {}
+        };
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &scene.tag_plan(),
+            "tagheldineligible",
+            Some(&PlainSeal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut change),
+                ..Default::default()
+            },
+        )
+        .expect_err("the ineligible member stops the apply");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::StalePlan(_)),
+            "{:?}",
+            failure.error
+        );
+        let id = failure.durable_journal_id.clone().unwrap();
+        drop(failure);
+        let journal = Journal::load_sealed("tagheldineligible", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+    }
+
     /// The same on the tag path: published and held before the folder sync,
     /// so the record reads refused, with its ID returned, before any tag is
     /// written; and released when the failure is returned.

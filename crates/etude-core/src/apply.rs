@@ -241,7 +241,8 @@ pub fn is_folder_appeared(error: &io::Error) -> bool {
 /// `durable_journal_id` is present once the sealed journal has been published
 /// under its name, even if the folder sync that follows failed: the record
 /// then reads refused. It is absent for failures before publication, for a
-/// failed publication, and when no journal was requested.
+/// failed publication, for a record removed because its refusal could not be
+/// written, and when no journal was requested.
 #[derive(Debug)]
 pub struct ApplyFailure {
     /// Per-item notices from moves completed before this report.
@@ -1410,9 +1411,14 @@ fn apply_plan_with_structured_progress(
                 &mut record_hold,
             ) {
                 Ok(taken) => nothing_taken = taken,
-                // The record still reads as planned work. Say so, rather than
-                // the conflict, which a caller would treat as a stale plan.
-                Err(error) => result = Err(ApplyError::Journal(error)),
+                // Say the record could not be written, rather than the
+                // conflict, which a caller would treat as a stale plan.
+                Err(RefusalFailed { error, removed }) => {
+                    if removed {
+                        durable_journal_id = None;
+                    }
+                    result = Err(ApplyError::Journal(error));
+                }
             }
         }
     }
@@ -1488,7 +1494,7 @@ fn remove_folders_of_a_failed_attempt(
 /// record, so that undo can still remove it once it is empty. If the rewrite
 /// fails the record stays as it was, which undo still reads correctly.
 /// Returns whether the attempt now has no record that reads otherwise, or
-/// the error of a rewrite that kept failing.
+/// how a rewrite that kept failing ended.
 fn refuse_unmoved_attempt(
     plan: &Plan,
     tool: &str,
@@ -1496,7 +1502,7 @@ fn refuse_unmoved_attempt(
     own_journal: Option<&str>,
     created: &HashMap<PathBuf, (u64, u64)>,
     hold: &mut Option<fs::File>,
-) -> Result<bool, crate::journal::JournalError> {
+) -> Result<bool, RefusalFailed> {
     let (Some(sl), Some(id)) = (sealer, own_journal) else {
         return Ok(true);
     };
@@ -1523,20 +1529,45 @@ fn refuse_unmoved_attempt(
     save_refusal(&refused, sl, hold)
 }
 
+/// A refused attempt's record that could not be rewritten.
+struct RefusalFailed {
+    error: crate::journal::JournalError,
+    /// The record was removed instead, so no ID should be reported.
+    removed: bool,
+}
+
 /// Rewrite a refused attempt's record under the run's hold, trying again
 /// after a failed write: the hold stays on the old record until a new one is
 /// published, so a retry still finds it held. `Ok(false)`: there was no
 /// hold and another run held the record.
+///
+/// If every attempt fails while this run holds the record, the record is
+/// removed. Left as it was, its planned entries would let an undo move back
+/// files that another run moved. Nothing replaces a held record's name, so
+/// the name removed is this run's record. A folder it named stays where it
+/// is, unrecorded; that is the lesser loss.
 fn save_refusal(
     refused: &Journal,
     sl: &dyn Sealer,
     hold: &mut Option<fs::File>,
-) -> Result<bool, crate::journal::JournalError> {
+) -> Result<bool, RefusalFailed> {
     let mut attempts = 0;
     loop {
         match refused.save_held_or_if_free(sl, hold) {
             Err(_) if attempts < 2 => attempts += 1,
-            other => return other,
+            Err(error) => {
+                let removed = hold.is_some()
+                    && refused.path().is_ok_and(|path| {
+                        fs::remove_file(&path).is_ok() && {
+                            if let Some(folder) = path.parent() {
+                                let _ = crate::journal::sync_record_folder(folder);
+                            }
+                            true
+                        }
+                    });
+                return Err(RefusalFailed { error, removed });
+            }
+            Ok(saved) => return Ok(saved),
         }
     }
 }
@@ -1675,8 +1706,11 @@ fn apply_tags(
             // No file was given a tag, so this attempt changed nothing: its
             // record reads refused, as a move attempt that moved nothing does.
             j.entries.clear();
-            if let Err(save) = save_refusal(&j, sl, record_hold) {
-                return Err(ApplyError::Journal(save));
+            if let Err(RefusalFailed { error, removed }) = save_refusal(&j, sl, record_hold) {
+                if removed {
+                    *durable_journal_id = None;
+                }
+                return Err(ApplyError::Journal(error));
             }
         }
         return Err(error);
@@ -1761,8 +1795,8 @@ fn tag_each(
 
 /// A member that stopped being eligible while the apply was running.
 ///
-/// Before anything changed, this is still a refusal: no entry has left
-/// `Planned`, and the folders this apply created for the first move are
+/// Before anything changed, this is still a refusal: every entry is still
+/// `Planned`, or `Held` where it was, and the folders this apply created for the first move are
 /// still empty and come away again, as they do for a held item. The saved
 /// journal is rewritten as the zero-entry record a refusal leaves, and the
 /// caller replans. After the first move or tag write, or when a created
@@ -1778,9 +1812,10 @@ fn ineligible_member(
     sealer: Option<&dyn Sealer>,
     hold: Option<&mut Option<fs::File>>,
 ) -> ApplyError {
+    // A held entry was left where it was, so it changed nothing either.
     if j.entries
         .iter()
-        .any(|entry| entry.state != EntryState::Planned)
+        .any(|entry| !matches!(entry.state, EntryState::Planned | EntryState::Held))
     {
         return ApplyError::Io(error);
     }
