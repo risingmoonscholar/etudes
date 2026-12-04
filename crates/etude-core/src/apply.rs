@@ -3709,6 +3709,20 @@ pub fn unrecorded_moves(j: &Journal) -> usize {
     unrecorded_entries(j).count()
 }
 
+/// Whether a planned entry's destination is taken while its origin is gone,
+/// past a recorded stop too. For choosing which record to undo first only:
+/// another apply's move into a place this one planned is what puts that
+/// other record ahead (see [`next_undo_journal`]), even where this record
+/// says it never started that entry.
+pub fn has_contended_destinations(j: &Journal) -> bool {
+    j.entries.iter().any(|e| {
+        e.state == EntryState::Planned
+            && e.tag.is_none()
+            && e.to.symlink_metadata().is_ok()
+            && e.from.symlink_metadata().is_err()
+    })
+}
+
 fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
     let successor = j
         .entries

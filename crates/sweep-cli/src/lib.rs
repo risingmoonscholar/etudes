@@ -5599,8 +5599,11 @@ fn sweep_journal_matching(
         for j in matching {
             if journals.is_empty() && !journal_is_fully_undone(&j, sl) {
                 // Ordinary undo needs no older context. Contention is visible
-                // as planned destinations occupied while their origins are gone.
-                if etude_core::apply::unrecorded_moves(&j) == 0 {
+                // as planned destinations occupied while their origins are gone,
+                // including past where a stopped apply says it stopped.
+                if etude_core::apply::unrecorded_moves(&j) == 0
+                    && !etude_core::apply::has_contended_destinations(&j)
+                {
                     return Ok(Some(j));
                 }
                 journals.push(j);
