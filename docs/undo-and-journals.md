@@ -111,7 +111,9 @@ that first unrecorded move, they keep both files, record a move notice
 (`Possible interrupted copy. Both files were kept.`), print both paths with
 a shell-quoted `rm --` command to run after manual verification, mark the
 unstarted suffix of planned entries as held, save the journal, and continue
-restoring earlier recorded moves.
+restoring earlier recorded moves. On macOS undo does the same for one file
+under both names (a link-then-unlink move cut off between the two): another
+process may have made the second link, so undo no longer removes it.
 
 **Access checks.** The copy must preserve the Linux owner and group. Linux
 vfat, msdos and exFAT supply permissions from the mount. Moving to one of

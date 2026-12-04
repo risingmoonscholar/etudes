@@ -6248,6 +6248,9 @@ enum NextKind {
     /// Only a partial copy that apply left under a staging name: undo keeps
     /// it and names it, for a person to check.
     Stage,
+    /// A place a move may have reached that cannot be looked at (a folder
+    /// without search permission, say): undo stops there and says why.
+    Unreadable,
     /// The record lost more than one entry, so undo refuses it and moves nothing.
     Refused,
 }
@@ -6263,7 +6266,9 @@ fn next_kind(j: &etude_core::Journal) -> NextKind {
         || j.entries.iter().any(|entry| {
             entry.is_moved() || (entry.method == Method::Tag && entry.state == EntryState::Planned)
         });
-    if files_left {
+    if etude_core::apply::has_unreadable_destination(j) {
+        NextKind::Unreadable
+    } else if files_left {
         NextKind::Moves
     } else if etude_core::apply::has_interrupted_stage(j) {
         NextKind::Stage
@@ -6285,6 +6290,9 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
             NextKind::Stage => {
                 "Another apply of this folder left a partial copy that undo names for you to check.".to_owned()
             }
+            NextKind::Unreadable => {
+                "Another apply of this folder may have moved a file into a place that cannot be looked at.".to_owned()
+            }
             NextKind::Refused => "Another apply of this folder has files left to put back, but its undo record is missing more than one entry.".to_owned(),
         }
     } else {
@@ -6301,6 +6309,9 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
             NextKind::Stage => {
                 format!(" {one_upper} only left a partial copy that undo names for you to check.")
             }
+            NextKind::Unreadable => {
+                format!(" {one_upper} may have moved a file into a place that cannot be looked at.")
+            }
             NextKind::Refused => {
                 format!(" The undo record of {one} is missing more than one entry.")
             }
@@ -6312,6 +6323,7 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
         NextKind::Moves => format!("To undo {one}{when}, run: {step}"),
         NextKind::EmptyFolder => format!("To remove that folder{when}, run: {step}"),
         NextKind::Stage => format!("To see where it is{when}, run: {step}"),
+        NextKind::Unreadable => format!("To see which place{when}, run: {step}"),
         NextKind::Refused => format!(
             "{step} refuses it and moves nothing. It names the folders that hold those files."
         ),
@@ -8416,6 +8428,47 @@ mod tests {
         );
         assert_eq!(not_opened_words(1), "1 undo record could not be opened");
         assert_eq!(not_opened_words(2), "2 undo records could not be opened");
+    }
+
+    /// A record whose only work is a planned place that cannot be looked at
+    /// is named as that, not as an empty folder to remove.
+    #[test]
+    fn an_unreadable_planned_place_is_not_called_an_empty_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let root =
+            std::env::temp_dir().join(format!("sweep-next-unreadable-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let folder = root.join("Group");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut entry = sample_entry(false);
+        entry.from = root.join("a.txt");
+        entry.to = folder.join("a.txt");
+        std::fs::write(&entry.from, b"a").unwrap();
+        let journal = etude_core::Journal {
+            id: "t".into(),
+            tool: "sweep".into(),
+            root: root.clone(),
+            entries: vec![entry.clone()],
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Default::default(),
+        };
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let unreadable = entry
+            .to
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::PermissionDenied);
+        let kind = next_kind(&journal);
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if unreadable {
+            assert_eq!(kind, NextKind::Unreadable);
+        }
+        assert!(
+            next_words(NextKind::Unreadable, 1, "the next one", "", "sweep undo X")
+                .contains("cannot be looked at")
+        );
     }
 
     #[test]

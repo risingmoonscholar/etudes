@@ -176,9 +176,12 @@ fn move_with(
         // file: keep both names, and say the second one was left.
         // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
         let linked = link_pinned(&pinned, &dst_dir, dst);
+        // If the destination cannot be looked at, that name may be this
+        // link's too: report it the same way.
         if let Err(e) = &linked
             && e.kind() == io::ErrorKind::AlreadyExists
-            && identity_at(&dst_dir, dst).is_ok_and(|now| now == identity(&md))
+            && identity_at(&dst_dir, dst)
+                .map_or_else(|err| !super::is_absent(&err), |now| now == identity(&md))
         {
             return Err(copy_left_behind(io::Error::from_raw_os_error(17), dst));
         }
@@ -1032,6 +1035,13 @@ fn copy_unlink(
             let ours = e.kind() == io::ErrorKind::AlreadyExists
                 && identity_at(&directory, dst).is_ok_and(|now| now == identity(&ready));
             if !ours {
+                // EEXIST where the destination cannot be looked at may still
+                // be this link: the copy may be there, so say so.
+                if e.kind() == io::ErrorKind::AlreadyExists
+                    && identity_at(&directory, dst).is_err_and(|err| !super::is_absent(&err))
+                {
+                    return Err(copy_left_behind(e, dst));
+                }
                 return Err(e);
             }
         }

@@ -1291,8 +1291,14 @@ fn apply_plan_with_structured_progress(
                     // the destination, unless the rename that publishes it
                     // lost its reply: otherwise the item stayed, so recovery
                     // stops before this entry.
-                    if copy_left.as_deref() != Some(to.as_path())
-                        && !copy_left_cause(&error).is_some_and(move_outcome_may_be_hidden)
+                    // So does a second name that a link refused with EEXIST
+                    // found there: that link did not make it (another apply's
+                    // link may have), so undo must not take it for this move.
+                    let cause = copy_left_cause(&error);
+                    let refused_link =
+                        cause.is_some_and(|cause| cause.kind() == io::ErrorKind::AlreadyExists);
+                    if (copy_left.as_deref() != Some(to.as_path()) || refused_link)
+                        && !cause.is_some_and(move_outcome_may_be_hidden)
                     {
                         stop_before = i;
                     }
@@ -3415,9 +3421,12 @@ fn link_unlink_at(
         // name too. Either way the destination is a second name for the
         // source: keep both names, and say the second one was left.
         // https://man7.org/linux/man-pages/man2/link.2.html (BUGS: NFS)
+        // If the destination cannot be looked at, that name may be this
+        // link's too: report it the same way.
         if let Some(error) = &failed
             && error.raw_os_error() == Some(at::EEXIST)
-            && identity_at(folder, leaf).is_ok_and(|now| now == metadata.identity())
+            && identity_at(folder, leaf)
+                .map_or_else(|err| !is_absent(&err), |now| now == metadata.identity())
         {
             return Err(copy_left_behind(
                 io::Error::from_raw_os_error(at::EEXIST),
@@ -3951,21 +3960,38 @@ pub fn has_unreadable_destination(j: &Journal) -> bool {
         .any(|(i, e)| unreadable_open_destination(j, i, e).is_some())
 }
 
+/// Only the first open entry: entries after it never started (a run moves in
+/// order), so their places say nothing about this run.
 fn unreadable_open_destination(j: &Journal, i: usize, e: &Entry) -> Option<io::Error> {
-    if e.state != EntryState::Planned
-        || e.tag.is_some()
-        || j.metadata
-            .stopped_before
-            .is_some_and(|stopped| i >= stopped)
-    {
+    let first_open = j
+        .entries
+        .iter()
+        .position(|e| e.state == EntryState::Planned)
+        .filter(|&first| {
+            j.metadata
+                .stopped_before
+                .is_none_or(|stopped| first < stopped)
+        });
+    if first_open != Some(i) || e.tag.is_some() {
         return None;
     }
-    e.to.symlink_metadata().err().filter(|err| !is_absent(err))
+    e.to.symlink_metadata()
+        .err()
+        .filter(|err| !is_absent(err))
+        .map(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot look at {}, where a move may have left a file: {err}",
+                    crate::quoted_path(&e.to)
+                ),
+            )
+        })
 }
 
 /// A lookup that proves nothing is at the path: no such entry, or a parent
 /// on the way that is not a folder.
-fn is_absent(error: &io::Error) -> bool {
+pub(crate) fn is_absent(error: &io::Error) -> bool {
     matches!(
         error.kind(),
         io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
@@ -4411,12 +4437,14 @@ fn undo_selected_with_progress(
                 continue;
             }
             if Some(i) == first_planned
-                && cfg!(target_os = "linux")
-                && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
-                && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
+                && ((cfg!(target_os = "linux")
+                    && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
+                    && e.from.symlink_metadata().is_ok_and(|md| md.is_file()))
+                    || (!cfg!(target_os = "linux") && e.tag.is_none() && two_names(&e)))
             {
                 // Even identical files or two links to one inode can be an
-                // EEXIST collision. The journal authorizes neither removal.
+                // EEXIST collision, or a link another process made. The
+                // journal authorizes neither removal.
                 let from = crate::quoted_path(&e.from);
                 let to = crate::quoted_path(&e.to);
                 eprintln!(
@@ -4483,18 +4511,7 @@ fn undo_selected_with_progress(
             // when it moved the file back, `Some(false)` when the move never
             // took effect. The entry is then retired, below.
             let mut settled = None;
-            if !cfg!(target_os = "linux") && two_names(&e) {
-                match fs::remove_file(&e.to) {
-                    Ok(()) => {
-                        r.healed.push(e.to.clone());
-                        settled = Some(false);
-                    }
-                    Err(err) => {
-                        r.error = Some(ApplyError::Io(err));
-                        break;
-                    }
-                }
-            } else if e.to.symlink_metadata().is_ok() && e.from.symlink_metadata().is_err() {
+            if e.to.symlink_metadata().is_ok() && e.from.symlink_metadata().is_err() {
                 // Issue #14's shape: the move landed and the crash beat the
                 // done record. The fingerprint must still match what apply
                 // recorded, or this is not the file sweep moved.
@@ -4552,6 +4569,21 @@ fn undo_selected_with_progress(
             } else if stayed_at_origin(&e) {
                 // The move never took effect.
                 settled = Some(false);
+            }
+            // Nothing settled because the destination could not be looked
+            // at, though it could a moment ago: stop on it, not pass it by.
+            if settled.is_none()
+                && let Err(err) = e.to.symlink_metadata()
+                && !is_absent(&err)
+            {
+                r.error = Some(ApplyError::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot look at {}, where a move may have left a file: {err}",
+                        crate::quoted_path(&e.to)
+                    ),
+                )));
+                break;
             }
             // The file is home. Record that, and retire the unstarted suffix,
             // so a later undo of this record cannot take a file put at one of
@@ -5309,7 +5341,8 @@ mod tests {
     }
 
     /// A real process dies at the fallback seam, leaving the successor of a
-    /// durable move under two names. Undo must still restore the durable move.
+    /// durable move under two names. Undo must still restore the durable move,
+    /// and keeps both names of the cut-off one.
     #[cfg(unix)]
     #[test]
     fn killed_link_unlink_successor_recovers_one_copy() {
@@ -5385,23 +5418,19 @@ mod tests {
             let report = undo(&mut journal, &TestSeal);
             assert!(report.error.is_none(), "{:?}", report.error);
             assert_eq!(report.restored, 1);
-            if cfg!(target_os = "linux") {
-                assert!(report.healed.is_empty());
-                assert_eq!(report.move_notices[0].index, 1);
-                assert!(root.join("Collected/file-1.txt").is_file());
-            } else {
-                assert_eq!(report.healed, vec![root.join("Collected/file-1.txt")]);
-            }
+            // Two names for one file, but the journal cannot say this run
+            // made the second (another process may have): both are kept and
+            // the second is named.
+            assert!(report.healed.is_empty());
+            assert_eq!(report.move_notices[0].index, 1);
+            assert!(root.join("Collected/file-1.txt").is_file());
             for i in 0..3 {
                 assert_eq!(
                     fs::read(root.join(format!("file-{i}.txt"))).unwrap(),
                     format!("bytes-{i}").as_bytes()
                 );
             }
-            assert_eq!(
-                fs::read_dir(&root).unwrap().count(),
-                if cfg!(target_os = "linux") { 4 } else { 3 }
-            );
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
             // Undo settled the cut-off move: home again, so held.
             assert_eq!(journal.entries[1].state, EntryState::Held);
             let again = undo(&mut journal, &TestSeal);

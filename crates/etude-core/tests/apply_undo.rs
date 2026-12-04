@@ -1496,15 +1496,16 @@ fn allow_sync_granted_on_an_unsynced_root_still_covers_a_destination_that_looks_
 
 #[cfg(not(target_os = "linux"))]
 #[test]
-fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
+fn undo_keeps_both_names_of_a_half_move_and_names_the_second() {
     // Issue #5's crash shape, which on macOS can now only arise from the
     // link+unlink FALLBACK path (renamex_np unsupported) or a journal written
     // before the atomic move landed: two syscalls, a signal between them, the
-    // file at BOTH paths with the same inode. Undo used to walk away from it.
+    // file at BOTH paths with the same inode.
     //
-    // Same inode at both paths is not ambiguity. It is proof they are one
-    // file, and that the unlink half never ran. Removing the destination link
-    // finishes the reversal rather than abandoning it.
+    // Same inode at both paths proves one file, but not that this run made
+    // the second name: a link another process made, or one a link fallback
+    // found on EEXIST, looks the same. Undo used to remove it; now, as on
+    // Linux, it keeps both names, names the second, and retires the entry.
     let _g = lock();
     let root = std::env::temp_dir().join(format!("sweep_halfmove_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -1552,19 +1553,13 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
 
     let r = apply::undo(&mut j, &TestSeal);
 
-    assert!(
-        !to.exists(),
-        "the duplicate at the destination survived undo: one file is still \
-         reachable by two names and nothing tracks it"
-    );
+    assert!(to.exists(), "undo removed a name it cannot show it made");
     assert!(from.exists(), "the file must remain at its origin");
-    assert_eq!(
-        r.healed.len(),
-        1,
-        "a collapsed half-move is healed, not restored: nothing moved, an extra \
-         name was removed"
-    );
+    assert!(r.healed.is_empty());
+    assert_eq!(r.move_notices.len(), 1, "the second name is named");
+    assert_eq!(r.move_notices[0].path, to);
     assert_eq!(r.restored, 0, "nothing was moved back");
+    assert_eq!(j.entries[0].state, etude_core::journal::EntryState::Held);
 
     cleanup(&root);
 }

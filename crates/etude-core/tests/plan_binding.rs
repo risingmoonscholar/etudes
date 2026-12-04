@@ -1773,8 +1773,10 @@ fn an_open_entry_under_both_names_is_undo_work() {
     assert!(apply::has_undo_work(&journal, &TagSeal));
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
-    assert!(!e.to.exists(), "the second name was removed");
+    // Both names kept, the second named, the entry retired.
+    assert!(e.to.is_file(), "undo removed a name it cannot show it made");
     assert!(e.from.is_file());
+    assert_eq!(undo.move_notices.len(), 1);
     assert!(!apply::has_undo_work(&journal, &TagSeal));
 }
 
@@ -2051,4 +2053,190 @@ fn a_later_entry_retired_by_the_settle_is_not_reported() {
         undo.skipped_changed
     );
     assert!(!apply::has_undo_work(&journal, &TagSeal));
+}
+
+/// A contender completes its own link-then-unlink move of the same file
+/// while this run is at its fallback link. The run's link fails EEXIST and the
+/// destination is the source's own inode, so (linux.rs move_with / macOS
+/// link_unlink_at) it returns copy-left at the destination with EEXIST.
+#[cfg(unix)]
+#[test]
+fn a_link_refused_eexist_leaves_a_contenders_move_alone() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-eexist-first-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |from| {
+        // The contender's completed move of the same file (same inode),
+        // into the folder this run made, before this run's link is tried.
+        let to = from
+            .parent()
+            .unwrap()
+            .join("Screenshots")
+            .join(from.file_name().unwrap());
+        std::fs::rename(from, &to).unwrap();
+        apply::copy_left_behind_for_tests(
+            std::io::Error::from_raw_os_error(17),
+            from.file_name().unwrap(),
+        )
+    });
+    let e = journal.entries[0].clone();
+    assert!(
+        e.to.is_file() && !e.from.exists(),
+        "the contender's file is at the destination"
+    );
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert_eq!(undo.restored, 0, "undo took the contender's move back");
+}
+
+/// Another process's hard link at the destination; the run's
+/// link fails EEXIST, apply keeps both names (copy-left at destination).
+/// Undo must keep that other process's name.
+#[cfg(target_os = "macos")]
+#[test]
+fn undo_keeps_a_second_name_the_run_did_not_make() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-second-name-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |from| {
+        apply::copy_left_behind_for_tests(
+            std::io::Error::from_raw_os_error(17),
+            from.file_name().unwrap(),
+        )
+    });
+    let e = journal.entries[0].clone();
+    std::fs::create_dir_all(e.to.parent().unwrap()).unwrap();
+    std::fs::hard_link(&e.from, &e.to).unwrap();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert!(e.to.exists(), "undo removed a name the run did not make");
+    assert!(e.from.exists());
+}
+
+/// The "stopped part-way" case of docs/undo-and-journals.md, on a volume
+/// that moves by link then unlink. The attempt moved the first file; the
+/// contender completes its own move of the second while this attempt is at
+/// its fallback link, which fails EEXIST with the source's own inode at the
+/// destination (linux.rs move_with returns copy-left there).
+#[cfg(unix)]
+#[test]
+fn a_link_refused_eexist_part_way_leaves_a_contenders_move_alone() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-eexist-later-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let destinations: Vec<std::path::PathBuf> = bound
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group.members.iter().map(|member| {
+                fixture
+                    .0
+                    .join(&group.name)
+                    .join(member.file_name().unwrap())
+            })
+        })
+        .collect();
+    let mut contender = |index: usize, from: &std::path::Path| {
+        (index == 1).then(|| {
+            std::fs::rename(from, &destinations[1]).unwrap();
+            apply::copy_left_behind_for_tests(
+                std::io::Error::from_raw_os_error(17),
+                from.file_name().unwrap(),
+            )
+        })
+    };
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut contender),
+            ..Default::default()
+        },
+    )
+    .expect_err("the beaten apply must not succeed");
+    assert_eq!(failure.moved, 1);
+    let id = failure.durable_journal_id.clone().unwrap();
+    drop(failure);
+    let mut journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert_eq!(
+        undo.restored, 1,
+        "undo moved a file this attempt never moved"
+    );
+    assert!(
+        destinations[1].is_file(),
+        "the contender's file left its place"
+    );
+}
+
+/// A crash after the first move (no stop on record). A later entry the
+/// run never reached has a destination in a folder that cannot be searched.
+#[cfg(unix)]
+#[test]
+fn an_unreadable_place_of_a_never_started_entry_does_not_block_undo() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state =
+        std::env::temp_dir().join(format!("etudes-unreadable-later-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let mut crash = |index: usize, _: &std::path::Path| {
+        if index == 1 {
+            panic!("crash before the second move")
+        }
+    };
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply::apply_bound_with_faults_for_tests(
+            &bound,
+            &Fixture::context(),
+            Some(&TagSeal),
+            apply::ApplyFaults {
+                before_rename: Some(&mut crash),
+                ..Default::default()
+            },
+        )
+    }));
+    assert!(crashed.is_err());
+    let mut journal = etude_core::journal::Journal::latest_sealed("test", &TagSeal).unwrap();
+    let locked = fixture.0.join("Locked");
+    std::fs::create_dir(&locked).unwrap();
+    let last = journal.entries.len() - 1;
+    journal.entries[last].to = locked.join(journal.entries[last].to.file_name().unwrap());
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(undo.restored, 1, "the recorded move was not put back");
 }
