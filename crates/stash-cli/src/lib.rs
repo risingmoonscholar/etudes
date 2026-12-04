@@ -2278,13 +2278,14 @@ fn select_waiting(
 /// Whether a record this pop waited on is now restored by the pop that held it,
 /// fits what was asked, and is what this pop would have restored: the choice
 /// made after the wait is that record, nothing, or an older stash, which this
-/// pop was never asked to reach.
+/// pop was never asked to reach. `Some(true)` when that record ended refused:
+/// the stash it describes never moved anything.
 fn restored_while_waiting(
     selector: &batches::Selector,
     chosen: Option<&etude_core::Journal>,
     started: u128,
     sl: &dyn etude_core::journal::Sealer,
-) -> bool {
+) -> Option<bool> {
     let root = match selector {
         batches::Selector::Root(path) | batches::Selector::Latest(Some(path)) => {
             path.canonicalize().ok()
@@ -2305,18 +2306,27 @@ fn restored_while_waiting(
                 _ => true,
             }
     };
-    waited_on().iter().any(|id| {
-        batches::creation(id).is_none_or(|created| created <= started)
-            && chosen.is_none_or(|chosen| !newer(&chosen.id, id))
-            && etude_core::Journal::load_sealed_exact("stash", id, sl)
-                .is_ok_and(|journal| fits(&journal) && journal_is_fully_undone(&journal))
+    waited_on().iter().find_map(|id| {
+        if !(batches::creation(id).is_none_or(|created| created <= started)
+            && chosen.is_none_or(|chosen| !newer(&chosen.id, id)))
+        {
+            return None;
+        }
+        etude_core::Journal::load_sealed_exact("stash", id, sl)
+            .ok()
+            .filter(|journal| fits(journal) && journal_is_fully_undone(journal))
+            .map(|journal| journal.summary().state == etude_core::journal::JournalState::Refused)
     })
 }
 
 /// Nothing to restore, because another pop restored this stash while this one
-/// waited for it.
-fn restored_by_another_pop() -> ExitCode {
-    println!("\nNothing to restore. Another `stash pop` restored this stash.");
+/// waited for it, or because the stash this pop waited on ended refused.
+fn restored_by_another_pop(refused: bool) -> ExitCode {
+    if refused {
+        println!("\nNothing to restore. That `stash` moved nothing.");
+    } else {
+        println!("\nNothing to restore. Another `stash pop` restored this stash.");
+    }
     etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
     ExitCode::from(1)
 }
@@ -2389,8 +2399,8 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
             if !matches!(selector, batches::Selector::Id(_))
                 && batches::creation(&journal.id).is_some_and(|created| created > started) =>
         {
-            if restored_while_waiting(&selector, None, started, &sl) {
-                return restored_by_another_pop();
+            if let Some(refused) = restored_while_waiting(&selector, None, started, &sl) {
+                return restored_by_another_pop(refused);
             }
             eprintln!(
                 "stash: the stash this pop would restore now was made after this pop started, so nothing was restored.\n\
@@ -2404,10 +2414,14 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         }
         other => other,
     };
+    let waited = match &chosen {
+        Ok(chosen) => restored_while_waiting(&selector, chosen.as_ref(), started, &sl),
+        Err(_) => None,
+    };
+    if let Some(refused) = waited {
+        return restored_by_another_pop(refused);
+    }
     let mut j = match chosen {
-        Ok(chosen) if restored_while_waiting(&selector, chosen.as_ref(), started, &sl) => {
-            return restored_by_another_pop();
-        }
         Ok(Some(journal)) => journal,
         Ok(None) => {
             eprintln!("{nothing_found}");
@@ -2474,7 +2488,9 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     }
     if journal_is_fully_undone(&j) {
         if had_work {
-            return restored_by_another_pop();
+            return restored_by_another_pop(
+                j.summary().state == etude_core::journal::JournalState::Refused,
+            );
         } else {
             println!("\nNothing to restore. This stash was already popped.");
         }

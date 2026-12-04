@@ -2826,6 +2826,39 @@ mod tests {
         drop(failure);
     }
 
+    /// The same through the bound-plan wrapper the CLIs use, which must also
+    /// release the hold before it returns the failure.
+    #[test]
+    fn a_bound_run_whose_first_folder_sync_fails_leaves_its_record_refused_and_free() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("first_sync_bound", "txt");
+        let context = crate::plan::BindingContext::new("firstsyncbound", "0", "p", "c");
+        let bound = crate::plan::BoundPlan::from_plan(scene.move_plan(), context.clone()).unwrap();
+        SYNC_DIR_FAILS.with(|fails| fails.set(true));
+        let failure = crate::apply::apply_bound_with_faults_for_tests(
+            &bound,
+            &context,
+            Some(&PlainSeal),
+            Default::default(),
+        )
+        .expect_err("the injected sync failure stops the apply");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("the record was published");
+        let journal = Journal::load_sealed("firstsyncbound", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+        assert!(journal.entries.is_empty());
+        drop(lock_when_free(&journal.path().unwrap()));
+        drop(failure);
+    }
+
     /// The same on the tag path: published and held before the folder sync,
     /// so the record reads refused, with its ID returned, before any tag is
     /// written; and released when the failure is returned.

@@ -238,9 +238,10 @@ pub fn is_folder_appeared(error: &io::Error) -> bool {
 
 /// An apply failure and the durable journal, if one had already been saved.
 ///
-/// `durable_journal_id` is present only after the corresponding sealed journal
-/// was successfully written. It is absent for failures before that write, for
-/// failed journal writes, and when no journal was requested.
+/// `durable_journal_id` is present once the sealed journal has been published
+/// under its name, even if the folder sync that follows failed: the record
+/// then reads refused. It is absent for failures before publication, for a
+/// failed publication, and when no journal was requested.
 #[derive(Debug)]
 pub struct ApplyFailure {
     /// Per-item notices from moves completed before this report.
@@ -265,8 +266,8 @@ pub struct ApplyFailure {
     /// as a stale plan.
     nothing_taken: bool,
     /// The attempt's record, still locked as it was through the run, so no
-    /// undo reads it before it says how the attempt ended. Dropped with the
-    /// failure.
+    /// undo reads it before it says how the attempt ended. Released by
+    /// [`ApplyFailure::released`] before the failure is returned.
     record_hold: Option<fs::File>,
 }
 
