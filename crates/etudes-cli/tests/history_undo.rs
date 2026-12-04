@@ -1036,3 +1036,83 @@ fn undo_unpack_leaves_extracted_directory_needed_by_another_live_stash() {
     );
     assert!(!dest.exists());
 }
+
+#[test]
+fn output_provenance_from_pack_or_nested_unpack_does_not_block_undo() {
+    // 1. `unpack` -> `pack` the extracted folder (with journaling on) must not block `etudes undo`.
+    let base = Base::new("output-provenance");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar.gz");
+    packed(&base, &source, &archive, &["--no-journal"]);
+    let out = base.dir.join("out");
+    let unpack_id = undo_id(&unpacked(&base, &archive, &out, &[]));
+    let backup = base.dir.join("backup.tar.gz");
+    packed(&base, &out, &backup, &[]);
+
+    let undo_out = base.run(Some(KEY_A), &["undo", &unpack_id, "--json"]);
+    assert_eq!(
+        undo_out.status.code(),
+        Some(0),
+        "{}",
+        text(&undo_out.stderr)
+    );
+    assert!(!out.exists(), "unpack folder was left behind after pack");
+    assert!(backup.exists(), "packed backup vanished");
+
+    // 2. `unpack` outer archive containing `inner.tar.gz` -> `unpack` `outer_out/inner.tar.gz`
+    //    must not block `etudes undo` on the outer extraction.
+    let inner_src = project(&base, "inner-src");
+    let outer_src = base.dir.join("outer-src");
+    std::fs::create_dir_all(&outer_src).unwrap();
+    std::fs::write(outer_src.join("outer.txt"), b"outer").unwrap();
+    packed(
+        &base,
+        &inner_src,
+        &outer_src.join("inner.tar.gz"),
+        &["--no-journal"],
+    );
+    let outer_archive = base.dir.join("outer.tar.gz");
+    packed(&base, &outer_src, &outer_archive, &["--no-journal"]);
+
+    let outer_out = base.dir.join("outer-out");
+    let outer_id = undo_id(&unpacked(&base, &outer_archive, &outer_out, &[]));
+    let inner_out = base.dir.join("inner-out");
+    unpacked(&base, &outer_out.join("inner.tar.gz"), &inner_out, &[]);
+
+    let undo_outer = base.run(Some(KEY_A), &["undo", &outer_id, "--json"]);
+    assert_eq!(
+        undo_outer.status.code(),
+        Some(0),
+        "{}",
+        text(&undo_outer.stderr)
+    );
+    assert!(!outer_out.exists(), "outer extraction stayed behind");
+    assert!(inner_out.join("src/secretname.rs").exists());
+
+    // 3. `sweep apply` -> `pack` the created Documents folder must not hold Documents empty on `sweep undo`.
+    let sweep_dir = base.sweepable("sweep-tree");
+    base.sweep_apply(Some(KEY_A), &sweep_dir);
+    assert!(sweep_dir.join("Documents").is_dir());
+    let docs_archive = base.dir.join("docs.tar.gz");
+    packed(&base, &sweep_dir.join("Documents"), &docs_archive, &[]);
+
+    let undo_sweep = base.run(
+        Some(KEY_A),
+        &["sweep", "undo", sweep_dir.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(
+        undo_sweep.status.code(),
+        Some(0),
+        "{}",
+        text(&undo_sweep.stderr)
+    );
+    assert_eq!(
+        query(
+            &text(&undo_sweep.stdout),
+            "value['details']['directories_left_for_journals']"
+        ),
+        "0"
+    );
+    assert!(!sweep_dir.join("Documents").exists());
+    assert!(docs_archive.exists());
+}

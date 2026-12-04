@@ -4480,9 +4480,10 @@ impl OtherLiveJournals {
                 })
                 || other.entries.iter().enumerate().any(|(i, entry)| {
                     (entry.is_moved() || is_open_move(other, i, entry))
-                        && (matches_dir(&entry.from, None) || matches_dir(&entry.to, None))
+                        && ((entry.method != Method::Create && matches_dir(&entry.from, None))
+                            || matches_dir(&entry.to, None))
                 })
-                || matches_dir(&other.root, None)
+                || (!crate::output::is_output_record(other) && matches_dir(&other.root, None))
         })
     }
 }

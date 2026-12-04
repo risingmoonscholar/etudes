@@ -3754,9 +3754,7 @@ fn purge_plan_as(
                 plan.journal.id,
                 etude_cli_support::plain_io_error(&error)
             );
-            return result;
-        }
-        if let Err(error) = plan.journal.forget() {
+        } else if let Err(error) = plan.journal.forget() {
             result.complete = false;
             eprintln!(
                 "stash: deleted what {} held, but could not remove its undo record: {}.",
@@ -3764,6 +3762,17 @@ fn purge_plan_as(
                 etude_cli_support::plain_journal_error(&error)
             );
         }
+    }
+    if !dry_run
+        && !result.complete
+        && result.items > 0
+        && let Err(error) = plan.journal.sync_progress()
+    {
+        eprintln!(
+            "stash: could not flush purged progress for {}: {}.",
+            plan.journal.id,
+            etude_cli_support::plain_journal_error(&error)
+        );
     }
     result
 }
