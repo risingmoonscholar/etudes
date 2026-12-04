@@ -2625,10 +2625,16 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     if journal_is_fully_undone(&j) {
         if had_work {
             // Every item left in place: that stash moved nothing.
+            use etude_core::journal::EntryState;
             let moved_nothing = !j.entries.is_empty()
-                && j.entries
+                && (j
+                    .entries
                     .iter()
-                    .all(|entry| entry.state == etude_core::journal::EntryState::Held);
+                    .all(|entry| entry.state == EntryState::Held)
+                    || (j.metadata.stopped_before == Some(0)
+                        && j.entries.iter().all(|entry| {
+                            matches!(entry.state, EntryState::Planned | EntryState::Held)
+                        })));
             return restored_by_another_pop(if moved_nothing {
                 Waited::Refused {
                     folder_left_by: None,

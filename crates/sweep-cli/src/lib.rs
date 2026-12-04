@@ -6127,7 +6127,16 @@ fn chosen_or_none(
 fn restored_by_another(j: &etude_core::Journal, sl: &dyn etude_core::journal::Sealer) -> ExitCode {
     etude_cli_support::envelope::recovery_operation(&j.id);
     // A record that ended refused never moved anything, so no undo did.
-    if j.summary().state == etude_core::journal::JournalState::Refused {
+    use etude_core::journal::EntryState;
+    let moved_nothing = j.summary().state == etude_core::journal::JournalState::Refused
+        || j.entries
+            .iter()
+            .all(|entry| entry.state == EntryState::Held)
+        || (j.metadata.stopped_before == Some(0)
+            && j.entries
+                .iter()
+                .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::Held)));
+    if moved_nothing {
         println!("\nNothing to undo. That `sweep apply` moved nothing.");
     } else {
         println!("\nNothing to undo. Another `sweep undo` restored these files.");

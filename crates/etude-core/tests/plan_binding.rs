@@ -1844,6 +1844,202 @@ fn an_unrecorded_move_with_an_occupied_origin_stays_open() {
     assert!(!e.to.exists());
 }
 
+#[cfg(unix)]
+#[test]
+fn an_unrecorded_move_with_occupied_origin_and_unreadable_or_edited_destination_stays_open() {
+    use etude_core::journal::{EntryState, Journal, is_finished, prune_expired, prune_finished};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, SystemTime};
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-open-occupied-unreadable-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 1);
+
+    let path = Journal::load_sealed("stash", &report.journal_id, &TagSeal)
+        .unwrap()
+        .path()
+        .unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let e = journal.entries[0].clone();
+    assert!(!e.from.exists() && e.to.is_file());
+
+    // Place an unrelated file at the original path while the moved file cannot be read.
+    fs::write(&e.from, b"unrelated replacement").unwrap();
+    let old_time = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    let perm = fs::metadata(&e.to).unwrap().permissions();
+    fs::set_permissions(&e.to, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read(&e.to).is_ok() {
+        // Privileged process can still read 0000 files: skip unreadable check and test edited path.
+        fs::set_permissions(&e.to, perm.clone()).unwrap();
+    } else {
+        fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let unrec = apply::unrecorded_moves(&journal);
+        let work = apply::has_undo_work(&journal, &TagSeal);
+        let finished = is_finished(&journal);
+        let undo = apply::undo(&mut journal, &TagSeal);
+        let expired = prune_expired(&TagSeal);
+        let finished_pruned = prune_finished("stash", &TagSeal);
+        fs::set_permissions(&e.to, perm).unwrap();
+
+        assert_eq!(unrec, 1);
+        assert!(work);
+        assert!(!finished);
+        assert!(
+            matches!(undo.error, Some(ApplyError::Io(ref err))
+            if err.kind() == std::io::ErrorKind::PermissionDenied),
+            "{:?}",
+            undo.error
+        );
+        assert_eq!(journal.entries[0].state, EntryState::Planned);
+        assert_eq!(expired, 0);
+        assert_eq!(finished_pruned, 0);
+        assert!(path.exists(), "aged unreadable occupied journal was pruned");
+    }
+
+    // Editing the held file while the origin is occupied must also keep the record open.
+    fs::write(&e.to, b"edited held bytes").unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+    assert_eq!(apply::unrecorded_moves(&journal), 1);
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.skipped_changed, vec![e.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert!(!is_finished(&journal));
+    assert_eq!(prune_expired(&TagSeal), 0);
+    assert_eq!(prune_finished("stash", &TagSeal), 0);
+    assert!(path.exists(), "aged edited occupied journal was pruned");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrecorded_symlink_recovery_rejects_a_different_inode_with_same_length_and_mtime() {
+    use etude_core::journal::{EntryState, Journal, mtime_seconds};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-symlink-inode-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let root = std::env::temp_dir().join(format!("etudes-symlink-root-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(&root).unwrap();
+    struct DirGuard(PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _dir_cleanup = DirGuard(root.clone());
+
+    fs::write(root.join("first.txt"), b"first").unwrap();
+    fs::write(root.join("other.txt"), b"other").unwrap();
+    let link_from = root.join("alias.link");
+    std::os::unix::fs::symlink("first.txt", &link_from).unwrap();
+    let pinned_orig = std::process::Command::new("touch")
+        .args(["-h", "-t", "202601010101.00"])
+        .arg(&link_from)
+        .status()
+        .unwrap();
+    assert!(pinned_orig.success());
+
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &root,
+        &ScanConfig {
+            whole_units: true,
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let proposal = plan::Plan::with_groups(
+        &out,
+        vec![plan::Group {
+            name: ".stash-0".to_owned(),
+            accepted: true,
+            signal: plan::Signal::Collected { count: 1 },
+            members: vec![link_from.clone()],
+        }],
+    );
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 1);
+
+    let path = Journal::load_sealed("stash", &report.journal_id, &TagSeal)
+        .unwrap()
+        .path()
+        .unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let e = journal.entries[0].clone();
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert!(!e.from.exists() && e.to.symlink_metadata().unwrap().file_type().is_symlink());
+
+    // Replace `e.to` with a different-inode symlink pointing to `other.txt`
+    // (same 9-byte target length) and the exact same mtime.
+    fs::remove_file(&e.to).unwrap();
+    std::os::unix::fs::symlink("other.txt", &e.to).unwrap();
+    let copied = std::process::Command::new("touch")
+        .args(["-h", "-t", "202601010101.00"])
+        .arg(&e.to)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let rep_md = fs::symlink_metadata(&e.to).unwrap();
+    assert_ne!(rep_md.ino(), e.inode);
+    assert_eq!(rep_md.len(), e.size);
+    assert_eq!(mtime_seconds(&rep_md), e.mtime_secs);
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0, "unrelated symlink was restored");
+    assert_eq!(undo.skipped_changed, vec![e.to.clone()]);
+    assert!(e.from.symlink_metadata().is_err());
+    assert_eq!(
+        fs::read_link(&e.to).unwrap(),
+        std::path::Path::new("other.txt")
+    );
+}
+
 /// A moved file whose destination folder cannot be searched is not gone. With
 /// a matching copy at the origin, undo must not write the move off as undone:
 /// it stops, and the entry still reads moved.
@@ -2230,17 +2426,22 @@ fn a_later_unrecorded_move_with_occupied_origin_blocks_retiring_it() {
     assert_eq!(fs::read(&second.to).unwrap(), second_original);
 }
 
-/// A crash left every entry open, with no stop on record. The first entry is
-/// still home, and a file sits at a later entry's destination with its origin
-/// gone. Undo settles the first entry and retires the rest, so that later one
-/// is not reported as left: the record is finished.
+/// A crash left two moves unrecorded (truncated to the base frame), and the user
+/// manually returned the first item while the second stayed in the destination
+/// folder with its origin missing. Undo must neither settle entry 0 nor retire
+/// entry 1 as Held, leaving both entries open and reporting the second item.
 #[cfg(unix)]
 #[test]
-fn a_later_entry_retired_by_the_settle_is_not_reported() {
+fn a_later_unrecorded_move_prevents_settling_the_first_open_entry() {
+    use etude_core::journal::{EntryState, Journal, is_finished};
+    use std::fs;
     let _guard = state_lock();
-    let state = std::env::temp_dir().join(format!("etudes-retired-later-{}", std::process::id()));
+    let state = std::env::temp_dir().join(format!(
+        "etudes-later-unrecorded-settle-{}",
+        std::process::id()
+    ));
     unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
-    let _state_cleanup = StateDir(state.clone());
+    let _state_cleanup = StateDir(state);
     let fixture = Fixture::new();
     let out = scan::scan(
         &fixture.0,
@@ -2251,34 +2452,62 @@ fn a_later_entry_retired_by_the_settle_is_not_reported() {
     )
     .unwrap();
     let mut proposal = plan::build(&out);
-    for group in &mut proposal.groups {
-        group.accepted = true;
-    }
+    proposal.groups[0].members.truncate(2);
+    proposal.groups[0].accepted = true;
     let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
-    let mut crash = |_: usize, _: &std::path::Path| panic!("crash before the first move");
-    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        apply::apply_bound_with_faults_for_tests(
-            &bound,
-            &Fixture::context(),
-            Some(&TagSeal),
-            apply::ApplyFaults {
-                before_rename: Some(&mut crash),
-                ..Default::default()
-            },
-        )
-    }));
-    assert!(crashed.is_err(), "the hook stopped the apply");
-    let mut journal = etude_core::journal::Journal::latest_sealed("test", &TagSeal).unwrap();
-    let later = journal.entries[1].clone();
-    std::fs::create_dir_all(later.to.parent().unwrap()).unwrap();
-    std::fs::rename(&later.from, &later.to).unwrap();
+    let report = apply::apply(&bound, &Fixture::context(), Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 2);
+
+    let load = || Journal::load_sealed("test", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    assert!(!first.from.exists() && !second.from.exists());
+    let second_original = fs::read(&second.to).unwrap();
+
+    // Manually return the first file; the second remains unrecorded at its destination.
+    fs::rename(&first.to, &first.from).unwrap();
+
+    assert!(!apply::open_entry_to_settle(&journal));
+    assert_eq!(apply::unrecorded_moves(&journal), 1);
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
-    assert!(
-        undo.skipped_changed.is_empty(),
-        "{:?}",
-        undo.skipped_changed
-    );
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_changed, vec![second.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert_eq!(fs::read(&second.to).unwrap(), second_original);
+    assert!(!is_finished(&journal));
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+
+    let selected = apply::undo_entry(&mut journal, 0, &TagSeal).unwrap();
+    assert!(selected.error.is_none(), "{:?}", selected.error);
+    assert_eq!(selected.restored, 0);
+    assert_eq!(selected.skipped_changed, vec![second.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+
+    // Repeating undo must still not auto-restore or strand the later file.
+    let undo_again = apply::undo(&mut journal, &TagSeal);
+    assert!(undo_again.error.is_none(), "{:?}", undo_again.error);
+    assert_eq!(undo_again.restored, 0);
+    assert_eq!(undo_again.skipped_changed, vec![second.to.clone()]);
+    assert_eq!(fs::read(&second.to).unwrap(), second_original);
+
+    // Once the user returns the second file as well, undo settles both cleanly.
+    fs::rename(&second.to, &second.from).unwrap();
+    let undo_done = apply::undo(&mut journal, &TagSeal);
+    assert!(undo_done.error.is_none(), "{:?}", undo_done.error);
+    assert!(undo_done.skipped_changed.is_empty());
+    assert_eq!(journal.entries[0].state, EntryState::Held);
+    assert_eq!(journal.entries[1].state, EntryState::Held);
+    assert!(is_finished(&journal));
     assert!(!apply::has_undo_work(&journal, &TagSeal));
 }
 

@@ -86,7 +86,9 @@ pub fn copy_left_text(copy: &Path, moved_any: bool) -> String {
 }
 
 /// Report a copy or an occupied destination whose identity could not be
-/// checked. Record its path (or `"<redacted>"`) in `details.copy_left`.
+/// checked. Confirmed leftover copies record `details.copy_left`; unchecked
+/// destinations omit `details.copy_left` and record `details.unchecked_destination`
+/// instead (or `"<redacted>"` where the result shows no paths).
 pub fn report_copy_left(
     copy: Option<&Path>,
     uncertain: bool,
@@ -95,7 +97,11 @@ pub fn report_copy_left(
 ) -> Option<String> {
     let copy = copy?;
     crate::envelope::detail_field(
-        "copy_left",
+        if uncertain {
+            "unchecked_destination"
+        } else {
+            "copy_left"
+        },
         if redacted {
             etude_core::json::str("<redacted>")
         } else {
@@ -1143,12 +1149,13 @@ mod tests {
             assert!(!text.contains("rm --"), "{text}");
             let details = crate::envelope::payloads_for_tests();
             let expected = if redacted {
-                r#""copy_left":"<redacted>""#
+                r#""unchecked_destination":"<redacted>""#
             } else {
-                r#""copy_left":"/no where/occupied.txt""#
+                r#""unchecked_destination":"/no where/occupied.txt""#
             };
             assert_eq!(details.len(), 1, "{details:?}");
             assert!(details[0].contains(expected), "{details:?}");
+            assert!(!details[0].contains(r#""copy_left""#), "{details:?}");
         }
     }
 

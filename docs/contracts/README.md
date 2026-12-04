@@ -100,11 +100,14 @@ A missing folder is exit 3 with `missing_input` on `sweep status PATH`, `stash
 status PATH` and `stash pop PATH`. A scan whose plan is blocked by a file holding a
 group folder's name adds `details.blocked_folders` and stays exit 0.
 
-A `sweep` or `stash` apply whose failed move left a copy or second name it
+A `sweep` or `stash` apply whose failed move left a confirmed copy or second name it
 could not remove at the destination adds `details.copy_left`: that path, or
-`"<redacted>"` for `stash select`, whose result shows no holding path. Undo does
-not know about that copy. The field is absent otherwise, and its presence does
-not change the status, reason or exit code.
+`"<redacted>"` for `stash select`, whose result shows no holding path. When an
+occupied destination or rollback target could not be checked, `details.copy_left`
+is omitted and `details.unchecked_destination` is added with that path (or
+`"<redacted>"` for `stash select`). Undo does not know about either path. Both
+fields are absent otherwise, and their presence does not change the status,
+reason or exit code.
 
 Every `sweep undo` result that carries `details.restored` (an undo that ran,
 whole or in part, status `done` or `incomplete`) adds two fields.
