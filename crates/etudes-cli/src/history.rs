@@ -505,12 +505,10 @@ fn undo_output(tool: &str, id: &str, json: bool) -> ExitCode {
         let path = dir.join(format!("{tool}-{id}.journal"));
         // Required: a record that cannot be held is not read or acted on.
         match etude_core::journal::hold_record_path(&path, || {
-            if !json {
-                eprintln!(
-                    "etudes: another `etudes undo` is working on this record now. Waiting for it to finish.\n\
-                     \x20       Press Ctrl-C to stop waiting; that changes nothing."
-                );
-            }
+            eprintln!(
+                "etudes: another `etudes undo` is working on this record now. Waiting for it to finish.\n\
+                 \x20       Press Ctrl-C to stop waiting; that changes nothing."
+            );
         }) {
             Ok(file) => hold = Some(file),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -526,10 +524,7 @@ fn undo_output(tool: &str, id: &str, json: bool) -> ExitCode {
                     json,
                     3,
                     "journal_unreadable",
-                    &format!(
-                        "{}. Nothing was changed.",
-                        etude_cli_support::unheld_record(&path)
-                    ),
+                    &etude_cli_support::unheld_record(&path),
                 );
             }
         }

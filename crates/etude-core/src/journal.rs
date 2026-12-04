@@ -2953,7 +2953,7 @@ mod tests {
     #[cfg(unix)]
     fn discovery_binds_the_file_subsequently_read() {
         use std::os::unix::fs::symlink;
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("journal_identity_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -2994,9 +2994,18 @@ mod tests {
                 }
                 "rewrite" => {
                     // Same length and valid framing: metadata must detect it,
-                    // rather than relying on a later decode error.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    // rather than relying on a later decode error. Linux
+                    // stamps files from a coarse clock that a short sleep may
+                    // not advance, so the rewrite's time is set a second on.
                     fs::write(&path, &bytes).unwrap();
+                    let later = fs::metadata(&path).unwrap().modified().unwrap()
+                        + std::time::Duration::from_secs(1);
+                    fs::File::options()
+                        .write(true)
+                        .open(&path)
+                        .unwrap()
+                        .set_modified(later)
+                        .unwrap();
                 }
                 "symlink" => {
                     let target = dir.join("target");
@@ -3029,7 +3038,7 @@ mod tests {
 
     #[test]
     fn expired_journals_are_pruned_and_fresh_ones_are_kept() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_ttl_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3114,7 +3123,7 @@ mod tests {
     /// the order marks each tie; the one that chooses refuses.
     #[test]
     fn same_time_records_are_named_and_the_choosing_listing_refuses() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("same_time_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3175,7 +3184,7 @@ mod tests {
     /// never the tie: they need different steps.
     #[test]
     fn an_entry_that_is_not_a_file_is_named_by_path() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("not_a_record_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(dir.join("odd-folder.journal")).expect("mkdir");
@@ -3199,7 +3208,7 @@ mod tests {
     /// in the holding folder, so `stash pop` could no longer bring them back.
     #[test]
     fn age_prune_keeps_stash_records_and_drops_old_sweep_records() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("stash_ttl_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3224,7 +3233,7 @@ mod tests {
 
     #[test]
     fn finished_prune_drops_only_old_popped_stash_records_it_can_open() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("stash_done_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3295,7 +3304,7 @@ mod tests {
     /// The age prune used to delete it 30 days after its last write anyway.
     #[test]
     fn age_prune_keeps_old_records_that_do_not_open() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_unopened_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3348,7 +3357,7 @@ mod tests {
     /// Not a full crash-consistency proof.
     #[test]
     fn a_saved_journal_leaves_its_directory_fsyncable() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_dirsync_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3431,7 +3440,7 @@ mod tests {
     /// every other progress frame.
     #[test]
     fn held_returned_and_stranded_frames_replay_and_are_checked() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_tag_frames_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3540,7 +3549,7 @@ mod tests {
     /// CopyUnlink entry after reload.
     #[test]
     fn record_done_preserves_copy_unlink_method_across_reload() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("sweep_progress_method_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3605,11 +3614,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_save_if_free_leaves_a_held_record_alone() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_if_free_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        unsafe { std::env::set_var("ETUDE_STATE_DIR", &dir) };
+        let _env = RestoreEnvVar::set("ETUDE_STATE_DIR", &dir);
         struct Identity;
         impl Sealer for Identity {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -3659,11 +3668,11 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_kept_save_holds_the_published_record_when_the_folder_sync_fails() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_kept_sync_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
-        unsafe { std::env::set_var("ETUDE_STATE_DIR", &dir) };
+        let _env = RestoreEnvVar::set("ETUDE_STATE_DIR", &dir);
         struct Identity;
         impl Sealer for Identity {
             fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
@@ -3708,7 +3717,7 @@ mod tests {
 
     #[test]
     fn save_sealed_discards_prior_progress_frames() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir =
             std::env::temp_dir().join(format!("sweep_progress_discard_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -3775,7 +3784,7 @@ mod tests {
     /// leave it stranded at its destination without a word.
     #[test]
     fn a_torn_tail_keeps_the_complete_frames_and_says_it_was_torn() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_progress_trunc_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3898,7 +3907,7 @@ mod tests {
     /// refused.
     #[test]
     fn clean_end_of_progress_frames_is_not_treated_as_damage() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_progress_clean_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -3974,7 +3983,7 @@ mod tests {
     /// Otherwise in-flight undo breaks until TTL prunes them.
     #[test]
     fn load_sealed_reads_legacy_unframed_journals() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("sweep_legacy_journal_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("mkdir");
@@ -4081,7 +4090,7 @@ mod tests {
             assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
             return;
         }
-        let _lock = STATE_DIR_LOCK.lock().unwrap();
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let raw = PathBuf::from(std::ffi::OsString::from_vec(b"/state-\xff".to_vec()));
         let _home = RestoreEnvVar::unset("HOME");
         let _xdg = RestoreEnvVar::unset("XDG_STATE_HOME");
@@ -4149,7 +4158,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn the_default_state_dir_is_application_support_not_xdg() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home = std::env::temp_dir().join(format!("etudes_home_{}", std::process::id()));
         let _home = RestoreEnvVar::set("HOME", &fake_home);
@@ -4168,7 +4177,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn xdg_state_home_is_no_longer_read() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home =
             std::env::temp_dir().join(format!("etudes_home_xdg_{}", std::process::id()));
@@ -4231,7 +4240,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_state_dir_uses_xdg_and_keeps_existing_legacy_state() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home =
             std::env::temp_dir().join(format!("etudes_linux_home_{}", std::process::id()));
@@ -4270,7 +4279,7 @@ mod tests {
     /// the un-overridden default follows.
     #[test]
     fn etude_state_dir_still_overrides_the_default() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let explicit = std::env::temp_dir().join(format!("etudes_explicit_{}", std::process::id()));
         let _override = RestoreEnvVar::set("ETUDE_STATE_DIR", &explicit);
 
@@ -4288,7 +4297,7 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn a_legacy_journal_is_migrated_forward_and_still_readable() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _override = RestoreEnvVar::unset("ETUDE_STATE_DIR");
         let fake_home = std::env::temp_dir().join(format!("etudes_migrate_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
@@ -4317,7 +4326,7 @@ mod tests {
     /// asked about would be a surprise in the other direction.
     #[test]
     fn migration_does_not_run_when_etude_state_dir_is_set() {
-        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let fake_home =
             std::env::temp_dir().join(format!("etudes_nomigrate_{}", std::process::id()));
         let _ = fs::remove_dir_all(&fake_home);
