@@ -44,6 +44,14 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
+        // An extracted file keeps an archived "everyone deny delete" ACL
+        // (`macos_bsdtar_archive_with_acl_plus_mode_lists_and_extracts`), so
+        // ACLs are removed first, pass or fail, or the folder is left behind.
+        #[cfg(target_os = "macos")]
+        let _ = Command::new("/bin/chmod")
+            .args(["-R", "-N"])
+            .arg(&self.0)
+            .status();
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
