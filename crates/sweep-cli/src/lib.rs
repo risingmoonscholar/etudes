@@ -8256,12 +8256,17 @@ mod tests {
         // A folder, a link and a missing name are not held, and return at once.
         let folder = dir.join("sweep-b.journal");
         std::fs::create_dir(&folder).unwrap();
-        assert!(hold_record(&folder, "b", "test").is_none());
+        assert!(hold_record(&folder, "hold-test-b", "test").is_none());
         let link = dir.join("sweep-c.journal");
         std::os::unix::fs::symlink(&record, &link).unwrap();
-        assert!(hold_record(&link, "c", "test").is_none());
-        assert!(hold_record(&dir.join("sweep-d.journal"), "d", "test").is_none());
-        assert!(!waited_on("hold-test-a"), "a free record is not waited on");
+        assert!(hold_record(&link, "hold-test-c", "test").is_none());
+        assert!(hold_record(&dir.join("sweep-d.journal"), "hold-test-d", "test").is_none());
+        // None of them waited. (The record file itself may: a child another
+        // test forks while the first hold is open shares that lock until it
+        // runs its program, so the second hold can wait briefly for it.)
+        for id in ["hold-test-b", "hold-test-c", "hold-test-d"] {
+            assert!(!waited_on(id), "{id} was waited on");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

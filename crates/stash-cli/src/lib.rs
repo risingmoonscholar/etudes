@@ -2314,12 +2314,13 @@ fn restored_while_waiting(
         let journal = etude_core::Journal::load_sealed_exact("stash", id, sl)
             .ok()
             .filter(|journal| fits(journal) && journal_is_fully_undone(journal))?;
-        let folder_left = etude_core::apply::has_undo_work(&journal, sl);
+        let undo_left = etude_core::apply::has_undo_work(&journal, sl);
+        let folder_left = etude_core::apply::has_folder_to_remove(&journal, sl);
         // The pop below removes a folder the record still names under the
         // hold, but only for the record it chose. A pop by folder or --latest
         // never chooses a refused record, and must not go on to an older
         // stash instead.
-        if folder_left && chosen.is_some_and(|chosen| chosen.id == journal.id) {
+        if undo_left && chosen.is_some_and(|chosen| chosen.id == journal.id) {
             return None;
         }
         // Every item left in place: like a refusal, that stash moved nothing.
@@ -2363,6 +2364,18 @@ fn restored_by_another_pop(waited: Waited) -> ExitCode {
     }
     etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
     ExitCode::from(1)
+}
+
+/// Nothing to restore from a record this pop waited on. A pop of one item
+/// from a stash that moved nothing names an item that stash does not have.
+fn answer_waited(waited: Waited, one_item: bool) -> ExitCode {
+    if one_item && matches!(waited, Waited::Refused { .. }) {
+        eprintln!(
+            "stash: that `stash` moved nothing, so it has no item to restore. Nothing was restored."
+        );
+        return refuse(etude_cli_support::reason::Code::UnknownItem);
+    }
+    restored_by_another_pop(waited)
 }
 
 /// Remove the empty holding folder a record still names, for a record with
@@ -2475,7 +2488,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
                 && batches::creation(&journal.id).is_some_and(|created| created > started) =>
         {
             if let Some(waited) = restored_while_waiting(&selector, None, started, &sl) {
-                return restored_by_another_pop(waited);
+                return answer_waited(waited, item_id.is_some() || file.is_some());
             }
             eprintln!(
                 "stash: the stash this pop would restore now was made after this pop started, so nothing was restored.\n\
@@ -2494,7 +2507,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         Err(_) => None,
     };
     if let Some(waited) = waited {
-        return restored_by_another_pop(waited);
+        return answer_waited(waited, item_id.is_some() || file.is_some());
     }
     let mut j = match chosen {
         Ok(Some(journal)) => journal,
@@ -2560,10 +2573,15 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         && journal_is_fully_undone(&j)
         && etude_core::apply::has_undo_work(&j, &sl)
     {
+        let folder = etude_core::apply::has_folder_to_remove(&j, &sl);
         if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
             return code;
         }
-        println!("\nNothing to restore. The empty folder this stash made is removed.");
+        if folder {
+            println!("\nNothing to restore. The empty folder this stash made is removed.");
+        } else {
+            println!("\nNothing to restore. Every item is back where it was.");
+        }
         etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
         return ExitCode::from(1);
     }
@@ -5389,6 +5407,63 @@ mod tests {
             "an item of a refused stash was not refused"
         );
         assert!(folder_left, "a pop of one item removed the stash's folder");
+    }
+
+    /// The same for a refused stash this pop waited on, with no folder left:
+    /// the item it names is not one that stash has.
+    #[test]
+    fn an_item_pop_of_a_waited_on_refused_stash_is_refused() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_refused_waited_item_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        std::fs::remove_dir(&refused.created_directories[0].path).expect("empty folder");
+        refused.entries.clear();
+        refused.save_sealed(&sl).expect("rewritten as refused");
+        WAITED_ON.lock().unwrap().push(report.journal_id.clone());
+        let words = [
+            "pop",
+            "--id",
+            report.journal_id.as_str(),
+            "--item",
+            "missing",
+        ]
+        .map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        let code = cmd_pop(&args);
+
+        WAITED_ON
+            .lock()
+            .unwrap()
+            .retain(|id| id != &report.journal_id);
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(
+            code,
+            refuse(etude_cli_support::reason::Code::UnknownItem),
+            "an item of a waited-on refused stash was not refused"
+        );
     }
 
     /// A refusal that could be recorded only as held items reads as finished;

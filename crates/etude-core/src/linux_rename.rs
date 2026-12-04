@@ -112,7 +112,9 @@ fn einval_can_mean_unsupported(fs_type: u64) -> bool {
 
 /// Some filesystems return EINVAL for the flag. A regular file can still
 /// try an exclusive hard link. Preserve the ambiguous rename error if the
-/// link also fails, except when it establishes a collision or device boundary.
+/// link also fails, except when it establishes a collision or device boundary,
+/// or when its reply may have been lost (EIO, a timeout): that link may have
+/// taken effect, and the caller must not read it as a refusal.
 /// A CString conversion error has no kernel errno and never takes this path.
 /// https://man7.org/linux/man-pages/man2/rename.2.html
 /// https://man7.org/linux/man-pages/man2/link.2.html
@@ -127,6 +129,7 @@ pub fn link_error(rename: io::Error, link: io::Error) -> io::Error {
             link.kind(),
             io::ErrorKind::AlreadyExists | io::ErrorKind::CrossesDevices
         )
+        && !crate::apply::move_outcome_may_be_hidden(&link)
     {
         rename
     } else {
@@ -198,6 +201,22 @@ pub(crate) fn no_replace_at(_: RawFd, _: &OsStr, _: RawFd, _: &OsStr) -> io::Res
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fallback_link_whose_reply_may_be_lost_is_not_taken_for_a_refusal() {
+        let einval = || io::Error::from_raw_os_error(22);
+        // EIO and a timeout may hide a link that took effect.
+        let eio = link_error(einval(), io::Error::from_raw_os_error(5));
+        assert_eq!(eio.raw_os_error(), Some(5));
+        let timed_out = link_error(einval(), io::Error::from(io::ErrorKind::TimedOut));
+        assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);
+        // A link the system refused keeps the rename's EINVAL.
+        let eperm = link_error(einval(), io::Error::from_raw_os_error(1));
+        assert_eq!(eperm.raw_os_error(), Some(22));
+        // A collision is the link's to report.
+        let eexist = link_error(einval(), io::Error::from_raw_os_error(17));
+        assert_eq!(eexist.raw_os_error(), Some(17));
+    }
 
     #[test]
     fn publish_einval_depends_on_filesystem_and_parent_identity() {

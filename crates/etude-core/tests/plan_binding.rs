@@ -1556,3 +1556,183 @@ fn file_landing_at_the_rename_is_a_recorded_conflict_about_a_file() {
     assert!(!text.contains("folder"), "{text}");
     assert_recorded_conflict(failure);
 }
+
+/// Apply this fixture's plan with the first move failing as `fail` says, and
+/// return the durable record it left.
+#[cfg(unix)]
+fn record_of_a_failed_first_move(
+    fixture: &Fixture,
+    fail: impl Fn(&std::path::Path) -> std::io::Error,
+) -> (BoundPlan, ApplyError, etude_core::journal::Journal) {
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let mut first = |index: usize, from: &std::path::Path| (index == 0).then(|| fail(from));
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut first),
+            ..Default::default()
+        },
+    )
+    .expect_err("the first move fails");
+    assert_eq!(failure.moved, 0);
+    let id = failure.durable_journal_id.expect("the record was durable");
+    let journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    (bound, failure.error, journal)
+}
+
+/// A check of ours that refuses a move before it starts (an access list it
+/// cannot carry across filesystems, say) has no system error, but it is a
+/// refusal all the same: nothing moved, so the record ends refused.
+#[cfg(unix)]
+#[test]
+fn a_refusal_with_no_system_error_leaves_a_refused_record() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-other-refusal-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, error, journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::other("cannot move across filesystems with an extended access ACL")
+    });
+    assert!(matches!(error, ApplyError::Io(_)), "{error:?}");
+    assert_eq!(
+        journal.summary().state,
+        etude_core::journal::JournalState::Refused
+    );
+}
+
+/// A cross-volume move left its copy under the private stage name: the copy
+/// never reached the destination, so the item stayed, and the record stops
+/// before this entry. A copy left at the destination's own name is a move
+/// that may have reached it, and the stop goes after it.
+#[cfg(unix)]
+#[test]
+fn a_copy_left_under_its_stage_name_stops_before_its_entry() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-stage-left-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, error, journal) = record_of_a_failed_first_move(&fixture, |_| {
+        apply::copy_left_behind_for_tests(
+            std::io::Error::from_raw_os_error(13),
+            std::ffi::OsStr::new(".etudes-stage-test"),
+        )
+    });
+    assert!(matches!(error, ApplyError::Io(_)), "{error:?}");
+    assert_eq!(journal.metadata.stopped_before, Some(0));
+
+    let fixture = Fixture::new();
+    let (bound, _, journal) = record_of_a_failed_first_move(&fixture, |from| {
+        apply::copy_left_behind_for_tests(
+            std::io::Error::from_raw_os_error(13),
+            from.file_name().unwrap(),
+        )
+    });
+    assert!(!bound.groups[0].members.is_empty());
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+}
+
+/// A run whose first move got no reply (a timeout) left that entry open.
+/// The empty folder it made is gone since, so only the open entry is left:
+/// undo by id must still find work, and settle the entry, which is at its
+/// origin, as held.
+#[cfg(unix)]
+#[test]
+fn an_open_entry_at_its_origin_is_undo_work_and_undo_settles_it() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-open-origin-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    for directory in &journal.created_directories {
+        let _ = std::fs::remove_dir(&directory.path);
+    }
+    assert_eq!(
+        journal.entries[0].state,
+        etude_core::journal::EntryState::Planned
+    );
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert!(
+        journal
+            .entries
+            .iter()
+            .all(|e| e.state == etude_core::journal::EntryState::Held),
+        "{:?}",
+        journal.entries.iter().map(|e| e.state).collect::<Vec<_>>()
+    );
+    assert!(!apply::has_undo_work(&journal, &TagSeal));
+}
+
+/// Undo settles an open entry as never moved only when its destination is
+/// gone, not merely unreadable, and its origin holds the recorded item.
+#[cfg(unix)]
+#[test]
+fn an_open_entry_is_not_settled_on_an_unreadable_destination_or_a_changed_origin() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-open-unproven-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+
+    // The origin now holds something else.
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    for directory in &journal.created_directories {
+        let _ = std::fs::remove_dir(&directory.path);
+    }
+    std::fs::write(&journal.entries[0].from, b"another file, of another size").unwrap();
+    assert!(!apply::has_undo_work(&journal, &TagSeal));
+    let _ = apply::undo(&mut journal, &TagSeal);
+    assert_eq!(
+        journal.entries[0].state,
+        etude_core::journal::EntryState::Planned
+    );
+
+    // The destination's folder cannot be searched.
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    let folder = journal.entries[0].to.parent().unwrap().to_path_buf();
+    // The run may have removed the empty folder it made; make one in its place.
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let searchable = journal.entries[0]
+        .to
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+    let _ = apply::undo(&mut journal, &TagSeal);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir(&folder);
+    if searchable {
+        // Run with privilege that searches any folder: nothing to show.
+        return;
+    }
+    assert_eq!(
+        journal.entries[0].state,
+        etude_core::journal::EntryState::Planned
+    );
+}

@@ -143,6 +143,13 @@ fn copy_left_behind(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
 }
 
 /// True when a failed move left a copy or a second name at its destination.
+/// A move error that says it left a copy under `leaf` in the destination's
+/// folder, as a failed cross-volume move reports one. For tests.
+#[doc(hidden)]
+pub fn copy_left_behind_for_tests(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
+    copy_left_behind(error, leaf)
+}
+
 pub fn is_copy_left_behind(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1267,6 +1274,12 @@ fn apply_plan_with_structured_progress(
                 // Stop, and name that copy: the item was not moved.
                 Err(error) if is_copy_left_behind(&error) => {
                     copy_left = left_copy_path(&error, &to);
+                    // A copy left under its private stage name never reached
+                    // the destination: the item stayed, so recovery stops
+                    // before this entry.
+                    if copy_left.as_deref() != Some(to.as_path()) {
+                        stop_before = i;
+                    }
                     return Err(ApplyError::Io(left_copy_reason(error)));
                 }
                 // Both are refused before the rename: the item stayed.
@@ -2538,11 +2551,13 @@ fn folder_changed() -> io::Error {
 
 /// Whether a failed move may have taken effect without saying so: an error
 /// that can stand for a reply lost on the way back (EIO, a timeout, a dropped
-/// or stale network connection), or one with no system error at all, which
-/// says nothing either way. Any other error from the move is the system
-/// refusing the rename or link before it changed anything. Gone at the
-/// source or taken at the destination are refusals too.
-fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
+/// or stale network connection). Any other error from the move is a refusal
+/// before it changed anything: the system's, or one of ours (a check before
+/// a copy, say). A step that fails after the item reached the destination
+/// takes it back or reports the copy it left, so it never comes here as a
+/// bare error. Gone at the source or taken at the destination are refusals
+/// too.
+pub(crate) fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
     use io::ErrorKind as K;
     if matches!(
         error.kind(),
@@ -2563,8 +2578,23 @@ fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
             | K::NetworkUnreachable
             | K::NetworkDown
             | K::StaleNetworkFileHandle
-    ) || error.raw_os_error().is_none_or(|code| code == libc_eio())
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| code == libc_eio() || LOST_REPLY_ERRNOS.contains(&code))
 }
+
+/// Network errors with no `io::ErrorKind` of their own, which a network
+/// filesystem can return for a request whose reply never came: ENETRESET,
+/// ESHUTDOWN and EHOSTDOWN, and on Linux EREMOTEIO. The Linux SMB client,
+/// for one, fails a request still pending at shutdown with EHOSTDOWN
+/// (`cifs_sync_mid_result`, fs/smb/client/transport.c).
+/// <https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h>
+#[cfg(target_os = "linux")]
+const LOST_REPLY_ERRNOS: [i32; 4] = [102, 108, 112, 121];
+/// `.../MacOSX.sdk/usr/include/sys/errno.h`: ENETRESET 52, ESHUTDOWN 58,
+/// EHOSTDOWN 64.
+#[cfg(not(target_os = "linux"))]
+const LOST_REPLY_ERRNOS: [i32; 3] = [52, 58, 64];
 
 /// EIO, the same number on Linux and macOS
 /// (<https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h>,
@@ -3794,6 +3824,30 @@ pub fn has_contended_destinations(j: &Journal) -> bool {
     })
 }
 
+/// Whether an entry's destination is gone, not merely unreadable, and the
+/// recorded item is at its origin: the move never took effect.
+fn stayed_at_origin(e: &Entry) -> bool {
+    e.tag.is_none()
+        && e.to
+            .symlink_metadata()
+            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
+        && fingerprint(&e.from).is_ok_and(|(size, mtime, _ino, hash)| {
+            size == e.size
+                && recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+                && hash == e.edge_hash
+        })
+}
+
+/// Whether the first entry a run left open, before any recorded stop, is
+/// still at its origin. Undo settles it, and retires the entries after it.
+fn open_entry_at_origin(j: &Journal) -> bool {
+    j.entries
+        .iter()
+        .position(|e| e.state == EntryState::Planned)
+        .filter(|&i| j.metadata.stopped_before.is_none_or(|stopped| i < stopped))
+        .is_some_and(|i| stayed_at_origin(&j.entries[i]))
+}
+
 fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
     let successor = j
         .entries
@@ -3886,15 +3940,21 @@ pub fn has_interrupted_stage(j: &Journal) -> bool {
 pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
         || j.entries.iter().any(Entry::is_moved)
+        || open_entry_at_origin(j)
         || unrecorded_moves(j) > 0
         || has_interrupted_stage(j)
         || j.entries
             .iter()
             .any(|entry| entry.method == Method::Tag && entry.state == EntryState::Planned)
-        || j.created_directories.iter().any(|directory| {
-            created_directory_is_removable(j, directory)
-                && !created_directory_is_needed(j, directory, sealer)
-        })
+        || has_folder_to_remove(j, sealer)
+}
+
+/// Whether undo would remove an empty folder this record's apply made.
+pub fn has_folder_to_remove(j: &Journal, sealer: &dyn Sealer) -> bool {
+    j.created_directories.iter().any(|directory| {
+        created_directory_is_removable(j, directory)
+            && !created_directory_is_needed(j, directory, sealer)
+    })
 }
 
 /// Whether undo may remove this folder: the journal records that apply
@@ -4316,8 +4376,8 @@ fn undo_selected_with_progress(
                         }
                     }
                 }
-            } else if e.from.symlink_metadata().is_ok() && e.to.symlink_metadata().is_err() {
-                // Only `from` exists: the move never took effect.
+            } else if stayed_at_origin(&e) {
+                // The move never took effect.
                 settled = Some(false);
             }
             // The file is home. Record that, and retire the unstarted suffix,

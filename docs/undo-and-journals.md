@@ -272,8 +272,13 @@ in one of two ways, and timing decides which:
   only the files it moved, never a file the other apply put in a place it had
   planned. The one exception is the move it was making when it stopped, if
   the error could hide whether that move took effect (a network volume that
-  timed out, say): undo still checks that one place, as after a crash. A 0.5
-  release refuses to read that record rather than undo past where it stopped. Run `sweep undo` on the folder before planning again.
+  timed out, say): undo still checks that one place, as after a crash. It
+  counts that move as never made only when nothing is at the destination and
+  the file at the original path is the one recorded; otherwise it leaves the
+  entry open. A copy left only under a hidden staging name never reached the
+  destination, so that move counts as never made. A 0.5 release refuses to
+  read that record rather than undo past where it stopped. Run `sweep undo`
+  on the folder before planning again.
 
 If the refused apply cannot record that it was refused, because the state
 folder cannot be written, it tries three times, then removes its record. If

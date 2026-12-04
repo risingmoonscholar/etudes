@@ -1743,12 +1743,19 @@ fn an_entry_found_at_its_origin_is_not_recovered_on_a_later_undo() {
 
 /// Only an error that can stand for a lost reply leaves the move's outcome
 /// open. Any other refusal of the rename, here EINVAL, changed nothing, so
-/// the run stops at that entry; EIO keeps it open for recovery.
+/// the run stops at that entry; EIO keeps it open for recovery, as does
+/// EHOSTDOWN, a network error with no `io::ErrorKind` of its own (64 on
+/// macOS, `sys/errno.h`; 112 on Linux, `asm-generic/errno.h`).
 #[cfg(unix)]
 #[test]
 fn only_a_lost_reply_leaves_a_failed_move_open() {
     let _guard = lock();
-    for (case, errno, stop) in [("einval", 22, 1), ("eio", 5, 2)] {
+    let ehostdown = if cfg!(target_os = "linux") { 112 } else { 64 };
+    for (case, errno, stop) in [
+        ("einval", 22, 1),
+        ("eio", 5, 2),
+        ("ehostdown", ehostdown, 2),
+    ] {
         let (root, _fixture, _) = setup(&format!("errno_{case}"));
         let (plan, _files, _to) = collected_pair(&root);
         let mut refuse = |index: usize, _: &std::path::Path| {
