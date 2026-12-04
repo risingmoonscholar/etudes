@@ -3331,6 +3331,24 @@ fn gc_directory_matches(journal: &etude_core::Journal, path: &Path) -> bool {
         .any(|made| made.path == path && dir_identity(path) == Some((made.device, made.inode)))
 }
 
+/// Recorded `(device, inode)` for `path` from this batch's journal.
+/// Used instead of re-reading filesystem metadata so `gc_directory_matches` remains
+/// the single symlink check enforced by mutation testing.
+fn gc_recorded_dir_identity(journal: &etude_core::Journal, path: &Path) -> Option<(u64, u64)> {
+    journal
+        .created_directories
+        .iter()
+        .find(|dir| dir.path == path)
+        .map(|dir| (dir.device, dir.inode))
+        .or_else(|| {
+            journal
+                .validated_directories
+                .iter()
+                .find(|dir| dir.path == path)
+                .map(|dir| (dir.device, dir.inode))
+        })
+}
+
 fn path_dir_identity(path: &Path) -> Result<(u64, u64), &'static str> {
     #[cfg(unix)]
     {
@@ -3406,14 +3424,11 @@ fn gc_holding_has_no_unexpected_entries(
     } else {
         holding.to_path_buf()
     };
-    let (start_dev, start_ino) = path_dir_identity(&start)?;
-    if others.needs(&start, start_dev, start_ino) {
-        return Err("another live undo record depends on its holding folder");
-    }
     let mut queue = vec![start];
     let mut held_dirs = Vec::new();
     while let Some(dir) = queue.pop() {
-        let (dev, ino) = path_dir_identity(&dir)?;
+        let (dev, ino) = gc_recorded_dir_identity(journal, &dir)
+            .ok_or("its holding folder has no recorded identity")?;
         if others.needs(&dir, dev, ino) {
             return Err("another live undo record depends on its holding folder");
         }
@@ -3599,6 +3614,17 @@ fn purge_plan_as(
         complete: true,
         ..Purge::default()
     };
+    if !gc_directory_matches(&plan.journal, &plan.holding)
+        || (selection::is_selection_root(&plan.journal.root)
+            && root_identity_matches(&plan.journal, &plan.journal.root) != Some(true))
+    {
+        result.complete = false;
+        eprintln!(
+            "stash: {} cannot be purged: its holding folder is missing, replaced, or has no recorded identity. Kept its undo record.",
+            plan.journal.id
+        );
+        return result;
+    }
     let others = etude_core::apply::OtherLiveJournals::load_excluding_as(
         &plan.journal.tool,
         &plan.journal.id,
@@ -3624,7 +3650,7 @@ fn purge_plan_as(
             .all(|p| gc_directory_matches(&plan.journal, p))
         {
             result.complete = false;
-            return result;
+            break;
         }
         let Ok(meta) = std::fs::symlink_metadata(item) else {
             eprintln!(
@@ -3724,17 +3750,18 @@ fn purge_plan_as(
                 _ => Err(std::io::Error::other("holding folder could not be removed")),
             }
         } else {
-            let holding_needed = path_dir_identity(&plan.holding).is_ok_and(|(dev, ino)| {
-                etude_core::apply::directory_needed_by_other_journals(
-                    &plan.journal.tool,
-                    &plan.journal.id,
-                    &plan.holding,
-                    dev,
-                    ino,
-                    sealer,
-                    category,
-                )
-            });
+            let holding_needed = gc_recorded_dir_identity(&plan.journal, &plan.holding)
+                .is_some_and(|(dev, ino)| {
+                    etude_core::apply::directory_needed_by_other_journals(
+                        &plan.journal.tool,
+                        &plan.journal.id,
+                        &plan.holding,
+                        dev,
+                        ino,
+                        sealer,
+                        category,
+                    )
+                });
             if holding_needed {
                 Err(std::io::Error::other(
                     "another live or unreadable undo record depends on its holding folder",
