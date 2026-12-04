@@ -71,9 +71,9 @@ final class Renderer: NSObject, WKNavigationDelegate {
         }
     }
 
-    // OUT_DIR/cues.json: the film's length and window.filmCues, for the sound track.
+    // OUT_DIR/cues.json: the film's length, the poster's time, and window.filmCues for the sound track.
     func writeCues(_ duration: Double) {
-        view.evaluateJavaScript("JSON.stringify({duration: window.filmDuration, cues: window.filmCues || []})") { result, error in
+        view.evaluateJavaScript("JSON.stringify({duration: window.filmDuration, poster: window.filmPoster, cues: window.filmCues || []})") { result, error in
             guard let text = result as? String, let data = text.data(using: .utf8) else {
                 fail("the page has no window.filmCues: \(String(describing: error))")
             }

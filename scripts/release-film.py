@@ -81,8 +81,17 @@ def main(argv):
     parts.sort(key=lambda e: e["tool"])
     brand = json.loads((SITE / "brand.json").read_text(encoding="utf-8"))
 
+    # The poster is the terminal just after the run whose command the entry
+    # names in film.poster has shown all its lines, caption still on screen.
+    poster = (entry.get("film") or {}).get("poster")
+    picked = [i for i, r in enumerate(runs) if r["command"] == poster]
+    if len(picked) != 1:
+        raise SystemExit(f"FAIL site/changelog/{slug}.json: film.poster must be the command of "
+                         f"exactly one of its runs, not {poster!r}")
+
     data = {
         "tool": entry["tool"], "version": entry["version"],
+        "poster": picked[0],
         "headline": entry["headline"],
         "slate": [line.format(tool=entry["tool"], version=entry["version"]) for line in brand["slate"]["intro"]],
         "runs": [{"command": r["command"], "output": r["output"], "notes": notes(r), "exit": r["exit"],
@@ -273,6 +282,8 @@ function terminal(runs, times, t, last) {
 }
 const times = steps(D.runs);
 const termLength = times[times.length - 1].end + 0.4;
+// Half a second after the poster run has shown its lines, before its caption fades.
+window.filmPoster = at + times[D.poster].shown + 0.5;
 cue(at, "terminal");
 runCues(at, D.runs, times);
 scene(termLength, `<div class="window"><div class="bar"><i></i><i></i><i></i><b>${esc(D.tool)} ${esc(D.version)}</b></div>` +

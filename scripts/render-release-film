@@ -8,7 +8,7 @@
 # the entries that name it under "release", and site/brand.json. This script
 # compiles scripts/render-release-film.swift, which draws every frame offscreen
 # with WebKit, and ffmpeg encodes them. Writes site/films/RELEASE.mp4 and
-# site/films/RELEASE.jpg (a frame from the headline) and nothing else; the
+# site/films/RELEASE.jpg (the terminal after the run film.poster names) and nothing else; the
 # temp folder is removed on exit. FPS=30 by default.
 #
 # The sound track comes from the same render: the page records when every
@@ -49,7 +49,8 @@ else
     -c:a aac -b:a 160k -shortest -metadata comment="sound: $(cat "$work/sound.wav.source")" \
     -movflags +faststart "$root/site/films/$slug.mp4"
 fi
-# The poster: a frame from the headline, four seconds in.
-poster=$(printf '%05d.png' $((fps * 4)))
+# The poster: the frame at the time the page gives (film.poster in the entry).
+poster=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print("%05d.png" % round(c["poster"] * int(sys.argv[2])))' "$work/frames/cues.json" "$fps")
+[ -f "$work/frames/$poster" ] || { echo "FAIL the poster frame $poster was not drawn" >&2; exit 1; }
 ffmpeg -loglevel error -y -i "$work/frames/$poster" -q:v 3 "$root/site/films/$slug.jpg"
 echo "ok   wrote site/films/$slug.mp4 ($(du -h "$root/site/films/$slug.mp4" | cut -f1)) and site/films/$slug.jpg"
