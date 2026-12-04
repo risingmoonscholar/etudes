@@ -270,8 +270,10 @@ in one of two ways, and timing decides which:
   one file and then collided. `recovery.operation` is an id that `sweep status --id` reports
   as `interrupted`. Its record notes where it stopped, so its undo moves back
   only the files it moved, never a file the other apply put in a place it had
-  planned. A 0.5 release refuses to read that record rather than undo past
-  where it stopped. Run `sweep undo` on the folder before planning again.
+  planned. The one exception is the move it was making when it stopped, if
+  the error could hide whether that move took effect (a network volume that
+  timed out, say): undo still checks that one place, as after a crash. A 0.5
+  release refuses to read that record rather than undo past where it stopped. Run `sweep undo` on the folder before planning again.
 
 If the refused apply cannot record that it was refused, because the state
 folder cannot be written, it tries three times, then removes its record. If

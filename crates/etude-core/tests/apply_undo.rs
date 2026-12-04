@@ -1675,19 +1675,104 @@ fn a_recovered_move_is_not_recovered_twice() {
         .clone()
         .expect("a durable record");
     drop(failure);
+    // Another file keeps the folder, so it is still the folder the record
+    // names when the second undo looks.
+    fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
     let mut journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
     let first = apply::undo(&mut journal, &TestSeal);
     assert!(first.error.is_none(), "{:?}", first.error);
     assert_eq!(first.restored, 2);
     // Another run moves the second file to the same place.
-    fs::create_dir_all(to.parent().unwrap()).unwrap();
     fs::rename(&files[1], &to).unwrap();
     let mut again = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    // History keeps the recovery as a reversal.
+    assert_eq!(
+        again.entries[1].state,
+        etude_core::journal::EntryState::Reversed
+    );
     let second = apply::undo(&mut again, &TestSeal);
     assert!(second.error.is_none(), "{:?}", second.error);
     assert_eq!(second.restored, 0, "the recovered move was recovered again");
     assert_eq!(fs::read(&to).unwrap(), b"second");
     cleanup(&root);
+}
+
+/// A move that failed with a timeout may have taken effect, so the record
+/// keeps that entry open. When undo then finds the file still at its origin,
+/// it records that, so undoing the same record again does not take a file
+/// put at that destination since for this run's move.
+#[test]
+fn an_entry_found_at_its_origin_is_not_recovered_on_a_later_undo() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("origin_settled");
+    let (plan, files, to) = collected_pair(&root);
+    let mut timed_out = |index: usize, _: &std::path::Path| {
+        (index == 1).then(|| std::io::Error::from(std::io::ErrorKind::TimedOut))
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut timed_out),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("a durable record");
+    drop(failure);
+    let mut journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(2));
+    // Another file keeps the folder, so it is still the folder the record
+    // names when the second undo looks.
+    fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
+    let first = apply::undo(&mut journal, &TestSeal);
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(first.restored, 1);
+    fs::rename(&files[1], &to).unwrap();
+    let mut again = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    let second = apply::undo(&mut again, &TestSeal);
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.restored, 0, "undo took a file this run never moved");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
+/// Only an error that can stand for a lost reply leaves the move's outcome
+/// open. Any other refusal of the rename, here EINVAL, changed nothing, so
+/// the run stops at that entry; EIO keeps it open for recovery.
+#[cfg(unix)]
+#[test]
+fn only_a_lost_reply_leaves_a_failed_move_open() {
+    let _guard = lock();
+    for (case, errno, stop) in [("einval", 22, 1), ("eio", 5, 2)] {
+        let (root, _fixture, _) = setup(&format!("errno_{case}"));
+        let (plan, _files, _to) = collected_pair(&root);
+        let mut refuse = |index: usize, _: &std::path::Path| {
+            (index == 1).then(|| std::io::Error::from_raw_os_error(errno))
+        };
+        let failure = apply::apply_with_faults_for_tests(
+            &plan,
+            "test",
+            Some(&TestSeal),
+            apply::ApplyFaults {
+                inject_move_error: Some(&mut refuse),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("a durable record");
+        drop(failure);
+        let journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+        assert_eq!(journal.metadata.stopped_before, Some(stop), "{case}");
+        cleanup(&root);
+    }
 }
 
 /// An entry the run is on record as never starting is not checked at all: its

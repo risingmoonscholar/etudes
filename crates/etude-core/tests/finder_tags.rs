@@ -440,6 +440,11 @@ fn an_unrecorded_return_is_recorded_before_the_stop() {
             tag(from);
         }
     };
+    // Another file keeps the folder, so it is still the folder the record
+    // names when undo looks.
+    let mut keep_folder = |_: usize, to: &Path| {
+        fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
+    };
     let report = apply::apply_with_faults_for_tests(
         &plan,
         "test",
@@ -448,13 +453,13 @@ fn an_unrecorded_return_is_recorded_before_the_stop() {
         }),
         ApplyFaults {
             before_rename: Some(&mut tag_it),
+            after_rename: Some(&mut keep_folder),
             ..Default::default()
         },
     )
     .expect("a report, not an error");
     assert_eq!(report.hold_record_failed, 1);
     let destination = s.root.join("Collected/a.txt");
-    fs::create_dir_all(destination.parent().unwrap()).unwrap();
     fs::rename(&s.files[0], &destination).unwrap();
 
     let mut journal = reload(&report);

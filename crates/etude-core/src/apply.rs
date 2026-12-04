@@ -1292,24 +1292,16 @@ fn apply_plan_with_structured_progress(
                     continue;
                 }
                 Err(error) => {
-                    // Gone at the source, or taken at the destination: the
-                    // item never left. Any other error from the move itself
-                    // (a network volume that timed out, say) may hide a move
-                    // that took effect, so the record must keep its entries.
-                    // A refusal for permission or a read-only volume is
-                    // decided before the rename changes anything, and a name
-                    // a link or copy left behind comes back as copy-left,
-                    // above.
-                    if matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::AlreadyExists
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::ReadOnlyFilesystem
-                    ) {
-                        stop_before = i;
-                    } else {
+                    // A failed rename or link changed nothing, and every
+                    // step after one that took effect either takes it back
+                    // or comes back as copy-left, above. Only a reply that
+                    // may have been lost (a network volume that timed out,
+                    // say) can hide a move that took effect, so only then
+                    // does the record keep this entry open for recovery.
+                    if move_outcome_may_be_hidden(&error) {
                         move_outcome_unknown = true;
+                    } else {
+                        stop_before = i;
                     }
                     return Err(ApplyError::Io(error));
                 }
@@ -2544,6 +2536,43 @@ fn folder_changed() -> io::Error {
     io::Error::other(FolderChanged)
 }
 
+/// Whether a failed move may have taken effect without saying so: an error
+/// that can stand for a reply lost on the way back (EIO, a timeout, a dropped
+/// or stale network connection), or one with no system error at all, which
+/// says nothing either way. Any other error from the move is the system
+/// refusing the rename or link before it changed anything. Gone at the
+/// source or taken at the destination are refusals too.
+fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    if matches!(
+        error.kind(),
+        K::NotFound | K::AlreadyExists | K::PermissionDenied | K::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    matches!(
+        error.kind(),
+        K::TimedOut
+            | K::Interrupted
+            | K::WouldBlock
+            | K::NotConnected
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::BrokenPipe
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+            | K::StaleNetworkFileHandle
+    ) || error.raw_os_error().is_none_or(|code| code == libc_eio())
+}
+
+/// EIO, the same number on Linux and macOS
+/// (<https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h>,
+/// `.../MacOSX.sdk/usr/include/sys/errno.h`).
+const fn libc_eio() -> i32 {
+    5
+}
+
 fn is_folder_changed(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -2938,8 +2967,18 @@ fn undo_copy(
     leaf: &std::ffi::OsStr,
     made: Option<(u64, u64)>,
 ) -> io::Error {
-    let still_ours = made.is_some_and(|id| identity_at(folder, leaf).ok() == Some(id));
-    if still_ours && (!source_exists || unlink_at(folder, leaf).is_err()) {
+    let now = identity_at(folder, leaf);
+    let still_ours = made.is_some_and(|id| matches!(&now, Ok(found) if *found == id));
+    if still_ours && source_exists && unlink_at(folder, leaf).is_ok() {
+        return error;
+    }
+    // A name that cannot be looked at may still be the copy: say so rather
+    // than report the item as never moved with nothing left behind.
+    let unknown = match &now {
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+        Ok(_) => made.is_none(),
+    };
+    if still_ours || unknown {
         copy_left_behind(error, leaf)
     } else {
         error
@@ -4207,13 +4246,20 @@ fn undo_selected_with_progress(
                 advance!();
                 continue;
             }
+            // Set once undo knows where this entry's file is: `Some(true)`
+            // when it moved the file back, `Some(false)` when the move never
+            // took effect. The entry is then retired, below.
+            let mut settled = None;
             if !cfg!(target_os = "linux")
                 && e.to.symlink_metadata().is_ok()
                 && e.from.symlink_metadata().is_ok()
                 && same_file(&e.to, &e.from)
             {
                 match fs::remove_file(&e.to) {
-                    Ok(()) => r.healed.push(e.to.clone()),
+                    Ok(()) => {
+                        r.healed.push(e.to.clone());
+                        settled = Some(false);
+                    }
                     Err(err) => {
                         r.error = Some(ApplyError::Io(err));
                         break;
@@ -4262,28 +4308,38 @@ fn undo_selected_with_progress(
                         Ok(outcome) => {
                             outcome.report_notices(&mut r.move_notices, i, &e.from);
                             r.restored += 1;
+                            settled = Some(true);
                         }
                         Err(err) => {
                             r.error = Some(err);
                             break;
                         }
                     }
-                    // The file is home. Retire it with the unstarted suffix,
-                    // so a later undo of this record cannot recover it again
-                    // from a file put at its destination since.
-                    for later in &mut j.entries[i..] {
-                        if later.state == EntryState::Planned {
-                            later.state = EntryState::Held;
-                        }
-                    }
-                    if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
-                        r.error = Some(ApplyError::Journal(err));
-                        break;
-                    }
-                    event.journalled += 1;
                 }
+            } else if e.from.symlink_metadata().is_ok() && e.to.symlink_metadata().is_err() {
+                // Only `from` exists: the move never took effect.
+                settled = Some(false);
             }
-            // Only `from` exists: the move never started. Nothing to do.
+            // The file is home. Record that, and retire the unstarted suffix,
+            // so a later undo of this record cannot take a file put at one of
+            // these destinations since for a move of this run's.
+            if let Some(put_back) = settled {
+                j.entries[i].state = if put_back {
+                    EntryState::Reversed
+                } else {
+                    EntryState::Held
+                };
+                for later in &mut j.entries[i + 1..] {
+                    if later.state == EntryState::Planned {
+                        later.state = EntryState::Held;
+                    }
+                }
+                if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
+                    r.error = Some(ApplyError::Journal(err));
+                    break;
+                }
+                event.journalled += 1;
+            }
             advance!();
             continue;
         }
@@ -5054,7 +5110,7 @@ mod tests {
                 };
                 let _ = apply_with_faults_for_tests(
                     &plan,
-                    "seam-test",
+                    "seamtest",
                     Some(&TestSeal),
                     ApplyFaults {
                         force_link_unlink: true,
@@ -5064,10 +5120,10 @@ mod tests {
                 );
                 panic!("the link/unlink seam was not reached");
             }
-            let mut journal = crate::journal::candidates_by_recency("seam-test")
+            let mut journal = crate::journal::candidates_by_recency("seamtest")
                 .unwrap()
                 .remove(0)
-                .load("seam-test", &TestSeal)
+                .load("seamtest", &TestSeal)
                 .unwrap();
             assert_eq!(journal.entries[0].state, EntryState::Moved);
             assert_eq!(journal.entries[1].state, EntryState::Planned);
@@ -5098,6 +5154,8 @@ mod tests {
                 fs::read_dir(&root).unwrap().count(),
                 if cfg!(target_os = "linux") { 4 } else { 3 }
             );
+            // Undo settled the cut-off move: home again, so held.
+            assert_eq!(journal.entries[1].state, EntryState::Held);
             let again = undo(&mut journal, &TestSeal);
             assert!(again.error.is_none());
             assert_eq!(again.restored, 0);

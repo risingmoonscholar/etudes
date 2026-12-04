@@ -415,10 +415,16 @@ fn rollback_copy(
     if source_exists && unlink_pinned(directory, name, pinned).is_ok() {
         return error;
     }
-    if pinned
-        .metadata()
-        .is_ok_and(|md| identity_at(directory, name).ok() == Some(identity(&md)))
-    {
+    let now = identity_at(directory, name);
+    let pinned_id = pinned.metadata().ok().map(|md| identity(&md));
+    let ours = pinned_id.is_some_and(|id| matches!(&now, Ok(found) if *found == id));
+    // A name that cannot be looked at may still be the copy: say so rather
+    // than report the item as never moved with nothing left behind.
+    let unknown = match &now {
+        Err(e) => e.kind() != io::ErrorKind::NotFound,
+        Ok(_) => pinned_id.is_none(),
+    };
+    if ours || unknown {
         copy_left_behind(error, name)
     } else {
         error
