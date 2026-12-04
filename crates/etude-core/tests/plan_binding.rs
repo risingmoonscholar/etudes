@@ -1110,14 +1110,73 @@ fn a_destination_taken_at_the_first_rename_keeps_the_folder_in_the_refused_recor
 }
 
 /// The first rename failed with an error that does not say the item stayed
-/// (here the destination folder refuses writes). Nothing is known to have
-/// moved, but the record must keep its planned entries for undo, as before.
+/// (here a network volume that timed out). Nothing is known to have moved,
+/// but the record must keep its planned entries for undo, as before.
 #[cfg(unix)]
 #[test]
 fn a_move_that_failed_for_another_reason_keeps_its_planned_record() {
-    use std::os::unix::fs::PermissionsExt;
     let _guard = state_lock();
     let state = std::env::temp_dir().join(format!("etudes-beaten-eacces-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let mut timed_out = |index: usize, _: &std::path::Path| {
+        (index == 0).then(|| std::io::Error::from(std::io::ErrorKind::TimedOut))
+    };
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut timed_out),
+            ..Default::default()
+        },
+    )
+    .expect_err("a refused rename must not succeed");
+    assert_eq!(failure.moved, 0);
+    assert!(
+        matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::TimedOut),
+        "{:?}",
+        failure.error
+    );
+    let id = failure.durable_journal_id.expect("the record was durable");
+    let journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    let summary = journal.summary();
+    assert_eq!(
+        summary.state,
+        etude_core::journal::JournalState::Interrupted
+    );
+    assert_eq!(
+        summary.planned,
+        bound.groups.iter().map(|g| g.members.len()).sum::<usize>()
+    );
+}
+
+/// The first rename was refused for permission, which the system decides
+/// before the rename changes anything. Nothing moved, so the record ends
+/// refused, as for a taken destination.
+#[cfg(unix)]
+#[test]
+fn a_first_rename_refused_for_permission_leaves_a_refused_record() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-beaten-eacces-refused-{}",
+        std::process::id()
+    ));
     unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
     let _state_cleanup = StateDir(state.clone());
     let fixture = Fixture::new();
@@ -1160,14 +1219,9 @@ fn a_move_that_failed_for_another_reason_keeps_its_planned_record() {
     );
     let id = failure.durable_journal_id.expect("the record was durable");
     let journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
-    let summary = journal.summary();
     assert_eq!(
-        summary.state,
-        etude_core::journal::JournalState::Interrupted
-    );
-    assert_eq!(
-        summary.planned,
-        bound.groups.iter().map(|g| g.members.len()).sum::<usize>()
+        journal.summary().state,
+        etude_core::journal::JournalState::Refused
     );
 }
 

@@ -2322,7 +2322,13 @@ fn restored_while_waiting(
         if folder_left && chosen.is_some_and(|chosen| chosen.id == journal.id) {
             return None;
         }
-        if journal.summary().state != etude_core::journal::JournalState::Refused {
+        // Every item left in place: like a refusal, that stash moved nothing.
+        let moved_nothing = journal.summary().state == etude_core::journal::JournalState::Refused
+            || journal
+                .entries
+                .iter()
+                .all(|entry| entry.state == etude_core::journal::EntryState::Held);
+        if !moved_nothing {
             return Some(Waited::Restored);
         }
         Some(Waited::Refused {
@@ -2539,7 +2545,12 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // Every item is back or was never moved (a refusal that could only be
     // recorded as held items), yet the empty holding folder may remain. Its
     // deadline no longer matters: nothing is left to wait for.
-    if journal_is_fully_undone(&j) && etude_core::apply::has_undo_work(&j, &sl) {
+    // Only a pop of the whole stash: a pop of one item answers for that item.
+    if item_id.is_none()
+        && file.is_none()
+        && journal_is_fully_undone(&j)
+        && etude_core::apply::has_undo_work(&j, &sl)
+    {
         if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
             return code;
         }
@@ -5355,6 +5366,68 @@ mod tests {
         assert!(!folder_left, "the empty holding folder was left");
     }
 
+    /// A pop of one item answers for that item: an unknown item is refused
+    /// before anything changes, and the empty folder stays for a whole pop.
+    #[test]
+    fn an_unknown_item_of_an_all_held_stash_changes_nothing() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_held_item_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        assert_eq!(refused.created_directories.len(), 1);
+        let holding = refused.created_directories[0].path.clone();
+        // As if another run took every file before this stash moved any.
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        for entry in &mut refused.entries {
+            entry.state = etude_core::journal::EntryState::Held;
+        }
+        refused
+            .save_sealed(&sl)
+            .expect("rewritten with every item held");
+        assert!(journal_is_fully_undone(&refused));
+        assert!(etude_core::apply::has_undo_work(&refused, &sl));
+        let words = [
+            "pop",
+            "--id",
+            report.journal_id.as_str(),
+            "--item",
+            "no-such-item",
+        ]
+        .map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        let code = cmd_pop(&args);
+        let folder_left = holding.exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(
+            code,
+            refuse(etude_cli_support::reason::Code::UnknownItem),
+            "an unknown item was not refused"
+        );
+        assert!(folder_left, "a pop of one item removed the stash's folder");
+    }
+
     /// The same with a deadline still ahead and `--if-due`: nothing is left
     /// to wait for, so the folder goes now rather than "not due yet".
     #[test]
@@ -5544,6 +5617,78 @@ mod tests {
             std::fs::rename(&entry.to, &entry.from).expect("file back");
         }
         refused.entries.clear();
+        refused
+            .save_sealed(&TestSeal)
+            .expect("rewritten as refused");
+        WAITED_ON.lock().unwrap().push(report.journal_id.clone());
+        // By ID, the pop chose that record, so it goes on and removes the
+        // folder under its hold.
+        let by_id = batches::Selector::Id(report.journal_id.clone());
+        let chosen_by_id = restored_while_waiting(&by_id, Some(&refused), u128::MAX, &TestSeal);
+        // By folder, the pop never chooses a refused record: it stops, and
+        // names the pop that removes the folder, rather than reaching on to
+        // an older stash or saying nothing is stashed.
+        let by_folder = batches::Selector::Root(root.clone());
+        let not_chosen = restored_while_waiting(&by_folder, None, u128::MAX, &TestSeal);
+        let holding = refused.created_directories[0].path.clone();
+        std::fs::remove_dir(&holding).expect("empty folder");
+        let without_folder = restored_while_waiting(&by_id, Some(&refused), u128::MAX, &TestSeal);
+
+        WAITED_ON
+            .lock()
+            .unwrap()
+            .retain(|id| id != &report.journal_id);
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        assert_eq!(chosen_by_id, None, "the folder's cleanup was skipped");
+        assert_eq!(
+            not_chosen,
+            Some(Waited::Refused {
+                folder_left_by: Some(report.journal_id.clone())
+            }),
+            "a pop by folder went on past the refused stash"
+        );
+        assert_eq!(
+            without_folder,
+            Some(Waited::Refused {
+                folder_left_by: None
+            })
+        );
+    }
+
+    /// A stash whose items were all left in place moved nothing, like a
+    /// refused one: a pop by folder that waited on it names the pop that
+    /// removes its folder, rather than saying another pop restored it.
+    #[test]
+    fn a_waited_on_all_held_stash_is_named_like_a_refused_one() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_held_waited_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        let report = etude_core::apply::apply(
+            &stash_plan(&root),
+            &test_binding_context(),
+            Some(&TestSeal),
+            None,
+        )
+        .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &TestSeal).unwrap();
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        for entry in &mut refused.entries {
+            entry.state = etude_core::journal::EntryState::Held;
+        }
         refused
             .save_sealed(&TestSeal)
             .expect("rewritten as refused");

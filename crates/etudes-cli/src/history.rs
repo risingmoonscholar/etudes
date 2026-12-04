@@ -161,7 +161,8 @@ fn present_key() -> Result<Seal, String> {
 
 fn reversible(tool: &str, journal: &etude_core::Journal, sealer: &dyn Sealer) -> bool {
     match tool {
-        "sweep" => etude_core::apply::has_undo_work(journal, sealer),
+        // A stash pop also removes an empty folder its record still names.
+        "sweep" | "stash" => etude_core::apply::has_undo_work(journal, sealer),
         _ => !journal::is_finished(journal),
     }
 }
@@ -799,6 +800,61 @@ fn undo_newest(json: bool) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A stash whose items were all left in place but whose empty holding
+    /// folder remains still has work: `stash pop --id` removes the folder,
+    /// so `etudes undo` must not pass over it to an older stash.
+    #[test]
+    fn a_stash_with_only_its_empty_folder_left_is_reversible() {
+        use std::os::unix::fs::MetadataExt;
+        struct Plain;
+        impl Sealer for Plain {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plain.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let base = std::env::temp_dir().join(format!("etudes_history_held_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("folder");
+        let holding = root.join(".stash-holding");
+        std::fs::create_dir_all(&holding).unwrap();
+        std::fs::create_dir_all(base.join("state")).unwrap();
+        // No other record can claim the folder.
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", base.join("state")) };
+        let metadata = std::fs::metadata(&holding).unwrap();
+        let journal = etude_core::Journal {
+            tool: "stash".into(),
+            id: "1-1-0-ab".into(),
+            root: root.clone(),
+            entries: vec![journal::Entry {
+                from: root.join("a.txt"),
+                to: holding.join("a.txt"),
+                method: journal::Method::Rename,
+                size: 1,
+                mtime_secs: 1,
+                inode: 1,
+                edge_hash: 1,
+                state: journal::EntryState::Held,
+                tag: None,
+            }],
+            created_directories: vec![journal::CreatedDirectory {
+                path: holding.clone(),
+                device: metadata.dev(),
+                inode: metadata.ino(),
+            }],
+            ..Default::default()
+        };
+        let stash = reversible("stash", &journal, &Plain);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(journal::is_finished(&journal));
+        assert!(
+            stash,
+            "a stash with its empty folder left was not reversible"
+        );
+    }
 
     #[test]
     fn utc_is_civil_time() {

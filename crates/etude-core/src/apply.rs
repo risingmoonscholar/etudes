@@ -519,6 +519,19 @@ pub fn apply_with_faults_for_tests(
         .map_err(ApplyFailure::released)
 }
 
+/// [`apply_with_faults_for_tests`], reporting progress.
+#[doc(hidden)]
+pub fn apply_with_faults_and_progress_for_tests(
+    plan: &Plan,
+    tool: &str,
+    sealer: Option<&dyn Sealer>,
+    mut faults: ApplyFaults<'_>,
+    progress: impl FnMut(StructuredProgress),
+) -> Result<ApplyReport, ApplyFailure> {
+    apply_plan_with_structured_progress(plan, tool, sealer, None, progress, &mut faults, |_| Ok(()))
+        .map_err(ApplyFailure::released)
+}
+
 /// The error a move returns when the item carries a Finder tag and would have
 /// to cross volumes. The cross-volume copy requests data and POSIX stat only,
 /// so the tag would be dropped; the item is left in place instead.
@@ -875,6 +888,8 @@ fn apply_plan_with_structured_progress(
     // Set when the run stopped early without an error: a held, returned or
     // stranded item could not be recorded.
     let mut stopped_early = false;
+    // An item put back at its origin whose return could not be recorded.
+    let mut unrecorded_return = None;
     let mut nothing_taken = false;
     let mut record_removed = false;
     // The run's record stays locked past the run, through a failed attempt's
@@ -1268,6 +1283,7 @@ fn apply_plan_with_structured_progress(
                 // A tagged item that would have to cross volumes stays put.
                 // Nothing was copied, or the copy was removed.
                 Err(error) if is_tagged_across_volumes(&error) => {
+                    stop_before = i;
                     j.entries[i].state = EntryState::Held;
                     held_cross_volume += 1;
                     if let Some(sl) = sealer {
@@ -1280,9 +1296,16 @@ fn apply_plan_with_structured_progress(
                     // item never left. Any other error from the move itself
                     // (a network volume that timed out, say) may hide a move
                     // that took effect, so the record must keep its entries.
+                    // A refusal for permission or a read-only volume is
+                    // decided before the rename changes anything, and a name
+                    // a link or copy left behind comes back as copy-left,
+                    // above.
                     if matches!(
                         error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::AlreadyExists
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::ReadOnlyFilesystem
                     ) {
                         stop_before = i;
                     } else {
@@ -1349,6 +1372,7 @@ fn apply_plan_with_structured_progress(
                             // reconciles. Stop: the journal cannot be written.
                             hold_record_failed += 1;
                             stopped_early = true;
+                            unrecorded_return = Some(i);
                             break;
                         }
                         continue;
@@ -1410,12 +1434,6 @@ fn apply_plan_with_structured_progress(
     if let Some(hook) = faults.after_run.as_mut() {
         hook(0, &plan.root);
     }
-    event.phase = if result.is_ok() {
-        ProgressPhase::Done
-    } else {
-        ProgressPhase::Error
-    };
-    progress(event);
     let moved = event.completed;
     if result.is_err() && moved == 0 {
         remove_folders_of_a_failed_attempt(
@@ -1459,13 +1477,27 @@ fn apply_plan_with_structured_progress(
         && !plan.applies_tags()
         && record_hold.is_some()
         && let (Some(sl), Some(id)) = (sealer, durable_journal_id.as_deref())
-        && let Err(error) =
-            crate::journal::record_stopped_at(tool, id, sl, &mut record_hold, stop_before)
+        && let Err(error) = crate::journal::record_stopped_at(
+            tool,
+            id,
+            sl,
+            &mut record_hold,
+            stop_before,
+            unrecorded_return,
+        )
     {
         // The record cannot say where the run stopped. Say so, rather than
         // the conflict or a finished report.
         result = Err(ApplyError::Journal(error));
     }
+    // Only now is the outcome final: a stop that could not be recorded turns
+    // a finished report into an error.
+    event.phase = if result.is_ok() {
+        ProgressPhase::Done
+    } else {
+        ProgressPhase::Error
+    };
+    progress(event);
     let mut created_folders: Vec<PathBuf> = if result.is_err() && moved > 0 {
         created_directories
             .iter()
@@ -4236,6 +4268,19 @@ fn undo_selected_with_progress(
                             break;
                         }
                     }
+                    // The file is home. Retire it with the unstarted suffix,
+                    // so a later undo of this record cannot recover it again
+                    // from a file put at its destination since.
+                    for later in &mut j.entries[i..] {
+                        if later.state == EntryState::Planned {
+                            later.state = EntryState::Held;
+                        }
+                    }
+                    if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
+                        r.error = Some(ApplyError::Journal(err));
+                        break;
+                    }
+                    event.journalled += 1;
                 }
             }
             // Only `from` exists: the move never started. Nothing to do.

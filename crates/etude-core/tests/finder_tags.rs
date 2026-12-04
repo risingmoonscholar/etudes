@@ -417,14 +417,51 @@ fn a_failed_journal_write_during_the_return_leaves_the_item_home_and_reported_he
     // Apply stopped at the journal failure: the next item was not touched.
     assert!(s.files[1].exists());
 
-    // The journal never learned of the return, so it reads Moved. Undo finds
-    // the recorded file at the origin and reconciles instead of failing.
+    // The return frame would not seal, so the stop republished the record
+    // with the return in its base. Undo has nothing of it to move.
     let mut journal = reload(&report);
-    assert_eq!(state_of(&journal, "a.txt"), EntryState::Moved);
+    assert_eq!(state_of(&journal, "a.txt"), EntryState::Returned);
     let undone = apply::undo(&mut journal, &TestSeal);
     assert!(undone.error.is_none(), "{:?}", undone.error);
-    assert_eq!(undone.reconciled, vec![s.files[0].clone()]);
+    assert_eq!(undone.restored, 0);
     assert!(s.files[0].exists() && s.files[1].exists());
+}
+
+/// The same failed return, and then another run moves the returned item to
+/// its planned place. The record says it came back, so undo leaves it there.
+#[test]
+fn an_unrecorded_return_is_recorded_before_the_stop() {
+    let _g = lock();
+    let s = scene("return_unrecorded_contended", &["a.txt", "b.txt"]);
+    let plan = plan_of(&s, false);
+    let first = s.files[0].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == first {
+            tag(from);
+        }
+    };
+    let report = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&FailingSeal {
+            prefix: b"returned",
+        }),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            ..Default::default()
+        },
+    )
+    .expect("a report, not an error");
+    assert_eq!(report.hold_record_failed, 1);
+    let destination = s.root.join("Collected/a.txt");
+    fs::create_dir_all(destination.parent().unwrap()).unwrap();
+    fs::rename(&s.files[0], &destination).unwrap();
+
+    let mut journal = reload(&report);
+    let undone = apply::undo(&mut journal, &TestSeal);
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.restored, 0, "undo moved a file this run put back");
+    assert!(destination.exists(), "the other run's move was reversed");
 }
 
 /// The return of a tagged item could not be recorded, so apply stopped with a
@@ -465,6 +502,58 @@ fn a_stop_at_an_unrecorded_return_keeps_a_later_contender_out_of_undo() {
     assert_eq!(undone.restored, 1, "undo moved a file this run never moved");
     assert!(s.files[0].exists() && s.files[1].exists());
     assert!(third.exists(), "the contender's file left its place");
+}
+
+/// Refuses the frames and the rewrite that could record a return or a stop,
+/// as a state folder that will take nothing more.
+struct NothingMoreSeal;
+impl Sealer for NothingMoreSeal {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if [&b"returned"[..], b"stopped", b"sweep-journal 4"]
+            .iter()
+            .any(|prefix| plaintext.starts_with(prefix))
+        {
+            return Err("injected journal write failure");
+        }
+        TestSeal.seal(plaintext)
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        TestSeal.open(sealed)
+    }
+}
+
+/// When the stop after an unrecorded return cannot be recorded either, the
+/// run ends with the journal error, and its last progress event says so
+/// rather than done.
+#[test]
+fn a_stop_that_cannot_be_recorded_ends_the_progress_in_error() {
+    let _g = lock();
+    let s = scene("return_and_stop_unrecorded", &["a.txt", "b.txt"]);
+    let plan = plan_of(&s, false);
+    let first = s.files[0].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == first {
+            tag(from);
+        }
+    };
+    let mut last = None;
+    let failure = apply::apply_with_faults_and_progress_for_tests(
+        &plan,
+        "test",
+        Some(&NothingMoreSeal),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            ..Default::default()
+        },
+        |event| last = Some(event.phase),
+    )
+    .expect_err("the stop could not be recorded");
+    assert!(
+        matches!(failure.error, apply::ApplyError::Journal(_)),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(last, Some(apply::ProgressPhase::Error));
 }
 
 #[test]

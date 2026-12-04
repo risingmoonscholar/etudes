@@ -1569,6 +1569,127 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
     cleanup(&root);
 }
 
+/// Two files collected into one folder, for the tests below.
+fn collected_pair(root: &std::path::Path) -> (Plan, [PathBuf; 2], PathBuf) {
+    let files = [root.join("one.txt"), root.join("second.txt")];
+    fs::write(&files[0], b"first").unwrap();
+    fs::write(&files[1], b"second").unwrap();
+    let plan = Plan::with_groups(
+        &scan::scan(
+            root,
+            &ScanConfig {
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        vec![plan::Group {
+            name: "Collected".into(),
+            signal: plan::Signal::Collected { count: 2 },
+            members: files.to_vec(),
+            accepted: true,
+        }],
+    );
+    (plan, files, root.join("Collected/second.txt"))
+}
+
+/// A rename refused for permission changed nothing, so the run stopped
+/// before that entry. A file another run puts at its destination later is not
+/// taken for this run's move.
+#[cfg(unix)]
+#[test]
+fn a_rename_refused_for_permission_is_not_taken_for_a_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = lock();
+    let (root, _fixture, _) = setup("permission_stop");
+    let (plan, files, to) = collected_pair(&root);
+    let folder = to.parent().unwrap().to_path_buf();
+    let mut lock_folder = |index, _: &std::path::Path| {
+        if index == 1 {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            before_rename: Some(&mut lock_folder),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{failure:?}"
+    );
+    assert_eq!(failure.moved, 1);
+    drop(failure);
+    fs::rename(&files[1], &to).unwrap();
+    let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+    let undo = apply::undo(&mut journal, &TestSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1, "undo moved a file this run never moved");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
+/// Seals as `TestSeal` does, but refuses the done frame of the second entry,
+/// as when a move lands and its record does not.
+struct SecondDoneRefused;
+impl etude_core::journal::Sealer for SecondDoneRefused {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if plaintext.starts_with(b"done\t1\t") {
+            return Err("injected seal failure");
+        }
+        TestSeal.seal(plaintext)
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        TestSeal.open(sealed)
+    }
+}
+
+/// Undo recovers a move whose record was lost once. It retires that entry,
+/// so undoing the same record again does not recover a file put at the
+/// destination since.
+#[test]
+fn a_recovered_move_is_not_recovered_twice() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("recovered_once");
+    let (plan, files, to) = collected_pair(&root);
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&SecondDoneRefused),
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(failure.error, ApplyError::Journal(_)),
+        "{failure:?}"
+    );
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("a durable record");
+    drop(failure);
+    let mut journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    let first = apply::undo(&mut journal, &TestSeal);
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(first.restored, 2);
+    // Another run moves the second file to the same place.
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(&files[1], &to).unwrap();
+    let mut again = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    let second = apply::undo(&mut again, &TestSeal);
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.restored, 0, "the recovered move was recovered again");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
 /// An entry the run is on record as never starting is not checked at all: its
 /// source folder may have gone since without stopping the restore of the
 /// moves on record.

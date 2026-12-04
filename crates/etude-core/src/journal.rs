@@ -886,21 +886,48 @@ fn intact_frames_end(raw: &[u8]) -> Option<usize> {
 /// times; if the open file will not take it, the record is published again
 /// with the stop in its base, under the same hold, also three times. The
 /// error is the last one if neither worked.
+///
+/// `returned` is an item this run put back at its origin without recording
+/// it; it is recorded first, so undo does not take a file put at its
+/// destination since for this run's move. A stop is never put before an entry
+/// the record already shows done or held: a frame can reach the file although
+/// its write reported failure.
 pub(crate) fn record_stopped_at(
     tool: &str,
     id: &str,
     sealer: &dyn Sealer,
     hold: &mut Option<fs::File>,
     index: usize,
+    returned: Option<usize>,
 ) -> Result<(), JournalError> {
+    let stop_in = |journal: &Journal| {
+        let recorded = journal
+            .entries
+            .iter()
+            .position(|entry| entry.state == EntryState::Planned)
+            .unwrap_or(journal.entries.len());
+        index.max(recorded)
+    };
+    let still_moved = |journal: &Journal| {
+        returned.filter(|&at| {
+            journal
+                .entries
+                .get(at)
+                .is_some_and(|entry| entry.state == EntryState::Moved)
+        })
+    };
     let mut last = JournalError::Malformed("the record is not held");
     for _ in 0..3 {
         let Some(held) = hold.as_ref() else { break };
-        let appended = load_for_append(tool, id, sealer, held).and_then(|_| {
+        let appended = load_for_append(tool, id, sealer, held).and_then(|journal| {
             let mut writer = ProgressWriter {
                 file: held.try_clone().map_err(JournalError::Io)?,
             };
-            writer.append(format!("stopped\t{index}\n").as_bytes(), sealer)?;
+            if let Some(at) = still_moved(&journal) {
+                writer.append(format!("returned\t{at}\n").as_bytes(), sealer)?;
+            }
+            let stop = stop_in(&journal);
+            writer.append(format!("stopped\t{stop}\n").as_bytes(), sealer)?;
             writer.finish()
         });
         match appended {
@@ -913,7 +940,10 @@ pub(crate) fn record_stopped_at(
             break;
         }
         let rewritten = Journal::load_sealed_exact(tool, id, sealer).and_then(|mut journal| {
-            journal.metadata.stopped_before = Some(index);
+            if let Some(at) = still_moved(&journal) {
+                journal.entries[at].state = EntryState::Returned;
+            }
+            journal.metadata.stopped_before = Some(stop_in(&journal));
             journal.save_sealed_keeping(sealer, hold)
         });
         match rewritten {
@@ -3264,6 +3294,71 @@ mod tests {
 
     /// The same with a frame cut short at the end of the record: the held
     /// frames must not land behind it, where a reader cannot reach them.
+    /// A held frame can reach the record although its write reported failure.
+    /// The stop then goes after it, never before an entry already recorded,
+    /// or the record would read out of order and nothing in it could be
+    /// undone.
+    #[test]
+    fn a_stop_goes_after_a_frame_that_reached_the_record() {
+        struct Plain;
+        impl Sealer for Plain {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plain.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("stop_after_landed_frame", "txt");
+        let plan = scene.move_plan();
+        let mut land_held = |index: usize, _: &Path| {
+            if index == 1 {
+                let record = fs::read_dir(scene.dir.join("state"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "journal"))
+                    .unwrap();
+                let body = b"held\t1\n";
+                let mut frame = (body.len() as u32).to_le_bytes().to_vec();
+                frame.extend_from_slice(body);
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(record)
+                    .unwrap()
+                    .write_all(&frame)
+                    .unwrap();
+            }
+        };
+        let mut refuse = |index: usize, _: &Path| {
+            (index == 1).then(|| std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+        };
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &plan,
+            "stopafterlanded",
+            Some(&Plain),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut land_held),
+                inject_move_error: Some(&mut refuse),
+                ..Default::default()
+            },
+        )
+        .expect_err("the second move is refused");
+        assert_eq!(failure.moved, 1);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("a durable record");
+        drop(failure);
+        let mut journal = Journal::load_sealed("stopafterlanded", &id, &Plain)
+            .expect("the record reads in order");
+        assert_eq!(journal.metadata.stopped_before, Some(2));
+        let undone = crate::apply::undo(&mut journal, &Plain);
+        assert!(undone.error.is_none(), "{:?}", undone.error);
+        assert_eq!(undone.restored, 1);
+    }
+
     #[test]
     fn a_torn_tail_is_cut_back_before_the_held_frames() {
         // Fails as many seals as it is told to, then seals again: every
