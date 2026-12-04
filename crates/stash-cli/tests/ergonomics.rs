@@ -2023,6 +2023,79 @@ fn gc_refuses_read_only_holding_folder_without_partial_deletion() {
         fs::read(g.path("tree/project/only.txt")).unwrap(),
         b"lazy-keep"
     );
+
+    #[cfg(target_os = "macos")]
+    {
+        let user = std::env::var("USER").unwrap_or_else(|_| "staff".into());
+        for lazy in [false, true] {
+            let m = Fixture::new();
+            m.write("tree/project/inner/report", b"acl-protected");
+            let mid = m.stash("tree", &["--ttl", "0m", "--no-gc"]);
+            let proj = holding(&m.path("tree")).join("project");
+            let inner = proj.join("inner");
+            let acl_child = Command::new("chmod")
+                .args([
+                    "+a",
+                    &format!("{user} deny delete_child"),
+                    proj.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(acl_child.status.success(), "{}", text(&acl_child.stderr));
+            let acl_del = Command::new("chmod")
+                .args([
+                    "+a",
+                    &format!("{user} deny delete"),
+                    inner.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(acl_del.status.success(), "{}", text(&acl_del.stderr));
+
+            if lazy {
+                m.write("other/fresh.txt", b"fresh");
+                let trig = m.run(&[m.path("other").to_str().unwrap(), "--json"]);
+                let _ = Command::new("chmod")
+                    .args(["-N", inner.to_str().unwrap()])
+                    .output();
+                let _ = Command::new("chmod")
+                    .args(["-N", proj.to_str().unwrap()])
+                    .output();
+                assert_eq!(trig.status.code(), Some(0), "{}", text(&trig.stderr));
+                assert_eq!(
+                    query(&trig, "value['details']['purged_expired']"),
+                    "{'ran': True, 'batches': 0, 'items': 0, 'freed_bytes': 0, 'skipped': 1}"
+                );
+                assert!(
+                    text(&trig.stderr).contains("left alone"),
+                    "{}",
+                    text(&trig.stderr)
+                );
+            } else {
+                let mdry = m.run(&["gc", "--dry-run"]);
+                let mgc = m.run(&["gc", "--json"]);
+                let _ = Command::new("chmod")
+                    .args(["-N", inner.to_str().unwrap()])
+                    .output();
+                let _ = Command::new("chmod")
+                    .args(["-N", proj.to_str().unwrap()])
+                    .output();
+                assert_eq!(mdry.status.code(), Some(3), "{}", text(&mdry.stderr));
+                assert!(text(&mdry.stdout).contains("Nothing would be deleted."));
+                assert_eq!(mgc.status.code(), Some(3), "{}", text(&mgc.stderr));
+                assert_eq!(query(&mgc, "value['details']['purged_items']"), "0");
+                assert_eq!(query(&mgc, "value['details']['freed_bytes']"), "0");
+                assert_eq!(query(&mgc, "value['details']['partial_batches']"), "0");
+            }
+            assert_eq!(fs::read(inner.join("report")).unwrap(), b"acl-protected");
+            let mpop = m.run(&["pop", "--id", &mid, "--json"]);
+            assert_eq!(mpop.status.code(), Some(0), "{}", text(&mpop.stderr));
+            assert_eq!(
+                fs::read(m.path("tree/project/inner/report")).unwrap(),
+                b"acl-protected"
+            );
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2195,4 +2268,45 @@ fn pop_latest_when_concurrent_gc_removes_newest_journal_does_not_target_older_st
     assert!(!f.path("older/first.txt").exists());
     assert!(holding(&f.path("older")).join("first.txt").exists());
     assert!(journal1.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn pop_folder_restores_requested_stash_when_unrelated_journal_vanishes() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    for _ in 0..4 {
+        let f = Fixture::new();
+        f.write("requested/keep.txt", b"keep-me");
+        f.write("other/temp.txt", b"unrelated");
+        let _id1 = f.stash("requested", &[]);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let id2 = f.stash("other", &[]);
+        let journal2 = f.path("state").join(format!("stash-{id2}.journal"));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let j2_bg = journal2.clone();
+        let bg = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if stop_bg.load(Ordering::Relaxed) {
+                    break;
+                }
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&j2_bg) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _ = fs::remove_file(&j2_bg);
+        });
+
+        let out = f.run(&["pop", f.path("requested").to_str().unwrap(), "--json"]);
+        stop.store(true, Ordering::Relaxed);
+        bg.join().unwrap();
+
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert_eq!(fs::read(f.path("requested/keep.txt")).unwrap(), b"keep-me");
+    }
 }

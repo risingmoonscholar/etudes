@@ -4339,7 +4339,9 @@ pub fn has_interrupted_stage(j: &Journal) -> bool {
 /// not work: undo leaves it, so counting it would make undo unfinishable.
 pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
-        || j.entries.iter().any(Entry::is_moved)
+        || j.entries
+            .iter()
+            .any(|entry| entry.is_moved() || entry.state == EntryState::PartlyPurged)
         || open_entry_to_settle(j)
         || has_unreadable_destination(j)
         || unrecorded_moves(j) > 0
@@ -4355,7 +4357,7 @@ pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
 /// directory it created, so retry can still verify its identity.
 fn created_directory_needed_by_self(j: &Journal, directory: &CreatedDirectory) -> bool {
     j.entries.iter().enumerate().any(|(i, entry)| {
-        (entry.is_moved() || is_open_move(j, i, entry))
+        (entry.is_moved() || entry.state == EntryState::PartlyPurged || is_open_move(j, i, entry))
             && (entry.to.starts_with(&directory.path) || entry.from.starts_with(&directory.path))
     })
 }
@@ -4534,12 +4536,11 @@ impl OtherLiveJournals {
             }
             match candidate.load(&other_tool, sealer) {
                 Ok(other) => {
-                    if other
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .any(|(i, entry)| entry.is_moved() || is_open_entry(&other, i, entry))
-                    {
+                    if other.entries.iter().enumerate().any(|(i, entry)| {
+                        entry.is_moved()
+                            || entry.state == EntryState::PartlyPurged
+                            || is_open_entry(&other, i, entry)
+                    }) {
                         loaded.journals.push(other);
                     }
                 }
@@ -4578,7 +4579,9 @@ impl OtherLiveJournals {
                 })
                 || other.entries.iter().enumerate().any(|(i, entry)| {
                     let inode_compatible = entry.inode == 0 || inode == 0 || entry.inode == inode;
-                    (entry.is_moved() || is_open_entry(other, i, entry))
+                    (entry.is_moved()
+                        || entry.state == EntryState::PartlyPurged
+                        || is_open_entry(other, i, entry))
                         && ((entry.method != Method::Create
                             && ((!matcher.same_path(&entry.from)
                                 && matcher.target_under_self(&entry.from))
@@ -4633,7 +4636,9 @@ impl OtherLiveJournals {
         self.journals.iter().any(|other| {
             other.entries.iter().enumerate().any(|(i, entry)| {
                 entry.method != Method::Create
-                    && (entry.is_moved() || is_open_entry(other, i, entry))
+                    && (entry.is_moved()
+                        || entry.state == EntryState::PartlyPurged
+                        || is_open_entry(other, i, entry))
                     && ((matcher.same_path(&entry.from) && inode_compatible(entry))
                         || (matcher.same_path(&entry.to)
                             && (entry.method == Method::CopyUnlink || inode_compatible(entry)))
@@ -4909,6 +4914,11 @@ fn undo_selected_with_progress(
             continue;
         }
         if !e.is_moved() {
+            if e.state == EntryState::PartlyPurged {
+                r.skipped_changed.push(e.to.clone());
+                advance!();
+                continue;
+            }
             // Held, returned, and GC-purged entries have nothing at the
             // destination to put back and no recovery to infer.
             if matches!(
@@ -5370,7 +5380,9 @@ fn undo_tag_entry(
         .as_ref()
         .expect("only tag entries are handled here");
     match entry.state {
-        EntryState::Held | EntryState::Returned | EntryState::Purged => return,
+        EntryState::Held | EntryState::Returned | EntryState::Purged | EntryState::PartlyPurged => {
+            return;
+        }
         EntryState::Reversed => {
             report.already_reversed += 1;
             return;

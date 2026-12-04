@@ -143,6 +143,9 @@ pub enum EntryState {
     Stranded,
     /// Garbage collection permanently removed the held copy after its expiration.
     Purged,
+    /// Garbage collection removed one or more files inside a held directory
+    /// before hitting an error; surviving contents remain in holding.
+    PartlyPurged,
 }
 
 impl Entry {
@@ -286,6 +289,11 @@ impl Journal {
             .iter()
             .filter(|entry| entry.state == EntryState::Reversed)
             .count();
+        let partly_purged = self
+            .entries
+            .iter()
+            .filter(|entry| entry.state == EntryState::PartlyPurged)
+            .count();
         // Entries that were planned and never moved have nothing to put
         // back. Once nothing is still moved and something was reversed, the
         // operation is reversed; "partly" means some entries are still moved.
@@ -295,7 +303,7 @@ impl Journal {
         // returns before it writes a journal at all.
         let state = if self.entries.is_empty() {
             JournalState::Refused
-        } else if reversed > 0 && moved == 0 {
+        } else if reversed > 0 && moved == 0 && partly_purged == 0 {
             JournalState::Reversed
         } else if reversed > 0 {
             JournalState::PartlyReversed
@@ -1011,6 +1019,7 @@ impl Journal {
                         | EntryState::Returned
                         | EntryState::Stranded
                         | EntryState::Purged
+                        | EntryState::PartlyPurged
                 )
         }) {
             s.push_str("sweep-journal 3\n");
@@ -1088,6 +1097,7 @@ impl Journal {
                     EntryState::Returned => 4,
                     EntryState::Stranded => 5,
                     EntryState::Purged => 6,
+                    EntryState::PartlyPurged => 7,
                 }
             ));
             // Tag entries append two fields. Journals without tag entries are
@@ -1258,6 +1268,7 @@ impl Journal {
                             "4" => EntryState::Returned,
                             "5" => EntryState::Stranded,
                             "6" => EntryState::Purged,
+                            "7" => EntryState::PartlyPurged,
                             // Anything else is Planned. Journals written
                             // before this only ever wrote 0 or 1.
                             _ => EntryState::Planned,
@@ -1490,6 +1501,16 @@ impl Journal {
         append_progress(self, format!("purged\t{index}\n").as_bytes(), sealer)
     }
 
+    /// Append one sealed frame recording that GC removed some files inside held
+    /// directory `index` before hitting an error.
+    pub fn record_partly_purged(
+        &self,
+        index: usize,
+        sealer: &dyn Sealer,
+    ) -> Result<(), JournalError> {
+        append_progress(self, format!("partly_purged\t{index}\n").as_bytes(), sealer)
+    }
+
     /// Load and unseal. `id` is the bare id; `tool` selects the namespace.
     ///
     /// On-disk layout is length-framed: a required base frame (sealed encode
@@ -1549,6 +1570,42 @@ impl Journal {
             id: id.to_string(),
         }
         .load(tool, sealer)
+    }
+
+    /// Read only the sealed base frame of `tool-{id}.journal` to recover its `root`
+    /// without failing when another writer is appending progress lines to its tail.
+    pub fn peek_sealed_root(tool: &str, id: &str, sealer: &dyn Sealer) -> Option<PathBuf> {
+        const MAX_BASE_FRAME_BYTES: usize = 64 * 1024 * 1024;
+        validate_id(id).ok()?;
+        if !valid_component(tool, 64) {
+            return None;
+        }
+        let path = state_dir().ok()?.join(format!("{tool}-{id}.journal"));
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
+        }
+        let mut file = crate::scan::observe_read("file_open", options.open(&path)).ok()?;
+        let meta = crate::scan::observe_read("metadata", file.metadata()).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let mut len_buf = [0u8; 4];
+        file.read_exact(&mut len_buf).ok()?;
+        let base_len = u32::from_le_bytes(len_buf) as usize;
+        if base_len == 0 || base_len > MAX_BASE_FRAME_BYTES {
+            return None;
+        }
+        let mut frame = vec![0u8; base_len];
+        file.read_exact(&mut frame).ok()?;
+        let plain = sealer.open(&frame).ok()?;
+        let text = String::from_utf8(plain).ok()?;
+        let mut j = Journal::decode(&text).ok()?;
+        j.bind_requested_identity(tool, id).ok()?;
+        Some(j.root)
     }
 
     fn decode_sealed(
@@ -1756,6 +1813,17 @@ impl Journal {
                         ));
                     }
                     self.entries[index].state = EntryState::Purged;
+                }
+                Some("partly_purged") if f.len() == 2 => {
+                    let index: usize = f[1].parse().map_err(|_| {
+                        JournalError::Malformed("journal damaged: progress record index")
+                    })?;
+                    if index >= self.entries.len() || !self.entries[index].is_moved() {
+                        return Err(JournalError::Malformed(
+                            "journal damaged: progress record index",
+                        ));
+                    }
+                    self.entries[index].state = EntryState::PartlyPurged;
                 }
                 Some("undone") if f.len() == 2 => {
                     let index: usize = f[1].parse().map_err(|_| {
@@ -2040,7 +2108,10 @@ pub fn prune_expired(sealer: &dyn Sealer) -> usize {
 ///
 pub fn is_finished(j: &Journal) -> bool {
     !j.progress_tail_damaged
-        && !j.entries.iter().any(Entry::is_moved)
+        && !j
+            .entries
+            .iter()
+            .any(|entry| entry.is_moved() || entry.state == EntryState::PartlyPurged)
         && crate::apply::unrecorded_moves(j) == 0
         && !crate::apply::has_missing_open_move(j)
         && !crate::apply::has_interrupted_stage(j)
@@ -5274,6 +5345,72 @@ mod tests {
         back.save_sealed(&Identity).unwrap();
         back.record_purged(0, &Identity).unwrap();
         assert!(Journal::load_sealed("stash", "purged-test", &Identity).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn record_partly_purged_round_trips_and_marks_journal_unfinished() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("journal_partly_purged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _env = RestoreEnvVar::set("ETUDE_STATE_DIR", &dir);
+
+        struct Identity;
+        impl Sealer for Identity {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+
+        let entry = |name: &str, state| Entry {
+            from: PathBuf::from(format!("/r/{name}")),
+            to: PathBuf::from(format!("/r/h/{name}")),
+            method: Method::Rename,
+            size: 1,
+            mtime_secs: 1,
+            inode: 1,
+            edge_hash: 1,
+            state,
+            tag: None,
+        };
+        let j = Journal {
+            id: "partly-purged-test".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/r"),
+            entries: vec![
+                entry("dir", EntryState::Planned),
+                entry("sibling", EntryState::Planned),
+            ],
+            ..Journal::default()
+        };
+        j.save_sealed(&Identity).unwrap();
+        j.record_done(0, Method::Rename, &Identity).unwrap();
+        j.record_done(1, Method::Rename, &Identity).unwrap();
+        j.record_partly_purged(0, &Identity).unwrap();
+        j.record_undone(1, &Identity).unwrap();
+
+        let back = Journal::load_sealed("stash", "partly-purged-test", &Identity).unwrap();
+        assert_eq!(back.entries[0].state, EntryState::PartlyPurged);
+        assert_eq!(back.entries[1].state, EntryState::Reversed);
+        assert!(!back.entries[0].is_moved());
+        assert!(!is_finished(&back));
+        assert_eq!(back.summary().state, JournalState::PartlyReversed);
+        assert_eq!(
+            Journal::peek_sealed_root("stash", "partly-purged-test", &Identity),
+            Some(PathBuf::from("/r"))
+        );
+
+        let encoded = back.encode();
+        assert!(encoded.starts_with("sweep-journal 3\n"));
+        let decoded = Journal::decode(&encoded).unwrap();
+        assert_eq!(decoded.entries[0].state, EntryState::PartlyPurged);
+        assert!(!is_finished(&decoded));
 
         let _ = fs::remove_dir_all(&dir);
     }

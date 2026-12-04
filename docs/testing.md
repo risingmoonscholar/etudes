@@ -8,7 +8,7 @@ The workspace tests cover sweep, stash, unpack, pack and the multi-call
 `etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 1340 tests
+cargo test --all                # 1343 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
