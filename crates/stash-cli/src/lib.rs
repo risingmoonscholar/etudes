@@ -1891,24 +1891,28 @@ fn folder_phrase(mut folders: Vec<PathBuf>) -> String {
 /// items can only go home by hand, so this says where they are and where to.
 fn refuse_missing_entries(journal: &etude_core::Journal, count: usize) -> ExitCode {
     let held = etude_core::apply::unrecorded_move_folders(journal);
-    let home: Vec<PathBuf> = journal
-        .entries
-        .iter()
-        .filter(|entry| entry.state == etude_core::journal::EntryState::Planned)
-        .filter(|entry| {
-            entry.to.symlink_metadata().is_ok() && entry.from.symlink_metadata().is_err()
-        })
-        .filter_map(|entry| entry.from.parent().map(Path::to_path_buf))
-        .collect();
-    eprintln!(
-        "stash: cannot restore: this undo record is missing more than one entry. {count} items are in\n\
-         the folders below, but the record says they were never moved. Pop could reach only\n\
-         the first of them, so it moved nothing. Nothing is lost.\n\
-         {}\n\
-         To restore them, move them back by hand into {}.",
-        folder_lines(&held),
-        folder_phrase(home)
-    );
+    let home = etude_core::apply::unrecorded_move_origin_folders(journal);
+    if etude_core::apply::unrecorded_moves_match_for_manual_restore(journal) {
+        eprintln!(
+            "stash: cannot restore: this undo record is missing more than one entry. {count} items are in\n\
+             the folders below, but the record says they were never moved. Pop could reach only\n\
+             the first of them, so it moved nothing. Nothing is lost.\n\
+             {}\n\
+             To restore them, move them back by hand into {}.",
+            folder_lines(&held),
+            folder_phrase(home)
+        );
+    } else {
+        eprintln!(
+            "stash: cannot restore: this undo record is missing more than one entry. {count} items are in\n\
+             the folders below, but the record says they were never moved, and some files do not match\n\
+             what stash recorded or their original places in {} are already occupied. Pop moved nothing.\n\
+             {}\n\
+             Inspect the files in both folders by hand before moving or overwriting anything.",
+            folder_phrase(home),
+            folder_lines(&held)
+        );
+    }
     etude_cli_support::envelope::status("refused");
     fail(etude_cli_support::reason::Code::OperationIncomplete)
 }
@@ -2328,23 +2332,25 @@ fn restored_while_waiting(
             return None;
         }
         // Every item left in place: like a refusal, that stash moved nothing.
-        use etude_core::journal::EntryState;
-        let moved_nothing = journal
-            .entries
-            .iter()
-            .all(|entry| entry.state == EntryState::Held)
-            || (journal.metadata.stopped_before == Some(0)
-                && journal
-                    .entries
-                    .iter()
-                    .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::Held)));
-        if !moved_nothing {
+        if !moved_nothing(&journal) {
             return Some(Waited::Restored);
         }
         Some(Waited::Refused {
             folder_left_by: folder_left.then_some(journal.id),
         })
     })
+}
+
+fn moved_nothing(j: &etude_core::Journal) -> bool {
+    use etude_core::journal::EntryState;
+    j.summary().state == etude_core::journal::JournalState::Refused
+        || j.entries
+            .iter()
+            .all(|entry| entry.state == EntryState::Held)
+        || (j.metadata.stopped_before == Some(0)
+            && j.entries
+                .iter()
+                .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::Held)))
 }
 
 /// How the record a pop waited on ended, when the pop has nothing to restore.
@@ -2551,10 +2557,12 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         Err(error) => return refuse_unopened_pop(Some(&j.id), &error, &sl),
     };
     etude_cli_support::envelope::recovery_operation(&j.id);
-    // A record that ended refused moved nothing, and has no deadline or
-    // holding entry to read. It can still name the empty holding folder that
-    // stash made; undo removes that folder, as for any other record.
-    if j.summary().state == etude_core::journal::JournalState::Refused {
+    // A record that ended refused (or left every item in place) moved nothing,
+    // and has no deadline or holding entry to read. It can still name the empty
+    // holding folder that stash made; undo removes that folder, as for any other record.
+    if j.summary().state == etude_core::journal::JournalState::Refused
+        || (journal_is_fully_undone(&j) && moved_nothing(&j))
+    {
         // A refused stash moved nothing, so it has no item to restore; a pop
         // of one item changes nothing here, the folder included.
         if item_id.is_some() || file.is_some() {
@@ -2625,17 +2633,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     if journal_is_fully_undone(&j) {
         if had_work {
             // Every item left in place: that stash moved nothing.
-            use etude_core::journal::EntryState;
-            let moved_nothing = !j.entries.is_empty()
-                && (j
-                    .entries
-                    .iter()
-                    .all(|entry| entry.state == EntryState::Held)
-                    || (j.metadata.stopped_before == Some(0)
-                        && j.entries.iter().all(|entry| {
-                            matches!(entry.state, EntryState::Planned | EntryState::Held)
-                        })));
-            return restored_by_another_pop(if moved_nothing {
+            return restored_by_another_pop(if moved_nothing(&j) {
                 Waited::Refused {
                     folder_left_by: None,
                 }
@@ -2727,7 +2725,11 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
                 etude_cli_support::counted(r.restored, "item", "items")
             );
         }
-        if no_deadline {
+        if no_deadline
+            && still_out == 0
+            && r.error.is_none()
+            && (r.restored > 0 || !r.reconciled.is_empty())
+        {
             println!("{NO_DEADLINE}");
         }
         print_pop_left(&j, &r, &sl, latest_any_folder);
@@ -3095,17 +3097,39 @@ fn pop_one_item(
             println!("Nothing was restored. {still_held}");
         }
         let holding = holding_shown(journal);
-        if !report.skipped_changed.is_empty() {
+        let selected_to = &journal.entries[index].to;
+        let this_changed = report
+            .skipped_changed
+            .iter()
+            .any(|path| path == selected_to);
+        let other_unrecorded = report
+            .skipped_changed
+            .iter()
+            .any(|path| path != selected_to);
+        let this_occupied = report
+            .skipped_occupied
+            .iter()
+            .any(|path| path == selected_to);
+        let this_missing = report
+            .skipped_missing
+            .iter()
+            .any(|path| path == selected_to);
+        if this_changed {
             println!(
                 "  That item changed while stashed and was left alone. It is still held in {holding}."
             );
         }
-        if !report.skipped_occupied.is_empty() {
+        if other_unrecorded {
+            println!(
+                "  Another item in this stash has an unrecorded move in {holding}, so this record could not be settled. See what is still held with: {inspect}"
+            );
+        }
+        if this_occupied {
             println!(
                 "  Its original place is taken by another file. It is still held in {holding}. Move the other file away, then run: {this_item}"
             );
         }
-        if !report.skipped_missing.is_empty() {
+        if this_missing {
             println!(
                 "  That item is not where stash left it ({holding}). If you moved that folder, move it back and run: {this_item}\n  If you deleted it, there is nothing to restore."
             );
@@ -3140,7 +3164,13 @@ fn gc_directory_matches(journal: &etude_core::Journal, path: &Path) -> bool {
 /// Every path must sit inside the batch's own `.stash-` holding folder,
 /// directly under the stash's folder, with no link anywhere on the way.
 fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
-    if journal.progress_tail_damaged || etude_core::apply::unrecorded_moves(&journal) > 0 {
+    if journal.progress_tail_damaged
+        || etude_core::apply::unrecorded_moves(&journal) > 0
+        || etude_core::apply::has_unreadable_destination(&journal)
+        || etude_core::apply::has_interrupted_stage(&journal)
+        || etude_core::apply::open_entry_to_settle(&journal)
+        || etude_core::apply::has_missing_open_move(&journal)
+    {
         return Err("its undo record is damaged; restore it with stash pop first");
     }
     let holding = batches::holding(&journal).map_err(|_| "its holding folder is not on record")?;
@@ -3286,10 +3316,28 @@ fn purge_plan(plan: &Expired, dry_run: bool) -> Purge {
     }
     result.complete &= gc_directory_matches(&plan.journal, &plan.holding);
     if result.complete && !dry_run {
-        if selection::is_selection_root(&plan.journal.root) {
+        let removed_holding = if selection::is_selection_root(&plan.journal.root) {
             selection::remove_empty_root(&plan.journal);
+            match std::fs::symlink_metadata(&plan.holding) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+                Ok(_) => Err(std::io::Error::other("holding folder could not be removed")),
+            }
         } else {
-            let _ = std::fs::remove_dir(&plan.holding);
+            match std::fs::remove_dir(&plan.holding) {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(error) => Err(error),
+            }
+        };
+        if let Err(error) = removed_holding {
+            result.complete = false;
+            eprintln!(
+                "stash: could not remove the holding folder of {}: {}. Kept its undo record.",
+                plan.journal.id,
+                etude_cli_support::plain_io_error(&error)
+            );
+            return result;
         }
         if let Err(error) = plan.journal.forget() {
             result.complete = false;
@@ -6250,7 +6298,29 @@ mod tests {
 
     #[test]
     fn journal_is_fully_undone_when_no_entry_is_done() {
+        use etude_core::journal::{Entry, EntryState, Metadata};
         let undone = etude_core::Journal {
+            id: "t".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/tmp"),
+            entries: vec![
+                Entry {
+                    state: EntryState::Reversed,
+                    ..sample_entry(false)
+                },
+                Entry {
+                    state: EntryState::Reversed,
+                    ..sample_entry(false)
+                },
+            ],
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Metadata::default(),
+        };
+        assert!(journal_is_fully_undone(&undone));
+
+        let stopped = etude_core::Journal {
             id: "t".into(),
             tool: "stash".into(),
             root: PathBuf::from("/tmp"),
@@ -6258,9 +6328,24 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
-            metadata: Default::default(),
+            metadata: Metadata {
+                stopped_before: Some(0),
+                ..Metadata::default()
+            },
         };
-        assert!(journal_is_fully_undone(&undone));
+        assert!(journal_is_fully_undone(&stopped));
+
+        let missing_open = etude_core::Journal {
+            id: "t".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/tmp"),
+            entries: vec![sample_entry(false), sample_entry(false)],
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Metadata::default(),
+        };
+        assert!(!journal_is_fully_undone(&missing_open));
 
         let pending = etude_core::Journal {
             id: "t".into(),
@@ -6270,7 +6355,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
-            metadata: Default::default(),
+            metadata: Metadata::default(),
         };
         assert!(!journal_is_fully_undone(&pending));
     }
@@ -6402,6 +6487,123 @@ mod tests {
         ] {
             assert!(!folder_is_clear(&left_behind), "{left_behind:?}");
         }
+    }
+
+    #[test]
+    fn pop_and_gc_guard_stopped_zero_and_nonempty_holding_dir() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_stopped_zero_gc_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+
+        let bind_one = |folder: &Path, group_name: String| {
+            let folder = folder.canonicalize().expect("folder");
+            let members = vec![folder.join("one.txt")];
+            let out = scan::scan(
+                &folder,
+                &ScanConfig {
+                    depth: 1,
+                    allow_sync: true,
+                    whole_units: true,
+                    include_tagged: true,
+                    ..Default::default()
+                },
+            )
+            .expect("fixture scan");
+            let proposal = Plan::with_groups(
+                &out,
+                vec![Group {
+                    name: group_name,
+                    signal: Signal::Collected { count: 1 },
+                    members,
+                    accepted: true,
+                }],
+            );
+            etude_core::plan::BoundPlan::from_plan(proposal, test_binding_context())
+                .expect("bound fixture")
+        };
+
+        // 1. stopped_before == Some(0) with Planned entries and a future --for deadline
+        //    is treated as moved_nothing on whole pop, --if-due, and --file.
+        let due_group = format!(".stash-{}", now_secs() + 7 * 86_400);
+        let report = etude_core::apply::apply(
+            &bind_one(&root, due_group),
+            &test_binding_context(),
+            Some(&sl),
+            None,
+        )
+        .expect("stash");
+        let mut stopped =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        let holding = stopped.created_directories[0].path.clone();
+        std::fs::rename(&stopped.entries[0].to, &stopped.entries[0].from).unwrap();
+        std::fs::remove_dir(&holding).unwrap();
+        stopped.entries[0].state = etude_core::journal::EntryState::Planned;
+        stopped.metadata.stopped_before = Some(0);
+        stopped.save_sealed(&sl).unwrap();
+
+        for words in [
+            vec!["pop", "--id", report.journal_id.as_str()],
+            vec!["pop", "--id", report.journal_id.as_str(), "--if-due"],
+        ] {
+            let owned = words.into_iter().map(str::to_owned).collect::<Vec<_>>();
+            let (args, parsed) = parse_cli(&owned);
+            assert!(parsed.is_ok());
+            assert_eq!(cmd_pop(&args), ExitCode::from(1));
+        }
+        let item_words = [
+            "pop",
+            "--id",
+            report.journal_id.as_str(),
+            "--file",
+            "one.txt",
+        ]
+        .map(str::to_owned);
+        let (args, parsed) = parse_cli(&item_words);
+        assert!(parsed.is_ok());
+        assert_eq!(
+            cmd_pop(&args),
+            refuse(etude_cli_support::reason::Code::UnknownItem)
+        );
+        let _ = std::fs::remove_file(stopped.path().unwrap());
+
+        // 2. purge_plan keeps the undo record and marks incomplete when remove_dir fails.
+        let report = etude_core::apply::apply(
+            &bind_one(&root, ".stash-0".to_owned()),
+            &test_binding_context(),
+            Some(&sl),
+            None,
+        )
+        .expect("ttl stash");
+        let mut journal =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        journal.metadata.expires_at = Some(now_secs().saturating_sub(60));
+        journal.metadata.reason = Some("ttl".into());
+        journal.save_sealed(&sl).unwrap();
+        let journal_path = journal.path().unwrap();
+        let holding = batches::holding(&journal).unwrap();
+        std::fs::write(holding.join("stray.txt"), b"keep me").unwrap();
+        let plan = gc_plan(journal).expect("expired ttl batch");
+        let purge = purge_plan(&plan, false);
+        assert!(!purge.complete);
+        assert!(
+            journal_path.exists(),
+            "purge_plan deleted journal when holding dir remained"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
     }
 }
 

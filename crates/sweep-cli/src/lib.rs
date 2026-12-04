@@ -6529,6 +6529,7 @@ fn run_undo(
     // Only an undo that is going ahead says so. More than one lost record is
     // refused below, before anything moves.
     let unrecorded_folders = etude_core::apply::unrecorded_move_folders(j);
+    let unrecorded_clean = etude_core::apply::unrecorded_moves_match_for_manual_restore(j);
     if tail_was_torn && etude_core::apply::unrecorded_moves(j) <= 1 {
         println!(
             "\n  NOTE: this undo record was cut short, so its last move is not on record.\n\
@@ -6563,19 +6564,30 @@ fn run_undo(
         );
     }
     if r.unrecorded_moves > 1 {
-        eprintln!(
-            "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
-             the folders below, but the record says they were never moved. Undo could reach only\n\
-             the first of them, so it moved nothing. Nothing is lost.\n\
-             {folders}\n\
-             To restore them, move them back by hand into {folder}.",
-            n = r.unrecorded_moves,
-            folders = unrecorded_folders
-                .iter()
-                .map(|path| format!("  {}", etude_cli_support::shown(path)))
-                .collect::<Vec<_>>()
-                .join("\n"),
-        );
+        let folders = unrecorded_folders
+            .iter()
+            .map(|path| format!("  {}", etude_cli_support::shown(path)))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if unrecorded_clean {
+            eprintln!(
+                "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
+                 the folders below, but the record says they were never moved. Undo could reach only\n\
+                 the first of them, so it moved nothing. Nothing is lost.\n\
+                 {folders}\n\
+                 To restore them, move them back by hand into {folder}.",
+                n = r.unrecorded_moves,
+            );
+        } else {
+            eprintln!(
+                "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
+                 the folders below, but the record says they were never moved, and some files do not match\n\
+                 what sweep recorded or their original places in {folder} are already occupied. Undo moved nothing.\n\
+                 {folders}\n\
+                 Inspect the files in both folders by hand before moving or overwriting anything.",
+                n = r.unrecorded_moves,
+            );
+        }
         etude_cli_support::envelope::status("refused");
         return failure(
             etude_cli_support::reason::Code::OperationIncomplete,
@@ -8485,7 +8497,29 @@ mod tests {
 
     #[test]
     fn journal_is_fully_undone_when_no_entry_is_done() {
+        use etude_core::journal::{Entry, EntryState, Metadata};
         let undone = etude_core::Journal {
+            id: "t".into(),
+            tool: "sweep".into(),
+            root: PathBuf::from("/tmp"),
+            entries: vec![
+                Entry {
+                    state: EntryState::Reversed,
+                    ..sample_entry(false)
+                },
+                Entry {
+                    state: EntryState::Reversed,
+                    ..sample_entry(false)
+                },
+            ],
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Metadata::default(),
+        };
+        assert!(journal_is_fully_undone(&undone, &TestSeal));
+
+        let stopped = etude_core::Journal {
             id: "t".into(),
             tool: "sweep".into(),
             root: PathBuf::from("/tmp"),
@@ -8493,9 +8527,24 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
-            metadata: Default::default(),
+            metadata: Metadata {
+                stopped_before: Some(0),
+                ..Metadata::default()
+            },
         };
-        assert!(journal_is_fully_undone(&undone, &TestSeal));
+        assert!(journal_is_fully_undone(&stopped, &TestSeal));
+
+        let missing_open = etude_core::Journal {
+            id: "t".into(),
+            tool: "sweep".into(),
+            root: PathBuf::from("/tmp"),
+            entries: vec![sample_entry(false), sample_entry(false)],
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Metadata::default(),
+        };
+        assert!(!journal_is_fully_undone(&missing_open, &TestSeal));
 
         let pending = etude_core::Journal {
             id: "t".into(),
@@ -8505,7 +8554,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
-            metadata: Default::default(),
+            metadata: Metadata::default(),
         };
         assert!(!journal_is_fully_undone(&pending, &TestSeal));
     }

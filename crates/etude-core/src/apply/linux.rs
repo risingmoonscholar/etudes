@@ -746,15 +746,24 @@ struct Mount<'a> {
     super_options: &'a [u8],
 }
 
-fn file_mount<'a>(file: &File, mounts: &'a [u8]) -> io::Result<Mount<'a>> {
+fn fd_mount_id(file: &File) -> io::Result<String> {
     let info = fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
-    let id = info
-        .lines()
+    info.lines()
         .find_map(|line| line.strip_prefix("mnt_id:"))
-        .map(str::trim);
+        .map(|value| value.trim().to_owned())
+        .ok_or_else(|| io::Error::other("missing mount id in fdinfo"))
+}
+
+pub(super) fn path_mount_id(path: &Path) -> Option<String> {
+    let file = crate::open_flags::open_path(path, O_NOFOLLOW).ok()?;
+    fd_mount_id(&file).ok()
+}
+
+fn file_mount<'a>(file: &File, mounts: &'a [u8]) -> io::Result<Mount<'a>> {
+    let id = fd_mount_id(file).ok();
     for line in mounts.split(|&b| b == b'\n') {
         let mut fields = line.split(|&b| b == b' ');
-        if fields.next() == id.map(str::as_bytes)
+        if fields.next() == id.as_deref().map(str::as_bytes)
             && let Some(options) = fields.nth(4)
         {
             let mut fs = fields.skip_while(|&f| f != b"-").skip(1);

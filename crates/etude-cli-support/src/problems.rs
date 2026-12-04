@@ -110,7 +110,7 @@ pub fn report_copy_left(
     );
     Some(if uncertain {
         format!(
-            "{} could not be checked. It may hold an existing file or a copy from the failed move. Undo leaves it in place. Inspect it before making changes.",
+            "{} could not be confirmed as a leftover copy. It may hold an existing file or a copy from the failed move. Undo leaves it in place. Inspect it before making changes.",
             shown(copy)
         )
     } else {
@@ -1142,7 +1142,10 @@ mod tests {
             );
             let text = super::report_copy_left(Some(copy), true, moved_any, redacted).unwrap();
             assert!(text.contains("/no where/occupied.txt"), "{text}");
-            assert!(text.contains("could not be checked"), "{text}");
+            assert!(
+                text.contains("could not be confirmed as a leftover copy"),
+                "{text}"
+            );
             assert!(text.contains("an existing file or a copy"), "{text}");
             assert!(text.contains("Undo leaves it in place"), "{text}");
             assert!(text.contains("Inspect it before making changes"), "{text}");

@@ -166,7 +166,8 @@ fn copy_left_error(error: io::Error, leaf: &std::ffi::OsStr, confirmed: bool) ->
 }
 
 /// A hard link that found its own inode may be a replay or another process's
-/// link. Keep both names. An unreadable destination needs inspection.
+/// link. Keep both names, and mark it uncertain because another process may
+/// have created that link. An unreadable destination also needs inspection.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn hard_link_collision(
     error: io::Error,
@@ -175,7 +176,7 @@ fn hard_link_collision(
     destination: io::Result<(u64, u64)>,
 ) -> io::Error {
     match destination {
-        Ok(found) if found == source => copy_left_behind(error, leaf),
+        Ok(found) if found == source => copy_left_uncertain(error, leaf),
         Err(err) if !is_absent(&err) => copy_left_uncertain(error, leaf),
         _ => error,
     }
@@ -3666,6 +3667,13 @@ fn copy_unlink(
         if identity_at(from_folder, from_leaf)? != original {
             return Err(source_changed(SourceChanged::Item));
         }
+        let made_id = match &made {
+            Ok(id) => *id,
+            Err(err) => return Err(io::Error::new(err.kind(), err.to_string())),
+        };
+        if identity_at(folder, leaf)? != made_id {
+            return Err(io::Error::other("the destination changed during the move"));
+        }
         unlink_at(from_folder, from_leaf)
     })();
     match checked {
@@ -3976,19 +3984,71 @@ fn recorded_at_origin(e: &Entry) -> bool {
     })
 }
 
-fn destination_matches_recorded(e: &Entry) -> io::Result<bool> {
+enum UnrecordedDestination {
+    Mismatch,
+    Matches { recorded_inode: Option<u64> },
+}
+
+fn unrecorded_move_crossed_volume(j: &Journal, e: &Entry, dst_md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(from_parent) = e.from.parent() else {
+            return false;
+        };
+        let lookup_parent = if from_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            from_parent
+        };
+        let from_dev = j
+            .validated_directories
+            .iter()
+            .find(|guard| guard.path == from_parent)
+            .map(|guard| guard.device)
+            .or_else(|| fs::symlink_metadata(lookup_parent).ok().map(|md| md.dev()));
+        let Some(from_dev) = from_dev else {
+            return false;
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            dst_md.dev() != from_dev
+        }
+        #[cfg(target_os = "linux")]
+        {
+            dst_md.dev() != from_dev
+                || linux::path_mount_id(lookup_parent)
+                    .zip(linux::path_mount_id(&e.to))
+                    .is_some_and(|(src_mnt, dst_mnt)| src_mnt != dst_mnt)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (j, e, dst_md);
+        true
+    }
+}
+
+fn match_unrecorded_destination(j: &Journal, e: &Entry) -> io::Result<UnrecordedDestination> {
     if e.tag.is_some() {
-        return Ok(false);
+        return Ok(UnrecordedDestination::Mismatch);
     }
     let md = crate::scan::observe_read("metadata", fs::symlink_metadata(&e.to))?;
     let (size, mtime, ino, hash) = crate::journal::fingerprint_metadata(&e.to, &md)?;
-    // Only regular files can be copied across volumes (changing their inode).
-    // Symlinks and directories have edge_hash == 0 and move only by rename,
-    // so their inode must still match what apply recorded.
-    Ok((md.is_file() || ino == e.inode)
+    // Only regular files copied across volumes can legitimately acquire a new
+    // inode. Same-volume moves, symlinks, and directories must keep `e.inode`.
+    let allow_new_inode = md.is_file() && unrecorded_move_crossed_volume(j, e, &md);
+    if (allow_new_inode || ino == e.inode)
         && size == e.size
         && recovery_mtime_matches(&e.to, e.mtime_secs, mtime)
-        && hash == e.edge_hash)
+        && hash == e.edge_hash
+    {
+        Ok(UnrecordedDestination::Matches {
+            recorded_inode: (!allow_new_inode).then_some(e.inode),
+        })
+    } else {
+        Ok(UnrecordedDestination::Mismatch)
+    }
 }
 
 fn first_open_entry(j: &Journal) -> Option<usize> {
@@ -4101,24 +4161,43 @@ fn same_directory_entry(e: &Entry) -> bool {
 /// with the original still at its recorded path.
 fn keep_both_names(e: &Entry) -> bool {
     e.tag.is_none()
+        && recorded_at_origin(e)
         && (two_names(e)
             || (cfg!(target_os = "linux")
                 && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
                 && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
-                && !same_file(&e.to, &e.from)
-                && recorded_at_origin(e)))
+                && !same_file(&e.to, &e.from)))
 }
 
 /// Both paths exist and do not refer to the same directory entry, and the
 /// recorded item is no longer intact at its origin.
 fn occupied_unrecorded_origin(e: &Entry) -> bool {
-    !same_file(&e.to, &e.from) && !recorded_at_origin(e)
+    !same_directory_entry(e) && !recorded_at_origin(e)
 }
 
 fn is_unrecorded_entry(j: &Journal, i: usize, e: &Entry) -> bool {
     is_open_move(j, i, e)
         && e.to.symlink_metadata().is_ok()
         && (e.from.symlink_metadata().is_err() || occupied_unrecorded_origin(e))
+}
+
+fn is_missing_open_move(j: &Journal, i: usize, e: &Entry) -> bool {
+    is_open_move(j, i, e)
+        && e.to.symlink_metadata().is_err_and(|err| is_absent(&err))
+        && e.from.symlink_metadata().is_err_and(|err| is_absent(&err))
+}
+
+/// Whether any open move the apply may have started is missing from both its
+/// destination and its origin (for instance when the holding folder itself was
+/// moved aside). Such a record is not finished and must not be marked settled.
+pub fn has_missing_open_move(j: &Journal) -> bool {
+    first_open_entry(j).is_some_and(|first| {
+        j.entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .any(|(i, e)| is_missing_open_move(j, i, e))
+    })
 }
 
 fn has_later_unrecorded_move(j: &Journal, first_open: usize) -> bool {
@@ -4170,6 +4249,28 @@ pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
     folders
 }
 
+/// The origin folders corresponding to unrecorded moves in `j`.
+pub fn unrecorded_move_origin_folders(j: &Journal) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = unrecorded_entries(j)
+        .filter_map(|e| e.from.parent().map(Path::to_path_buf))
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// Whether every unrecorded move still has an absent origin and matches what
+/// apply recorded at its destination, making plain manual move-back safe.
+pub fn unrecorded_moves_match_for_manual_restore(j: &Journal) -> bool {
+    unrecorded_entries(j).all(|e| {
+        e.from.symlink_metadata().is_err_and(|err| is_absent(&err))
+            && matches!(
+                match_unrecorded_destination(j, e),
+                Ok(UnrecordedDestination::Matches { .. })
+            )
+    })
+}
+
 /// Check the held item before either restoring or purging it. Inodes survive
 /// renames and non-regular moves; only a cross-volume regular-file copy gets
 /// its own inode and may round the mtime.
@@ -4209,6 +4310,7 @@ pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
         || open_entry_to_settle(j)
         || has_unreadable_destination(j)
         || unrecorded_moves(j) > 0
+        || has_missing_open_move(j)
         || has_interrupted_stage(j)
         || j.entries
             .iter()
@@ -4323,17 +4425,7 @@ pub fn next_undo_journal(journals: &[Journal], sealer: &dyn Sealer) -> Option<us
                             && recorded.mtime_secs == planned.mtime_secs
                             && recorded.edge_hash == planned.edge_hash
                             && recorded.inode == planned.inode
-                            && fingerprint(&recorded.to).is_ok_and(|(size, mtime, inode, hash)| {
-                                size == recorded.size
-                                    && recovery_mtime_matches(
-                                        &recorded.to,
-                                        recorded.mtime_secs,
-                                        mtime,
-                                    )
-                                    && hash == recorded.edge_hash
-                                    && (recorded.method != Method::Rename
-                                        || inode == recorded.inode)
-                            })
+                            && held_item_matches(recorded).unwrap_or(false)
                     })
                     .then_some(index)
             });
@@ -4481,8 +4573,9 @@ fn undo_selected_with_progress(
         }};
     }
     // Open entries past the first, with a file at the destination, that this
-    // pass left alone.
+    // pass left alone, and open entries missing from both origin and destination.
     let mut passed_over = Vec::new();
+    let mut missing_open = Vec::new();
     for i in (0..j.entries.len()).rev() {
         // Settling the first open entry also retires the suffix, even
         // when this undo targets only that first entry.
@@ -4546,10 +4639,10 @@ fn undo_selected_with_progress(
                     path: e.to.clone(),
                     message: "Possible interrupted copy. Both files were kept.".to_owned(),
                 });
-                // Retire the unstarted suffix together so a later undo cannot
-                // mistake any of these destinations for unrecorded moves.
-                for later in &mut j.entries[i..] {
-                    if later.state == EntryState::Planned {
+                // Retire only later entries still proven intact at their origins.
+                j.entries[i].state = EntryState::Held;
+                for later in &mut j.entries[i + 1..] {
+                    if later.state == EntryState::Planned && stayed_at_origin(later) {
                         later.state = EntryState::Held;
                     }
                 }
@@ -4587,6 +4680,8 @@ fn undo_selected_with_progress(
                 // not report success and leave the record to be chosen again.
                 if is_unrecorded_entry(j, i, &e) {
                     passed_over.push(i);
+                } else if is_missing_open_move(j, i, &e) {
+                    missing_open.push(i);
                 }
                 advance!();
                 continue;
@@ -4601,11 +4696,9 @@ fn undo_selected_with_progress(
                 // Issue #14's shape: the move landed and the crash beat the
                 // done record. The fingerprint must still match what apply
                 // recorded, or this is not the file sweep moved.
-                match destination_matches_recorded(&e) {
-                    Ok(true) => {
-                        let recorded = (!e.to.symlink_metadata().is_ok_and(|md| md.is_file()))
-                            .then_some(e.inode);
-                        let source = match moved_source(j, &e.to, recorded) {
+                match match_unrecorded_destination(j, &e) {
+                    Ok(UnrecordedDestination::Matches { recorded_inode }) => {
+                        let source = match moved_source(j, &e.to, recorded_inode) {
                             Ok(source) => source,
                             Err(err) => {
                                 r.error = Some(err);
@@ -4645,7 +4738,7 @@ fn undo_selected_with_progress(
                             }
                         }
                     }
-                    Ok(false) => {
+                    Ok(UnrecordedDestination::Mismatch) => {
                         // Something is at the destination, but not the file
                         // apply recorded: leave it, and say so.
                         r.skipped_changed.push(e.to.clone());
@@ -4666,12 +4759,12 @@ fn undo_selected_with_progress(
                 }
             } else if destination_present {
                 if !same_directory_entry(&e) && occupied_unrecorded_origin(&e) {
-                    match destination_matches_recorded(&e) {
-                        Ok(true) => {
+                    match match_unrecorded_destination(j, &e) {
+                        Ok(UnrecordedDestination::Matches { .. }) => {
                             r.skipped_occupied.push(e.to.clone());
                             r.skipped_occupied_origins.push(e.from.clone());
                         }
-                        Ok(false) => {
+                        Ok(UnrecordedDestination::Mismatch) => {
                             r.skipped_changed.push(e.to.clone());
                         }
                         Err(err) if is_absent(&err) => {}
@@ -4699,9 +4792,11 @@ fn undo_selected_with_progress(
                 r.error = Some(ApplyError::Io(err));
                 break;
             }
-            // The file is home. Record that, and retire the unstarted suffix,
-            // so a later undo of this record cannot take a file put at one of
-            // these destinations since for a move of this run's.
+            if settled.is_none() && is_missing_open_move(j, i, &e) {
+                r.skipped_missing.push(e.to.clone());
+            }
+            // The file is home. Record that, and retire only later entries
+            // still proven intact at their origins.
             if let Some(put_back) = settled {
                 j.entries[i].state = if put_back {
                     EntryState::Reversed
@@ -4709,7 +4804,7 @@ fn undo_selected_with_progress(
                     EntryState::Held
                 };
                 for later in &mut j.entries[i + 1..] {
-                    if later.state == EntryState::Planned {
+                    if later.state == EntryState::Planned && stayed_at_origin(later) {
                         later.state = EntryState::Held;
                     }
                 }
@@ -4767,7 +4862,7 @@ fn undo_selected_with_progress(
                         .map(|fp| (md, fp))
                 })
                 .is_some_and(|(md, (size, mtime, inode, hash))| {
-                    (md.is_file() || inode == e.inode)
+                    ((md.is_file() && e.method != Method::Rename) || inode == e.inode)
                         && size == e.size
                         && (recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
                             || (e.method == Method::CopyUnlink
@@ -4882,6 +4977,11 @@ fn undo_selected_with_progress(
     for i in passed_over {
         if j.entries[i].state == EntryState::Planned {
             r.skipped_changed.push(j.entries[i].to.clone());
+        }
+    }
+    for i in missing_open {
+        if j.entries[i].state == EntryState::Planned {
+            r.skipped_missing.push(j.entries[i].to.clone());
         }
     }
 
@@ -5309,6 +5409,20 @@ mod tests {
             (1, 2),
             Err(io::Error::from_raw_os_error(13)),
         );
+        let detail = super::copy_left_details(&error).expect("the occupied path is reported");
+        assert!(!detail.confirmed);
+        assert_eq!(detail.leaf, leaf);
+        assert_eq!(detail.cause.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!super::move_outcome_may_be_hidden(&detail.cause));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_same_inode_link_collision_is_uncertain() {
+        use std::{ffi::OsStr, io};
+        let leaf = OsStr::new("occupied");
+        let error =
+            super::hard_link_collision(io::Error::from_raw_os_error(17), leaf, (1, 2), Ok((1, 2)));
         let detail = super::copy_left_details(&error).expect("the occupied path is reported");
         assert!(!detail.confirmed);
         assert_eq!(detail.leaf, leaf);
@@ -6419,6 +6533,23 @@ mod tests {
             .expect_err("the source removal must fail");
         assert!(!is_copy_left_behind(&error), "{error}");
         assert_eq!(fs::read(&m.destination).unwrap(), b"someone else's");
+        assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cross_volume_copy_refuses_source_unlink_if_destination_vanished() {
+        let m = FailedMove::new("copy_dst_vanished");
+        let destination = m.destination.clone();
+        AFTER_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                fs::remove_file(&destination).expect("remove published copy");
+            }));
+        });
+        let error = move_one_macos_with(&m.source, &m.destination, exdev)
+            .expect_err("a vanished published copy must stop source unlink");
+        assert!(!is_copy_left_behind(&error), "{error}");
+        assert_eq!(m.destination_names(), 0);
         assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
     }
 

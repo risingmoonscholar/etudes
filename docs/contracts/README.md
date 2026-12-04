@@ -103,7 +103,8 @@ group folder's name adds `details.blocked_folders` and stays exit 0.
 A `sweep` or `stash` apply whose failed move left a confirmed copy or second name it
 could not remove at the destination adds `details.copy_left`: that path, or
 `"<redacted>"` for `stash select`, whose result shows no holding path. When an
-occupied destination or rollback target could not be checked, `details.copy_left`
+occupied destination or rollback target could not be checked, or a hard-link
+collision could not be attributed to this run, `details.copy_left`
 is omitted and `details.unchecked_destination` is added with that path (or
 `"<redacted>"` for `stash select`). Undo does not know about either path. Both
 fields are absent otherwise, and their presence does not change the status,

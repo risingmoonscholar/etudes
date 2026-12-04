@@ -2014,16 +2014,17 @@ fn an_unrecorded_symlink_recovery_rejects_a_different_inode_with_same_length_and
     assert_eq!(journal.entries[0].state, EntryState::Planned);
     assert!(!e.from.exists() && e.to.symlink_metadata().unwrap().file_type().is_symlink());
 
-    // Replace `e.to` with a different-inode symlink pointing to `other.txt`
-    // (same 9-byte target length) and the exact same mtime.
-    fs::remove_file(&e.to).unwrap();
-    std::os::unix::fs::symlink("other.txt", &e.to).unwrap();
+    // Create the replacement symlink BEFORE replacing `e.to` so ext4/tmpfs
+    // cannot reuse `e.inode`, then atomically swap it into `e.to`.
+    let replacement = e.to.with_file_name("replacement.link");
+    std::os::unix::fs::symlink("other.txt", &replacement).unwrap();
     let copied = std::process::Command::new("touch")
         .args(["-h", "-t", "202601010101.00"])
-        .arg(&e.to)
+        .arg(&replacement)
         .status()
         .unwrap();
     assert!(copied.success());
+    fs::rename(&replacement, &e.to).unwrap();
     let rep_md = fs::symlink_metadata(&e.to).unwrap();
     assert_ne!(rep_md.ino(), e.inode);
     assert_eq!(rep_md.len(), e.size);
@@ -2701,4 +2702,373 @@ fn an_unreadable_place_of_a_never_started_entry_does_not_block_undo() {
     let undo = apply::undo(&mut journal, &TagSeal);
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     assert_eq!(undo.restored, 1, "the recorded move was not put back");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrelated_hard_link_pair_does_not_settle_an_unrecorded_move() {
+    use etude_core::journal::{EntryState, Journal, is_finished, prune_expired, prune_finished};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-unrelated-hardlink-pair-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(2);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 2);
+
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    fs::rename(&second.to, &second.from).unwrap();
+    let parked = fixture.0.join("parked-first");
+    fs::rename(&first.to, &parked).unwrap();
+    fs::write(&first.from, b"unrelated replacement").unwrap();
+    fs::hard_link(&first.from, &first.to).unwrap();
+
+    let old_time = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    assert!(!apply::open_entry_to_settle(&journal));
+    assert_eq!(apply::unrecorded_moves(&journal), 1);
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert!(undo.move_notices.is_empty(), "{:?}", undo.move_notices);
+    assert_eq!(undo.skipped_changed, vec![first.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert!(!is_finished(&journal));
+    assert_eq!(prune_expired(&TagSeal), 0);
+    assert_eq!(prune_finished("stash", &TagSeal), 0);
+    assert!(path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_temporarily_absent_later_entry_stays_open_and_recovers_when_returned() {
+    use etude_core::journal::{EntryState, Journal, is_finished};
+    use std::fs;
+    let _guard = state_lock();
+    let state =
+        std::env::temp_dir().join(format!("etudes-absent-later-entry-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+
+    // Settling entry 0 by restoring it must not mark a temporarily absent entry 1 Held.
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(2);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    let second_bytes = fs::read(&second.to).unwrap();
+    let parked = fixture.0.join("parked-second");
+    fs::rename(&second.to, &parked).unwrap();
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1);
+    assert_eq!(undo.skipped_missing, vec![second.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Reversed);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert!(first.from.is_file());
+    assert!(apply::has_missing_open_move(&journal));
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+
+    fs::rename(&parked, &second.to).unwrap();
+    let undo_second = apply::undo(&mut journal, &TagSeal);
+    assert!(undo_second.error.is_none(), "{:?}", undo_second.error);
+    assert_eq!(undo_second.restored, 1);
+    assert_eq!(fs::read(&second.from).unwrap(), second_bytes);
+    assert!(is_finished(&journal));
+
+    // Settling entry 0 at its origin (`undo_entry` or full `undo`) must also keep
+    // a temporarily absent entry 1 Planned so it recovers once returned.
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(2);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    let second_bytes = fs::read(&second.to).unwrap();
+    fs::rename(&first.to, &first.from).unwrap();
+    let parked = fixture.0.join("parked-second-settle");
+    fs::rename(&second.to, &parked).unwrap();
+
+    let settled = apply::undo_entry(&mut journal, 0, &TagSeal).unwrap();
+    assert!(settled.error.is_none(), "{:?}", settled.error);
+    assert!(
+        settled.skipped_missing.is_empty(),
+        "{:?}",
+        settled.skipped_missing
+    );
+    assert_eq!(journal.entries[0].state, EntryState::Held);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert!(apply::has_missing_open_move(&journal));
+    assert!(!is_finished(&journal));
+
+    let missing_report = apply::undo(&mut journal, &TagSeal);
+    assert!(missing_report.error.is_none(), "{:?}", missing_report.error);
+    assert_eq!(missing_report.skipped_missing, vec![second.to.clone()]);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+
+    fs::rename(&parked, &second.to).unwrap();
+    let recovered = apply::undo(&mut journal, &TagSeal);
+    assert!(recovered.error.is_none(), "{:?}", recovered.error);
+    assert_eq!(recovered.restored, 1);
+    assert_eq!(fs::read(&second.from).unwrap(), second_bytes);
+    assert!(is_finished(&journal));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_holding_folder_on_an_unrecorded_move_stays_unfinished_and_unpruned() {
+    use etude_core::journal::{EntryState, Journal, is_finished, prune_expired, prune_finished};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-missing-holding-folder-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let e = journal.entries[0].clone();
+    let original = fs::read(&e.to).unwrap();
+
+    let holding = e.to.parent().unwrap();
+    let aside = fixture.0.join("holding-aside");
+    fs::rename(holding, &aside).unwrap();
+
+    let old_time = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    assert!(apply::has_missing_open_move(&journal));
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+    assert_eq!(prune_expired(&TagSeal), 0);
+    assert_eq!(prune_finished("stash", &TagSeal), 0);
+    assert!(path.exists());
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_missing, vec![e.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+
+    fs::rename(&aside, holding).unwrap();
+    let undo_after = apply::undo(&mut journal, &TagSeal);
+    assert!(undo_after.error.is_none(), "{:?}", undo_after.error);
+    assert_eq!(undo_after.restored, 1);
+    assert_eq!(fs::read(&e.from).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn same_volume_recovery_and_reconciliation_reject_different_inode_regular_file() {
+    use etude_core::journal::{EntryState, Journal, Method, mtime_seconds};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let _guard = state_lock();
+    let state =
+        std::env::temp_dir().join(format!("etudes-same-volume-inode-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+
+    // 1. Same-volume unrecorded recovery must reject a timestamp-preserving copy
+    //    (same bytes, size, and mtime, different inode) at `e.to`.
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let e = journal.entries[0].clone();
+
+    let parked = fixture.0.join("parked-genuine");
+    fs::rename(&e.to, &parked).unwrap();
+    let sibling = e.to.with_file_name("replacement-copy");
+    fs::copy(&parked, &sibling).unwrap();
+    let mtime = fs::symlink_metadata(&parked).unwrap().modified().unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&sibling)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    fs::rename(&sibling, &e.to).unwrap();
+    let rep_md = fs::symlink_metadata(&e.to).unwrap();
+    assert_eq!(
+        rep_md.dev(),
+        fs::symlink_metadata(e.from.parent().unwrap())
+            .unwrap()
+            .dev()
+    );
+    assert_ne!(rep_md.ino(), e.inode);
+    assert_eq!(rep_md.len(), e.size);
+    assert_eq!(mtime_seconds(&rep_md), e.mtime_secs);
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_changed, vec![e.to.clone()]);
+    assert!(!e.from.exists());
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+
+    // 2. Recorded Method::Rename reconciliation must also require matching inode at `e.from`.
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let mut journal = Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let e = journal.entries[0].clone();
+    assert_eq!(e.method, Method::Rename);
+
+    let mtime = fs::symlink_metadata(&e.to).unwrap().modified().unwrap();
+    let sibling = e.from.with_file_name("origin-copy");
+    fs::copy(&e.to, &sibling).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&sibling)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+    fs::remove_file(&e.to).unwrap();
+    fs::rename(&sibling, &e.from).unwrap();
+    let origin_md = fs::symlink_metadata(&e.from).unwrap();
+    assert_ne!(origin_md.ino(), e.inode);
+    assert_eq!(origin_md.len(), e.size);
+    assert_eq!(mtime_seconds(&origin_md), e.mtime_secs);
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert!(undo.reconciled.is_empty(), "{:?}", undo.reconciled);
+    assert_eq!(undo.skipped_missing, vec![e.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Moved);
 }

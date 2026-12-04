@@ -2014,6 +2014,7 @@ pub fn is_finished(j: &Journal) -> bool {
     !j.progress_tail_damaged
         && !j.entries.iter().any(Entry::is_moved)
         && crate::apply::unrecorded_moves(j) == 0
+        && !crate::apply::has_missing_open_move(j)
         && !crate::apply::has_interrupted_stage(j)
         && !crate::apply::open_entry_to_settle(j)
         && !crate::apply::has_unreadable_destination(j)

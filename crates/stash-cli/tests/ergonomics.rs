@@ -789,3 +789,205 @@ fn origins_are_shown_only_to_a_caller_that_asks_and_never_name_an_item() {
     assert_eq!(one.status.code(), Some(0), "{}", text(&one.stderr));
     assert!(text(&one.stdout).contains(&format!("{root}/tree")));
 }
+
+fn truncate_to_base_frame(journal_path: &Path) {
+    let raw = fs::read(journal_path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(journal_path, &raw[..4 + base_len]).unwrap();
+}
+
+fn drop_last_frame(journal_path: &Path) {
+    let raw = fs::read(journal_path).unwrap();
+    let mut pos = 0usize;
+    let mut ends = Vec::new();
+    while pos + 4 <= raw.len() {
+        let len = u32::from_le_bytes(raw[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4 + len;
+        ends.push(pos);
+    }
+    assert_eq!(pos, raw.len());
+    assert!(
+        ends.len() >= 2,
+        "expected base and progress frames, got {}",
+        ends.len()
+    );
+    fs::write(journal_path, &raw[..ends[ends.len() - 2]]).unwrap();
+}
+
+#[test]
+fn pop_by_file_reports_other_unrecorded_move_without_blaming_selected_item() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    f.write("tree/b.txt", b"bbb");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    truncate_to_base_frame(&f.journals()[0]);
+    fs::rename(held.join("a.txt"), f.path("tree/a.txt")).unwrap();
+
+    let out = f.run(&["pop", "--id", &id, "--file", "a.txt"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    let stderr = text(&out.stderr);
+    assert!(
+        !stdout.contains("That item changed while stashed"),
+        "stdout falsely blamed a.txt: {stdout}"
+    );
+    assert!(
+        stdout.contains("Another item in this stash has an unrecorded move"),
+        "stdout missed unrecorded move explanation: {stdout}\nstderr: {stderr}"
+    );
+}
+
+#[test]
+fn pop_with_occupied_mismatched_unrecorded_moves_warns_without_into_dot() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    f.write("tree/b.txt", b"bbb");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    truncate_to_base_frame(&f.journals()[0]);
+    f.write("tree/a.txt", b"occ-a");
+    f.write("tree/b.txt", b"occ-b");
+    fs::write(held.join("a.txt"), b"chg-a").unwrap();
+    fs::write(held.join("b.txt"), b"chg-b").unwrap();
+
+    let out = f.run(&["pop", "--id", &id]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(!stderr.contains("into ."), "{stderr}");
+    assert!(!stderr.contains("move them back by hand into"), "{stderr}");
+    assert!(
+        stderr.contains("Inspect the files in both folders by hand"),
+        "{stderr}"
+    );
+    assert!(stderr.contains(".stash-"), "{stderr}");
+    assert!(stderr.contains("tree"), "{stderr}");
+}
+
+#[test]
+fn pop_if_due_no_deadline_does_not_claim_restored_on_refused_pop() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    let id = f.stash("tree", &["--no-gc"]);
+    f.write("tree/a.txt", b"occupant");
+
+    let out = f.run(&["pop", "--id", &id, "--if-due"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(
+        !stdout.contains("This stash had no deadline, so it was restored."),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read(holding(&f.path("tree")).join("a.txt")).unwrap(),
+        b"aaa"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_truncated_ttl_stash_with_unreadable_holding_or_stage_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // 1. Unreadable holding folder with an unrecorded move in a truncated --ttl 0m stash.
+    let f = Fixture::new();
+    f.write("tree/precious.txt", b"precious");
+    let _id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let journal = f.journals().pop().unwrap();
+    drop_last_frame(&journal);
+    let held = holding(&f.path("tree"));
+    let perm = fs::metadata(&held).unwrap().permissions();
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o000)).unwrap();
+    let privileged = held.join("precious.txt").symlink_metadata().is_ok();
+    if !privileged {
+        let out = f.run(&["gc", "--json"]);
+        fs::set_permissions(&held, perm).unwrap();
+        assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+        assert_eq!(query(&out, "value['details']['purged_batches']"), "0");
+        assert_eq!(query(&out, "len(value['details']['skipped'])"), "1");
+        assert!(
+            journal.exists(),
+            "gc deleted journal for unreadable holding"
+        );
+        assert_eq!(fs::read(held.join("precious.txt")).unwrap(), b"precious");
+    } else {
+        fs::set_permissions(&held, perm).unwrap();
+    }
+
+    // 2. Interrupted stage file inside a searchable holding folder on a truncated --ttl 0m stash.
+    let f = Fixture::new();
+    f.write("tree/precious.txt", b"precious");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let journal = f.journals().pop().unwrap();
+    drop_last_frame(&journal);
+    let held = holding(&f.path("tree"));
+    fs::remove_file(held.join("precious.txt")).unwrap();
+    let stage = held.join(format!(".etude-stage-{id}-0"));
+    fs::write(&stage, b"staged bytes").unwrap();
+    let out = f.run(&["gc", "--json"]);
+    assert_eq!(out.status.code(), Some(2), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['details']['purged_batches']"), "0");
+    assert_eq!(query(&out, "len(value['details']['skipped'])"), "1");
+    assert!(
+        journal.exists(),
+        "gc deleted journal with interrupted stage"
+    );
+    assert_eq!(fs::read(&stage).unwrap(), b"staged bytes");
+}
+
+#[test]
+fn pop_id_and_if_due_and_file_on_all_held_stash_do_not_claim_already_popped_or_not_due() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    let id = f.stash("tree", &["--for", "7d", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    truncate_to_base_frame(&f.journals()[0]);
+    fs::rename(held.join("a.txt"), f.path("tree/a.txt")).unwrap();
+    fs::remove_dir(&held).unwrap();
+    // Settling the open entry at its origin marks it Held, leaving a non-empty all-Held stash.
+    let settle = f.run(&["pop", "--id", &id, "--json"]);
+    assert_eq!(settle.status.code(), Some(0), "{}", text(&settle.stderr));
+
+    let pop_text = f.run(&["pop", "--id", &id]);
+    assert_eq!(
+        pop_text.status.code(),
+        Some(1),
+        "{}",
+        text(&pop_text.stderr)
+    );
+    assert!(
+        text(&pop_text.stdout).contains("That `stash` moved nothing."),
+        "{}",
+        text(&pop_text.stdout)
+    );
+    assert!(
+        !text(&pop_text.stdout).contains("already popped"),
+        "{}",
+        text(&pop_text.stdout)
+    );
+
+    let pop = f.run(&["pop", "--id", &id, "--json"]);
+    assert_eq!(pop.status.code(), Some(1), "{}", text(&pop.stderr));
+    assert_eq!(query(&pop, "value['reason']['code']"), "nothing_to_do");
+
+    let if_due_text = f.run(&["pop", "--id", &id, "--if-due"]);
+    assert_eq!(
+        if_due_text.status.code(),
+        Some(1),
+        "{}",
+        text(&if_due_text.stderr)
+    );
+    assert!(
+        text(&if_due_text.stdout).contains("That `stash` moved nothing."),
+        "{}",
+        text(&if_due_text.stdout)
+    );
+
+    let if_due = f.run(&["pop", "--id", &id, "--if-due", "--json"]);
+    assert_eq!(if_due.status.code(), Some(1), "{}", text(&if_due.stderr));
+    assert_eq!(query(&if_due, "value['reason']['code']"), "nothing_to_do");
+
+    let item = f.run(&["pop", "--id", &id, "--file", "a.txt", "--json"]);
+    assert_eq!(item.status.code(), Some(2), "{}", text(&item.stderr));
+    assert_eq!(query(&item, "value['reason']['code']"), "unknown_item");
+}
