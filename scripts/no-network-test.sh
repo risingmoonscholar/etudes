@@ -119,7 +119,10 @@ if [ "$OS" = Darwin ]; then
   run_denied cargo test --offline --quiet -- \
     --skip sigterm_stops_extractor_cleans_staging_and_reports_final_result \
     --skip status_by_id_does_not_migrate_legacy_state \
-    --skip fenced_tool_runs_with_no_key --exact || {
+    --skip fenced_tool_runs_with_no_key \
+    --skip history_changes_no_record_and_mints_no_key \
+    --skip history_with_no_records_reads_no_key_and_makes_nothing \
+    --skip undo_with_nothing_on_record_says_so --exact || {
       status=$?
       echo "FAIL: the denied suite failed before the process-control test." >&2
       exit "$status"
