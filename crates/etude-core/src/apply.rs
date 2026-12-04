@@ -694,15 +694,18 @@ fn apply_bound_with_faults(
             );
             Err(failure)
         }
-        // The contender made a group folder after this attempt's journal was
-        // saved. Nothing moved, so that journal must say refused, not interrupted.
+        // The contender made a group folder, or put a file at a destination,
+        // after this attempt's journal was saved. Nothing moved, and the run
+        // has already rewritten that journal as refused under its hold,
+        // keeping any folder it made that is still there for undo to remove.
+        // This only names the conflict; it does not write the record again.
         Err(mut failure)
-            if failure.moved == 0
+            if failure.nothing_taken
                 && failure.durable_journal_id.is_some()
                 && matches!(&failure.error, ApplyError::Io(error)
                     if error.kind() == io::ErrorKind::AlreadyExists) =>
         {
-            failure.error = refuse_saved_attempt(bound, context, sealer, &mut failure);
+            failure.error = beaten_to_a_destination(&failure.error);
             Err(failure)
         }
         // A contender moved a file this attempt was about to move. Nothing
@@ -724,30 +727,10 @@ fn apply_bound_with_faults(
     result.map_err(ApplyFailure::released)
 }
 
-/// Empty an attempt's saved journal after a contender beat it before any move.
-fn refuse_saved_attempt(
-    bound: &BoundPlan,
-    context: &BindingContext,
-    sealer: Option<&dyn Sealer>,
-    failure: &mut ApplyFailure,
-) -> ApplyError {
-    if let (Some(sl), Some(id)) = (sealer, &failure.durable_journal_id) {
-        let journal = Journal {
-            id: id.clone(),
-            tool: context.tool.clone(),
-            root: bound.root.clone(),
-            entries: Vec::new(),
-            created_directories: Vec::new(),
-            validated_directories: Vec::new(),
-            progress_tail_damaged: false,
-            metadata: Default::default(),
-        };
-        // Under the hold apply kept, as in `refuse_unmoved_attempt`.
-        if let Err(error) = journal.save_held_or_if_free(sl, &mut failure.record_hold) {
-            return ApplyError::Journal(error);
-        }
-    }
-    let what = match &failure.error {
+/// The stale-plan error for an attempt a contender beat to a destination
+/// before any move.
+fn beaten_to_a_destination(error: &ApplyError) -> ApplyError {
+    let what = match error {
         ApplyError::Io(error) if is_folder_appeared(error) => {
             "a folder it needed appeared after the plan was made"
         }
@@ -912,6 +895,7 @@ fn apply_plan_with_structured_progress(
                 &mut progress,
                 faults,
                 &mut durable_journal_id,
+                &mut record_hold,
             );
         }
         // Every entrypoint, including unbound selection plans, shares this
@@ -1551,6 +1535,7 @@ fn apply_tags(
     progress: &mut impl FnMut(StructuredProgress),
     faults: &mut ApplyFaults<'_>,
     durable_journal_id: &mut Option<String>,
+    record_hold: &mut Option<fs::File>,
 ) -> Result<ApplyReport, ApplyError> {
     let Some(sl) = sealer else {
         return Err(ApplyError::Io(io::Error::new(
@@ -1633,9 +1618,63 @@ fn apply_tags(
     if j.entries.is_empty() {
         return Ok(report);
     }
-    // Journal first. Nothing has been written yet.
-    let mut progress_writer = j.save_for_apply(sl).map_err(ApplyError::Journal)?;
+    // Journal first. Nothing has been written yet. Published locked and held
+    // before anything else can fail, as on the move path, so a failure before
+    // the first tag write ends with the record rewritten as refused under
+    // this lock and never readable as planned work.
+    let (file, folder) = j.publish_for_apply(sl).map_err(ApplyError::Journal)?;
     *durable_journal_id = Some(id);
+    let held = record_hold.insert(file);
+    let mut write_attempted = false;
+    let result = (|| {
+        let mut progress_writer = crate::journal::RunWriter::new(
+            held.try_clone()
+                .map_err(|error| ApplyError::Journal(crate::journal::JournalError::Io(error)))?,
+        );
+        crate::journal::sync_record_folder(&folder).map_err(ApplyError::Journal)?;
+        tag_each(
+            &mut j,
+            &mut progress_writer,
+            sl,
+            fail_at,
+            event,
+            progress,
+            faults,
+            &mut report,
+            &mut write_attempted,
+        )?;
+        progress_writer.finish().map_err(ApplyError::Journal)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !write_attempted {
+            // No file was given a tag, so this attempt changed nothing: its
+            // record reads refused, as a move attempt that moved nothing does.
+            j.entries.clear();
+            if let Err(save) = j.save_held_or_if_free(sl, record_hold) {
+                return Err(ApplyError::Journal(save));
+            }
+        }
+        return Err(error);
+    }
+    report.journal_path = Some(j.path().map_err(ApplyError::Journal)?);
+    Ok(report)
+}
+
+/// Write each journalled tag in turn. `write_attempted` turns true just
+/// before the first tag write, whether or not that write succeeds.
+#[allow(clippy::too_many_arguments)]
+fn tag_each(
+    j: &mut Journal,
+    progress_writer: &mut crate::journal::RunWriter<fs::File>,
+    sl: &dyn Sealer,
+    fail_at: FailAt,
+    event: &mut StructuredProgress,
+    progress: &mut impl FnMut(StructuredProgress),
+    faults: &mut ApplyFaults<'_>,
+    report: &mut ApplyReport,
+    write_attempted: &mut bool,
+) -> Result<(), ApplyError> {
     for i in 0..j.entries.len() {
         if fail_at == Some(i) {
             return Err(ApplyError::Injected(i));
@@ -1664,8 +1703,9 @@ fn apply_tags(
             continue;
         }
         if let Err(error) = crate::scan::eligible_member(&path) {
-            return Err(ineligible_member(error, &mut j, Some(sl), None));
+            return Err(ineligible_member(error, j, Some(sl), None));
         }
+        *write_attempted = true;
         crate::tags::write(&path, &change.written).map_err(ApplyError::Io)?;
         // Counted at once: a failed read-back below still leaves this file tagged.
         event.completed = report.tagged + 1;
@@ -1690,9 +1730,7 @@ fn apply_tags(
         event.phase = ProgressPhase::Advancing;
         progress(*event);
     }
-    progress_writer.finish().map_err(ApplyError::Journal)?;
-    report.journal_path = Some(j.path().map_err(ApplyError::Journal)?);
-    Ok(report)
+    Ok(())
 }
 
 /// A member that stopped being eligible while the apply was running.
@@ -1706,7 +1744,7 @@ fn apply_tags(
 /// happened, the error takes the path every other mid-apply failure takes,
 /// and undo reverses the entries that moved.
 /// `hold`: the run's kept hold on its record, on the move path; `None` on the
-/// tag path, whose writer still holds the record here.
+/// tag path, which rewrites the record under its own hold when this returns.
 fn ineligible_member(
     error: io::Error,
     j: &mut Journal,

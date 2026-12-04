@@ -1216,16 +1216,6 @@ impl Journal {
         Ok(ProgressWriter { file })
     }
 
-    /// Publish the base already locked, and keep that same append descriptor
-    /// for the run. A visible record can never be claimed before its writer.
-    pub(crate) fn save_for_apply(&self, sealer: &dyn Sealer) -> Result<RunWriter, JournalError> {
-        let file = self.save_base(sealer, true)?;
-        Ok(RunWriter {
-            writer: ProgressWriter { file },
-            finished: false,
-        })
-    }
-
     /// Publish the base for an apply run, already locked, and return the
     /// locked file and the folder still to be synced (see
     /// [`sync_record_folder`]). Apply takes the file into its hold before
@@ -2832,6 +2822,40 @@ mod tests {
         assert!(journal.entries.is_empty());
         // Released before the failure was returned: a caller that keeps the
         // failure can still take the record, as an undo would.
+        drop(lock_when_free(&journal.path().unwrap()));
+        drop(failure);
+    }
+
+    /// The same on the tag path: published and held before the folder sync,
+    /// so the record reads refused, with its ID returned, before any tag is
+    /// written; and released when the failure is returned.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_tag_run_whose_first_folder_sync_fails_leaves_its_record_refused() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("first_sync_tag", "pdf");
+        SYNC_DIR_FAILS.with(|fails| fails.set(true));
+        let failure = crate::apply::apply_with_structured_progress_outcome(
+            &scene.tag_plan(),
+            "firstsynctag",
+            Some(&PlainSeal),
+            None,
+            |_| {},
+        )
+        .expect_err("the injected sync failure stops the apply");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("the record was published");
+        let journal = Journal::load_sealed("firstsynctag", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+        assert!(journal.entries.is_empty());
         drop(lock_when_free(&journal.path().unwrap()));
         drop(failure);
     }
