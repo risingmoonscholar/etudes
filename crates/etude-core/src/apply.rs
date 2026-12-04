@@ -266,6 +266,10 @@ pub struct ApplyFailure {
     /// any, now reads refused. Only then can a vanished source be reported
     /// as a stale plan.
     nothing_taken: bool,
+    /// The record was removed because its refusal could not be written. The
+    /// ID is then absent although a record was published, and nothing may
+    /// stand in for the journal error.
+    record_removed: bool,
     /// The attempt's record, still locked as it was through the run, so no
     /// undo reads it before it says how the attempt ended. Released by
     /// [`ApplyFailure::released`] before the failure is returned.
@@ -685,6 +689,7 @@ fn apply_bound_with_faults(
         Err(mut failure)
             if bound.is_live()
                 && failure.durable_journal_id.is_none()
+                && !failure.record_removed
                 && bound.contents_changed() =>
         {
             failure.error = live_conflict(
@@ -863,6 +868,7 @@ fn apply_plan_with_structured_progress(
     // Such a journal keeps its entries, so undo can still find the item.
     let mut move_outcome_unknown = false;
     let mut nothing_taken = false;
+    let mut record_removed = false;
     // The run's record stays locked past the run, through a failed attempt's
     // cleanup and the rewrite that says it was refused. An undo that read
     // it before then would find planned entries with their files moved by
@@ -898,6 +904,7 @@ fn apply_plan_with_structured_progress(
                 faults,
                 &mut durable_journal_id,
                 &mut record_hold,
+                &mut record_removed,
             );
         }
         // Every entrypoint, including unbound selection plans, shares this
@@ -1416,6 +1423,7 @@ fn apply_plan_with_structured_progress(
                 Err(RefusalFailed { error, removed }) => {
                     if removed {
                         durable_journal_id = None;
+                        record_removed = true;
                     }
                     result = Err(ApplyError::Journal(error));
                 }
@@ -1440,6 +1448,7 @@ fn apply_plan_with_structured_progress(
         copy_left: copy_left.map(PathBuf::into_boxed_path),
         created_folders: created_folders.into(),
         nothing_taken,
+        record_removed,
         record_hold,
     })
 }
@@ -1591,6 +1600,7 @@ fn apply_tags(
     faults: &mut ApplyFaults<'_>,
     durable_journal_id: &mut Option<String>,
     record_hold: &mut Option<fs::File>,
+    record_removed: &mut bool,
 ) -> Result<ApplyReport, ApplyError> {
     let Some(sl) = sealer else {
         return Err(ApplyError::Io(io::Error::new(
@@ -1709,6 +1719,7 @@ fn apply_tags(
             if let Err(RefusalFailed { error, removed }) = save_refusal(&j, sl, record_hold) {
                 if removed {
                     *durable_journal_id = None;
+                    *record_removed = true;
                 }
                 return Err(ApplyError::Journal(error));
             }

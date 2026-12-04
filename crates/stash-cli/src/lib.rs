@@ -2312,10 +2312,13 @@ fn restored_while_waiting(
         {
             return None;
         }
-        etude_core::Journal::load_sealed_exact("stash", id, sl)
+        let journal = etude_core::Journal::load_sealed_exact("stash", id, sl)
             .ok()
-            .filter(|journal| fits(journal) && journal_is_fully_undone(journal))
-            .map(|journal| journal.summary().state == etude_core::journal::JournalState::Refused)
+            .filter(|journal| fits(journal) && journal_is_fully_undone(journal))?;
+        let refused = journal.summary().state == etude_core::journal::JournalState::Refused;
+        // A refused record that still names an empty folder stash made is
+        // left to the pop below, which removes that folder under the hold.
+        (!(refused && etude_core::apply::has_undo_work(&journal, sl))).then_some(refused)
     })
 }
 
@@ -2461,9 +2464,24 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         if etude_core::apply::has_undo_work(&j, &sl) {
             let mut r = etude_core::apply::undo(&mut j, &sl);
             let saved = j.save_sealed_keeping(&sl, &mut r.record_hold);
-            if let Some(error) = &r.error {
+            // Undo leaves a folder it cannot remove in place without an
+            // error; the record still naming it is how this run knows.
+            let left = etude_core::apply::has_undo_work(&j, &sl);
+            if r.error.is_some() || left {
+                let why = r
+                    .error
+                    .as_ref()
+                    .map_or_else(String::new, |error| format!(": {error}"));
+                let folders: Vec<String> = j
+                    .created_directories
+                    .iter()
+                    .map(|directory| etude_cli_support::shown(&directory.path))
+                    .collect();
                 eprintln!(
-                    "stash: that `stash` moved nothing, but the folder it made could not be removed: {error}"
+                    "stash: that `stash` moved nothing, but the empty folder it made could not be removed{why}.\n\
+                     It is still at {}. Fix what keeps it there, then run: stash pop --id {}",
+                    folders.join(", "),
+                    j.id
                 );
                 return fail(etude_cli_support::reason::Code::OperationIncomplete);
             }
@@ -5231,6 +5249,106 @@ mod tests {
         unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
         assert_eq!(code, ExitCode::from(1));
         assert!(!folder_left, "the empty holding folder was left");
+    }
+
+    /// When that folder cannot be removed, pop says so and exits 3: undo
+    /// leaves such a folder without an error.
+    #[test]
+    fn popping_a_refused_stash_says_when_its_folder_cannot_be_removed() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_refused_kept_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        assert_eq!(refused.created_directories.len(), 1);
+        let holding = refused.created_directories[0].path.clone();
+        // As if another run took every file before this stash moved any.
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        refused.entries.clear();
+        refused.save_sealed(&sl).expect("rewritten as refused");
+        assert!(etude_core::apply::has_undo_work(&refused, &sl));
+        let words = ["pop", "--id", report.journal_id.as_str()].map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let code = cmd_pop(&args);
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let folder_left = holding.exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(code, ExitCode::from(3));
+        assert!(folder_left, "the folder could not have been removed");
+    }
+
+    /// A pop that waited on a stash which ended refused, but still names an
+    /// empty folder it made, does not stop at "moved nothing": the pop goes
+    /// on to remove that folder under its hold.
+    #[test]
+    fn a_waited_on_refused_stash_with_a_folder_is_left_to_the_pop() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_refused_waited_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        let report = etude_core::apply::apply(
+            &stash_plan(&root),
+            &test_binding_context(),
+            Some(&TestSeal),
+            None,
+        )
+        .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &TestSeal).unwrap();
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        refused.entries.clear();
+        refused
+            .save_sealed(&TestSeal)
+            .expect("rewritten as refused");
+        WAITED_ON.lock().unwrap().push(report.journal_id.clone());
+        let selector = batches::Selector::Id(report.journal_id.clone());
+        let with_folder = restored_while_waiting(&selector, None, u128::MAX, &TestSeal);
+        let holding = refused.created_directories[0].path.clone();
+        std::fs::remove_dir(&holding).expect("empty folder");
+        let without_folder = restored_while_waiting(&selector, None, u128::MAX, &TestSeal);
+
+        WAITED_ON
+            .lock()
+            .unwrap()
+            .retain(|id| id != &report.journal_id);
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        assert_eq!(with_folder, None, "the folder's cleanup was skipped");
+        assert_eq!(without_folder, Some(true));
     }
 
     #[test]

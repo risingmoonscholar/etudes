@@ -2955,10 +2955,16 @@ mod tests {
     /// file that another run moved.
     #[test]
     fn a_refusal_that_cannot_be_written_removes_the_held_record() {
-        struct SwitchSeal(std::sync::atomic::AtomicBool);
+        // Fails as many seals as it is told to, then seals again: every
+        // try of the refusal fails, and anything after it would succeed.
+        struct SwitchSeal(std::sync::atomic::AtomicUsize);
         impl Sealer for SwitchSeal {
             fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
-                if self.0.load(std::sync::atomic::Ordering::SeqCst) {
+                use std::sync::atomic::Ordering::SeqCst;
+                // One thread seals here, so a load and a store are enough.
+                let left = self.0.load(SeqCst);
+                if left > 0 {
+                    self.0.store(left - 1, SeqCst);
                     Err("injected seal failure")
                 } else {
                     Ok(plain.to_vec())
@@ -2973,12 +2979,13 @@ mod tests {
         let plan = scene.move_plan();
         let folder = plan.root.join("Collected");
         let won = folder.join(scene.sources[0].file_name().unwrap());
-        let seal = SwitchSeal(std::sync::atomic::AtomicBool::new(false));
+        let seal = SwitchSeal(std::sync::atomic::AtomicUsize::new(0));
         let mut winner = |index: usize, path: &Path| {
             if index == 0 {
-                // Another run moves the file first; every seal after that fails.
+                // Another run moves the file first; the three tries of the
+                // refusal that follows all fail.
                 fs::rename(path, &won).unwrap();
-                seal.0.store(true, std::sync::atomic::Ordering::SeqCst);
+                seal.0.store(3, std::sync::atomic::Ordering::SeqCst);
             }
         };
         let failure = crate::apply::apply_with_faults_for_tests(
@@ -3004,6 +3011,77 @@ mod tests {
         drop(failure);
         assert!(
             match ids_by_recency("refusalunwritable") {
+                Ok(ids) => ids.is_empty(),
+                Err(error) => matches!(error, JournalError::NotFound),
+            },
+            "a planned record was left for undo"
+        );
+        assert!(won.is_file(), "the winner's file left its place");
+    }
+
+    /// The same through a live bound plan: the folder did change, but the
+    /// wrapper must not take the missing ID for a failure before publication
+    /// and report a stale plan in place of the journal error.
+    #[test]
+    fn a_live_apply_whose_refusal_cannot_be_written_reports_the_journal_error() {
+        // Fails as many seals as it is told to, then seals again: every
+        // try of the refusal fails, and anything after it would succeed.
+        struct SwitchSeal(std::sync::atomic::AtomicUsize);
+        impl Sealer for SwitchSeal {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                use std::sync::atomic::Ordering::SeqCst;
+                // One thread seals here, so a load and a store are enough.
+                let left = self.0.load(SeqCst);
+                if left > 0 {
+                    self.0.store(left - 1, SeqCst);
+                    Err("injected seal failure")
+                } else {
+                    Ok(plain.to_vec())
+                }
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("refusal_unwritable_live", "txt");
+        let plan = scene.move_plan();
+        let folder = plan.root.join("Collected");
+        let won = folder.join(scene.sources[0].file_name().unwrap());
+        let seal = SwitchSeal(std::sync::atomic::AtomicUsize::new(0));
+        let mut winner = |index: usize, path: &Path| {
+            if index == 0 {
+                // Another run moves the file first; the three tries of the
+                // refusal that follows all fail.
+                fs::rename(path, &won).unwrap();
+                seal.0.store(3, std::sync::atomic::Ordering::SeqCst);
+            }
+        };
+        let context = crate::plan::BindingContext::new("refusalunwritablelive", "0", "p", "c");
+        let bound = crate::plan::BoundPlan::from_live_plan(plan, context.clone()).unwrap();
+        let failure = crate::apply::apply_bound_with_faults_for_tests(
+            &bound,
+            &context,
+            Some(&seal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut winner),
+                ..Default::default()
+            },
+        )
+        .expect_err("the beaten apply must not succeed");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        assert_eq!(
+            failure.durable_journal_id, None,
+            "a removed record has no ID"
+        );
+        drop(failure);
+        assert!(
+            match ids_by_recency("refusalunwritablelive") {
                 Ok(ids) => ids.is_empty(),
                 Err(error) => matches!(error, JournalError::NotFound),
             },
