@@ -819,7 +819,7 @@ mod tests {
             "the rewritten record came free before the undo let go"
         );
         drop(hold);
-        other().try_lock().expect("free once the undo lets go");
+        drop(journal::lock_when_free(&path));
         assert_eq!(
             f.load(&recorded.id).summary().state,
             journal::JournalState::Reversed

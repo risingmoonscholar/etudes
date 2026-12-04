@@ -463,6 +463,26 @@ fn lock_state_file(directory: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Lock the record at `path` once it is free. A child process another test
+/// starts shares this process's open files, and so their locks, until it
+/// execs, so a lock can outlast its drop by that moment.
+/// <https://man7.org/linux/man-pages/man2/flock.2.html>
+#[cfg(test)]
+pub(crate) fn lock_when_free(path: &Path) -> fs::File {
+    for _ in 0..500 {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .expect("open the record");
+        if file.try_lock().is_ok() {
+            return file;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("{} stayed locked", path.display());
+}
+
 /// Hold the record file at `path` for a run that reads and rewrites it: an
 /// exclusive `flock` on the file there, taken again on the new file when a
 /// save replaced it while this run waited. `on_wait` runs once, before the
@@ -774,13 +794,13 @@ impl<W: DurableWrite> RunWriter<W> {
 }
 
 impl RunWriter<fs::File> {
-    /// A second descriptor for the run's record. A `flock` belongs to the
-    /// open file, which both descriptors share, so the record stays locked
-    /// while either is open: apply keeps this one through the cleanup after
-    /// its run, until the record says how the run ended.
-    /// <https://man7.org/linux/man-pages/man2/flock.2.html>
-    pub(crate) fn hold(&self) -> io::Result<fs::File> {
-        self.writer.file.try_clone()
+    /// A run writer appending through `file`, a descriptor for the record
+    /// [`Journal::publish_for_apply`] published.
+    pub(crate) fn new(file: fs::File) -> Self {
+        RunWriter {
+            writer: ProgressWriter { file },
+            finished: false,
+        }
     }
 }
 
@@ -1204,6 +1224,18 @@ impl Journal {
             writer: ProgressWriter { file },
             finished: false,
         })
+    }
+
+    /// Publish the base for an apply run, already locked, and return the
+    /// locked file and the folder still to be synced (see
+    /// [`sync_record_folder`]). Apply takes the file into its hold before
+    /// anything else can fail, so a run that fails after this point still
+    /// ends with its record rewritten under that lock.
+    pub(crate) fn publish_for_apply(
+        &self,
+        sealer: &dyn Sealer,
+    ) -> Result<(fs::File, PathBuf), JournalError> {
+        self.publish_base(sealer, true)
     }
 
     /// Make the progress frames appended by one-off writers durable. Undo calls
@@ -2109,6 +2141,10 @@ fn restrict_dir(p: &Path) {
     use std::os::unix::fs::PermissionsExt;
     let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
 }
+/// Make a published record's name durable: sync the folder holding it.
+pub(crate) fn sync_record_folder(dir: &Path) -> Result<(), JournalError> {
+    sync_dir(dir)
+}
 #[cfg(unix)]
 fn sync_dir(dir: &Path) -> Result<(), JournalError> {
     #[cfg(test)]
@@ -2764,6 +2800,42 @@ mod tests {
         assert_eq!(undo.restored, 1);
     }
 
+    /// A run whose record is published but whose folder sync then fails has
+    /// moved nothing. Apply holds the record from the moment it is published,
+    /// so the failure still ends with the record rewritten as refused, never
+    /// left planned for an undo to act on.
+    #[test]
+    fn a_run_whose_first_folder_sync_fails_leaves_its_record_refused() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("first_sync", "txt");
+        SYNC_DIR_FAILS.with(|fails| fails.set(true));
+        let failure = crate::apply::apply_with_structured_progress_outcome(
+            &scene.move_plan(),
+            "firstsync",
+            Some(&PlainSeal),
+            None,
+            |_| {},
+        )
+        .expect_err("the injected sync failure stops the apply");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("the record was published");
+        let journal = Journal::load_sealed("firstsync", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+        assert!(journal.entries.is_empty());
+        // Released before the failure was returned: a caller that keeps the
+        // failure can still take the record, as an undo would.
+        drop(lock_when_free(&journal.path().unwrap()));
+        drop(failure);
+    }
+
     /// The same for a tag apply.
     #[cfg(target_os = "macos")]
     #[test]
@@ -2994,9 +3066,9 @@ mod tests {
                 }
                 "rewrite" => {
                     // Same length and valid framing: metadata must detect it,
-                    // rather than relying on a later decode error. Linux
-                    // stamps files from a coarse clock that a short sleep may
-                    // not advance, so the rewrite's time is set a second on.
+                    // rather than relying on a later decode error. The
+                    // rewrite's time is set a second on, so the test does not
+                    // depend on the file clock advancing during a short sleep.
                     fs::write(&path, &bytes).unwrap();
                     let later = fs::metadata(&path).unwrap().modified().unwrap()
                         + std::time::Duration::from_secs(1);
@@ -3650,15 +3722,17 @@ mod tests {
         assert!(!rewrite.save_sealed_if_free(&Identity).expect("checked"));
         assert_eq!(fs::read(&record).expect("read record"), before);
         drop(hold);
-        assert!(rewrite.save_sealed_if_free(&Identity).expect("written"));
+        // Free once the hold is gone, after any child that shared it execs.
+        let written = (0..500).any(|_| {
+            let written = rewrite.save_sealed_if_free(&Identity).expect("written");
+            if !written {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            written
+        });
+        assert!(written, "a free record was not rewritten");
         assert_ne!(fs::read(&record).expect("read record"), before);
-        fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(&record)
-            .expect("open")
-            .try_lock()
-            .expect("the rewrite lets go when it is done");
+        drop(lock_when_free(&record));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -3711,7 +3785,8 @@ mod tests {
             "the record came free when its folder sync failed"
         );
         drop(held);
-        other.try_lock().expect("free once the hold is dropped");
+        drop(other);
+        drop(lock_when_free(&record));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4065,7 +4140,8 @@ mod tests {
             Err(fs::TryLockError::WouldBlock)
         ));
         drop(first);
-        second.try_lock().unwrap();
+        drop(second);
+        drop(lock_when_free(&name));
         fs::remove_dir_all(dir).unwrap();
     }
 

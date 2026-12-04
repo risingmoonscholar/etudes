@@ -3116,7 +3116,18 @@ fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
         .expect("the caller's last save");
     held("the record came free across the caller's last save");
     drop(undo);
-    open_record()
-        .try_lock()
-        .expect("the record is released when the caller lets the report go");
+    // Released when the report goes. A child process another test starts
+    // shares this process's open files, and their locks, until it execs, so
+    // allow that moment.
+    let released = (0..500).any(|_| {
+        let free = open_record().try_lock().is_ok();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        free
+    });
+    assert!(
+        released,
+        "the record stayed locked after the report was dropped"
+    );
 }

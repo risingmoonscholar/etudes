@@ -270,6 +270,16 @@ pub struct ApplyFailure {
     record_hold: Option<fs::File>,
 }
 
+impl ApplyFailure {
+    /// Let go of the record once its last rewrite is done, before the
+    /// failure is returned: a caller that keeps the failure while it undoes
+    /// the record must not wait on its own hold.
+    fn released(mut self) -> Self {
+        self.record_hold = None;
+        self
+    }
+}
+
 impl std::fmt::Display for ApplyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -500,6 +510,7 @@ pub fn apply_with_faults_for_tests(
     mut faults: ApplyFaults<'_>,
 ) -> Result<ApplyReport, ApplyFailure> {
     apply_plan_with_structured_progress(plan, tool, sealer, None, |_| {}, &mut faults, |_| Ok(()))
+        .map_err(ApplyFailure::released)
 }
 
 /// The error a move returns when the item carries a Finder tag and would have
@@ -668,7 +679,7 @@ fn apply_bound_with_faults(
     // attempt's journal exists. Look again, so that the loser of that race ends
     // the same way as one the check above caught. Unchanged contents keep the
     // original error, because the folder did not cause it.
-    match result {
+    let result = match result {
         Err(mut failure)
             if bound.is_live()
                 && failure.durable_journal_id.is_none()
@@ -708,7 +719,9 @@ fn apply_bound_with_faults(
             Err(failure)
         }
         other => other,
-    }
+    };
+    // Every rewrite of the record is done.
+    result.map_err(ApplyFailure::released)
 }
 
 /// Empty an attempt's saved journal after a contender beat it before any move.
@@ -836,6 +849,7 @@ pub fn apply_with_structured_progress_outcome(
         &mut ApplyFaults::default(),
         |_| Ok(()),
     )
+    .map_err(ApplyFailure::released)
 }
 
 fn apply_plan_with_structured_progress(
@@ -1059,12 +1073,19 @@ fn apply_plan_with_structured_progress(
         }
 
         let mut progress_writer = if let Some(sl) = sealer {
-            let writer = j.save_for_apply(sl).map_err(ApplyError::Journal)?;
+            // Published locked, and held out here before anything else can
+            // fail: a failure from here on still ends with the record
+            // rewritten under this lock. The writer appends through a second
+            // descriptor; a `flock` belongs to the open file both share.
+            // <https://man7.org/linux/man-pages/man2/flock.2.html>
+            let (file, folder) = j.publish_for_apply(sl).map_err(ApplyError::Journal)?;
             durable_journal_id = Some(id.clone());
-            record_hold =
-                Some(writer.hold().map_err(|error| {
+            let held = record_hold.insert(file);
+            let writer =
+                crate::journal::RunWriter::new(held.try_clone().map_err(|error| {
                     ApplyError::Journal(crate::journal::JournalError::Io(error))
                 })?);
+            crate::journal::sync_record_folder(&folder).map_err(ApplyError::Journal)?;
             Some(writer)
         } else {
             None
@@ -1195,7 +1216,12 @@ fn apply_plan_with_structured_progress(
             if tool != "stash"
                 && let Err(error) = crate::scan::eligible_member(&from)
             {
-                return Err(ineligible_member(error, &mut j, sealer));
+                return Err(ineligible_member(
+                    error,
+                    &mut j,
+                    sealer,
+                    Some(&mut record_hold),
+                ));
             }
             let result = if let Some(err) = faults
                 .inject_move_error
@@ -1638,7 +1664,7 @@ fn apply_tags(
             continue;
         }
         if let Err(error) = crate::scan::eligible_member(&path) {
-            return Err(ineligible_member(error, &mut j, Some(sl)));
+            return Err(ineligible_member(error, &mut j, Some(sl), None));
         }
         crate::tags::write(&path, &change.written).map_err(ApplyError::Io)?;
         // Counted at once: a failed read-back below still leaves this file tagged.
@@ -1679,7 +1705,14 @@ fn apply_tags(
 /// folder cannot be removed, it is not a refusal: the journal keeps what
 /// happened, the error takes the path every other mid-apply failure takes,
 /// and undo reverses the entries that moved.
-fn ineligible_member(error: io::Error, j: &mut Journal, sealer: Option<&dyn Sealer>) -> ApplyError {
+/// `hold`: the run's kept hold on its record, on the move path; `None` on the
+/// tag path, whose writer still holds the record here.
+fn ineligible_member(
+    error: io::Error,
+    j: &mut Journal,
+    sealer: Option<&dyn Sealer>,
+    hold: Option<&mut Option<fs::File>>,
+) -> ApplyError {
     if j.entries
         .iter()
         .any(|entry| entry.state != EntryState::Planned)
@@ -1698,7 +1731,13 @@ fn ineligible_member(error: io::Error, j: &mut Journal, sealer: Option<&dyn Seal
     j.created_directories.clear();
     if let Some(sl) = sealer {
         j.entries.clear();
-        if let Err(error) = j.save_sealed(sl) {
+        // Under the run's kept hold where there is one, so the record is not
+        // free between this rewrite and the run's end.
+        let saved = match hold {
+            Some(hold) if hold.is_some() => j.save_sealed_keeping(sl, hold),
+            _ => j.save_sealed(sl),
+        };
+        if let Err(error) = saved {
             return ApplyError::Journal(error);
         }
     }
