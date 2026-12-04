@@ -1906,7 +1906,7 @@ fn refuse_missing_entries(journal: &etude_core::Journal, count: usize) -> ExitCo
         eprintln!(
             "stash: cannot restore: this undo record is missing more than one entry. {count} items are in\n\
              the folders below, but the record says they were never moved, and some files do not match\n\
-             what stash recorded or their original places in {} are already occupied. Pop moved nothing.\n\
+             what stash recorded, their original places in {} are already occupied, or an original folder moved or was replaced. Pop moved nothing.\n\
              {}\n\
              Inspect the files in both folders by hand before moving or overwriting anything.",
             folder_phrase(home),
@@ -2009,6 +2009,18 @@ fn print_pop_left(
             "  See what is still held with: stash inspect --id {}",
             journal.id
         );
+    }
+    if !r.skipped_unrecorded.is_empty() {
+        let one = r.skipped_unrecorded.len() == 1;
+        println!(
+            "  {} an unrecorded move in {holding} and {} left alone. See what is still held with: stash inspect --id {}",
+            counted(r.skipped_unrecorded.len(), "item has", "items have"),
+            if one { "was" } else { "were" },
+            journal.id
+        );
+        for path in &r.skipped_unrecorded {
+            println!("    {}", etude_core::redact::path(path));
+        }
     }
     if !r.skipped_occupied.is_empty() {
         let one = r.skipped_occupied.len() == 1;
@@ -2444,7 +2456,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     if empty_folder_word(args) {
         return refuse_empty_folder_word();
     }
-    let (selector_args, mut item_id, file) = match pop_item_args(args) {
+    let (selector_args, item_id, file) = match pop_item_args(args) {
         Ok(value) => value,
         Err(error) => {
             eprintln!("stash: {error}");
@@ -2581,22 +2593,73 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
             folder_left_by: None,
         });
     }
-    // Every item is back or was never moved (a refusal that could only be
-    // recorded as held items), yet the empty holding folder may remain. Its
-    // deadline no longer matters: nothing is left to wait for.
-    // Only a pop of the whole stash: a pop of one item answers for that item.
-    if item_id.is_none()
-        && file.is_none()
-        && journal_is_fully_undone(&j)
-        && etude_core::apply::has_undo_work(&j, &sl)
-    {
-        if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
-            return code;
+    // Resolve single-item selectors and already-finished records before checking
+    // the deadline so `--if-due` on an already-popped stash (or item) answers
+    // that nothing remains instead of complaining that a past deadline isn't due.
+    if item_id.is_none() && file.is_none() && journal_is_fully_undone(&j) {
+        if etude_core::apply::has_undo_work(&j, &sl) {
+            if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
+                return code;
+            }
+            // A finished record's only undo work is the empty folder it made.
+            println!("\nNothing to restore. The empty folder this stash made is removed.");
+            etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
+            return ExitCode::from(1);
         }
-        // A finished record's only undo work is the empty folder it made.
-        println!("\nNothing to restore. The empty folder this stash made is removed.");
+        if had_work {
+            return restored_by_another_pop(Waited::Restored);
+        }
+        println!("\nNothing to restore. This stash was already popped.");
         etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
         return ExitCode::from(1);
+    }
+    let selected_item = if let Some(file) = &file {
+        match resolve_file(&j, file) {
+            Ok(index) => Some((index, opaque_item_id(&j, index))),
+            Err(code) => return code,
+        }
+    } else if let Some(requested_id) = &item_id {
+        let shown_item = etude_cli_support::shown_text(requested_id);
+        let whole_stash = format!("stash pop --id {}", j.id);
+        let inspect = format!("stash inspect --id {}", j.id);
+        let mut selected = None;
+        for index in 0..j.entries.len() {
+            if opaque_item_id(&j, index) == *requested_id && selected.replace(index).is_some() {
+                eprintln!(
+                    "stash: two items in this stash share the id {shown_item}, so nothing was restored. Restore the whole stash with: {whole_stash}"
+                );
+                return fail(etude_cli_support::reason::Code::InternalError);
+            }
+        }
+        let Some(index) = selected else {
+            eprintln!(
+                "stash: no item {shown_item} in this stash. Nothing was restored. List them with: {inspect}"
+            );
+            return refuse(etude_cli_support::reason::Code::UnknownItem);
+        };
+        Some((index, requested_id.clone()))
+    } else {
+        None
+    };
+    if let Some((index, _)) = &selected_item {
+        let entry = &j.entries[*index];
+        if entry.state == etude_core::journal::EntryState::Reversed {
+            println!("That item is already restored.");
+            etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
+            return ExitCode::from(1);
+        }
+        if matches!(
+            entry.state,
+            etude_core::journal::EntryState::Held | etude_core::journal::EntryState::Returned
+        ) || (entry.state == etude_core::journal::EntryState::Planned
+            && j.metadata
+                .stopped_before
+                .is_some_and(|stopped| *index >= stopped))
+        {
+            println!("That item was never moved.");
+            etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
+            return ExitCode::from(1);
+        }
     }
     let due = match batches::due(&j) {
         Ok(value) => value,
@@ -2617,34 +2680,8 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // --if-due on a stash with no deadline restores: no deadline is left to wait for.
     let no_deadline = args.has("--if-due") && due.is_none();
     const NO_DEADLINE: &str = "This stash had no deadline, so it was restored.";
-    if let Some(file) = &file {
-        match resolve_file(&j, file) {
-            Ok(index) => item_id = Some(opaque_item_id(&j, index)),
-            Err(code) => return code,
-        }
-    }
-    if let Some(item_id) = item_id {
-        let code = pop_one_item(&mut j, &item_id, &sl);
-        if no_deadline && code == ExitCode::SUCCESS {
-            println!("{NO_DEADLINE}");
-        }
-        return code;
-    }
-    if journal_is_fully_undone(&j) {
-        if had_work {
-            // Every item left in place: that stash moved nothing.
-            return restored_by_another_pop(if moved_nothing(&j) {
-                Waited::Refused {
-                    folder_left_by: None,
-                }
-            } else {
-                Waited::Restored
-            });
-        } else {
-            println!("\nNothing to restore. This stash was already popped.");
-        }
-        etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
-        return ExitCode::from(1);
+    if let Some((index, resolved_item_id)) = selected_item {
+        return pop_one_item(&mut j, index, &resolved_item_id, no_deadline, &sl);
     }
     // Before the counts, because it changes what they mean. A journal cut
     // short describes less than the stash actually did, so the count below is
@@ -2682,7 +2719,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         }
         // Report what actually happened before anything about the outcome: this
         // count is real even when `r.error` is set below.
-        etude_cli_support::envelope::detail(etude_core::json::obj(&[
+        let mut details = vec![
             ("restored", etude_core::json::num(r.restored)),
             ("stash_id", etude_core::json::str(&j.id)),
             (
@@ -2697,9 +2734,19 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
                 "skipped_missing",
                 etude_core::json::num(r.skipped_missing.len()),
             ),
-        ]));
+        ];
+        if !r.skipped_unrecorded.is_empty() {
+            details.push((
+                "skipped_unrecorded",
+                etude_core::json::num(r.skipped_unrecorded.len()),
+            ));
+        }
+        etude_cli_support::envelope::detail(etude_core::json::obj(&details));
         // Any item not restored leaves the request unfinished, whatever the cause.
-        let left = r.skipped_changed.len() + r.skipped_occupied.len() + r.skipped_missing.len();
+        let left = r.skipped_changed.len()
+            + r.skipped_occupied.len()
+            + r.skipped_missing.len()
+            + r.skipped_unrecorded.len();
         if left > 0 || r.error.is_some() {
             etude_cli_support::envelope::status("incomplete");
         }
@@ -2804,7 +2851,12 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
             );
             return fail(etude_cli_support::reason::Code::JournalWriteFailed);
         }
-        if r.skipped_changed.is_empty() && r.skipped_occupied.is_empty() {
+        if r.skipped_changed.is_empty()
+            && r.skipped_occupied.is_empty()
+            && r.skipped_missing.is_empty()
+            && r.skipped_unrecorded.is_empty()
+            && journal_is_fully_undone(&j)
+        {
             selection::remove_empty_root(&j);
         }
         if left > 0 {
@@ -2968,7 +3020,9 @@ fn item_state(journal: &etude_core::Journal, index: usize) -> Result<&'static st
 
 fn pop_one_item(
     journal: &mut etude_core::Journal,
+    index: usize,
     item_id: &str,
+    no_deadline: bool,
     sealer: &dyn etude_core::journal::Sealer,
 ) -> ExitCode {
     use etude_cli_support::counted;
@@ -2976,21 +3030,6 @@ fn pop_one_item(
     let shown_item = etude_cli_support::shown_text(item_id);
     let whole_stash = format!("stash pop --id {}", journal.id);
     let inspect = format!("stash inspect --id {}", journal.id);
-    let mut selected = None;
-    for index in 0..journal.entries.len() {
-        if opaque_item_id(journal, index) == item_id && selected.replace(index).is_some() {
-            eprintln!(
-                "stash: two items in this stash share the id {shown_item}, so nothing was restored. Restore the whole stash with: {whole_stash}"
-            );
-            return fail(etude_cli_support::reason::Code::InternalError);
-        }
-    }
-    let Some(index) = selected else {
-        eprintln!(
-            "stash: no item {shown_item} in this stash. Nothing was restored. List them with: {inspect}"
-        );
-        return refuse(etude_cli_support::reason::Code::UnknownItem);
-    };
     if journal.entries[index].state == etude_core::journal::EntryState::Reversed {
         println!("That item is already restored.");
         etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
@@ -3035,7 +3074,7 @@ fn pop_one_item(
                 return fail(etude_cli_support::reason::Code::PermissionDenied);
             }
         };
-        etude_cli_support::envelope::detail(etude_core::json::obj(&[
+        let mut details = vec![
             ("stash_id", etude_core::json::str(&journal.id)),
             ("item_id", etude_core::json::str(item_id)),
             ("restored", etude_core::json::num(report.restored)),
@@ -3052,10 +3091,30 @@ fn pop_one_item(
                 "skipped_missing",
                 etude_core::json::num(report.skipped_missing.len()),
             ),
-        ]));
+        ];
+        if !report.skipped_unrecorded.is_empty() {
+            details.push((
+                "skipped_unrecorded",
+                etude_core::json::num(report.skipped_unrecorded.len()),
+            ));
+        }
+        if !report.reconciled.is_empty() {
+            details.push(("reconciled", etude_core::json::num(report.reconciled.len())));
+        }
+        etude_cli_support::envelope::detail(etude_core::json::obj(&details));
         etude_cli_support::envelope::effect("items_restored", report.restored);
         etude_cli_support::envelope::effect("items_still_held", remaining);
-        if report.error.is_some() || report.restored == 0 {
+        let skipped = !report.skipped_changed.is_empty()
+            || !report.skipped_occupied.is_empty()
+            || !report.skipped_missing.is_empty()
+            || !report.skipped_unrecorded.is_empty();
+        let completed = report.error.is_none()
+            && !skipped
+            && (report.restored > 0
+                || !report.reconciled.is_empty()
+                || !report.healed.is_empty()
+                || journal.entries[index].state == etude_core::journal::EntryState::Held);
+        if !completed {
             etude_cli_support::envelope::status("incomplete");
         }
         let still_held = format!(
@@ -3093,27 +3152,24 @@ fn pop_one_item(
                 counted(report.restored, "item", "items"),
                 still_held
             );
+        } else if !report.reconciled.is_empty() {
+            println!(
+                "That item was already back in place; the undo record now says so. {still_held}"
+            );
+        } else if !report.healed.is_empty() {
+            println!(
+                "One file was reachable by two names and the extra name has been removed. {still_held}"
+            );
+        } else if completed {
+            println!("That item stayed in place; the undo record now says so. {still_held}");
         } else {
             println!("Nothing was restored. {still_held}");
         }
         let holding = holding_shown(journal);
-        let selected_to = &journal.entries[index].to;
-        let this_changed = report
-            .skipped_changed
-            .iter()
-            .any(|path| path == selected_to);
-        let other_unrecorded = report
-            .skipped_changed
-            .iter()
-            .any(|path| path != selected_to);
-        let this_occupied = report
-            .skipped_occupied
-            .iter()
-            .any(|path| path == selected_to);
-        let this_missing = report
-            .skipped_missing
-            .iter()
-            .any(|path| path == selected_to);
+        let this_changed = !report.skipped_changed.is_empty();
+        let other_unrecorded = !report.skipped_unrecorded.is_empty();
+        let this_occupied = !report.skipped_occupied.is_empty();
+        let this_missing = !report.skipped_missing.is_empty();
         if this_changed {
             println!(
                 "  That item changed while stashed and was left alone. It is still held in {holding}."
@@ -3134,11 +3190,22 @@ fn pop_one_item(
                 "  That item is not where stash left it ({holding}). If you moved that folder, move it back and run: {this_item}\n  If you deleted it, there is nothing to restore."
             );
         }
-        if report.restored == 0 {
-            refuse_preserving_status(etude_cli_support::reason::Code::OperationIncomplete)
-        } else {
-            selection::remove_empty_root(journal);
+        if completed {
+            if no_deadline {
+                if remaining == 0 && report.restored > 0 {
+                    println!("This stash had no deadline, so it was restored.");
+                } else if report.restored > 0 {
+                    println!("This stash had no deadline, so that item was restored.");
+                } else {
+                    println!("This stash had no deadline, so its record was updated.");
+                }
+            }
+            if journal_is_fully_undone(journal) {
+                selection::remove_empty_root(journal);
+            }
             ExitCode::SUCCESS
+        } else {
+            refuse_preserving_status(etude_cli_support::reason::Code::OperationIncomplete)
         }
     })();
     progress.finish(code);
@@ -3160,6 +3227,40 @@ fn gc_directory_matches(journal: &etude_core::Journal, path: &Path) -> bool {
         .any(|made| made.path == path && dir_identity(path) == Some((made.device, made.inode)))
 }
 
+/// Reject holding folders (or selection roots/slots) containing unexpected items.
+fn gc_holding_has_no_unexpected_entries(
+    journal: &etude_core::Journal,
+    holding: &Path,
+) -> Result<(), &'static str> {
+    let start = if selection::is_selection_root(&journal.root) {
+        journal.root.clone()
+    } else {
+        holding.to_path_buf()
+    };
+    let mut queue = vec![start];
+    while let Some(dir) = queue.pop() {
+        let entries =
+            std::fs::read_dir(&dir).map_err(|_| "its holding folder cannot be checked")?;
+        for entry in entries {
+            let entry = entry.map_err(|_| "its holding folder cannot be checked")?;
+            let child = entry.path();
+            if journal
+                .entries
+                .iter()
+                .any(|e| e.is_moved() && e.to == child)
+            {
+                continue;
+            }
+            if gc_directory_matches(journal, &child) {
+                queue.push(child);
+                continue;
+            }
+            return Err("its holding folder contains unrecorded items");
+        }
+    }
+    Ok(())
+}
+
 /// Why an expired batch cannot be purged safely, or what it would delete.
 /// Every path must sit inside the batch's own `.stash-` holding folder,
 /// directly under the stash's folder, with no link anywhere on the way.
@@ -3174,7 +3275,10 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
         return Err("its undo record is damaged; restore it with stash pop first");
     }
     let holding = batches::holding(&journal).map_err(|_| "its holding folder is not on record")?;
-    if !gc_directory_matches(&journal, &holding) {
+    if !gc_directory_matches(&journal, &holding)
+        || (selection::is_selection_root(&journal.root)
+            && root_identity_matches(&journal, &journal.root) != Some(true))
+    {
         return Err("its holding folder is missing, replaced, or has no recorded identity");
     }
     let real_root = journal
@@ -3234,6 +3338,7 @@ fn gc_plan(journal: etude_core::Journal) -> Result<Expired, &'static str> {
         }
         items.push(index);
     }
+    gc_holding_has_no_unexpected_entries(&journal, &holding)?;
     Ok(Expired {
         journal,
         holding,
@@ -3269,6 +3374,14 @@ fn purge_plan(plan: &Expired, dry_run: bool) -> Purge {
         complete: true,
         ..Purge::default()
     };
+    if let Err(why) = gc_holding_has_no_unexpected_entries(&plan.journal, &plan.holding) {
+        result.complete = false;
+        eprintln!(
+            "stash: {} cannot be purged: {why}. Kept its undo record.",
+            plan.journal.id
+        );
+        return result;
+    }
     for &index in &plan.items {
         let entry = &plan.journal.entries[index];
         let item = &entry.to;
@@ -3315,13 +3428,28 @@ fn purge_plan(plan: &Expired, dry_run: bool) -> Purge {
         }
     }
     result.complete &= gc_directory_matches(&plan.journal, &plan.holding);
+    if selection::is_selection_root(&plan.journal.root) {
+        result.complete &= root_identity_matches(&plan.journal, &plan.journal.root) == Some(true);
+    }
     if result.complete && !dry_run {
         let removed_holding = if selection::is_selection_root(&plan.journal.root) {
-            selection::remove_empty_root(&plan.journal);
-            match std::fs::symlink_metadata(&plan.holding) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(error) => Err(error),
-                Ok(_) => Err(std::io::Error::other("holding folder could not be removed")),
+            selection::remove_empty_root_after_purge(&plan.journal);
+            match (
+                std::fs::symlink_metadata(&plan.holding),
+                std::fs::symlink_metadata(&plan.journal.root),
+            ) {
+                (Err(holding_err), Err(root_err))
+                    if holding_err.kind() == std::io::ErrorKind::NotFound
+                        && root_err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    Ok(())
+                }
+                (Err(error), _) | (_, Err(error))
+                    if error.kind() != std::io::ErrorKind::NotFound =>
+                {
+                    Err(error)
+                }
+                _ => Err(std::io::Error::other("holding folder could not be removed")),
             }
         } else {
             match std::fs::remove_dir(&plan.holding) {
@@ -4805,7 +4933,16 @@ fn place(batch: &etude_core::Journal) -> Place {
             // last bytes, which status does not read.
             let mut missing = false;
             let mut other = false;
-            for entry in batch.entries.iter().filter(|entry| entry.is_moved()) {
+            for entry in batch.entries.iter().enumerate().filter_map(|(i, entry)| {
+                (entry.is_moved()
+                    || (entry.state == etude_core::journal::EntryState::Planned
+                        && entry.tag.is_none()
+                        && batch
+                            .metadata
+                            .stopped_before
+                            .is_none_or(|stopped| i < stopped)))
+                .then_some(entry)
+            }) {
                 match size_and_time(&entry.from) {
                     Some((size, mtime))
                         if size == entry.size
@@ -6592,13 +6729,28 @@ mod tests {
         journal.save_sealed(&sl).unwrap();
         let journal_path = journal.path().unwrap();
         let holding = batches::holding(&journal).unwrap();
-        std::fs::write(holding.join("stray.txt"), b"keep me").unwrap();
+        let stray = holding.join("stray.txt");
+        std::fs::write(&stray, b"keep me").unwrap();
+        let journal_id = report.journal_id.clone();
+        assert_eq!(
+            gc_plan(journal).err(),
+            Some("its holding folder contains unrecorded items")
+        );
+        std::fs::remove_file(&stray).unwrap();
+        let journal = etude_core::Journal::load_sealed_exact("stash", &journal_id, &sl).unwrap();
         let plan = gc_plan(journal).expect("expired ttl batch");
+        std::fs::write(&stray, b"keep me").unwrap();
         let purge = purge_plan(&plan, false);
         assert!(!purge.complete);
+        assert_eq!(purge.items, 0);
+        assert!(stray.exists(), "purge_plan deleted stray file");
+        assert!(
+            plan.journal.entries[0].to.exists(),
+            "purge_plan deleted recorded file after stray check failed"
+        );
         assert!(
             journal_path.exists(),
-            "purge_plan deleted journal when holding dir remained"
+            "purge_plan deleted journal when holding dir had stray file"
         );
 
         let _ = std::fs::remove_dir_all(&base);

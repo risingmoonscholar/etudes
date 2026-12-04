@@ -1143,6 +1143,19 @@ fn apply_plan_with_structured_progress(
                 }
             }
         }
+        if let Some(root_identity) = plan
+            .observed_directory_identity(&plan.root)
+            .or_else(|| directory_identity(&plan.root))
+        {
+            let root_guard = ValidatedDirectory {
+                path: plan.root.clone(),
+                device: root_identity.0,
+                inode: root_identity.1,
+            };
+            if !j.validated_directories.contains(&root_guard) {
+                j.validated_directories.push(root_guard);
+            }
+        }
         progress(event);
         if j.entries.is_empty() {
             return Ok(ApplyReport {
@@ -3799,6 +3812,9 @@ pub struct UndoReport {
     pub skipped_occupied_origins: Vec<PathBuf>,
     /// Entries whose destination no longer exists.
     pub skipped_missing: Vec<PathBuf>,
+    /// Open entries past the first that still sit at their destinations with
+    /// unrecorded moves, left untouched without blaming them as changed.
+    pub skipped_unrecorded: Vec<PathBuf>,
     /// Half-moves collapsed: a crash between the link and the unlink left one
     /// file reachable by two names, and undo removed the extra name. Reported
     /// separately from `restored` because nothing was moved, something was
@@ -4184,7 +4200,7 @@ fn is_unrecorded_entry(j: &Journal, i: usize, e: &Entry) -> bool {
 fn is_missing_open_move(j: &Journal, i: usize, e: &Entry) -> bool {
     is_open_move(j, i, e)
         && e.to.symlink_metadata().is_err_and(|err| is_absent(&err))
-        && e.from.symlink_metadata().is_err_and(|err| is_absent(&err))
+        && !recorded_at_origin(e)
 }
 
 /// Whether any open move the apply may have started is missing from both its
@@ -4259,11 +4275,15 @@ pub fn unrecorded_move_origin_folders(j: &Journal) -> Vec<PathBuf> {
     folders
 }
 
-/// Whether every unrecorded move still has an absent origin and matches what
-/// apply recorded at its destination, making plain manual move-back safe.
+/// Whether every unrecorded move still has an absent origin, an intact
+/// recorded origin folder, and matches what apply recorded at its destination,
+/// making plain manual move-back safe.
 pub fn unrecorded_moves_match_for_manual_restore(j: &Journal) -> bool {
     unrecorded_entries(j).all(|e| {
         e.from.symlink_metadata().is_err_and(|err| is_absent(&err))
+            && e.from
+                .parent()
+                .is_some_and(|parent| validated_directory_matches(j, parent))
             && matches!(
                 match_unrecorded_destination(j, e),
                 Ok(UnrecordedDestination::Matches { .. })
@@ -4318,10 +4338,20 @@ pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
         || has_folder_to_remove(j, sealer)
 }
 
+/// Whether the current journal still has moved or open entries referencing a
+/// directory it created, so retry can still verify its identity.
+fn created_directory_needed_by_self(j: &Journal, directory: &CreatedDirectory) -> bool {
+    j.entries.iter().enumerate().any(|(i, entry)| {
+        (entry.is_moved() || is_open_move(j, i, entry))
+            && (entry.to.starts_with(&directory.path) || entry.from.starts_with(&directory.path))
+    })
+}
+
 /// Whether undo would remove an empty folder this record's apply made.
 pub fn has_folder_to_remove(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.created_directories.iter().any(|directory| {
         created_directory_is_removable(j, directory)
+            && !created_directory_needed_by_self(j, directory)
             && !created_directory_is_needed(j, directory, sealer)
     })
 }
@@ -4849,9 +4879,9 @@ fn undo_selected_with_progress(
             // at its destination. So the origin has to BE the file the journal
             // describes, checked the way the restore path checks a destination.
             //
-            // Inode is deliberately not compared. A cross-device undo copies
-            // rather than renames, so it legitimately changes; size, mtime and
-            // the edge hash survive either path.
+            // Cross-device undo copies rather than renames and legitimately
+            // acquires a new inode; same-volume renames still require the
+            // recorded inode. Size, mtime and the edge hash survive either path.
             let is_the_file = e
                 .from
                 .symlink_metadata()
@@ -4976,7 +5006,7 @@ fn undo_selected_with_progress(
     }
     for i in passed_over {
         if j.entries[i].state == EntryState::Planned {
-            r.skipped_changed.push(j.entries[i].to.clone());
+            r.skipped_unrecorded.push(j.entries[i].to.clone());
         }
     }
     for i in missing_open {
@@ -5015,7 +5045,7 @@ fn undo_selected_with_progress(
         if created_directory_is_removable(j, &directory) {
             if created_directory_is_needed(j, &directory, sealer) {
                 r.directories_left_for_journals += 1;
-            } else {
+            } else if !created_directory_needed_by_self(j, &directory) {
                 let _ = fs::remove_dir(&directory.path);
             }
         }

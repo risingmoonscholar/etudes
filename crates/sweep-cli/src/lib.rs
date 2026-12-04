@@ -6274,6 +6274,7 @@ fn next_kind(j: &etude_core::Journal) -> NextKind {
     }
     let files_left = j.progress_tail_damaged
         || unrecorded > 0
+        || etude_core::apply::has_missing_open_move(j)
         || etude_core::apply::open_entry_to_settle(j)
         || j.entries.iter().any(|entry| {
             entry.is_moved() || (entry.method == Method::Tag && entry.state == EntryState::Planned)
@@ -6511,6 +6512,25 @@ fn kept_routes(j: &etude_core::Journal, routes: &[(String, String)]) -> Vec<(Str
         .collect()
 }
 
+/// Up to three folders in one phrase.
+fn folder_phrase(mut folders: Vec<PathBuf>) -> String {
+    folders.sort();
+    folders.dedup();
+    let named: Vec<String> = folders
+        .iter()
+        .take(3)
+        .map(|path| etude_cli_support::shown(path))
+        .collect();
+    match folders.len().saturating_sub(3) {
+        0 => named.join(", "),
+        more => format!(
+            "{}, and {}",
+            named.join(", "),
+            etude_cli_support::counted(more, "more folder", "more folders")
+        ),
+    }
+}
+
 fn run_undo(
     j: &mut etude_core::Journal,
     sl: &dyn etude_core::journal::Sealer,
@@ -6529,6 +6549,7 @@ fn run_undo(
     // Only an undo that is going ahead says so. More than one lost record is
     // refused below, before anything moves.
     let unrecorded_folders = etude_core::apply::unrecorded_move_folders(j);
+    let unrecorded_origins = etude_core::apply::unrecorded_move_origin_folders(j);
     let unrecorded_clean = etude_core::apply::unrecorded_moves_match_for_manual_restore(j);
     if tail_was_torn && etude_core::apply::unrecorded_moves(j) <= 1 {
         println!(
@@ -6569,20 +6590,25 @@ fn run_undo(
             .map(|path| format!("  {}", etude_cli_support::shown(path)))
             .collect::<Vec<_>>()
             .join("\n");
+        let origins = if unrecorded_origins.is_empty() {
+            folder.clone()
+        } else {
+            folder_phrase(unrecorded_origins)
+        };
         if unrecorded_clean {
             eprintln!(
                 "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
                  the folders below, but the record says they were never moved. Undo could reach only\n\
                  the first of them, so it moved nothing. Nothing is lost.\n\
                  {folders}\n\
-                 To restore them, move them back by hand into {folder}.",
+                 To restore them, move them back by hand into {origins}.",
                 n = r.unrecorded_moves,
             );
         } else {
             eprintln!(
                 "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
                  the folders below, but the record says they were never moved, and some files do not match\n\
-                 what sweep recorded or their original places in {folder} are already occupied. Undo moved nothing.\n\
+                 what sweep recorded, their original places in {origins} are already occupied, or an original folder moved or was replaced. Undo moved nothing.\n\
                  {folders}\n\
                  Inspect the files in both folders by hand before moving or overwriting anything.",
                 n = r.unrecorded_moves,
@@ -6624,7 +6650,7 @@ fn run_undo(
     if tag_journal {
         tag_output::undo_detail(&r);
     } else {
-        etude_cli_support::envelope::detail(etude_core::json::obj(&[
+        let mut details = vec![
             ("restored", etude_core::json::num(r.restored)),
             (
                 "directories_left_for_journals",
@@ -6642,12 +6668,20 @@ fn run_undo(
                 "skipped_missing",
                 etude_core::json::num(r.skipped_missing.len()),
             ),
-        ]));
+        ];
+        if !r.skipped_unrecorded.is_empty() {
+            details.push((
+                "skipped_unrecorded",
+                etude_core::json::num(r.skipped_unrecorded.len()),
+            ));
+        }
+        etude_cli_support::envelope::detail(etude_core::json::obj(&details));
     }
     // Any item not restored leaves the request unfinished, whatever the cause.
     let left_behind = !r.skipped_changed.is_empty()
         || !r.skipped_occupied.is_empty()
         || !r.skipped_missing.is_empty()
+        || !r.skipped_unrecorded.is_empty()
         || !r.tags_refused.is_empty();
     if left_behind || r.error.is_some() {
         etude_cli_support::envelope::status("incomplete");
@@ -6661,7 +6695,10 @@ fn run_undo(
         etude_cli_support::envelope::effect("tag_files_left", r.tags_refused.len());
         tag_output::print_undo_headline(&r);
     } else {
-        let left = r.skipped_changed.len() + r.skipped_occupied.len() + r.skipped_missing.len();
+        let left = r.skipped_changed.len()
+            + r.skipped_occupied.len()
+            + r.skipped_missing.len()
+            + r.skipped_unrecorded.len();
         if left > 0 {
             let total = r.restored + left;
             println!(
@@ -6710,6 +6747,17 @@ fn run_undo(
         }
     }
     tag_output::print_undo_refusals(&r);
+    if !r.skipped_unrecorded.is_empty() {
+        let one = r.skipped_unrecorded.len() == 1;
+        println!(
+            "  {} an unrecorded move and {} left alone:",
+            etude_cli_support::counted(r.skipped_unrecorded.len(), "file has", "files have"),
+            if one { "was" } else { "were" },
+        );
+        for p in &r.skipped_unrecorded {
+            println!("    {}", etude_core::redact::path(p));
+        }
+    }
     if !r.skipped_occupied.is_empty() {
         let one = r.skipped_occupied.len() == 1;
         let folders: Vec<&PathBuf> = r

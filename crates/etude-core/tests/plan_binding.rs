@@ -1719,8 +1719,12 @@ fn an_open_entry_is_not_settled_on_an_unreadable_destination_or_a_changed_origin
         let _ = std::fs::remove_dir(&directory.path);
     }
     std::fs::write(&journal.entries[0].from, b"another file, of another size").unwrap();
-    assert!(!apply::has_undo_work(&journal, &TagSeal));
-    let _ = apply::undo(&mut journal, &TagSeal);
+    assert!(!apply::open_entry_to_settle(&journal));
+    assert!(!etude_core::journal::is_finished(&journal));
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.skipped_missing, vec![journal.entries[0].to.clone()]);
     assert_eq!(
         journal.entries[0].state,
         etude_core::journal::EntryState::Planned
@@ -2155,7 +2159,12 @@ fn a_later_unrecorded_move_that_undo_passes_over_is_reported() {
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
     assert_eq!(undo.restored, 0);
-    assert_eq!(undo.skipped_changed, vec![later.to.clone()]);
+    assert!(
+        undo.skipped_changed.is_empty(),
+        "{:?}",
+        undo.skipped_changed
+    );
+    assert_eq!(undo.skipped_unrecorded, vec![later.to.clone()]);
     assert!(later.to.is_file(), "the file was left");
 }
 
@@ -2480,7 +2489,12 @@ fn a_later_unrecorded_move_prevents_settling_the_first_open_entry() {
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
     assert_eq!(undo.restored, 0);
-    assert_eq!(undo.skipped_changed, vec![second.to.clone()]);
+    assert!(
+        undo.skipped_changed.is_empty(),
+        "{:?}",
+        undo.skipped_changed
+    );
+    assert_eq!(undo.skipped_unrecorded, vec![second.to.clone()]);
     assert_eq!(journal.entries[0].state, EntryState::Planned);
     assert_eq!(journal.entries[1].state, EntryState::Planned);
     assert_eq!(fs::read(&second.to).unwrap(), second_original);
@@ -2490,7 +2504,12 @@ fn a_later_unrecorded_move_prevents_settling_the_first_open_entry() {
     let selected = apply::undo_entry(&mut journal, 0, &TagSeal).unwrap();
     assert!(selected.error.is_none(), "{:?}", selected.error);
     assert_eq!(selected.restored, 0);
-    assert_eq!(selected.skipped_changed, vec![second.to.clone()]);
+    assert!(
+        selected.skipped_changed.is_empty(),
+        "{:?}",
+        selected.skipped_changed
+    );
+    assert_eq!(selected.skipped_unrecorded, vec![second.to.clone()]);
     assert_eq!(journal.entries[0].state, EntryState::Planned);
     assert_eq!(journal.entries[1].state, EntryState::Planned);
 
@@ -2498,7 +2517,12 @@ fn a_later_unrecorded_move_prevents_settling_the_first_open_entry() {
     let undo_again = apply::undo(&mut journal, &TagSeal);
     assert!(undo_again.error.is_none(), "{:?}", undo_again.error);
     assert_eq!(undo_again.restored, 0);
-    assert_eq!(undo_again.skipped_changed, vec![second.to.clone()]);
+    assert!(
+        undo_again.skipped_changed.is_empty(),
+        "{:?}",
+        undo_again.skipped_changed
+    );
+    assert_eq!(undo_again.skipped_unrecorded, vec![second.to.clone()]);
     assert_eq!(fs::read(&second.to).unwrap(), second_original);
 
     // Once the user returns the second file as well, undo settles both cleanly.
@@ -2506,6 +2530,7 @@ fn a_later_unrecorded_move_prevents_settling_the_first_open_entry() {
     let undo_done = apply::undo(&mut journal, &TagSeal);
     assert!(undo_done.error.is_none(), "{:?}", undo_done.error);
     assert!(undo_done.skipped_changed.is_empty());
+    assert!(undo_done.skipped_unrecorded.is_empty());
     assert_eq!(journal.entries[0].state, EntryState::Held);
     assert_eq!(journal.entries[1].state, EntryState::Held);
     assert!(is_finished(&journal));
@@ -3071,4 +3096,140 @@ fn same_volume_recovery_and_reconciliation_reject_different_inode_regular_file()
     assert!(undo.reconciled.is_empty(), "{:?}", undo.reconciled);
     assert_eq!(undo.skipped_missing, vec![e.to.clone()]);
     assert_eq!(journal.entries[0].state, EntryState::Moved);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_holding_folder_with_occupied_origin_stays_unfinished_and_unpruned() {
+    use etude_core::journal::{EntryState, Journal, is_finished, prune_expired, prune_finished};
+    use std::fs;
+    use std::time::{Duration, SystemTime};
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-missing-holding-occupied-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let load = || Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let e = journal.entries[0].clone();
+    let original = fs::read(&e.to).unwrap();
+
+    // Move holding folder aside AND place an unrelated replacement file at the origin.
+    let holding = e.to.parent().unwrap();
+    let aside = fixture.0.join("holding-aside");
+    fs::rename(holding, &aside).unwrap();
+    fs::write(&e.from, b"unrelated replacement").unwrap();
+
+    let old_time = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    assert!(apply::has_missing_open_move(&journal));
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+    assert_eq!(prune_expired(&TagSeal), 0);
+    assert_eq!(prune_finished("stash", &TagSeal), 0);
+    assert!(path.exists());
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_missing, vec![e.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+
+    fs::remove_file(&e.from).unwrap();
+    fs::rename(&aside, holding).unwrap();
+    let undo_after = apply::undo(&mut journal, &TagSeal);
+    assert!(undo_after.error.is_none(), "{:?}", undo_after.error);
+    assert_eq!(undo_after.restored, 1);
+    assert_eq!(fs::read(&e.from).unwrap(), original);
+}
+
+#[cfg(unix)]
+#[test]
+fn incomplete_undo_retains_empty_holding_directory_for_retry() {
+    use etude_core::journal::{EntryState, Journal};
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-retain-holding-retry-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let stash_ctx = BindingContext::new("stash", "1.0", "scheme-v1", "metadata-contract-v1");
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            whole_units: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    proposal.groups[0].name = ".stash-0".into();
+    proposal.groups[0].members.truncate(1);
+    proposal.groups[0].accepted = true;
+    let bound = BoundPlan::from_plan(proposal, stash_ctx.clone()).unwrap();
+    let report = apply::apply(&bound, &stash_ctx, Some(&TagSeal), None).unwrap();
+    let mut journal = Journal::load_sealed("stash", &report.journal_id, &TagSeal).unwrap();
+    let e = journal.entries[0].clone();
+    let original = fs::read(&e.to).unwrap();
+    let holding = e.to.parent().unwrap();
+    let holding_ino = fs::symlink_metadata(holding).unwrap().ino();
+
+    // Move the only held file aside; holding becomes empty.
+    let aside = fixture.0.join("moved-aside");
+    fs::rename(&e.to, &aside).unwrap();
+
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.directories_left_for_journals, 0);
+    assert_eq!(undo.skipped_missing, vec![e.to.clone()]);
+    assert_eq!(journal.entries[0].state, EntryState::Moved);
+    assert_eq!(
+        fs::symlink_metadata(holding).unwrap().ino(),
+        holding_ino,
+        "incomplete undo removed its own holding directory"
+    );
+
+    // Return the genuine file and retry: undo restores and now removes the empty holding directory.
+    fs::rename(&aside, &e.to).unwrap();
+    let retry = apply::undo(&mut journal, &TagSeal);
+    assert!(retry.error.is_none(), "{:?}", retry.error);
+    assert_eq!(retry.restored, 1);
+    assert_eq!(journal.entries[0].state, EntryState::Reversed);
+    assert_eq!(fs::read(&e.from).unwrap(), original);
+    assert!(!holding.exists());
 }

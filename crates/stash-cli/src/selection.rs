@@ -484,9 +484,48 @@ pub fn is_selection_root(root: &Path) -> bool {
         })
 }
 
-pub fn remove_empty_root(journal: &etude_core::Journal) {
+fn symlink_dir_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_dir().then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn selection_root_matches(journal: &etude_core::Journal) -> bool {
+    let Some(identity) = symlink_dir_identity(&journal.root) else {
+        return false;
+    };
+    journal.validated_directories.iter().any(|directory| {
+        directory.path == journal.root && (directory.device, directory.inode) == identity
+    })
+}
+
+fn created_dir_matches(journal: &etude_core::Journal, path: &Path) -> bool {
+    let Some(identity) = symlink_dir_identity(path) else {
+        return false;
+    };
+    journal
+        .created_directories
+        .iter()
+        .any(|made| made.path == path && (made.device, made.inode) == identity)
+}
+
+fn remove_empty_verified_root(journal: &etude_core::Journal, allow_active_entries: bool) {
     let root = &journal.root;
     if !is_selection_root(root) || journal.entries.is_empty() {
+        return;
+    }
+    if !allow_active_entries && !etude_core::journal::is_finished(journal) {
+        return;
+    }
+    if !selection_root_matches(journal) {
         return;
     }
     let mut directories = std::collections::BTreeSet::new();
@@ -515,7 +554,31 @@ pub fn remove_empty_root(journal: &etude_core::Journal) {
     let mut directories: Vec<_> = directories.into_iter().collect();
     directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for directory in directories {
-        let _ = std::fs::remove_dir(directory);
+        match std::fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return,
+            Ok(_) => {
+                if !created_dir_matches(journal, &directory) {
+                    return;
+                }
+            }
+        }
+        if let Err(error) = std::fs::remove_dir(&directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return;
+        }
+    }
+    if !selection_root_matches(journal) {
+        return;
     }
     let _ = std::fs::remove_dir(root);
+}
+
+pub fn remove_empty_root(journal: &etude_core::Journal) {
+    remove_empty_verified_root(journal, false);
+}
+
+pub fn remove_empty_root_after_purge(journal: &etude_core::Journal) {
+    remove_empty_verified_root(journal, true);
 }

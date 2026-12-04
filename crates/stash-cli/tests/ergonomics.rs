@@ -836,6 +836,26 @@ fn pop_by_file_reports_other_unrecorded_move_without_blaming_selected_item() {
         stdout.contains("Another item in this stash has an unrecorded move"),
         "stdout missed unrecorded move explanation: {stdout}\nstderr: {stderr}"
     );
+
+    let f_json = Fixture::new();
+    f_json.write("tree/a.txt", b"aaa");
+    f_json.write("tree/b.txt", b"bbb");
+    let id_json = f_json.stash("tree", &["--no-gc"]);
+    let held_json = holding(&f_json.path("tree"));
+    truncate_to_base_frame(&f_json.journals()[0]);
+    fs::rename(held_json.join("a.txt"), f_json.path("tree/a.txt")).unwrap();
+    let out_json = f_json.run(&["pop", "--id", &id_json, "--file", "a.txt", "--json"]);
+    assert_eq!(
+        out_json.status.code(),
+        Some(2),
+        "{}",
+        text(&out_json.stderr)
+    );
+    assert_eq!(query(&out_json, "value['details']['skipped_changed']"), "0");
+    assert_eq!(
+        query(&out_json, "value['details']['skipped_unrecorded']"),
+        "1"
+    );
 }
 
 #[test]
@@ -990,4 +1010,287 @@ fn pop_id_and_if_due_and_file_on_all_held_stash_do_not_claim_already_popped_or_n
     let item = f.run(&["pop", "--id", &id, "--file", "a.txt", "--json"]);
     assert_eq!(item.status.code(), Some(2), "{}", text(&item.stderr));
     assert_eq!(query(&item, "value['reason']['code']"), "unknown_item");
+}
+
+#[cfg(unix)]
+#[test]
+fn pop_with_parked_holding_and_occupied_origin_keeps_aged_record_and_recovers() {
+    use std::time::{Duration, SystemTime};
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"precious");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let journal = f.journals().pop().unwrap();
+    truncate_to_base_frame(&journal);
+
+    let parked = f.path("holding/parked");
+    fs::rename(&held, &parked).unwrap();
+    let gone_status = f.run(&["status", "--id", &id]);
+    assert_eq!(
+        gone_status.status.code(),
+        Some(0),
+        "{}",
+        text(&gone_status.stderr)
+    );
+    let gone_out = text(&gone_status.stdout);
+    assert!(
+        !gone_out.contains("files with its items' names"),
+        "{gone_out}"
+    );
+    assert!(
+        gone_out.contains("Its holding folder is gone and its items are not back in their folder"),
+        "{gone_out}"
+    );
+    f.write("tree/a.txt", b"replacement");
+
+    let old_time = SystemTime::now() - Duration::from_secs(31 * 86_400);
+    fs::File::options()
+        .write(true)
+        .open(&journal)
+        .unwrap()
+        .set_modified(old_time)
+        .unwrap();
+
+    let status = f.run(&["status", "--id", &id]);
+    assert_eq!(status.status.code(), Some(0), "{}", text(&status.stderr));
+    assert!(
+        !text(&status.stdout).contains("files with its items' names"),
+        "{}",
+        text(&status.stdout)
+    );
+
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(3), "{}", text(&pop.stderr));
+    assert!(
+        !text(&pop.stdout).contains("already popped"),
+        "{}",
+        text(&pop.stdout)
+    );
+    assert!(journal.exists(), "aged live journal was pruned");
+
+    fs::remove_file(f.path("tree/a.txt")).unwrap();
+    fs::rename(&parked, &held).unwrap();
+    let recover = f.run(&["pop", "--id", &id]);
+    assert_eq!(recover.status.code(), Some(0), "{}", text(&recover.stderr));
+    assert_eq!(fs::read(f.path("tree/a.txt")).unwrap(), b"precious");
+}
+
+#[test]
+fn incomplete_pop_keeps_holding_directory_so_retry_succeeds() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"precious");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let aside = f.path("holding/a.txt");
+    fs::rename(held.join("a.txt"), &aside).unwrap();
+
+    let first = f.run(&["pop", "--id", &id]);
+    assert_eq!(first.status.code(), Some(3), "{}", text(&first.stderr));
+    assert!(
+        held.is_dir(),
+        "incomplete pop removed the holding folder needed for retry"
+    );
+
+    fs::rename(&aside, held.join("a.txt")).unwrap();
+    let retry = f.run(&["pop", "--id", &id]);
+    assert_eq!(retry.status.code(), Some(0), "{}", text(&retry.stderr));
+    assert_eq!(fs::read(f.path("tree/a.txt")).unwrap(), b"precious");
+}
+
+#[test]
+fn select_pop_reconciliation_does_not_delete_replacement_selection_directories() {
+    // 1. Replacement directories under former selection root paths must never be removed.
+    let f = Fixture::new();
+    let src = f.write("other/a.txt", b"select-bytes");
+    let out = f.run(&[
+        "select",
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        src.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = query(&out, "value['details']['stash_id']");
+    let sel_root = fs::read_dir(f.path("holding"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".stash-selection-")
+        })
+        .unwrap();
+    let held = holding(&sel_root);
+    let slot = held.join("00000000");
+
+    fs::rename(slot.join("a.txt"), &src).unwrap();
+    let parked = f.path("other/parked-selection");
+    fs::rename(&sel_root, &parked).unwrap();
+    fs::create_dir_all(&slot).unwrap();
+
+    let pop = f.run(&["pop", "--id", &id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert!(
+        slot.is_dir() && held.is_dir() && sel_root.is_dir(),
+        "selection cleanup deleted replacement directories"
+    );
+
+    // 2. Real selection directories are still cleaned up after normal pop.
+    let f2 = Fixture::new();
+    let src2 = f2.write("other/a.txt", b"select-bytes");
+    let out2 = f2.run(&["select", src2.to_str().unwrap(), "--json"]);
+    assert_eq!(out2.status.code(), Some(0), "{}", text(&out2.stderr));
+    let id2 = query(&out2, "value['details']['stash_id']");
+    let pop2 = f2.run(&["pop", "--id", &id2]);
+    assert_eq!(pop2.status.code(), Some(0), "{}", text(&pop2.stderr));
+    assert_eq!(fs::read(&src2).unwrap(), b"select-bytes");
+    assert!(
+        !fs::read_dir(f2.path("other")).unwrap().any(|e| {
+            e.unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".stash-selection-")
+        }),
+        "real selection root was left behind after normal pop"
+    );
+}
+
+#[test]
+fn select_pop_refuses_manual_restore_into_replaced_origin_dir() {
+    let f = Fixture::new();
+    let a = f.write("other/src/a.txt", b"aaa");
+    let b = f.write("other/src/b.txt", b"bbb");
+    let out = f.run(&[
+        "select",
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        a.to_str().unwrap(),
+        b.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let id = query(&out, "value['details']['stash_id']");
+    truncate_to_base_frame(&f.journals()[0]);
+
+    let origin_dir = f.path("other/src");
+    let aside = f.path("other/src-aside");
+    fs::rename(&origin_dir, &aside).unwrap();
+    fs::create_dir(&origin_dir).unwrap();
+
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(3), "{}", text(&pop.stderr));
+    let stderr = text(&pop.stderr);
+    assert!(
+        !stderr.contains("move them back by hand into"),
+        "advised manual restore into replaced origin dir: {stderr}"
+    );
+    assert!(
+        stderr.contains("Inspect the files in both folders by hand"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn gc_with_stray_file_refuses_in_dry_run_and_real_without_deleting_recorded_file() {
+    let f = Fixture::new();
+    f.write("tree/precious.txt", b"precious");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let stray = held.join("stray.txt");
+    fs::write(&stray, b"stray").unwrap();
+
+    let dry = f.run(&["gc", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(2), "{}", text(&dry.stderr));
+    assert_eq!(query(&dry, "value['reason']['code']"), "unsafe_input");
+    assert_eq!(query(&dry, "value['details']['purged_batches']"), "0");
+    assert_eq!(query(&dry, "len(value['details']['skipped'])"), "1");
+
+    let real = f.run(&["gc", "--json"]);
+    assert_eq!(real.status.code(), Some(2), "{}", text(&real.stderr));
+    assert_eq!(query(&real, "value['reason']['code']"), "unsafe_input");
+    assert_eq!(query(&real, "value['details']['purged_batches']"), "0");
+    assert_eq!(query(&real, "len(value['details']['skipped'])"), "1");
+    assert_eq!(fs::read(held.join("precious.txt")).unwrap(), b"precious");
+    assert_eq!(fs::read(&stray).unwrap(), b"stray");
+    assert_eq!(f.journals().len(), 1);
+
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(fs::read(f.path("tree/precious.txt")).unwrap(), b"precious");
+    assert_eq!(fs::read(&stray).unwrap(), b"stray");
+}
+
+#[test]
+fn pop_file_reconciliation_succeeds_and_if_due_handles_already_popped_and_partial_no_deadline() {
+    // 1. Selected pop reconciliation returns 0 and subsequent retry says already restored.
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    f.write("tree/b.txt", b"bbb");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    fs::rename(held.join("a.txt"), f.path("tree/a.txt")).unwrap();
+
+    let rec = f.run(&["pop", "--id", &id, "--file", "a.txt"]);
+    assert_eq!(rec.status.code(), Some(0), "{}", text(&rec.stderr));
+    assert!(
+        text(&rec.stdout).contains("already back in place"),
+        "{}",
+        text(&rec.stdout)
+    );
+    let again = f.run(&["pop", "--id", &id, "--file", "a.txt"]);
+    assert_eq!(again.status.code(), Some(1), "{}", text(&again.stderr));
+    assert!(
+        text(&again.stdout).contains("That item is already restored."),
+        "{}",
+        text(&again.stdout)
+    );
+
+    // 2. Two-item no-deadline stash: partial --file a.txt --if-due does not say whole stash restored.
+    let f2 = Fixture::new();
+    f2.write("tree/a.txt", b"aaa");
+    f2.write("tree/b.txt", b"bbb");
+    let id2 = f2.stash("tree", &["--no-gc"]);
+    let part = f2.run(&["pop", "--id", &id2, "--file", "a.txt", "--if-due"]);
+    assert_eq!(part.status.code(), Some(0), "{}", text(&part.stderr));
+    let part_out = text(&part.stdout);
+    assert!(part_out.contains("1 item remains held"), "{part_out}");
+    assert!(
+        part_out.contains("This stash had no deadline, so that item was restored."),
+        "{part_out}"
+    );
+    assert!(!part_out.contains("so it was restored."), "{part_out}");
+    assert!(holding(&f2.path("tree")).join("b.txt").is_file());
+
+    // 3. Fully popped --for 7d stash with --if-due says already popped (exit 1), not not_due_yet (2).
+    let f3 = Fixture::new();
+    f3.write("tree/a.txt", b"aaa");
+    let id3 = f3.stash("tree", &["--for", "7d", "--no-gc"]);
+    let full = f3.run(&["pop", "--id", &id3]);
+    assert_eq!(full.status.code(), Some(0), "{}", text(&full.stderr));
+
+    let if_due_popped = f3.run(&["pop", "--id", &id3, "--if-due"]);
+    assert_eq!(
+        if_due_popped.status.code(),
+        Some(1),
+        "{}",
+        text(&if_due_popped.stderr)
+    );
+    assert!(
+        text(&if_due_popped.stdout).contains("already popped"),
+        "{}",
+        text(&if_due_popped.stdout)
+    );
+    let if_due_item = f3.run(&["pop", "--id", &id3, "--file", "a.txt", "--if-due"]);
+    assert_eq!(
+        if_due_item.status.code(),
+        Some(1),
+        "{}",
+        text(&if_due_item.stderr)
+    );
+    assert!(
+        text(&if_due_item.stdout).contains("That item is already restored."),
+        "{}",
+        text(&if_due_item.stdout)
+    );
 }
