@@ -2598,6 +2598,22 @@ impl std::error::Error for ReplyMayBeLost {
     }
 }
 
+/// `error` without the lost-reply mark: for a rollback that found its own
+/// copy or stage still under the name it made and removed it, which shows the
+/// rename or link never took that name.
+pub(crate) fn rolled_back(error: io::Error) -> io::Error {
+    if !move_outcome_may_be_hidden(&error) {
+        return error;
+    }
+    match error
+        .into_inner()
+        .map(|inner| inner.downcast::<ReplyMayBeLost>())
+    {
+        Some(Ok(marked)) => marked.0,
+        _ => unreachable!("checked to be a ReplyMayBeLost just above"),
+    }
+}
+
 /// Mark an error from the rename or link that makes a move when it can stand
 /// for a lost reply, so the run leaves that move open for recovery. Only those
 /// calls use this.
@@ -3051,7 +3067,7 @@ fn undo_copy(
     let now = identity_at(folder, leaf);
     let still_ours = made.is_some_and(|id| matches!(&now, Ok(found) if *found == id));
     if still_ours && source_exists && unlink_at(folder, leaf).is_ok() {
-        return error;
+        return rolled_back(error);
     }
     // A name that cannot be looked at may still be the copy: say so rather
     // than report the item as never moved with nothing left behind.
@@ -3059,7 +3075,11 @@ fn undo_copy(
         Err(e) => e.kind() != io::ErrorKind::NotFound,
         Ok(_) => made.is_none(),
     };
-    if still_ours || unknown {
+    if still_ours {
+        // Still under the name this move made: whatever was asked of that
+        // name never took it, so no lost reply hides a move.
+        copy_left_behind(rolled_back(error), leaf)
+    } else if unknown {
         copy_left_behind(error, leaf)
     } else {
         error
@@ -3389,16 +3409,22 @@ fn link_unlink_at(
                 0,
             )
         };
-        // A link whose reply was lost can be sent again by a network client
-        // and then find its own name: the destination already the source's
-        // file means the link took effect.
-        // https://man7.org/linux/man-pages/man2/link.2.html (BUGS: NFS)
         let failed = (rc != 0).then(io::Error::last_os_error);
-        let linked = failed.as_ref().is_none_or(|error| {
-            error.raw_os_error() == Some(at::EEXIST)
-                && identity_at(folder, leaf).is_ok_and(|now| now == metadata.identity())
-        });
-        if linked {
+        // A link whose reply was lost can be sent again by a network client
+        // and then find its own name; another process may have made that
+        // name too. Either way the destination is a second name for the
+        // source: keep both names, and say the second one was left.
+        // https://man7.org/linux/man-pages/man2/link.2.html (BUGS: NFS)
+        if let Some(error) = &failed
+            && error.raw_os_error() == Some(at::EEXIST)
+            && identity_at(folder, leaf).is_ok_and(|now| now == metadata.identity())
+        {
+            return Err(copy_left_behind(
+                io::Error::from_raw_os_error(at::EEXIST),
+                leaf,
+            ));
+        }
+        if failed.is_none() {
             if let Err(error) = unlink_at(from_folder, from_leaf) {
                 // The new name is a second name for the source. Remove it
                 // only while the source still has its own.
@@ -3888,11 +3914,12 @@ pub fn has_contended_destinations(j: &Journal) -> bool {
 /// recorded item is at its origin: the move never took effect.
 fn stayed_at_origin(e: &Entry) -> bool {
     e.tag.is_none()
-        && e.to
-            .symlink_metadata()
-            .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
-        && fingerprint(&e.from).is_ok_and(|(size, mtime, _ino, hash)| {
-            size == e.size
+        && e.to.symlink_metadata().is_err_and(|err| is_absent(&err))
+        && fingerprint(&e.from).is_ok_and(|(size, mtime, ino, hash)| {
+            // Never moved, so the very inode recorded: a directory or link
+            // has no bytes to hash, and size and time alone are weak.
+            ino == e.inode
+                && size == e.size
                 && recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
                 && hash == e.edge_hash
         })
@@ -3909,13 +3936,70 @@ pub fn open_entry_to_settle(j: &Journal) -> bool {
         .filter(|&i| j.metadata.stopped_before.is_none_or(|stopped| i < stopped))
         .is_some_and(|i| {
             let e = &j.entries[i];
-            stayed_at_origin(e)
-                || (!cfg!(target_os = "linux")
-                    && e.tag.is_none()
-                    && e.to.symlink_metadata().is_ok()
-                    && e.from.symlink_metadata().is_ok()
-                    && same_file(&e.to, &e.from))
+            stayed_at_origin(e) || (!cfg!(target_os = "linux") && e.tag.is_none() && two_names(e))
         })
+}
+
+/// Whether an open entry the run may have started (before any recorded stop)
+/// has a destination that cannot be looked at (a folder that lost search
+/// permission, an I/O error). Its file may be there, so the record is not
+/// finished, and undo stops on it rather than pass it over.
+pub fn has_unreadable_destination(j: &Journal) -> bool {
+    j.entries
+        .iter()
+        .enumerate()
+        .any(|(i, e)| unreadable_open_destination(j, i, e).is_some())
+}
+
+fn unreadable_open_destination(j: &Journal, i: usize, e: &Entry) -> Option<io::Error> {
+    if e.state != EntryState::Planned
+        || e.tag.is_some()
+        || j.metadata
+            .stopped_before
+            .is_some_and(|stopped| i >= stopped)
+    {
+        return None;
+    }
+    e.to.symlink_metadata().err().filter(|err| !is_absent(err))
+}
+
+/// A lookup that proves nothing is at the path: no such entry, or a parent
+/// on the way that is not a folder.
+fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether the entry's origin and destination are two names for one file:
+/// the same file, with more than one link, under two different entries (a
+/// different folder or a different name). The same entry reached by both
+/// paths, through a folder swapped since, is one name, and removing it would
+/// remove the file.
+fn two_names(e: &Entry) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let folder = |path: &Path| {
+            path.parent()
+                .and_then(|parent| fs::metadata(parent).ok())
+                .map(|md| (md.dev(), md.ino()))
+        };
+        if !same_file(&e.to, &e.from) {
+            return false;
+        }
+        let (to_folder, from_folder) = (folder(&e.to), folder(&e.from));
+        e.to.symlink_metadata().is_ok_and(|to| to.nlink() >= 2)
+            && to_folder.is_some()
+            && from_folder.is_some()
+            && (to_folder != from_folder || e.to.file_name() != e.from.file_name())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
 }
 
 fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
@@ -4011,6 +4095,7 @@ pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
         || j.entries.iter().any(Entry::is_moved)
         || open_entry_to_settle(j)
+        || has_unreadable_destination(j)
         || unrecorded_moves(j) > 0
         || has_interrupted_stage(j)
         || j.entries
@@ -4287,6 +4372,9 @@ fn undo_selected_with_progress(
             progress(event);
         }};
     }
+    // Open entries past the first, with a file at the destination, that this
+    // pass left alone.
+    let mut passed_over = Vec::new();
     for i in (0..j.entries.len()).rev() {
         if selected.is_some_and(|selected| selected != i) {
             continue;
@@ -4372,16 +4460,21 @@ fn undo_selected_with_progress(
                 ));
                 break;
             }
+            if let Some(err) = unreadable_open_destination(j, i, &e) {
+                r.error = Some(ApplyError::Io(err));
+                break;
+            }
             if Some(i) != first_planned {
                 // A file at this destination with its origin gone reads as an
                 // unrecorded move, but only the first open entry can be one.
-                // Leave it, and say so, so the undo does not report success
-                // and leave the record to be chosen again.
+                // Leave it, and say so after this pass (unless settling the
+                // first open entry retires it), so the undo does not report
+                // success and leave the record to be chosen again.
                 if e.tag.is_none()
                     && e.to.symlink_metadata().is_ok()
                     && e.from.symlink_metadata().is_err()
                 {
-                    r.skipped_changed.push(e.to.clone());
+                    passed_over.push(i);
                 }
                 advance!();
                 continue;
@@ -4390,11 +4483,7 @@ fn undo_selected_with_progress(
             // when it moved the file back, `Some(false)` when the move never
             // took effect. The entry is then retired, below.
             let mut settled = None;
-            if !cfg!(target_os = "linux")
-                && e.to.symlink_metadata().is_ok()
-                && e.from.symlink_metadata().is_ok()
-                && same_file(&e.to, &e.from)
-            {
+            if !cfg!(target_os = "linux") && two_names(&e) {
                 match fs::remove_file(&e.to) {
                     Ok(()) => {
                         r.healed.push(e.to.clone());
@@ -4498,13 +4587,15 @@ fn undo_selected_with_progress(
         }
         // A destination that cannot be looked at is not one that is gone: the
         // moved file may still be there. Stop rather than write it off.
-        if let Err(err) = e.to.symlink_metadata()
-            && err.kind() != io::ErrorKind::NotFound
-        {
-            r.error = Some(ApplyError::Io(err));
-            break;
-        }
-        if e.to.symlink_metadata().is_err() {
+        let gone = match e.to.symlink_metadata() {
+            Ok(_) => false,
+            Err(err) if is_absent(&err) => true,
+            Err(err) => {
+                r.error = Some(ApplyError::Io(err));
+                break;
+            }
+        };
+        if gone {
             // The destination is gone and the entry still says Moved. That is
             // consistent with a killed undo having moved the file home in the
             // gap between the move and its record — but consistent is not
@@ -4625,6 +4716,11 @@ fn undo_selected_with_progress(
             }
         }
         advance!();
+    }
+    for i in passed_over {
+        if j.entries[i].state == EntryState::Planned {
+            r.skipped_changed.push(j.entries[i].to.clone());
+        }
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -5884,17 +5980,25 @@ mod tests {
         Err(io::Error::from_raw_os_error(45))
     }
 
-    /// A link sent again after its reply was lost finds its own name. The
-    /// destination already being the source's file means the link took
-    /// effect: the move finishes, with one name left.
+    /// A link that finds the source's own file at the destination (its
+    /// earlier reply lost, or another process's link) keeps both names and
+    /// says the second one was left; it does not take that name for a move.
     #[cfg(target_os = "macos")]
     #[test]
-    fn a_link_that_finds_its_own_name_finishes_the_move() {
+    fn a_link_that_finds_its_own_file_keeps_both_names() {
         let m = FailedMove::new("link_replayed");
         fs::hard_link(&m.source, &m.destination).expect("the earlier link");
-        move_one_macos_with(&m.source, &m.destination, enotsup).expect("the move finishes");
-        assert!(!m.source.exists(), "the source name was removed");
-        assert_eq!(fs::read(&m.destination).expect("moved"), b"payload");
+        let error = move_one_macos_with(&m.source, &m.destination, enotsup)
+            .expect_err("a second name is not a move");
+        assert_eq!(
+            left_copy_path(&error, &m.destination),
+            Some(m.destination.clone())
+        );
+        assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
+        assert_eq!(
+            fs::read(&m.destination).expect("second name kept"),
+            b"payload"
+        );
         // Another file at the destination is still a collision.
         let other = FailedMove::new("link_collides");
         fs::write(&other.destination, b"other").expect("another file");
@@ -6038,6 +6142,47 @@ mod tests {
         assert_eq!(left_copy_path(&error, &m.destination), Some(stage.clone()));
         assert!(stage.is_file());
         assert!(!m.destination.exists());
+    }
+
+    /// The rename publishing a stage lost its reply, and rollback found its
+    /// own stage still there and removed it: the rename never took the
+    /// stage, so the move is a refusal, not one left open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stage_rolled_back_clears_the_lost_reply() {
+        let m = FailedMove::new("stage-rolled-back");
+        let parent = m.destination.parent().unwrap();
+        let folder = fs::File::open(parent).unwrap();
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            true,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert!(!is_copy_left_behind(&error), "{error}");
+        assert!(!move_outcome_may_be_hidden(&error), "{error}");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(!stage.exists());
+
+        // Still ours but kept (the source is gone, so the copy stays): the
+        // copy is reported, and its cause is no longer a lost reply.
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            false,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert_eq!(left_copy_path(&error, &m.destination), Some(stage.clone()));
+        assert!(!copy_left_cause(&error).is_some_and(move_outcome_may_be_hidden));
+        assert!(stage.is_file());
     }
 
     /// A source deleted by someone else after the copy landed leaves the copy

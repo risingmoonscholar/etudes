@@ -6245,6 +6245,9 @@ enum NextKind {
     Moves,
     /// Only an empty folder that apply created is left to remove.
     EmptyFolder,
+    /// Only a partial copy that apply left under a staging name: undo keeps
+    /// it and names it, for a person to check.
+    Stage,
     /// The record lost more than one entry, so undo refuses it and moves nothing.
     Refused,
 }
@@ -6262,6 +6265,8 @@ fn next_kind(j: &etude_core::Journal) -> NextKind {
         });
     if files_left {
         NextKind::Moves
+    } else if etude_core::apply::has_interrupted_stage(j) {
+        NextKind::Stage
     } else {
         NextKind::EmptyFolder
     }
@@ -6277,6 +6282,9 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
             NextKind::EmptyFolder => {
                 "Another apply of this folder left an empty folder that undo removes.".to_owned()
             }
+            NextKind::Stage => {
+                "Another apply of this folder left a partial copy that undo names for you to check.".to_owned()
+            }
             NextKind::Refused => "Another apply of this folder has files left to put back, but its undo record is missing more than one entry.".to_owned(),
         }
     } else {
@@ -6290,6 +6298,9 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
             NextKind::EmptyFolder => {
                 format!(" {one_upper} only left an empty folder that undo removes.")
             }
+            NextKind::Stage => {
+                format!(" {one_upper} only left a partial copy that undo names for you to check.")
+            }
             NextKind::Refused => {
                 format!(" The undo record of {one} is missing more than one entry.")
             }
@@ -6300,6 +6311,7 @@ fn next_words(kind: NextKind, n: usize, one: &str, when: &str, step: &str) -> St
         NextKind::Moves if n == 1 => format!("To undo it{when}, run: {step}"),
         NextKind::Moves => format!("To undo {one}{when}, run: {step}"),
         NextKind::EmptyFolder => format!("To remove that folder{when}, run: {step}"),
+        NextKind::Stage => format!("To see where it is{when}, run: {step}"),
         NextKind::Refused => format!(
             "{step} refuses it and moves nothing. It names the folders that hold those files."
         ),

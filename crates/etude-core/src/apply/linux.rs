@@ -171,18 +171,17 @@ fn move_with(
         #[cfg(test)]
         tests::before_link();
         // A link whose reply was lost can be sent again by the NFS client and
-        // then find its own name: the destination already being the pinned
-        // file means the link took effect.
+        // then find its own name; another process may have made that name
+        // too. Either way the destination is a second name for the pinned
+        // file: keep both names, and say the second one was left.
         // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
-        let linked = link_pinned(&pinned, &dst_dir, dst).or_else(|e| {
-            if e.kind() == io::ErrorKind::AlreadyExists
-                && identity_at(&dst_dir, dst).is_ok_and(|now| now == identity(&md))
-            {
-                Ok(())
-            } else {
-                Err(e)
-            }
-        });
+        let linked = link_pinned(&pinned, &dst_dir, dst);
+        if let Err(e) = &linked
+            && e.kind() == io::ErrorKind::AlreadyExists
+            && identity_at(&dst_dir, dst).is_ok_and(|now| now == identity(&md))
+        {
+            return Err(copy_left_behind(io::Error::from_raw_os_error(17), dst));
+        }
         let e = match linked {
             Ok(()) => {
                 let id = identity(&md);
@@ -426,7 +425,7 @@ fn rollback_copy(
     pinned: &File,
 ) -> io::Error {
     if source_exists && unlink_pinned(directory, name, pinned).is_ok() {
-        return error;
+        return super::rolled_back(error);
     }
     let now = identity_at(directory, name);
     let pinned_id = pinned.metadata().ok().map(|md| identity(&md));
@@ -437,7 +436,11 @@ fn rollback_copy(
         Err(e) => e.kind() != io::ErrorKind::NotFound,
         Ok(_) => pinned_id.is_none(),
     };
-    if ours || unknown {
+    if ours {
+        // Still under the name this move made: whatever was asked of that
+        // name never took it, so no lost reply hides a move.
+        copy_left_behind(super::rolled_back(error), name)
+    } else if unknown {
         copy_left_behind(error, name)
     } else {
         error
@@ -1020,8 +1023,17 @@ fn copy_unlink(
                 return Err(io::Error::other("the staging name changed during the move"));
             }
             linux_rename::no_replace_at(directory.as_raw_fd(), name, directory.as_raw_fd(), dst)?;
-        } else {
-            link_pinned(&copy, &directory, dst)?;
+        } else if let Err(e) = link_pinned(&copy, &directory, dst) {
+            // An O_TMPFILE copy has no name for anyone else to link, so the
+            // copy's own inode at the destination can only be this link: one
+            // sent again after its reply was lost (NFS) and refused EEXIST.
+            // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
+            // https://man7.org/linux/man-pages/man2/open.2.html (O_TMPFILE)
+            let ours = e.kind() == io::ErrorKind::AlreadyExists
+                && identity_at(&directory, dst).is_ok_and(|now| now == identity(&ready));
+            if !ours {
+                return Err(e);
+            }
         }
         published = true;
         // Both link and rename can update ctime. Keep the post-sync length
@@ -1836,26 +1848,27 @@ mod tests {
         );
     }
 
-    /// A link sent again after its reply was lost finds its own name. The
-    /// destination already being the pinned file means the link took effect:
-    /// the move finishes with one name. Any other file there is a collision.
+    /// A link that finds the pinned file at the destination (its earlier
+    /// reply lost, or another process's link) keeps both names and says the
+    /// second one was left. Any other file there is a collision.
     #[test]
-    fn a_link_that_finds_its_own_name_finishes_the_move() {
+    fn a_link_that_finds_its_own_file_keeps_both_names() {
         let dir = Scratch::new("link-replayed");
         let from = dir.0.join("source");
         let to = dir.0.join("dest");
         fs::write(&from, b"pinned").unwrap();
         let (src, dst) = (from.clone(), to.clone());
         BEFORE_LINK.set(Some(Box::new(move || fs::hard_link(src, dst).unwrap())));
-        move_with(
+        let err = move_with(
             SourceCheck::unchecked(&from),
             &to,
             None,
             |_, _, _, _| Err(io::ErrorKind::Unsupported.into()),
             |_| Ok(()),
         )
-        .expect("the move finishes");
-        assert!(!from.exists());
+        .unwrap_err();
+        assert!(super::super::is_copy_left_behind(&err), "{err}");
+        assert_eq!(fs::read(&from).unwrap(), b"pinned");
         assert_eq!(fs::read(&to).unwrap(), b"pinned");
 
         let other = dir.0.join("other-source");
@@ -1873,6 +1886,43 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(fs::read(&other).unwrap(), b"mine");
         assert_eq!(fs::read(&taken).unwrap(), b"theirs");
+    }
+
+    /// Rollback that finds its own copy under the name and removes it shows
+    /// the rename or link never took that name: the lost-reply mark goes.
+    #[test]
+    fn a_copy_rolled_back_clears_the_lost_reply() {
+        let dir = Scratch::new("rolled-back");
+        let name = OsStr::new("copy");
+        fs::write(dir.0.join(name), b"copy").unwrap();
+        let directory = File::open(&dir.0).unwrap();
+        let pinned = File::open(dir.0.join(name)).unwrap();
+        let error = rollback_copy(
+            super::super::reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            true,
+            &directory,
+            name,
+            &pinned,
+        );
+        assert!(!super::super::move_outcome_may_be_hidden(&error), "{error}");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(!dir.0.join(name).exists());
+
+        // Still ours but kept (the source is gone): reported, and its cause
+        // is no longer a lost reply.
+        fs::write(dir.0.join(name), b"copy").unwrap();
+        let pinned = File::open(dir.0.join(name)).unwrap();
+        let error = rollback_copy(
+            super::super::reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            false,
+            &directory,
+            name,
+            &pinned,
+        );
+        assert!(super::super::is_copy_left_behind(&error), "{error}");
+        let cause = super::super::without_copy_left(error);
+        assert!(!super::super::move_outcome_may_be_hidden(&cause), "{cause}");
+        assert!(dir.0.join(name).exists());
     }
 
     #[test]

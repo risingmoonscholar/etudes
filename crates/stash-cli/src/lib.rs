@@ -2573,15 +2573,11 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         && journal_is_fully_undone(&j)
         && etude_core::apply::has_undo_work(&j, &sl)
     {
-        let folder = etude_core::apply::has_folder_to_remove(&j, &sl);
         if let Some(code) = remove_left_folder(&mut j, &sl, "nothing is left to restore, but") {
             return code;
         }
-        if folder {
-            println!("\nNothing to restore. The empty folder this stash made is removed.");
-        } else {
-            println!("\nNothing to restore. Every item is back where it was.");
-        }
+        // A finished record's only undo work is the empty folder it made.
+        println!("\nNothing to restore. The empty folder this stash made is removed.");
         etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
         return ExitCode::from(1);
     }

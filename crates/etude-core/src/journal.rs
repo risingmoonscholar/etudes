@@ -2016,6 +2016,7 @@ pub fn is_finished(j: &Journal) -> bool {
         && crate::apply::unrecorded_moves(j) == 0
         && !crate::apply::has_interrupted_stage(j)
         && !crate::apply::open_entry_to_settle(j)
+        && !crate::apply::has_unreadable_destination(j)
 }
 
 /// Delete `tool`'s records older than [`TTL_DAYS`] that are finished (see
