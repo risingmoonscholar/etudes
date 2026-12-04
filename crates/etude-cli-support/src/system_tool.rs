@@ -134,6 +134,10 @@ pub struct ResolvedTool {
     /// or [`resolve`]; `None` for non-`tar` tools or unchecked `resolve_in_dirs`
     /// results.
     pub tar_flavor: Option<TarFlavor>,
+    /// True when `unzip -v` lists `UNICODE_SUPPORT`, set by
+    /// [`check_compatibility`]. Such a build takes `-UU`; see
+    /// [`ResolvedTool::unzip_name_args`].
+    pub unzip_unicode: bool,
 }
 
 impl ResolvedTool {
@@ -143,6 +147,31 @@ impl ResolvedTool {
         let mut command = Command::new(&self.path);
         apply_fixed_env(&mut command);
         command
+    }
+
+    /// Options that make `unzip` and `unzip -Z` use each member's stored name
+    /// bytes: `-UU` for a build with `UNICODE_SUPPORT`, nothing otherwise.
+    ///
+    /// Info-ZIP UnZip 6.0 with `UNICODE_SUPPORT`, as Debian and Ubuntu build
+    /// it, takes the name of a member marked UTF-8 (flag bit 11) from its
+    /// UTF-8 form and, when the locale's codeset is not UTF-8, converts it to
+    /// the locale's character set (`fileio.c` lines 2337-2380 in Ubuntu's
+    /// 6.0-29ubuntu1). In `C` that writes `café.txt` as `caf#U00e9.txt`, and
+    /// `unzip -Z` lists it the same way, so the audit agrees with the wrong
+    /// name. `-UU` turns the Unicode handling off (`U_flag` 2: "ignore any
+    /// Unicode fields" in `unzip -h`; accepted in ZipInfo mode at `zipinfo.c`
+    /// line 612), so the stored bytes are used, as they are for a member not
+    /// marked UTF-8.
+    ///
+    /// Running in `C.UTF-8` instead is wrong on Ubuntu 22.04 and 24.04: their
+    /// iconv patch maps a UTF-8 codeset to CP866 for names from DOS, OS/2 and
+    /// NTFS hosts (`unix/unix.c` `dos_charset_map` in 6.0-28ubuntu4.1), so
+    /// `café.txt` from Windows became `caf├й.txt`. Measured on Ubuntu 22.04,
+    /// 24.04 and 26.04, Debian 13, Alpine 3.22 and Fedora 45: under `C`, `-UU`
+    /// gave the stored bytes, or the same result as without it, in every case.
+    /// macOS `unzip` is built without `UNICODE_SUPPORT` and has no `-U`.
+    pub fn unzip_name_args(&self) -> &'static [&'static str] {
+        if self.unzip_unicode { &["-UU"] } else { &[] }
     }
 }
 
@@ -167,9 +196,6 @@ impl ResolvedTool {
 ///   `ZIPINFOOPT`.
 /// - GNU coreutils v9.7 `df` (`src/df.c` lines 1722–1725): `DF_BLOCK_SIZE`,
 ///   `POSIXLY_CORRECT`, plus gnulib `BLOCK_SIZE` and `BLOCKSIZE`.
-///
-/// `unpack` runs `unzip` on Linux with `LC_ALL=C.UTF-8` in place of `C`, so
-/// names marked UTF-8 keep their bytes (see its `tool_locale`).
 ///
 /// `LC_ALL=C` is kept because `unpack` parses ASCII 3-letter month names from
 /// bsdtar (`Jan  1  2024`), decodes C-locale tar listing escapes, matches
@@ -344,6 +370,7 @@ pub fn resolve_in_dirs(
             canonical,
             is_busybox,
             tar_flavor: None,
+            unzip_unicode: false,
         });
     }
 
@@ -457,8 +484,8 @@ fn tar_flavor_cache() -> &'static Mutex<HashMap<ToolProbeKey, Result<TarFlavor, 
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn unzip_compat_cache() -> &'static Mutex<HashMap<ToolProbeKey, Result<(), &'static str>>> {
-    static CACHE: OnceLock<Mutex<HashMap<ToolProbeKey, Result<(), &'static str>>>> =
+fn unzip_compat_cache() -> &'static Mutex<HashMap<ToolProbeKey, Result<bool, &'static str>>> {
+    static CACHE: OnceLock<Mutex<HashMap<ToolProbeKey, Result<bool, &'static str>>>> =
         OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -511,7 +538,9 @@ fn probe_tar_flavor(resolved: &ResolvedTool) -> Result<TarFlavor, ToolError> {
     })
 }
 
-fn probe_unzip_compat(resolved: &ResolvedTool) -> Result<(), ToolError> {
+/// Identify Info-ZIP `unzip` from `unzip -v`, and return whether the build
+/// lists `UNICODE_SUPPORT` among its compilation options.
+fn probe_unzip_compat(resolved: &ResolvedTool) -> Result<bool, ToolError> {
     const NOT_INFO_ZIP: &str = "is not Info-ZIP unzip (unpack needs Info-ZIP's -Z and -Z1 flags to inspect archives before extraction)";
     let key = ToolProbeKey::for_path(&resolved.path);
     if let Some(ref k) = key
@@ -526,12 +555,12 @@ fn probe_unzip_compat(resolved: &ResolvedTool) -> Result<(), ToolError> {
     }
 
     let output = resolved.command().arg("-v").stdin(Stdio::null()).output();
-    let verdict: Result<(), &'static str> = match output {
+    let verdict: Result<bool, &'static str> = match output {
         Ok(out) if out.status.success() => {
             let stdout = String::from_utf8_lossy(&out.stdout);
             let first_line = stdout.lines().next().unwrap_or("");
             if identify_unzip_version_line(first_line) {
-                Ok(())
+                Ok(unzip_lists_unicode_support(&stdout))
             } else {
                 Err(NOT_INFO_ZIP)
             }
@@ -599,9 +628,21 @@ pub fn check_compatibility(tool: SystemTool, resolved: &mut ResolvedTool) -> Res
             resolved.tar_flavor = Some(flavor);
             Ok(())
         }
-        SystemTool::Unzip => probe_unzip_compat(resolved),
+        SystemTool::Unzip => {
+            resolved.unzip_unicode = probe_unzip_compat(resolved)?;
+            Ok(())
+        }
         SystemTool::Gzip | SystemTool::Bzip2 | SystemTool::Xz | SystemTool::Df => Ok(()),
     }
+}
+
+/// True when `unzip -v` output lists `UNICODE_SUPPORT` as a compilation
+/// option: a line that starts with it, after indentation (`unzip.c`
+/// `show_version_info`, "UnZip special compilation options").
+pub fn unzip_lists_unicode_support(version_output: &str) -> bool {
+    version_output
+        .lines()
+        .any(|line| line.trim_start().starts_with("UNICODE_SUPPORT"))
 }
 
 fn path_is_busybox(path: &Path) -> bool {
@@ -930,6 +971,25 @@ mod tests {
         #[cfg(target_os = "linux")]
         assert!(msg.contains("apk add unzip"), "{msg}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unicode_support_is_read_from_the_compilation_options() {
+        // Ubuntu 26.04's 6.0-29ubuntu1 `unzip -v`, abridged.
+        let debian = "UnZip 6.00 of 20 April 2009, by Debian. Original by Info-ZIP.\n\
+            UnZip special compilation options:\n\
+            \x20       ACORN_FTYPE_NFS\n\
+            \x20       UNICODE_SUPPORT [wide-chars, char coding: other] (handle UTF-8 paths)\n\
+            \x20       LARGE_FILE_SUPPORT (large files over 2 GiB supported)\n";
+        assert!(unzip_lists_unicode_support(debian));
+        // macOS lists no UNICODE_SUPPORT; a name that only mentions it is not one.
+        let macos = "UnZip 6.00 of 20 April 2009, by Info-ZIP.\n\
+            UnZip special compilation options:\n\
+            \x20       LARGE_FILE_SUPPORT (large files over 2 GiB supported)\n\
+            UnZip and ZipInfo environment options:\n\
+            \x20          UNZIP:  [none]\n";
+        assert!(!unzip_lists_unicode_support(macos));
+        assert!(!unzip_lists_unicode_support("  NO_UNICODE_SUPPORT\n"));
     }
 
     #[test]
