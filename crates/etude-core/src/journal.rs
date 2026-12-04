@@ -848,6 +848,17 @@ pub(crate) fn retire_planned_through(
     held: &fs::File,
 ) -> Result<(), JournalError> {
     let journal = Journal::load_sealed_exact(tool, id, sealer)?;
+    if journal.progress_tail_damaged {
+        // A frame cut short at the end would swallow the frames written
+        // after it: cut the record back to its last whole frame first. The
+        // name is this run's while it holds the record, so the bytes read
+        // through it are the open file's.
+        let raw = fs::read(journal.path()?).map_err(JournalError::Io)?;
+        let end = intact_frames_end(&raw).ok_or(JournalError::Malformed(
+            "journal damaged: base record cut short",
+        ))?;
+        held.set_len(end as u64).map_err(JournalError::Io)?;
+    }
     let mut writer = ProgressWriter {
         file: held.try_clone().map_err(JournalError::Io)?,
     };
@@ -857,6 +868,23 @@ pub(crate) fn retire_planned_through(
         }
     }
     writer.finish()
+}
+
+/// The length of a framed record up to the end of its last whole frame: the
+/// base frame, then each progress frame whose length prefix and body are
+/// both there. `None` if the base frame itself is cut short.
+fn intact_frames_end(raw: &[u8]) -> Option<usize> {
+    let frame_end = |offset: usize| {
+        let prefix = raw.get(offset..offset + 4)?;
+        let len = u32::from_le_bytes(prefix.try_into().ok()?) as usize;
+        let end = offset.checked_add(4)?.checked_add(len)?;
+        (end <= raw.len()).then_some(end)
+    };
+    let mut offset = frame_end(0)?;
+    while let Some(end) = frame_end(offset) {
+        offset = end;
+    }
+    Some(offset)
 }
 
 fn append_progress(
@@ -3108,6 +3136,89 @@ mod tests {
             .expect("a record that could not be removed keeps its ID");
         drop(failure);
         let mut journal = Journal::load_sealed("refusalfixedname", &id, &seal).unwrap();
+        let states: Vec<EntryState> = journal.entries.iter().map(|e| e.state).collect();
+        let undo = crate::apply::undo(&mut journal, &seal);
+        assert_eq!(undo.restored, 0, "undo moved a file this run never moved");
+        assert!(
+            states.iter().all(|state| *state == EntryState::Held),
+            "{states:?}"
+        );
+        assert!(won.is_file(), "the winner's file left its place");
+    }
+
+    /// The same with a frame cut short at the end of the record: the held
+    /// frames must not land behind it, where a reader cannot reach them.
+    #[test]
+    fn a_torn_tail_is_cut_back_before_the_held_frames() {
+        // Fails as many seals as it is told to, then seals again: every
+        // try of the refusal fails, and anything after it would succeed.
+        struct SwitchSeal(std::sync::atomic::AtomicUsize);
+        impl Sealer for SwitchSeal {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                use std::sync::atomic::Ordering::SeqCst;
+                // One thread seals here, so a load and a store are enough.
+                let left = self.0.load(SeqCst);
+                if left > 0 {
+                    self.0.store(left - 1, SeqCst);
+                    Err("injected seal failure")
+                } else {
+                    Ok(plain.to_vec())
+                }
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("refusal_torn_tail", "txt");
+        let plan = scene.move_plan();
+        let folder = plan.root.join("Collected");
+        let won = folder.join(scene.sources[0].file_name().unwrap());
+        let seal = SwitchSeal(std::sync::atomic::AtomicUsize::new(0));
+        let mut winner = |index: usize, path: &Path| {
+            if index == 0 {
+                // Another run moves the file first; the three tries of the
+                // refusal that follows all fail.
+                fs::rename(path, &won).unwrap();
+                seal.0.store(3, std::sync::atomic::Ordering::SeqCst);
+                test_hooks::REMOVAL_FAILS.with(|fails| fails.set(true));
+                // A frame cut short: two bytes of a length prefix.
+                let record = fs::read_dir(scene.dir.join("state"))
+                    .unwrap()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .find(|path| path.extension().is_some_and(|ext| ext == "journal"))
+                    .unwrap();
+                fs::OpenOptions::new()
+                    .append(true)
+                    .open(record)
+                    .unwrap()
+                    .write_all(&[0x30, 0x00])
+                    .unwrap();
+            }
+        };
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &plan,
+            "refusaltorntail",
+            Some(&seal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut winner),
+                ..Default::default()
+            },
+        )
+        .expect_err("the beaten apply must not succeed");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("a record that could not be removed keeps its ID");
+        drop(failure);
+        let mut journal = Journal::load_sealed("refusaltorntail", &id, &seal).unwrap();
         let states: Vec<EntryState> = journal.entries.iter().map(|e| e.state).collect();
         let undo = crate::apply::undo(&mut journal, &seal);
         assert_eq!(undo.restored, 0, "undo moved a file this run never moved");

@@ -2278,14 +2278,13 @@ fn select_waiting(
 /// Whether a record this pop waited on is now restored by the pop that held it,
 /// fits what was asked, and is what this pop would have restored: the choice
 /// made after the wait is that record, nothing, or an older stash, which this
-/// pop was never asked to reach. `Some(true)` when that record ended refused:
-/// the stash it describes never moved anything.
+/// pop was never asked to reach.
 fn restored_while_waiting(
     selector: &batches::Selector,
     chosen: Option<&etude_core::Journal>,
     started: u128,
     sl: &dyn etude_core::journal::Sealer,
-) -> Option<bool> {
+) -> Option<Waited> {
     let root = match selector {
         batches::Selector::Root(path) | batches::Selector::Latest(Some(path)) => {
             path.canonicalize().ok()
@@ -2315,20 +2314,45 @@ fn restored_while_waiting(
         let journal = etude_core::Journal::load_sealed_exact("stash", id, sl)
             .ok()
             .filter(|journal| fits(journal) && journal_is_fully_undone(journal))?;
-        let refused = journal.summary().state == etude_core::journal::JournalState::Refused;
-        // A refused record that still names an empty folder stash made is
-        // left to the pop below, which removes that folder under the hold.
-        (!(refused && etude_core::apply::has_undo_work(&journal, sl))).then_some(refused)
+        if journal.summary().state != etude_core::journal::JournalState::Refused {
+            return Some(Waited::Restored);
+        }
+        let folder_left = etude_core::apply::has_undo_work(&journal, sl);
+        // The pop below removes that folder under the hold, but only for the
+        // record it chose. A pop by folder or --latest never chooses a
+        // refused record, and must not go on to an older stash instead.
+        if folder_left && chosen.is_some_and(|chosen| chosen.id == journal.id) {
+            return None;
+        }
+        Some(Waited::Refused {
+            folder_left_by: folder_left.then_some(journal.id),
+        })
     })
+}
+
+/// How the record a pop waited on ended, when the pop has nothing to restore.
+#[derive(Debug, PartialEq, Eq)]
+enum Waited {
+    /// Another pop restored it.
+    Restored,
+    /// That stash was refused and moved nothing. If it still names the empty
+    /// folder it made, the ID of its record, whose pop removes that folder.
+    Refused { folder_left_by: Option<String> },
 }
 
 /// Nothing to restore, because another pop restored this stash while this one
 /// waited for it, or because the stash this pop waited on ended refused.
-fn restored_by_another_pop(refused: bool) -> ExitCode {
-    if refused {
-        println!("\nNothing to restore. That `stash` moved nothing.");
-    } else {
-        println!("\nNothing to restore. Another `stash pop` restored this stash.");
+fn restored_by_another_pop(waited: Waited) -> ExitCode {
+    match waited {
+        Waited::Restored => {
+            println!("\nNothing to restore. Another `stash pop` restored this stash.")
+        }
+        Waited::Refused { folder_left_by } => {
+            println!("\nNothing to restore. That `stash` moved nothing.");
+            if let Some(id) = folder_left_by {
+                println!("To remove the empty folder it made, run: stash pop --id {id}");
+            }
+        }
     }
     etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
     ExitCode::from(1)
@@ -2402,8 +2426,8 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
             if !matches!(selector, batches::Selector::Id(_))
                 && batches::creation(&journal.id).is_some_and(|created| created > started) =>
         {
-            if let Some(refused) = restored_while_waiting(&selector, None, started, &sl) {
-                return restored_by_another_pop(refused);
+            if let Some(waited) = restored_while_waiting(&selector, None, started, &sl) {
+                return restored_by_another_pop(waited);
             }
             eprintln!(
                 "stash: the stash this pop would restore now was made after this pop started, so nothing was restored.\n\
@@ -2421,8 +2445,8 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         Ok(chosen) => restored_while_waiting(&selector, chosen.as_ref(), started, &sl),
         Err(_) => None,
     };
-    if let Some(refused) = waited {
-        return restored_by_another_pop(refused);
+    if let Some(waited) = waited {
+        return restored_by_another_pop(waited);
     }
     let mut j = match chosen {
         Ok(Some(journal)) => journal,
@@ -2493,7 +2517,9 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
                 return fail(etude_cli_support::reason::Code::JournalWriteFailed);
             }
         }
-        return restored_by_another_pop(true);
+        return restored_by_another_pop(Waited::Refused {
+            folder_left_by: None,
+        });
     }
     let due = match batches::due(&j) {
         Ok(value) => value,
@@ -2529,7 +2555,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     }
     if journal_is_fully_undone(&j) {
         if had_work {
-            return restored_by_another_pop(false);
+            return restored_by_another_pop(Waited::Restored);
         } else {
             println!("\nNothing to restore. This stash was already popped.");
         }
@@ -5301,8 +5327,8 @@ mod tests {
     }
 
     /// A pop that waited on a stash which ended refused, but still names an
-    /// empty folder it made, does not stop at "moved nothing": the pop goes
-    /// on to remove that folder under its hold.
+    /// empty folder it made, goes on to remove that folder when it chose that
+    /// record. A pop that did not choose it stops and says how to remove it.
     #[test]
     fn a_waited_on_refused_stash_with_a_folder_is_left_to_the_pop() {
         let _g = lock();
@@ -5335,11 +5361,18 @@ mod tests {
             .save_sealed(&TestSeal)
             .expect("rewritten as refused");
         WAITED_ON.lock().unwrap().push(report.journal_id.clone());
-        let selector = batches::Selector::Id(report.journal_id.clone());
-        let with_folder = restored_while_waiting(&selector, None, u128::MAX, &TestSeal);
+        // By ID, the pop chose that record, so it goes on and removes the
+        // folder under its hold.
+        let by_id = batches::Selector::Id(report.journal_id.clone());
+        let chosen_by_id = restored_while_waiting(&by_id, Some(&refused), u128::MAX, &TestSeal);
+        // By folder, the pop never chooses a refused record: it stops, and
+        // names the pop that removes the folder, rather than reaching on to
+        // an older stash or saying nothing is stashed.
+        let by_folder = batches::Selector::Root(root.clone());
+        let not_chosen = restored_while_waiting(&by_folder, None, u128::MAX, &TestSeal);
         let holding = refused.created_directories[0].path.clone();
         std::fs::remove_dir(&holding).expect("empty folder");
-        let without_folder = restored_while_waiting(&selector, None, u128::MAX, &TestSeal);
+        let without_folder = restored_while_waiting(&by_id, Some(&refused), u128::MAX, &TestSeal);
 
         WAITED_ON
             .lock()
@@ -5347,8 +5380,20 @@ mod tests {
             .retain(|id| id != &report.journal_id);
         let _ = std::fs::remove_dir_all(&base);
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
-        assert_eq!(with_folder, None, "the folder's cleanup was skipped");
-        assert_eq!(without_folder, Some(true));
+        assert_eq!(chosen_by_id, None, "the folder's cleanup was skipped");
+        assert_eq!(
+            not_chosen,
+            Some(Waited::Refused {
+                folder_left_by: Some(report.journal_id.clone())
+            }),
+            "a pop by folder went on past the refused stash"
+        );
+        assert_eq!(
+            without_folder,
+            Some(Waited::Refused {
+                folder_left_by: None
+            })
+        );
     }
 
     #[test]
