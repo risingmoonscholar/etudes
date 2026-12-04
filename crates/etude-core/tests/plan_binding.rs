@@ -1645,6 +1645,18 @@ fn a_copy_left_under_its_stage_name_stops_before_its_entry() {
     });
     assert!(!bound.groups[0].members.is_empty());
     assert_eq!(journal.metadata.stopped_before, Some(1));
+
+    // The rename that publishes the stage lost its reply, and the stage could
+    // not be looked at: the copy may have reached the destination, so the
+    // entry stays open for recovery.
+    let fixture = Fixture::new();
+    let (_, _, journal) = record_of_a_failed_first_move(&fixture, |_| {
+        apply::copy_left_behind_for_tests(
+            apply::reply_may_be_lost_for_tests(std::io::Error::from_raw_os_error(5)),
+            std::ffi::OsStr::new(".etudes-stage-test"),
+        )
+    });
+    assert_eq!(journal.metadata.stopped_before, Some(1));
 }
 
 /// A run whose first move got no reply (a timeout) left that entry open.
@@ -1670,6 +1682,9 @@ fn an_open_entry_at_its_origin_is_undo_work_and_undo_settles_it() {
         etude_core::journal::EntryState::Planned
     );
     assert!(apply::has_undo_work(&journal, &TagSeal));
+    // Not finished either: a stash like it is still listed, and a pop that
+    // waited on it does not say another pop restored it.
+    assert!(!etude_core::journal::is_finished(&journal));
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
     assert_eq!(undo.restored, 0);
@@ -1735,4 +1750,173 @@ fn an_open_entry_is_not_settled_on_an_unreadable_destination_or_a_changed_origin
         journal.entries[0].state,
         etude_core::journal::EntryState::Planned
     );
+}
+
+/// One file under both names of the first open entry: a link-then-unlink move
+/// cut off between the two (macOS heals it). Undo by id must find that work.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_open_entry_under_both_names_is_undo_work() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-open-both-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    let e = journal.entries[0].clone();
+    std::fs::create_dir_all(e.to.parent().unwrap()).unwrap();
+    std::fs::hard_link(&e.from, &e.to).unwrap();
+    // Keep the folder from reading as an empty one to remove.
+    std::fs::write(e.to.parent().unwrap().join("kept.txt"), b"kept").unwrap();
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert!(!e.to.exists(), "the second name was removed");
+    assert!(e.from.is_file());
+    assert!(!apply::has_undo_work(&journal, &TagSeal));
+}
+
+/// The first move landed and its record did not, and the file at the
+/// destination has changed since. Undo leaves it and says so, rather than
+/// reporting success with the entry still open.
+#[cfg(unix)]
+#[test]
+fn a_changed_file_at_an_unrecorded_destination_is_reported() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-open-changed-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    let e = journal.entries[0].clone();
+    std::fs::create_dir_all(e.to.parent().unwrap()).unwrap();
+    std::fs::rename(&e.from, &e.to).unwrap();
+    std::fs::write(&e.to, b"edited since, and longer than before").unwrap();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_changed, vec![e.to.clone()]);
+    assert!(e.to.is_file(), "the changed file was left");
+}
+
+/// A moved file whose destination folder cannot be searched is not gone. With
+/// a matching copy at the origin, undo must not write the move off as undone:
+/// it stops, and the entry still reads moved.
+#[cfg(unix)]
+#[test]
+fn an_unsearchable_destination_does_not_mark_a_move_undone() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state =
+        std::env::temp_dir().join(format!("etudes-moved-unsearchable-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let report = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults::default(),
+    )
+    .expect("the apply moves");
+    let mut journal =
+        etude_core::journal::Journal::load_sealed("test", &report.journal_id, &TagSeal).unwrap();
+    let e = journal.entries[0].clone();
+    assert!(e.is_moved());
+    // A copy of the moved file, times and all, at its origin.
+    std::fs::copy(&e.to, &e.from).unwrap();
+    let modified = std::fs::metadata(&e.to).unwrap().modified().unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&e.from)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    let folder = e.to.parent().unwrap().to_path_buf();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let searchable = e.to.symlink_metadata().is_ok();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if searchable {
+        // Run with privilege that searches any folder: nothing to show.
+        return;
+    }
+    assert!(
+        undo.error.is_some(),
+        "undo went on past a folder it could not search"
+    );
+    assert!(
+        journal.entries[0].is_moved(),
+        "{:?}",
+        journal.entries[0].state
+    );
+}
+
+/// A crash left every entry open, with no stop on record. The first open
+/// entry's file is gone from both places, and a file sits at a later entry's
+/// destination with its origin gone. Undo cannot settle either, and must say
+/// what it left instead of reporting success with the record still open.
+#[cfg(unix)]
+#[test]
+fn a_later_unrecorded_move_that_undo_passes_over_is_reported() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-passed-over-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let mut crash = |_: usize, _: &std::path::Path| panic!("crash before the first move");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply::apply_bound_with_faults_for_tests(
+            &bound,
+            &Fixture::context(),
+            Some(&TagSeal),
+            apply::ApplyFaults {
+                before_rename: Some(&mut crash),
+                ..Default::default()
+            },
+        )
+    }));
+    assert!(crashed.is_err(), "the hook stopped the apply");
+    let mut journal = etude_core::journal::Journal::latest_sealed("test", &TagSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, None);
+    let (first, later) = (journal.entries[0].clone(), journal.entries[1].clone());
+    std::fs::remove_file(&first.from).unwrap();
+    std::fs::create_dir_all(later.to.parent().unwrap()).unwrap();
+    std::fs::rename(&later.from, &later.to).unwrap();
+    assert_eq!(apply::unrecorded_moves(&journal), 1);
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(undo.skipped_changed, vec![later.to.clone()]);
+    assert!(later.to.is_file(), "the file was left");
 }

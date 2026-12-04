@@ -170,7 +170,20 @@ fn move_with(
         check_unlink_directory(&dst_dir, md.uid())?;
         #[cfg(test)]
         tests::before_link();
-        let e = match link_pinned(&pinned, &dst_dir, dst) {
+        // A link whose reply was lost can be sent again by the NFS client and
+        // then find its own name: the destination already being the pinned
+        // file means the link took effect.
+        // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
+        let linked = link_pinned(&pinned, &dst_dir, dst).or_else(|e| {
+            if e.kind() == io::ErrorKind::AlreadyExists
+                && identity_at(&dst_dir, dst).is_ok_and(|now| now == identity(&md))
+            {
+                Ok(())
+            } else {
+                Err(e)
+            }
+        });
+        let e = match linked {
             Ok(()) => {
                 let id = identity(&md);
                 let result = super::supported_directory_sync(sync_link(&directory))
@@ -472,7 +485,7 @@ fn link_pinned(pinned: &File, parent: &File, dst: &OsStr) -> io::Result<()> {
         {
             Ok(())
         } else {
-            Err(io::Error::last_os_error())
+            Err(super::reply_may_be_lost(io::Error::last_os_error()))
         }
     };
     with_proc_fallback(link(pinned, c"", AT_EMPTY_PATH), || {
@@ -1821,6 +1834,45 @@ mod tests {
                 .raw_os_error(),
             Some(17)
         );
+    }
+
+    /// A link sent again after its reply was lost finds its own name. The
+    /// destination already being the pinned file means the link took effect:
+    /// the move finishes with one name. Any other file there is a collision.
+    #[test]
+    fn a_link_that_finds_its_own_name_finishes_the_move() {
+        let dir = Scratch::new("link-replayed");
+        let from = dir.0.join("source");
+        let to = dir.0.join("dest");
+        fs::write(&from, b"pinned").unwrap();
+        let (src, dst) = (from.clone(), to.clone());
+        BEFORE_LINK.set(Some(Box::new(move || fs::hard_link(src, dst).unwrap())));
+        move_with(
+            SourceCheck::unchecked(&from),
+            &to,
+            None,
+            |_, _, _, _| Err(io::ErrorKind::Unsupported.into()),
+            |_| Ok(()),
+        )
+        .expect("the move finishes");
+        assert!(!from.exists());
+        assert_eq!(fs::read(&to).unwrap(), b"pinned");
+
+        let other = dir.0.join("other-source");
+        fs::write(&other, b"mine").unwrap();
+        let taken = dir.0.join("taken");
+        fs::write(&taken, b"theirs").unwrap();
+        let err = move_with(
+            SourceCheck::unchecked(&other),
+            &taken,
+            None,
+            |_, _, _, _| Err(io::ErrorKind::Unsupported.into()),
+            |_| Ok(()),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&other).unwrap(), b"mine");
+        assert_eq!(fs::read(&taken).unwrap(), b"theirs");
     }
 
     #[test]

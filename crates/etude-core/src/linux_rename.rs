@@ -186,7 +186,7 @@ pub(crate) fn no_replace_at(
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(crate::apply::reply_may_be_lost(io::Error::last_os_error()))
     }
 }
 
@@ -205,11 +205,13 @@ mod tests {
     #[test]
     fn a_fallback_link_whose_reply_may_be_lost_is_not_taken_for_a_refusal() {
         let einval = || io::Error::from_raw_os_error(22);
-        // EIO and a timeout may hide a link that took effect.
-        let eio = link_error(einval(), io::Error::from_raw_os_error(5));
-        assert_eq!(eio.raw_os_error(), Some(5));
-        let timed_out = link_error(einval(), io::Error::from(io::ErrorKind::TimedOut));
+        // EIO and a timeout from the link may hide a link that took effect.
+        let lost = |error| crate::apply::reply_may_be_lost(error);
+        let eio = link_error(einval(), lost(io::Error::from_raw_os_error(5)));
+        assert!(crate::apply::move_outcome_may_be_hidden(&eio), "{eio}");
+        let timed_out = link_error(einval(), lost(io::Error::from(io::ErrorKind::TimedOut)));
         assert_eq!(timed_out.kind(), io::ErrorKind::TimedOut);
+        assert!(crate::apply::move_outcome_may_be_hidden(&timed_out));
         // A link the system refused keeps the rename's EINVAL.
         let eperm = link_error(einval(), io::Error::from_raw_os_error(1));
         assert_eq!(eperm.raw_os_error(), Some(22));

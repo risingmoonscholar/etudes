@@ -142,7 +142,13 @@ fn copy_left_behind(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
     io::Error::new(error.kind(), CopyLeftBehind(error, leaf.to_owned()))
 }
 
-/// True when a failed move left a copy or a second name at its destination.
+/// `error` as the rename or link that makes a move would return it: marked
+/// when its reply may have been lost. For tests.
+#[doc(hidden)]
+pub fn reply_may_be_lost_for_tests(error: io::Error) -> io::Error {
+    reply_may_be_lost(error)
+}
+
 /// A move error that says it left a copy under `leaf` in the destination's
 /// folder, as a failed cross-volume move reports one. For tests.
 #[doc(hidden)]
@@ -150,10 +156,16 @@ pub fn copy_left_behind_for_tests(error: io::Error, leaf: &std::ffi::OsStr) -> i
     copy_left_behind(error, leaf)
 }
 
+/// True when a failed move left a copy or a second name at its destination.
 pub fn is_copy_left_behind(error: &io::Error) -> bool {
     error
         .get_ref()
         .is_some_and(|inner| inner.is::<CopyLeftBehind>())
+}
+
+/// Why a move that left a copy failed.
+fn copy_left_cause(error: &io::Error) -> Option<&io::Error> {
+    Some(&error.get_ref()?.downcast_ref::<CopyLeftBehind>()?.0)
 }
 
 fn left_copy_path(error: &io::Error, destination: &Path) -> Option<PathBuf> {
@@ -1253,7 +1265,8 @@ fn apply_plan_with_structured_progress(
                 .as_mut()
                 .and_then(|hook| hook(i, &from))
             {
-                Err(err)
+                // As if the move's own rename had failed this way.
+                Err(reply_may_be_lost(err))
             } else if faults.force_link_unlink {
                 let after_link = || {
                     if let Some(hook) = faults.after_hard_link.as_mut() {
@@ -1275,9 +1288,12 @@ fn apply_plan_with_structured_progress(
                 Err(error) if is_copy_left_behind(&error) => {
                     copy_left = left_copy_path(&error, &to);
                     // A copy left under its private stage name never reached
-                    // the destination: the item stayed, so recovery stops
-                    // before this entry.
-                    if copy_left.as_deref() != Some(to.as_path()) {
+                    // the destination, unless the rename that publishes it
+                    // lost its reply: otherwise the item stayed, so recovery
+                    // stops before this entry.
+                    if copy_left.as_deref() != Some(to.as_path())
+                        && !copy_left_cause(&error).is_some_and(move_outcome_may_be_hidden)
+                    {
                         stop_before = i;
                     }
                     return Err(ApplyError::Io(left_copy_reason(error)));
@@ -2549,15 +2565,50 @@ fn folder_changed() -> io::Error {
     io::Error::other(FolderChanged)
 }
 
-/// Whether a failed move may have taken effect without saying so: an error
+/// Whether a failed move may have taken effect without saying so: the rename
+/// or link that makes the move (or publishes its copy) failed with an error
 /// that can stand for a reply lost on the way back (EIO, a timeout, a dropped
-/// or stale network connection). Any other error from the move is a refusal
-/// before it changed anything: the system's, or one of ours (a check before
-/// a copy, say). A step that fails after the item reached the destination
-/// takes it back or reports the copy it left, so it never comes here as a
-/// bare error. Gone at the source or taken at the destination are refusals
-/// too.
+/// or stale network connection). Those calls mark such an error with
+/// [`reply_may_be_lost`]; nothing else does. Any other error from a move is a
+/// refusal before it changed anything: the system's, or one of ours, or a
+/// failed look at the source or a folder before the rename was asked for (an
+/// EIO there is not a lost reply to a move). A step that fails after the item
+/// reached the destination takes it back or reports the copy it left, so it
+/// never comes here as a bare error.
 pub(crate) fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ReplyMayBeLost>())
+}
+
+/// A rename or link that makes a move failed in a way that can hide whether it
+/// took effect. Wraps the system's error, which it displays as is.
+#[derive(Debug)]
+struct ReplyMayBeLost(io::Error);
+
+impl std::fmt::Display for ReplyMayBeLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ReplyMayBeLost {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Mark an error from the rename or link that makes a move when it can stand
+/// for a lost reply, so the run leaves that move open for recovery. Only those
+/// calls use this.
+pub(crate) fn reply_may_be_lost(error: io::Error) -> io::Error {
+    if move_outcome_may_be_hidden(&error) || !lost_reply(&error) {
+        return error;
+    }
+    io::Error::new(error.kind(), ReplyMayBeLost(error))
+}
+
+fn lost_reply(error: &io::Error) -> bool {
     use io::ErrorKind as K;
     if matches!(
         error.kind(),
@@ -2966,7 +3017,7 @@ fn rename_excl_at(
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(reply_may_be_lost(io::Error::last_os_error()))
     }
 }
 
@@ -3338,7 +3389,16 @@ fn link_unlink_at(
                 0,
             )
         };
-        if rc == 0 {
+        // A link whose reply was lost can be sent again by a network client
+        // and then find its own name: the destination already the source's
+        // file means the link took effect.
+        // https://man7.org/linux/man-pages/man2/link.2.html (BUGS: NFS)
+        let failed = (rc != 0).then(io::Error::last_os_error);
+        let linked = failed.as_ref().is_none_or(|error| {
+            error.raw_os_error() == Some(at::EEXIST)
+                && identity_at(folder, leaf).is_ok_and(|now| now == metadata.identity())
+        });
+        if linked {
             if let Err(error) = unlink_at(from_folder, from_leaf) {
                 // The new name is a second name for the source. Remove it
                 // only while the source still has its own.
@@ -3349,11 +3409,11 @@ fn link_unlink_at(
             }
             return Ok(Method::Rename);
         }
-        let error = io::Error::last_os_error();
+        let error = failed.unwrap_or_else(io::Error::last_os_error);
         // EXDEV, or ENOTSUP from a filesystem with no hard links at all
         // (exFAT, issue #21): fall through to a plain rename.
         if !matches!(error.raw_os_error(), Some(at::EXDEV | at::ENOTSUP)) {
-            return Err(error);
+            return Err(reply_may_be_lost(error));
         }
     }
     rename_if_absent(from_folder, from_leaf, folder, leaf).map(|()| Method::Rename)
@@ -3389,7 +3449,7 @@ fn rename_if_absent(
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(reply_may_be_lost(io::Error::last_os_error()))
     }
 }
 
@@ -3838,14 +3898,24 @@ fn stayed_at_origin(e: &Entry) -> bool {
         })
 }
 
-/// Whether the first entry a run left open, before any recorded stop, is
-/// still at its origin. Undo settles it, and retires the entries after it.
-fn open_entry_at_origin(j: &Journal) -> bool {
+/// Whether the first entry a run left open, before any recorded stop, is one
+/// undo settles: still at its origin, or (off Linux) one file under both its
+/// names, a link-then-unlink move cut off between the two. Undo settles it,
+/// and retires the entries after it.
+pub fn open_entry_to_settle(j: &Journal) -> bool {
     j.entries
         .iter()
         .position(|e| e.state == EntryState::Planned)
         .filter(|&i| j.metadata.stopped_before.is_none_or(|stopped| i < stopped))
-        .is_some_and(|i| stayed_at_origin(&j.entries[i]))
+        .is_some_and(|i| {
+            let e = &j.entries[i];
+            stayed_at_origin(e)
+                || (!cfg!(target_os = "linux")
+                    && e.tag.is_none()
+                    && e.to.symlink_metadata().is_ok()
+                    && e.from.symlink_metadata().is_ok()
+                    && same_file(&e.to, &e.from))
+        })
 }
 
 fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
@@ -3940,7 +4010,7 @@ pub fn has_interrupted_stage(j: &Journal) -> bool {
 pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
         || j.entries.iter().any(Entry::is_moved)
-        || open_entry_at_origin(j)
+        || open_entry_to_settle(j)
         || unrecorded_moves(j) > 0
         || has_interrupted_stage(j)
         || j.entries
@@ -4303,6 +4373,16 @@ fn undo_selected_with_progress(
                 break;
             }
             if Some(i) != first_planned {
+                // A file at this destination with its origin gone reads as an
+                // unrecorded move, but only the first open entry can be one.
+                // Leave it, and say so, so the undo does not report success
+                // and leave the record to be chosen again.
+                if e.tag.is_none()
+                    && e.to.symlink_metadata().is_ok()
+                    && e.from.symlink_metadata().is_err()
+                {
+                    r.skipped_changed.push(e.to.clone());
+                }
                 advance!();
                 continue;
             }
@@ -4375,6 +4455,10 @@ fn undo_selected_with_progress(
                             break;
                         }
                     }
+                } else {
+                    // Something is at the destination, but not the file
+                    // apply recorded: leave it, and say so.
+                    r.skipped_changed.push(e.to.clone());
                 }
             } else if stayed_at_origin(&e) {
                 // The move never took effect.
@@ -4410,6 +4494,14 @@ fn undo_selected_with_progress(
             r.error = Some(ApplyError::DestinationDirectoryChanged(
                 parent.to_path_buf(),
             ));
+            break;
+        }
+        // A destination that cannot be looked at is not one that is gone: the
+        // moved file may still be there. Stop rather than write it off.
+        if let Err(err) = e.to.symlink_metadata()
+            && err.kind() != io::ErrorKind::NotFound
+        {
+            r.error = Some(ApplyError::Io(err));
             break;
         }
         if e.to.symlink_metadata().is_err() {
@@ -5790,6 +5882,49 @@ mod tests {
         _: &std::ffi::OsStr,
     ) -> io::Result<()> {
         Err(io::Error::from_raw_os_error(45))
+    }
+
+    /// A link sent again after its reply was lost finds its own name. The
+    /// destination already being the source's file means the link took
+    /// effect: the move finishes, with one name left.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_that_finds_its_own_name_finishes_the_move() {
+        let m = FailedMove::new("link_replayed");
+        fs::hard_link(&m.source, &m.destination).expect("the earlier link");
+        move_one_macos_with(&m.source, &m.destination, enotsup).expect("the move finishes");
+        assert!(!m.source.exists(), "the source name was removed");
+        assert_eq!(fs::read(&m.destination).expect("moved"), b"payload");
+        // Another file at the destination is still a collision.
+        let other = FailedMove::new("link_collides");
+        fs::write(&other.destination, b"other").expect("another file");
+        let error = move_one_macos_with(&other.source, &other.destination, enotsup)
+            .expect_err("a taken name is refused");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&other.source).expect("kept"), b"payload");
+    }
+
+    /// Only the rename or link that makes a move marks an error as a reply
+    /// that may have been lost. The same errno from a look before the move,
+    /// unmarked, is a refusal; a refusal errno is never marked.
+    #[test]
+    fn only_a_marked_lost_reply_leaves_a_move_open() {
+        let eio = || io::Error::from_raw_os_error(5);
+        assert!(!move_outcome_may_be_hidden(&eio()));
+        assert!(!move_outcome_may_be_hidden(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+        let marked = reply_may_be_lost(eio());
+        assert!(move_outcome_may_be_hidden(&marked));
+        assert_eq!(marked.to_string(), eio().to_string());
+        let twice = reply_may_be_lost(marked);
+        assert!(move_outcome_may_be_hidden(&twice));
+        assert_eq!(twice.to_string(), eio().to_string(), "marked once");
+        for refused in [2, 13, 17, 22, 30] {
+            let error = reply_may_be_lost(io::Error::from_raw_os_error(refused));
+            assert!(!move_outcome_may_be_hidden(&error), "{refused}");
+            assert_eq!(error.raw_os_error(), Some(refused));
+        }
     }
 
     /// The source is read again after the cross-volume copy lands. When that

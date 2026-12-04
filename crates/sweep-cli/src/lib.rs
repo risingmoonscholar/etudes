@@ -6256,6 +6256,7 @@ fn next_kind(j: &etude_core::Journal) -> NextKind {
     }
     let files_left = j.progress_tail_damaged
         || etude_core::apply::unrecorded_moves(j) > 0
+        || etude_core::apply::open_entry_to_settle(j)
         || j.entries.iter().any(|entry| {
             entry.is_moved() || (entry.method == Method::Tag && entry.state == EntryState::Planned)
         });

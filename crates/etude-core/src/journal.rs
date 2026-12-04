@@ -2005,15 +2005,17 @@ pub fn prune_expired(sealer: &dyn Sealer) -> usize {
 
 /// Whether a record has nothing left to bring back: no item is still at its
 /// destination, the progress tail is whole, and no planned item is on disk at
-/// its destination with an unrecorded move. The same test `stash pop` uses
-/// before it says a stash was already popped. Asks the file system for
-/// metadata only.
+/// its destination with an unrecorded move, and no move left open that undo
+/// still has to settle. The same test `stash pop` uses before it says a stash
+/// was already popped. Asks the file system for metadata, and reads the edges
+/// of at most one file (the open entry's origin, to fingerprint it).
 ///
 pub fn is_finished(j: &Journal) -> bool {
     !j.progress_tail_damaged
         && !j.entries.iter().any(Entry::is_moved)
         && crate::apply::unrecorded_moves(j) == 0
         && !crate::apply::has_interrupted_stage(j)
+        && !crate::apply::open_entry_to_settle(j)
 }
 
 /// Delete `tool`'s records older than [`TTL_DAYS`] that are finished (see

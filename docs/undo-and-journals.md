@@ -271,8 +271,10 @@ in one of two ways, and timing decides which:
   as `interrupted`. Its record notes where it stopped, so its undo moves back
   only the files it moved, never a file the other apply put in a place it had
   planned. The one exception is the move it was making when it stopped, if
-  the error could hide whether that move took effect (a network volume that
-  timed out, say): undo still checks that one place, as after a crash. It
+  the rename or link that makes it failed in a way that could hide whether it
+  took effect (a network volume that timed out, say): undo still checks that
+  one place, as after a crash. If a different file is there now, undo leaves
+  it and lists it as changed. It
   counts that move as never made only when nothing is at the destination and
   the file at the original path is the one recorded; otherwise it leaves the
   entry open. A copy left only under a hidden staging name never reached the
