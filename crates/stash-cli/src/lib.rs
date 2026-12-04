@@ -2677,6 +2677,22 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     // pop may have restored items since it was first read.
     let Some(_hold) = hold_for_pop(&j) else {
         match batches::record_path(&j.id) {
+            Ok(path)
+                if std::fs::symlink_metadata(&path)
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                println!(
+                    "\nNothing to restore. That stash's undo record ({}) was removed while this pop waited (for example by `stash gc`). Other live stashes were left alone; run `stash list` to see them.",
+                    j.id
+                );
+                etude_cli_support::envelope::status("nothing_to_do");
+                etude_cli_support::progress::finish_without_work(
+                    "stash pop",
+                    "pop",
+                    ExitCode::from(1),
+                );
+                return ExitCode::from(1);
+            }
             Ok(path) => eprintln!("stash: {}", etude_cli_support::unheld_record(&path)),
             Err(_) => eprintln!("stash: could not hold the undo record. Nothing was restored."),
         }
@@ -3478,34 +3494,44 @@ fn path_dir_identity(path: &Path) -> Result<(u64, u64), &'static str> {
 fn held_file_needed(
     held: &Path,
     origin: &Path,
-    meta: &std::fs::Metadata,
+    held_meta: &std::fs::Metadata,
+    origin_inode: Option<u64>,
+    same_device: bool,
     others: &etude_core::apply::OtherLiveJournals,
 ) -> bool {
     #[cfg(unix)]
-    let (dev, ino) = {
+    let (held_dev, held_ino) = {
         use std::os::unix::fs::MetadataExt;
-        (Some(meta.dev()), Some(meta.ino()))
+        (Some(held_meta.dev()), Some(held_meta.ino()))
     };
     #[cfg(not(unix))]
-    let (dev, ino) = {
-        let _ = meta;
+    let (held_dev, held_ino) = {
+        let _ = held_meta;
         (None, None)
     };
-    others.needs_file(held, dev, ino) || others.needs_file(origin, dev, ino)
+    let origin_dev = same_device.then_some(held_dev).flatten();
+    let origin_ino = origin_inode
+        .filter(|&ino| ino != 0)
+        .or_else(|| same_device.then_some(held_ino).flatten());
+    others.needs_file(held, held_dev, held_ino) || others.needs_file(origin, origin_dev, origin_ino)
 }
 
 /// Whether any descendant inside a held directory was added or modified after
-/// the stash moved `root` into holding.
-fn gc_held_dir_has_post_stash_changes(root: &Path) -> Result<bool, &'static str> {
+/// the stash moved `root` into `holding`.
+fn gc_held_dir_has_post_stash_changes(root: &Path, holding: &Path) -> Result<bool, &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let root_meta =
             std::fs::symlink_metadata(root).map_err(|_| "a held folder cannot be checked")?;
+        let holding_meta = std::fs::symlink_metadata(holding)
+            .map_err(|_| "its holding folder cannot be checked")?;
         if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
             return Ok(true);
         }
         let root_ctime = (root_meta.ctime(), root_meta.ctime_nsec());
+        let holding_mtime = (holding_meta.mtime(), holding_meta.mtime_nsec());
+        let cutoff = root_ctime.min(holding_mtime);
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).map_err(|_| "a held folder cannot be checked")?;
@@ -3514,7 +3540,7 @@ fn gc_held_dir_has_post_stash_changes(root: &Path) -> Result<bool, &'static str>
                 let child = entry.path();
                 let meta = std::fs::symlink_metadata(&child)
                     .map_err(|_| "a held folder cannot be checked")?;
-                if (meta.ctime(), meta.ctime_nsec()) > root_ctime {
+                if (meta.ctime(), meta.ctime_nsec()) > cutoff {
                     return Ok(true);
                 }
                 if meta.is_dir() && !meta.file_type().is_symlink() {
@@ -3526,7 +3552,7 @@ fn gc_held_dir_has_post_stash_changes(root: &Path) -> Result<bool, &'static str>
     }
     #[cfg(not(unix))]
     {
-        let _ = root;
+        let _ = (root, holding);
         Ok(false)
     }
 }
@@ -3537,6 +3563,7 @@ fn gc_held_dir_has_post_stash_changes(root: &Path) -> Result<bool, &'static str>
 fn gc_scan_held_dir_tree(
     root: &Path,
     origin_root: &Path,
+    same_device: bool,
     others: &etude_core::apply::OtherLiveJournals,
 ) -> Result<(), &'static str> {
     if others.has_unreadable() {
@@ -3571,7 +3598,7 @@ fn gc_scan_held_dir_tree(
                     .strip_prefix(root)
                     .map(|rel| origin_root.join(rel))
                     .unwrap_or_else(|_| child.clone());
-                if held_file_needed(&child, &origin, &meta, others) {
+                if held_file_needed(&child, &origin, &meta, None, same_device, others) {
                     return Err("another live undo record depends on a held item");
                 }
             }
@@ -3598,7 +3625,7 @@ fn gc_holding_has_no_unexpected_entries(
         holding.to_path_buf()
     };
     let mut queue = vec![start];
-    let mut held_dirs: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut held_dirs: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
     while let Some(dir) = queue.pop() {
         let (dev, ino) = gc_recorded_dir_identity(journal, &dir)
             .ok_or("its holding folder has no recorded identity")?;
@@ -3617,9 +3644,17 @@ fn gc_holding_has_no_unexpected_entries(
             {
                 let meta = std::fs::symlink_metadata(&child)
                     .map_err(|_| "its holding folder cannot be checked")?;
+                let same_device = record_entry.method != etude_core::journal::Method::CopyUnlink;
                 if meta.is_dir() && !meta.file_type().is_symlink() {
-                    held_dirs.push((child, record_entry.from.clone()));
-                } else if held_file_needed(&child, &record_entry.from, &meta, others) {
+                    held_dirs.push((child, record_entry.from.clone(), same_device));
+                } else if held_file_needed(
+                    &child,
+                    &record_entry.from,
+                    &meta,
+                    (record_entry.inode != 0).then_some(record_entry.inode),
+                    same_device,
+                    others,
+                ) {
                     return Err("another live undo record depends on a held item");
                 }
                 continue;
@@ -3631,8 +3666,8 @@ fn gc_holding_has_no_unexpected_entries(
             return Err("its holding folder contains unrecorded items");
         }
     }
-    for (held_dir, origin_dir) in held_dirs {
-        gc_scan_held_dir_tree(&held_dir, &origin_dir, others)?;
+    for (held_dir, origin_dir, same_device) in held_dirs {
+        gc_scan_held_dir_tree(&held_dir, &origin_dir, same_device, others)?;
     }
     Ok(())
 }
@@ -3752,56 +3787,103 @@ struct PurgeItemError {
     error: std::io::Error,
 }
 
-fn remove_dir_tree_tracking(dir: &Path) -> Result<(), PurgeItemError> {
-    let entries = std::fs::read_dir(dir).map_err(|error| PurgeItemError {
-        removed_any: false,
-        error,
-    })?;
-    let mut children = Vec::new();
-    for entry in entries {
-        match entry {
-            Ok(entry) => children.push(entry.path()),
-            Err(error) => {
-                return Err(PurgeItemError {
-                    removed_any: false,
-                    error,
-                });
+#[cfg(target_os = "macos")]
+fn has_immutable_flags(meta: &std::fs::Metadata) -> bool {
+    use std::os::macos::fs::MetadataExt;
+    const UF_IMMUTABLE: u32 = 0x2;
+    const UF_APPEND: u32 = 0x4;
+    const SF_IMMUTABLE: u32 = 0x20000;
+    const SF_APPEND: u32 = 0x40000;
+    meta.st_flags() & (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0
+}
+
+/// Refuse held files or directories that cannot be removed (for example a
+/// pre-existing non-empty read-only directory or immutable/append-only flags),
+/// so `--dry-run` and `stash gc` behave consistently without partial deletions.
+fn gc_held_item_is_removable(path: &Path) -> Result<(), &'static str> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let root_meta =
+            std::fs::symlink_metadata(path).map_err(|_| "a held item cannot be checked")?;
+        #[cfg(target_os = "macos")]
+        if has_immutable_flags(&root_meta) {
+            return Err("a held item is immutable or append-only");
+        }
+        if root_meta.is_dir() && !root_meta.file_type().is_symlink() {
+            let mut stack = vec![(path.to_path_buf(), root_meta)];
+            while let Some((dir, dir_meta)) = stack.pop() {
+                let entries =
+                    std::fs::read_dir(&dir).map_err(|_| "a held folder cannot be checked")?;
+                let mut has_children = false;
+                for entry in entries {
+                    has_children = true;
+                    let entry = entry.map_err(|_| "a held folder cannot be checked")?;
+                    let child = entry.path();
+                    let child_meta = std::fs::symlink_metadata(&child)
+                        .map_err(|_| "a held folder cannot be checked")?;
+                    #[cfg(target_os = "macos")]
+                    if has_immutable_flags(&child_meta) {
+                        return Err("a held item is immutable or append-only");
+                    }
+                    if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+                        stack.push((child, child_meta));
+                    }
+                }
+                if has_children && dir_meta.mode() & 0o200 == 0 {
+                    return Err("a held folder contains a read-only directory");
+                }
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
+fn count_tree_entries_nofollow(root: &Path) -> Option<usize> {
+    let meta = std::fs::symlink_metadata(root).ok()?;
+    let mut count = 1usize;
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir).ok()?;
+            for entry in entries {
+                let entry = entry.ok()?;
+                let child = entry.path();
+                let child_meta = std::fs::symlink_metadata(&child).ok()?;
+                count = count.saturating_add(1);
+                if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
+                    stack.push(child);
+                }
             }
         }
     }
-    children.sort();
-    let mut removed_any = false;
-    for child in children {
-        let meta = std::fs::symlink_metadata(&child)
-            .map_err(|error| PurgeItemError { removed_any, error })?;
-        if meta.is_dir() && !meta.file_type().is_symlink() {
-            if let Err(err) = remove_dir_tree_tracking(&child) {
-                return Err(PurgeItemError {
-                    removed_any: removed_any || err.removed_any,
-                    error: err.error,
-                });
-            }
-            removed_any = true;
-        } else {
-            match std::fs::remove_file(&child) {
-                Ok(()) => removed_any = true,
-                Err(error) => return Err(PurgeItemError { removed_any, error }),
-            }
-        }
-    }
-    std::fs::remove_dir(dir).map_err(|error| PurgeItemError { removed_any, error })
+    Some(count)
 }
 
 /// Delete one held item without following links: a link or file is
-/// unlinked, a folder removed with everything in it, recording whether
-/// any inner entry was removed before an error.
+/// unlinked, a folder removed with fd-anchored `std::fs::remove_dir_all`,
+/// recording whether any inner entry was removed before an error.
 fn purge_item(path: &Path) -> Result<(), PurgeItemError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| PurgeItemError {
         removed_any: false,
         error,
     })?;
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
-        remove_dir_tree_tracking(path)
+        let before = count_tree_entries_nofollow(path);
+        std::fs::remove_dir_all(path).map_err(|error| {
+            let after = count_tree_entries_nofollow(path);
+            let removed_any = match (before, after) {
+                (Some(b), Some(a)) => a < b,
+                (Some(b), None) => b > 0,
+                _ => false,
+            };
+            PurgeItemError { removed_any, error }
+        })
     } else {
         std::fs::remove_file(path).map_err(|error| PurgeItemError {
             removed_any: false,
@@ -3938,8 +4020,9 @@ fn purge_plan_as(
             sealer,
             category,
         );
+        let same_device = entry.method != etude_core::journal::Method::CopyUnlink;
         if meta.is_dir() && !meta.file_type().is_symlink() {
-            if let Err(why) = gc_scan_held_dir_tree(item, &entry.from, &fresh_others) {
+            if let Err(why) = gc_scan_held_dir_tree(item, &entry.from, same_device, &fresh_others) {
                 eprintln!(
                     "stash: {} cannot be purged: {why}. Kept its undo record.",
                     plan.journal.id
@@ -3947,7 +4030,14 @@ fn purge_plan_as(
                 result.complete = false;
                 continue;
             }
-        } else if held_file_needed(item, &entry.from, &meta, &fresh_others) {
+        } else if held_file_needed(
+            item,
+            &entry.from,
+            &meta,
+            (entry.inode != 0).then_some(entry.inode),
+            same_device,
+            &fresh_others,
+        ) {
             eprintln!(
                 "stash: {} cannot be purged: another live undo record depends on a held item. Kept its undo record.",
                 plan.journal.id
@@ -3973,9 +4063,17 @@ fn purge_plan_as(
         };
         if meta.is_dir()
             && !meta.file_type().is_symlink()
-            && gc_held_dir_has_post_stash_changes(item).unwrap_or(true)
+            && gc_held_dir_has_post_stash_changes(item, &plan.holding).unwrap_or(true)
         {
             mark_changed_item(&mut result);
+            continue;
+        }
+        if let Err(why) = gc_held_item_is_removable(item) {
+            eprintln!(
+                "stash: {} cannot be purged: {why}. Kept the item and its undo record.",
+                plan.journal.id
+            );
+            result.complete = false;
             continue;
         }
         if !etude_core::apply::held_item_matches(entry).unwrap_or(false) {
@@ -4164,9 +4262,7 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
                 done.touched_batches += 1;
                 done.cleanup_failed_batches += 1;
             } else if result.items > 0 || result.partial_delete {
-                if result.items > 0 {
-                    done.touched_batches += 1;
-                }
+                done.touched_batches += 1;
                 done.partial_batches += 1;
             } else {
                 done.untouched_skipped += 1;
@@ -4339,9 +4435,7 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
                 touched_batches += 1;
                 cleanup_failed_batches += 1;
             } else if deleted > 0 || partial_delete {
-                if deleted > 0 {
-                    touched_batches += 1;
-                }
+                touched_batches += 1;
                 partial_batches += 1;
             }
         }
@@ -4433,7 +4527,7 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
     }
     if !args.has("--json") {
         let batch_count = touched_batches.max(purged_batches);
-        if purged_items == 0 && batch_count == 0 && partial_batches > 0 {
+        if purged_items == 0 && cleanup_failed_batches == 0 && partial_batches > 0 {
             println!(
                 "Partly deleted {} before hitting an error (remaining items kept). This cannot be undone.",
                 etude_cli_support::counted(partial_batches, "expired stash", "expired stashes")
@@ -7510,6 +7604,106 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
         unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+    }
+
+    #[test]
+    fn held_file_needed_matches_copy_unlink_by_recorded_origin_inode() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_copy_unlink_inode_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let state = base.join("state");
+        let held = base.join("dst/.stash-0/secret.txt");
+        let origin = base.join("src/secret.txt");
+        let sorted = base.join("src/Sorted/secret.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(held.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(origin.parent().unwrap()).unwrap();
+        std::fs::write(&held, b"held").unwrap();
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+
+        let sweep_journal = etude_core::Journal {
+            id: "1795900000000000001-1-0-ab".into(),
+            tool: "sweep".into(),
+            root: base.join("src"),
+            entries: vec![etude_core::journal::Entry {
+                from: sorted,
+                to: origin.clone(),
+                method: etude_core::journal::Method::Rename,
+                size: 4,
+                mtime_secs: 0,
+                inode: 11_111,
+                edge_hash: 0,
+                state: etude_core::journal::EntryState::Moved,
+                tag: None,
+            }],
+            ..Default::default()
+        };
+        sweep_journal.save_sealed(&TestSeal).unwrap();
+
+        let others = etude_core::apply::OtherLiveJournals::load_excluding(
+            "stash",
+            "1795900000000000002-1-0-cd",
+            &TestSeal,
+        );
+        let held_meta = std::fs::symlink_metadata(&held).unwrap();
+        assert!(held_file_needed(
+            &held,
+            &origin,
+            &held_meta,
+            Some(11_111),
+            false,
+            &others
+        ));
+        assert!(!held_file_needed(
+            &held,
+            &origin,
+            &held_meta,
+            Some(22_222),
+            false,
+            &others
+        ));
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn purge_item_tracks_partial_removal_via_remove_dir_all() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!(
+            "stash_purge_partial_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("dir");
+        let one = root.join("one");
+        let two = root.join("two");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        std::fs::write(one.join("file.txt"), b"1").unwrap();
+        std::fs::write(two.join("file.txt"), b"2").unwrap();
+        // Lock whichever directory `read_dir` visits second so `remove_dir_all`
+        // deterministically removes the first entry before failing on the second.
+        let order: Vec<PathBuf> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(order.len(), 2);
+        let first = &order[0];
+        let locked = &order[1];
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+        let err = purge_item(&root).unwrap_err();
+        std::fs::set_permissions(locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.removed_any);
+        assert!(!first.exists());
+        assert!(locked.join("file.txt").exists());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 

@@ -1869,6 +1869,12 @@ fn gc_refuses_held_directory_with_post_stash_file_added_in_subdir() {
     let held_project = holding(&f.path("tree")).join("project");
     std::thread::sleep(std::time::Duration::from_millis(20));
     fs::write(held_project.join("subdir/new.txt"), b"added-after-stash").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::set_permissions(&held_project, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
         let gc = f.run(&args);
@@ -1894,7 +1900,7 @@ fn gc_refuses_held_directory_with_post_stash_file_added_in_subdir() {
 fn gc_reports_partial_dir_deletion_and_cleanup_only_failure_honestly() {
     use std::os::unix::fs::PermissionsExt;
 
-    // Part A1: explicit `gc` partly removes a held directory before hitting 0o555.
+    // Part A1: both `gc --dry-run` and real `gc` refuse a pre-existing 0o555 subdir upfront.
     let f = Fixture::new();
     f.write("tree/dir/a.txt", b"a");
     f.write("tree/dir/locked/b.txt", b"b");
@@ -1904,17 +1910,28 @@ fn gc_reports_partial_dir_deletion_and_cleanup_only_failure_honestly() {
     let held_dir = holding(&f.path("tree")).join("dir");
     let locked = held_dir.join("locked");
 
+    let gc_dry = f.run(&["gc", "--dry-run"]);
     let gc = f.run(&["gc"]);
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
 
+    assert_eq!(gc_dry.status.code(), Some(3), "{}", text(&gc_dry.stderr));
+    let gc_dry_out = text(&gc_dry.stdout);
+    let gc_dry_err = text(&gc_dry.stderr);
+    assert!(
+        gc_dry_out.contains("Nothing would be deleted."),
+        "{gc_dry_out}"
+    );
+    assert!(gc_dry_err.contains("read-only directory"), "{gc_dry_err}");
+
     assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
     let gc_out = text(&gc.stdout);
-    assert!(gc_out.contains("Partly deleted"), "{gc_out}");
-    assert!(!gc_out.contains("Nothing was deleted."), "{gc_out}");
-    assert!(!held_dir.join("a.txt").exists());
+    let gc_err = text(&gc.stderr);
+    assert!(gc_out.contains("Nothing was deleted."), "{gc_out}");
+    assert!(gc_err.contains("read-only directory"), "{gc_err}");
+    assert_eq!(fs::read(held_dir.join("a.txt")).unwrap(), b"a");
     assert_eq!(fs::read(locked.join("b.txt")).unwrap(), b"b");
 
-    // Part A2: lazy GC partly removes a held directory before hitting 0o555.
+    // Part A2: lazy GC also leaves a pre-existing 0o555 subdir untouched and says "left alone".
     let g = Fixture::new();
     g.write("tree/dir/a.txt", b"a");
     g.write("tree/dir/locked/b.txt", b"b");
@@ -1930,9 +1947,9 @@ fn gc_reports_partial_dir_deletion_and_cleanup_only_failure_honestly() {
 
     assert_eq!(trigger.status.code(), Some(0), "{}", text(&trigger.stderr));
     let trigger_err = text(&trigger.stderr);
-    assert!(trigger_err.contains("only partly purged"), "{trigger_err}");
-    assert!(!trigger_err.contains("left alone"), "{trigger_err}");
-    assert!(!held_dir2.join("a.txt").exists());
+    assert!(trigger_err.contains("left alone"), "{trigger_err}");
+    assert!(!trigger_err.contains("only partly purged"), "{trigger_err}");
+    assert_eq!(fs::read(held_dir2.join("a.txt")).unwrap(), b"a");
     assert_eq!(fs::read(locked2.join("b.txt")).unwrap(), b"b");
 
     // Part B: every item is purged and recorded, and only state-dir unlink (`forget()`) fails.
@@ -1960,4 +1977,92 @@ fn gc_reports_partial_dir_deletion_and_cleanup_only_failure_honestly() {
         "{cleanup_out}"
     );
     assert!(!held3.join("only.txt").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn pop_latest_when_concurrent_gc_removes_newest_journal_does_not_target_older_stash() {
+    use std::io::{BufRead, BufReader, Read};
+
+    let f = Fixture::new();
+    f.write("older/first.txt", b"first");
+    let id1 = f.stash("older", &[]);
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    f.write("newer/second.txt", b"second");
+    let id2 = f.stash("newer", &["--ttl", "0m", "--no-gc"]);
+
+    let journal1 = f.path("state").join(format!("stash-{id1}.journal"));
+    let journal2 = f.path("state").join(format!("stash-{id2}.journal"));
+    assert!(journal1.exists());
+    assert!(journal2.exists());
+
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&journal2)
+        .unwrap();
+    locked.lock().unwrap();
+
+    let mut child = test_tool::keyed_tool(env!("CARGO_BIN_EXE_stash"))
+        .env("ETUDE_STATE_DIR", f.path("state"))
+        .env("ETUDE_JOURNAL_KEY", "3c".repeat(32))
+        .current_dir(&f.0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .args(["pop", "--latest"])
+        .spawn()
+        .unwrap();
+
+    let stderr = child.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut err_buf = String::new();
+    let mut saw_waiting = false;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line).unwrap() == 0 {
+            break;
+        }
+        err_buf.push_str(&line);
+        if line.contains("Waiting for it to finish.") {
+            saw_waiting = true;
+            break;
+        }
+    }
+    assert!(
+        saw_waiting,
+        "pop did not wait on newest journal:\n{err_buf}"
+    );
+
+    fs::remove_file(&journal2).unwrap();
+    drop(locked);
+
+    let mut rest_err = String::new();
+    reader.read_to_string(&mut rest_err).unwrap();
+    err_buf.push_str(&rest_err);
+    let mut out_buf = String::new();
+    child
+        .stdout
+        .take()
+        .unwrap()
+        .read_to_string(&mut out_buf)
+        .unwrap();
+    let status = child.wait().unwrap();
+
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "stderr:\n{err_buf}\nstdout:\n{out_buf}"
+    );
+    assert!(
+        out_buf.contains("was removed while this pop waited"),
+        "{out_buf}"
+    );
+    assert!(
+        out_buf.contains("Other live stashes were left alone"),
+        "{out_buf}"
+    );
+    assert!(!f.path("older/first.txt").exists());
+    assert!(holding(&f.path("older")).join("first.txt").exists());
+    assert!(journal1.exists());
 }

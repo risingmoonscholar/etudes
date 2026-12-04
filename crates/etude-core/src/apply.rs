@@ -4562,25 +4562,45 @@ impl OtherLiveJournals {
             return true;
         }
         let matcher = PathMatcher::new(path);
-        let matches_dir = |target_path: &Path, target_id: Option<(u64, u64)>| {
-            target_id == Some((device, inode)) || matcher.target_under_self(target_path)
+        let path_absent = std::fs::symlink_metadata(path).is_err();
+        let matches_recorded_dir = |target_path: &Path, target_id: (u64, u64)| {
+            target_id == (device, inode)
+                || (!matcher.same_path(target_path) && matcher.target_under_self(target_path))
+                || (matcher.same_path(target_path) && path_absent)
         };
         self.journals.iter().any(|other| {
             other
                 .validated_directories
                 .iter()
-                .any(|guard| matches_dir(&guard.path, Some((guard.device, guard.inode))))
+                .any(|guard| matches_recorded_dir(&guard.path, (guard.device, guard.inode)))
                 || other.created_directories.iter().any(|created| {
-                    matches_dir(&created.path, Some((created.device, created.inode)))
+                    matches_recorded_dir(&created.path, (created.device, created.inode))
                 })
                 || other.entries.iter().enumerate().any(|(i, entry)| {
+                    let inode_compatible = entry.inode == 0 || inode == 0 || entry.inode == inode;
                     (entry.is_moved() || is_open_entry(other, i, entry))
                         && ((entry.method != Method::Create
-                            && (matches_dir(&entry.from, None)
-                                || (entry.tag.is_none() && matcher.self_under(&entry.from))))
-                            || matches_dir(&entry.to, None))
+                            && ((!matcher.same_path(&entry.from)
+                                && matcher.target_under_self(&entry.from))
+                                || (matcher.same_path(&entry.from)
+                                    && (inode_compatible || path_absent))
+                                || (entry.tag.is_none()
+                                    && !matcher.same_path(&entry.from)
+                                    && matcher.self_under(&entry.from)
+                                    && (path_absent
+                                        || entry.state == crate::journal::EntryState::Planned))))
+                            || matcher.target_under_self(&entry.to))
                 })
-                || (!crate::output::is_output_record(other) && matches_dir(&other.root, None))
+                || (!crate::output::is_output_record(other)
+                    && if matcher.same_path(&other.root) {
+                        other
+                            .validated_directories
+                            .iter()
+                            .find(|d| matcher.same_path(&d.path))
+                            .is_none_or(|d| (d.device, d.inode) == (device, inode) || path_absent)
+                    } else {
+                        matcher.target_under_self(&other.root)
+                    })
         })
     }
 

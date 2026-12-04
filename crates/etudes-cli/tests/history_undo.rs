@@ -1418,3 +1418,53 @@ fn stash_gc_refuses_to_delete_files_owned_by_live_sweep_journal() {
         );
     }
 }
+
+#[test]
+fn unpacking_at_a_stashed_directory_path_allows_undoing_unpack_then_popping_stash() {
+    let base = Base::new("unpack-at-stashed-dir");
+    let source = project(&base, "src-archive");
+    std::fs::create_dir_all(source.join("nested")).unwrap();
+    std::fs::write(source.join("nested/new.txt"), b"from-archive").unwrap();
+    let archive = base.dir.join("payload.tar.gz");
+    let _pack_id = undo_id(&packed(&base, &source, &archive, &[]));
+
+    let holder = base.dir.join("holder");
+    let sub = holder.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("old.txt"), b"original-stashed").unwrap();
+
+    let stash_out = base.run(Some(KEY_A), &["stash", holder.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        stash_out.status.code(),
+        Some(0),
+        "{}",
+        text(&stash_out.stderr)
+    );
+    let stash_id = query(&text(&stash_out.stdout), "value['details']['stash_id']");
+    assert!(!sub.exists());
+
+    // Unpack into the vacated directory pathname while the original folder is stashed.
+    let unpack_id = undo_id(&unpacked(&base, &archive, &sub, &[]));
+    assert!(sub.join("src/secretname.rs").exists());
+    assert_eq!(
+        std::fs::read_to_string(sub.join("nested/new.txt")).unwrap(),
+        "from-archive"
+    );
+
+    let undo_unpack = base.run(Some(KEY_A), &["undo", &unpack_id, "--json"]);
+    assert_eq!(
+        undo_unpack.status.code(),
+        Some(0),
+        "{}",
+        text(&undo_unpack.stderr)
+    );
+    assert!(!sub.exists());
+
+    let pop = base.run(Some(KEY_A), &["stash", "pop", "--id", &stash_id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(
+        std::fs::read_to_string(sub.join("old.txt")).unwrap(),
+        "original-stashed"
+    );
+    assert!(!sub.join("nested").exists());
+}
