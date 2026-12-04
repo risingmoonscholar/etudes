@@ -1863,35 +1863,165 @@ fn lazy_gc_partial_purge_reports_touched_batch_and_not_left_alone() {
 
 #[test]
 fn gc_refuses_held_directory_with_post_stash_file_added_in_subdir() {
+    // 1. Deleting a sibling (`aaa.txt`) inside the same GC run must not raise the cutoff.
     let f = Fixture::new();
-    f.write("tree/project/subdir/orig.txt", b"original");
+    f.write("tree/aaa.txt", b"sibling");
+    f.write("tree/zzz/sub/orig.txt", b"original");
     let _id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
-    let held_project = holding(&f.path("tree")).join("project");
+    let held_zzz = holding(&f.path("tree")).join("zzz");
     std::thread::sleep(std::time::Duration::from_millis(20));
-    fs::write(held_project.join("subdir/new.txt"), b"added-after-stash").unwrap();
+    fs::write(held_zzz.join("sub/new.txt"), b"added-after-stash").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::thread::sleep(std::time::Duration::from_millis(10));
-        fs::set_permissions(&held_project, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&held_zzz, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
-        let gc = f.run(&args);
-        assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
-        assert_eq!(query(&gc, "value['details']['purged_items']"), "0");
-        assert_eq!(
-            query(&gc, "value['details']['batches'][0]['changed_items']"),
-            "[0]"
-        );
-    }
+    let dry = f.run(&["gc", "--dry-run", "--json"]);
+    assert_eq!(dry.status.code(), Some(3), "{}", text(&dry.stderr));
+    assert_eq!(query(&dry, "value['details']['purged_batches']"), "0");
     assert_eq!(
-        fs::read(held_project.join("subdir/orig.txt")).unwrap(),
+        query(&dry, "len(value['details']['batches'][0]['changed_items'])"),
+        "1"
+    );
+
+    let gc = f.run(&["gc", "--json"]);
+    assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+    assert_eq!(query(&gc, "value['details']['purged_batches']"), "0");
+    assert_eq!(
+        query(&gc, "len(value['details']['batches'][0]['changed_items'])"),
+        "1"
+    );
+    assert_eq!(
+        fs::read(held_zzz.join("sub/orig.txt")).unwrap(),
         b"original"
     );
     assert_eq!(
-        fs::read(held_project.join("subdir/new.txt")).unwrap(),
+        fs::read(held_zzz.join("sub/new.txt")).unwrap(),
         b"added-after-stash"
+    );
+
+    // 2. Popping a sibling across commands updates `holding` mtime but still keeps the cutoff.
+    let g = Fixture::new();
+    g.write("tree/aaa.txt", b"sibling");
+    g.write("tree/zzz/sub/orig.txt", b"original");
+    let id2 = g.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held_zzz2 = holding(&g.path("tree")).join("zzz");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(held_zzz2.join("sub/new.txt"), b"added-after-stash").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        fs::set_permissions(&held_zzz2, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let pop_one = g.run(&["pop", "--id", &id2, "--file", "aaa.txt", "--json"]);
+    assert_eq!(pop_one.status.code(), Some(0), "{}", text(&pop_one.stderr));
+
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
+        let gc2 = g.run(&args);
+        assert_eq!(gc2.status.code(), Some(3), "{}", text(&gc2.stderr));
+        assert_eq!(query(&gc2, "value['details']['purged_items']"), "0");
+        assert_eq!(
+            query(&gc2, "len(value['details']['batches'][0]['changed_items'])"),
+            "1"
+        );
+    }
+    assert_eq!(
+        fs::read(held_zzz2.join("sub/orig.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(held_zzz2.join("sub/new.txt")).unwrap(),
+        b"added-after-stash"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_read_only_holding_folder_without_partial_deletion() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    f.write("tree/project/only.txt", b"precious");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let mode = fs::metadata(&held).unwrap().permissions().mode();
+    fs::set_permissions(&held, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let dry = f.run(&["gc", "--dry-run"]);
+    let real = f.run(&["gc", "--json"]);
+    fs::set_permissions(&held, fs::Permissions::from_mode(mode)).unwrap();
+
+    assert_eq!(dry.status.code(), Some(3), "{}", text(&dry.stderr));
+    assert!(
+        text(&dry.stdout).contains("Nothing would be deleted."),
+        "{}",
+        text(&dry.stdout)
+    );
+    assert!(
+        text(&dry.stderr).contains("holding folder is read-only"),
+        "{}",
+        text(&dry.stderr)
+    );
+
+    assert_eq!(real.status.code(), Some(3), "{}", text(&real.stderr));
+    assert_eq!(query(&real, "value['details']['purged_items']"), "0");
+    assert_eq!(query(&real, "value['details']['freed_bytes']"), "0");
+    assert_eq!(query(&real, "value['details']['partial_batches']"), "0");
+    assert_eq!(
+        query(&real, "value['details']['batches'][0]['partial_delete']"),
+        "False"
+    );
+    assert!(
+        text(&real.stderr).contains("holding folder is read-only"),
+        "{}",
+        text(&real.stderr)
+    );
+    assert_eq!(
+        fs::read(held.join("project/only.txt")).unwrap(),
+        b"precious"
+    );
+
+    let pop = f.run(&["pop", "--id", &id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(
+        fs::read(f.path("tree/project/only.txt")).unwrap(),
+        b"precious"
+    );
+
+    // Lazy GC behaves identically when the holding folder is read-only.
+    let g = Fixture::new();
+    g.write("tree/project/only.txt", b"lazy-keep");
+    let id2 = g.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held2 = holding(&g.path("tree"));
+    let mode2 = fs::metadata(&held2).unwrap().permissions().mode();
+    g.write("other/fresh.txt", b"fresh");
+    fs::set_permissions(&held2, fs::Permissions::from_mode(0o555)).unwrap();
+
+    let trigger = g.run(&[g.path("other").to_str().unwrap(), "--json"]);
+    fs::set_permissions(&held2, fs::Permissions::from_mode(mode2)).unwrap();
+
+    assert_eq!(trigger.status.code(), Some(0), "{}", text(&trigger.stderr));
+    let err = text(&trigger.stderr);
+    assert!(err.contains("left alone"), "{err}");
+    assert!(!err.contains("only partly purged"), "{err}");
+    assert_eq!(
+        query(&trigger, "value['details']['purged_expired']"),
+        "{'ran': True, 'batches': 0, 'items': 0, 'freed_bytes': 0, 'skipped': 1}"
+    );
+    assert_eq!(
+        fs::read(held2.join("project/only.txt")).unwrap(),
+        b"lazy-keep"
+    );
+
+    let pop2 = g.run(&["pop", "--id", &id2, "--json"]);
+    assert_eq!(pop2.status.code(), Some(0), "{}", text(&pop2.stderr));
+    assert_eq!(
+        fs::read(g.path("tree/project/only.txt")).unwrap(),
+        b"lazy-keep"
     );
 }
 

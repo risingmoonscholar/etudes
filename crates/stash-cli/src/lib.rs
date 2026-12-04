@@ -2372,7 +2372,18 @@ fn select_waiting(
         };
         let mut held = false;
         for id in &writing {
-            held |= hold_record_saying(id, say).1;
+            let (file, waited) = hold_record_saying(id, say);
+            held |= waited;
+            if file.is_none()
+                && batches::record_path(id).is_ok_and(|p| {
+                    std::fs::symlink_metadata(&p)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                })
+                && let Ok(mut ids) = WAITED_ON.lock()
+                && !ids.iter().any(|seen| seen == id)
+            {
+                ids.push(id.clone());
+            }
         }
         if !held && !writing.is_empty() {
             say();
@@ -2417,9 +2428,22 @@ fn restored_while_waiting(
         {
             return None;
         }
-        let journal = etude_core::Journal::load_sealed_exact("stash", id, sl)
-            .ok()
-            .filter(|journal| fits(journal) && journal_is_fully_undone(journal))?;
+        let journal = match etude_core::Journal::load_sealed_exact("stash", id, sl) {
+            Ok(journal) => {
+                if !(fits(&journal) && journal_is_fully_undone(&journal)) {
+                    return None;
+                }
+                journal
+            }
+            Err(etude_core::journal::JournalError::NotFound) => {
+                let relevant = match selector {
+                    batches::Selector::Id(asked) => asked == id,
+                    batches::Selector::Latest(_) | batches::Selector::Root(_) => true,
+                };
+                return relevant.then(|| Waited::Removed(id.clone()));
+            }
+            Err(_) => return None,
+        };
         let undo_left = etude_core::apply::has_undo_work(&journal, sl);
         let folder_left = etude_core::apply::has_folder_to_remove(&journal, sl);
         // The pop below removes a folder the record still names under the
@@ -2481,6 +2505,8 @@ enum Waited {
     /// That stash was refused and moved nothing. If it still names the empty
     /// folder it made, the ID of its record, whose pop removes that folder.
     Refused { folder_left_by: Option<String> },
+    /// Its undo record was removed while this pop waited (for example by `stash gc`).
+    Removed(String),
 }
 
 /// Nothing to restore, because another pop restored this stash while this one
@@ -2505,6 +2531,12 @@ fn restored_by_another_pop(waited: Waited) -> ExitCode {
             if let Some(id) = folder_left_by {
                 println!("To remove the empty folder it made, run: stash pop --id {id}");
             }
+        }
+        Waited::Removed(id) => {
+            println!(
+                "\nNothing to restore. That stash's undo record ({id}) was removed while this pop waited (for example by `stash gc`). Other live stashes were left alone; run `stash list` to see them."
+            );
+            etude_cli_support::envelope::status("nothing_to_do");
         }
     }
     etude_cli_support::progress::finish_without_work("stash pop", "pop", ExitCode::from(1));
@@ -2650,6 +2682,9 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     };
     let waited = match &chosen {
         Ok(chosen) => restored_while_waiting(&selector, chosen.as_ref(), started, &sl),
+        Err(etude_core::journal::JournalError::Malformed(batches::AMBIGUOUS)) => {
+            restored_while_waiting(&selector, None, started, &sl)
+        }
         Err(_) => None,
     };
     if let Some(waited) = waited {
@@ -3518,20 +3553,30 @@ fn held_file_needed(
 
 /// Whether any descendant inside a held directory was added or modified after
 /// the stash moved `root` into `holding`.
-fn gc_held_dir_has_post_stash_changes(root: &Path, holding: &Path) -> Result<bool, &'static str> {
+fn gc_held_dir_has_post_stash_changes(
+    root: &Path,
+    holding_mtime: Option<(i64, i64)>,
+    journal_id: &str,
+    same_device: bool,
+) -> Result<bool, &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         let root_meta =
             std::fs::symlink_metadata(root).map_err(|_| "a held folder cannot be checked")?;
-        let holding_meta = std::fs::symlink_metadata(holding)
-            .map_err(|_| "its holding folder cannot be checked")?;
+        let holding_mtime = holding_mtime.ok_or("its holding folder cannot be checked")?;
         if !root_meta.is_dir() || root_meta.file_type().is_symlink() {
             return Ok(true);
         }
         let root_ctime = (root_meta.ctime(), root_meta.ctime_nsec());
-        let holding_mtime = (holding_meta.mtime(), holding_meta.mtime_nsec());
-        let cutoff = root_ctime.min(holding_mtime);
+        let mut cutoff = root_ctime.min(holding_mtime);
+        if same_device
+            && let Some(created_ns) = batches::creation(journal_id)
+            && let Ok(secs) = i64::try_from(created_ns / 1_000_000_000)
+        {
+            let nsec = (created_ns % 1_000_000_000) as i64;
+            cutoff = cutoff.min((secs, nsec));
+        }
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).map_err(|_| "a held folder cannot be checked")?;
@@ -3552,7 +3597,7 @@ fn gc_held_dir_has_post_stash_changes(root: &Path, holding: &Path) -> Result<boo
     }
     #[cfg(not(unix))]
     {
-        let _ = (root, holding);
+        let _ = (root, holding_mtime, journal_id, same_device);
         Ok(false)
     }
 }
@@ -3788,7 +3833,8 @@ struct PurgeItemError {
 }
 
 #[cfg(target_os = "macos")]
-fn has_immutable_flags(meta: &std::fs::Metadata) -> bool {
+fn has_immutable_flags(path: &Path, meta: &std::fs::Metadata) -> bool {
+    let _ = path;
     use std::os::macos::fs::MetadataExt;
     const UF_IMMUTABLE: u32 = 0x2;
     const UF_APPEND: u32 = 0x4;
@@ -3797,17 +3843,46 @@ fn has_immutable_flags(meta: &std::fs::Metadata) -> bool {
     meta.st_flags() & (UF_IMMUTABLE | UF_APPEND | SF_IMMUTABLE | SF_APPEND) != 0
 }
 
+#[cfg(target_os = "linux")]
+fn has_immutable_flags(path: &Path, meta: &std::fs::Metadata) -> bool {
+    let _ = meta;
+    matches!(
+        etude_core::linux_iflags::check_lock_at(path),
+        Ok(etude_core::linux_iflags::LockState::Locked(_))
+    )
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn has_immutable_flags(path: &Path, meta: &std::fs::Metadata) -> bool {
+    let _ = (path, meta);
+    false
+}
+
 /// Refuse held files or directories that cannot be removed (for example a
-/// pre-existing non-empty read-only directory or immutable/append-only flags),
-/// so `--dry-run` and `stash gc` behave consistently without partial deletions.
-fn gc_held_item_is_removable(path: &Path) -> Result<(), &'static str> {
+/// read-only holding/slot parent directory, a pre-existing non-empty
+/// read-only directory, or immutable/append-only flags), so `--dry-run` and
+/// `stash gc` behave consistently without partial deletions.
+fn gc_held_item_is_removable(path: &Path, holding: &Path) -> Result<(), &'static str> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
+        for ancestor in path
+            .ancestors()
+            .skip(1)
+            .take_while(|p| p.starts_with(holding))
+        {
+            let anc_meta = std::fs::symlink_metadata(ancestor)
+                .map_err(|_| "its holding folder cannot be checked")?;
+            if anc_meta.mode() & 0o200 == 0 {
+                return Err("its holding folder is read-only");
+            }
+            if has_immutable_flags(ancestor, &anc_meta) {
+                return Err("its holding folder is immutable or append-only");
+            }
+        }
         let root_meta =
             std::fs::symlink_metadata(path).map_err(|_| "a held item cannot be checked")?;
-        #[cfg(target_os = "macos")]
-        if has_immutable_flags(&root_meta) {
+        if has_immutable_flags(path, &root_meta) {
             return Err("a held item is immutable or append-only");
         }
         if root_meta.is_dir() && !root_meta.file_type().is_symlink() {
@@ -3822,8 +3897,7 @@ fn gc_held_item_is_removable(path: &Path) -> Result<(), &'static str> {
                     let child = entry.path();
                     let child_meta = std::fs::symlink_metadata(&child)
                         .map_err(|_| "a held folder cannot be checked")?;
-                    #[cfg(target_os = "macos")]
-                    if has_immutable_flags(&child_meta) {
+                    if has_immutable_flags(&child, &child_meta) {
                         return Err("a held item is immutable or append-only");
                     }
                     if child_meta.is_dir() && !child_meta.file_type().is_symlink() {
@@ -3839,7 +3913,7 @@ fn gc_held_item_is_removable(path: &Path) -> Result<(), &'static str> {
     }
     #[cfg(not(unix))]
     {
-        let _ = path;
+        let _ = (path, holding);
         Ok(())
     }
 }
@@ -3993,6 +4067,15 @@ fn purge_plan_as(
         );
         return result;
     }
+    #[cfg(unix)]
+    let holding_mtime_before = {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(&plan.holding)
+            .ok()
+            .map(|meta| (meta.mtime(), meta.mtime_nsec()))
+    };
+    #[cfg(not(unix))]
+    let holding_mtime_before: Option<(i64, i64)> = None;
     let items = plan.items.clone();
     for index in items {
         let entry = &plan.journal.entries[index];
@@ -4063,12 +4146,18 @@ fn purge_plan_as(
         };
         if meta.is_dir()
             && !meta.file_type().is_symlink()
-            && gc_held_dir_has_post_stash_changes(item, &plan.holding).unwrap_or(true)
+            && gc_held_dir_has_post_stash_changes(
+                item,
+                holding_mtime_before,
+                &plan.journal.id,
+                same_device,
+            )
+            .unwrap_or(true)
         {
             mark_changed_item(&mut result);
             continue;
         }
-        if let Err(why) = gc_held_item_is_removable(item) {
+        if let Err(why) = gc_held_item_is_removable(item, &plan.holding) {
             eprintln!(
                 "stash: {} cannot be purged: {why}. Kept the item and its undo record.",
                 plan.journal.id
@@ -4107,6 +4196,10 @@ fn purge_plan_as(
                 result.complete = false;
                 if removed_any {
                     result.partial_delete = true;
+                    let remaining_bytes = batches::tree_usage(item).map(|u| u.bytes).unwrap_or(0);
+                    result.bytes = result
+                        .bytes
+                        .saturating_add(usage.bytes.saturating_sub(remaining_bytes));
                     eprintln!(
                         "stash: partly deleted an item of {}, then hit an error: {}. Kept its undo record.",
                         plan.journal.id,
@@ -4272,11 +4365,86 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
     Some(done)
 }
 
+fn purged_expired_json(ran: bool, purged: LazyPurge) -> String {
+    use etude_core::json as j;
+    let mut fields = vec![
+        ("ran", j::bool(ran)),
+        ("batches", j::num(purged.batches)),
+        ("items", j::num(purged.items)),
+        ("freed_bytes", j::num(purged.freed_bytes)),
+        ("skipped", j::num(purged.skipped)),
+    ];
+    if purged.partial_batches > 0 {
+        fields.push(("partial_batches", j::num(purged.partial_batches)));
+    }
+    j::obj(&fields)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gc_batch_json(
+    id: &str,
+    deleted: usize,
+    bytes: u64,
+    expires_at: Option<u64>,
+    reason: String,
+    complete: bool,
+    partial_delete: bool,
+    changed: Vec<usize>,
+) -> String {
+    use etude_core::json as j;
+    j::obj(&[
+        ("id", j::str(id)),
+        ("items", j::num(deleted)),
+        ("bytes", j::num(bytes)),
+        (
+            "expires_at",
+            expires_at.map(j::num).unwrap_or_else(|| "null".into()),
+        ),
+        ("reason", reason),
+        ("complete", j::bool(complete)),
+        ("partial_delete", j::bool(partial_delete)),
+        ("changed_items", j::arr(changed.into_iter().map(j::num))),
+    ])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn gc_summary_json(
+    dry_run: bool,
+    purged_batches: usize,
+    partial_batches: usize,
+    purged_items: usize,
+    freed: u64,
+    rows: Vec<String>,
+    skipped: &[(String, &str)],
+    unreadable_ids: &[String],
+) -> String {
+    use etude_core::json as j;
+    j::obj(&[
+        ("dry_run", j::bool(dry_run)),
+        ("purged_batches", j::num(purged_batches)),
+        ("partial_batches", j::num(partial_batches)),
+        ("purged_items", j::num(purged_items)),
+        ("freed_bytes", j::num(freed)),
+        ("batches", j::arr(rows)),
+        (
+            "skipped",
+            j::arr(
+                skipped
+                    .iter()
+                    .map(|(id, why)| j::obj(&[("id", j::str(id)), ("why", j::str(why))])),
+            ),
+        ),
+        (
+            "unreadable",
+            j::arr(unreadable_ids.iter().map(|id| j::str(id))),
+        ),
+    ])
+}
+
 /// The end of every stash and `stash select` that moved something: purge what
 /// expired `--ttl` batches hold, unless `--no-gc`, and say so in the result.
 /// Not after a refusal, an export, or `--no-journal` (which touches no record).
 fn after_stash(args: &ParsedArgs, code: ExitCode) -> ExitCode {
-    use etude_core::json as j;
     if code != ExitCode::SUCCESS || args.has("--export-plan") || args.has("--no-journal") {
         return code;
     }
@@ -4290,16 +4458,7 @@ fn after_stash(args: &ParsedArgs, code: ExitCode) -> ExitCode {
     } else {
         LazyPurge::default()
     };
-    etude_cli_support::envelope::detail_field(
-        "purged_expired",
-        j::obj(&[
-            ("ran", j::bool(ran)),
-            ("batches", j::num(purged.batches)),
-            ("items", j::num(purged.items)),
-            ("freed_bytes", j::num(purged.freed_bytes)),
-            ("skipped", j::num(purged.skipped)),
-        ]),
-    );
+    etude_cli_support::envelope::detail_field("purged_expired", purged_expired_json(ran, purged));
     if purged.items + purged.batches > 0 {
         etude_cli_support::envelope::effect("batches_purged", purged.batches);
         etude_cli_support::envelope::effect("items_deleted", purged.items);
@@ -4353,7 +4512,6 @@ fn after_stash(args: &ParsedArgs, code: ExitCode) -> ExitCode {
 /// Lazy and explicit: nothing runs in the background, and only batches the
 /// person stashed with `--ttl` can ever expire. `--dry-run` reads and reports.
 fn cmd_gc(args: &ParsedArgs) -> ExitCode {
-    use etude_core::json as j;
     if let Some(word) = args.positionals.first() {
         eprintln!(
             "stash: gc takes no folder, and `{}` is one. It looks at every stash this machine's records know.",
@@ -4441,35 +4599,38 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
         }
         purged_items += deleted;
         freed = freed.saturating_add(bytes);
-        rows.push(j::obj(&[
-            ("id", j::str(&plan.journal.id)),
-            ("items", j::num(deleted)),
-            ("bytes", j::num(bytes)),
-            (
-                "expires_at",
-                plan.journal
-                    .metadata
-                    .expires_at
-                    .map(j::num)
-                    .unwrap_or_else(|| "null".into()),
-            ),
-            ("reason", reason_json(&plan.journal.metadata)),
-            ("complete", j::bool(complete)),
-            ("changed_items", j::arr(changed.into_iter().map(j::num))),
-        ]));
+        rows.push(gc_batch_json(
+            &plan.journal.id,
+            deleted,
+            bytes,
+            plan.journal.metadata.expires_at,
+            reason_json(&plan.journal.metadata),
+            complete,
+            partial_delete,
+            changed,
+        ));
         if !args.has("--json") {
-            let verb = if dry_run { "would delete" } else { "deleted" };
-            println!(
-                "  {}: {verb} {} ({}), expired {}",
-                plan.journal.id,
-                etude_cli_support::counted(deleted, "item", "items"),
-                human_bytes(bytes),
-                plan.journal
-                    .metadata
-                    .expires_at
-                    .map(iso_utc)
-                    .unwrap_or_default()
-            );
+            let expired_str = plan
+                .journal
+                .metadata
+                .expires_at
+                .map(iso_utc)
+                .unwrap_or_default();
+            if !dry_run && deleted == 0 && partial_delete {
+                println!(
+                    "  {}: partly deleted ({}), expired {expired_str}",
+                    plan.journal.id,
+                    human_bytes(bytes),
+                );
+            } else {
+                let verb = if dry_run { "would delete" } else { "deleted" };
+                println!(
+                    "  {}: {verb} {} ({}), expired {expired_str}",
+                    plan.journal.id,
+                    etude_cli_support::counted(deleted, "item", "items"),
+                    human_bytes(bytes),
+                );
+            }
             if let Some(reason) = &plan.journal.metadata.reason {
                 println!("    reason: {}", etude_cli_support::shown_text(reason));
             }
@@ -4479,25 +4640,16 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
         etude_cli_support::envelope::effect("batches_purged", purged_batches);
         etude_cli_support::envelope::effect("items_deleted", purged_items);
     }
-    let summary = j::obj(&[
-        ("dry_run", j::bool(dry_run)),
-        ("purged_batches", j::num(purged_batches)),
-        ("purged_items", j::num(purged_items)),
-        ("freed_bytes", j::num(freed)),
-        ("batches", j::arr(rows)),
-        (
-            "skipped",
-            j::arr(
-                skipped
-                    .iter()
-                    .map(|(id, why)| j::obj(&[("id", j::str(id)), ("why", j::str(why))])),
-            ),
-        ),
-        (
-            "unreadable",
-            j::arr(unreadable_ids.iter().map(|id| j::str(id))),
-        ),
-    ]);
+    let summary = gc_summary_json(
+        dry_run,
+        purged_batches,
+        partial_batches,
+        purged_items,
+        freed,
+        rows,
+        &skipped,
+        &unreadable_ids,
+    );
     if args.has("--json") {
         println!("{summary}");
     }
@@ -4529,8 +4681,9 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
         let batch_count = touched_batches.max(purged_batches);
         if purged_items == 0 && cleanup_failed_batches == 0 && partial_batches > 0 {
             println!(
-                "Partly deleted {} before hitting an error (remaining items kept). This cannot be undone.",
-                etude_cli_support::counted(partial_batches, "expired stash", "expired stashes")
+                "Partly deleted {} ({}) before hitting an error (remaining items kept). This cannot be undone.",
+                etude_cli_support::counted(partial_batches, "expired stash", "expired stashes"),
+                human_bytes(freed),
             );
         } else if purged_items == 0 && batch_count == 0 {
             println!(
@@ -7704,6 +7857,138 @@ mod tests {
         assert!(!first.exists());
         assert!(locked.join("file.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn restored_while_waiting_reports_removed_when_waited_record_is_unlinked() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_waited_removed_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let state = base.join("state");
+        let root1 = base.join("older");
+        let root2 = base.join("newer");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root1).unwrap();
+        std::fs::create_dir_all(&root2).unwrap();
+        std::fs::write(root1.join("a.txt"), b"a").unwrap();
+        std::fs::write(root2.join("b.txt"), b"b").unwrap();
+        let canon1 = root1.canonicalize().unwrap();
+        let canon2 = root2.canonicalize().unwrap();
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+
+        let id1 = "1795900000000000001-1-0-aa".to_owned();
+        let id2 = "1795900000000000002-1-0-bb".to_owned();
+        let mk = |id: &str, root: &PathBuf| etude_core::Journal {
+            id: id.to_owned(),
+            tool: "stash".into(),
+            root: root.clone(),
+            entries: vec![etude_core::journal::Entry {
+                from: root.join("item.txt"),
+                to: root.join(".stash-0/item.txt"),
+                method: etude_core::journal::Method::Rename,
+                size: 1,
+                mtime_secs: 0,
+                inode: 0,
+                edge_hash: 0,
+                state: etude_core::journal::EntryState::Moved,
+                tag: None,
+            }],
+            ..Default::default()
+        };
+        let older = mk(&id1, &canon1);
+        let newer = mk(&id2, &canon2);
+        older.save_sealed(&TestSeal).unwrap();
+        newer.save_sealed(&TestSeal).unwrap();
+
+        WAITED_ON.lock().unwrap().push(id2.clone());
+        std::fs::remove_file(batches::record_path(&id2).unwrap()).unwrap();
+
+        assert_eq!(
+            restored_while_waiting(
+                &batches::Selector::Latest(None),
+                Some(&older),
+                u128::MAX,
+                &TestSeal,
+            ),
+            Some(Waited::Removed(id2.clone()))
+        );
+        assert_eq!(
+            restored_while_waiting(
+                &batches::Selector::Root(root1.clone()),
+                Some(&older),
+                u128::MAX,
+                &TestSeal,
+            ),
+            Some(Waited::Removed(id2.clone()))
+        );
+        assert_eq!(
+            restored_while_waiting(
+                &batches::Selector::Id(id2.clone()),
+                None,
+                u128::MAX,
+                &TestSeal,
+            ),
+            Some(Waited::Removed(id2.clone()))
+        );
+        assert_eq!(
+            restored_while_waiting(
+                &batches::Selector::Id(id1.clone()),
+                Some(&older),
+                u128::MAX,
+                &TestSeal,
+            ),
+            None
+        );
+
+        WAITED_ON.lock().unwrap().retain(|id| id != &id2);
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+    }
+
+    #[test]
+    fn gc_json_reports_partial_directory_deletion_bytes_and_flag() {
+        let batch = gc_batch_json("id1", 0, 512, Some(123), "null".into(), false, true, vec![]);
+        assert!(batch.contains("\"partial_delete\":true"), "{batch}");
+        assert!(batch.contains("\"bytes\":512"), "{batch}");
+
+        let summary = gc_summary_json(false, 0, 1, 0, 512, vec![batch], &[], &[]);
+        assert!(summary.contains("\"partial_batches\":1"), "{summary}");
+        assert!(summary.contains("\"freed_bytes\":512"), "{summary}");
+
+        let partial_lazy = purged_expired_json(
+            true,
+            LazyPurge {
+                partial_batches: 1,
+                freed_bytes: 512,
+                skipped: 1,
+                ..Default::default()
+            },
+        );
+        assert!(
+            partial_lazy.contains("\"partial_batches\":1"),
+            "{partial_lazy}"
+        );
+        assert!(
+            partial_lazy.contains("\"freed_bytes\":512"),
+            "{partial_lazy}"
+        );
+
+        let clean_lazy = purged_expired_json(
+            true,
+            LazyPurge {
+                batches: 1,
+                items: 2,
+                freed_bytes: 13,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            clean_lazy,
+            r#"{"ran":true,"batches":1,"items":2,"freed_bytes":13,"skipped":0}"#
+        );
     }
 }
 
