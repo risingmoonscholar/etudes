@@ -270,6 +270,14 @@ in one of two ways, and timing decides which:
   one file and then collided. `recovery.operation` is an id that `sweep status --id` reports
   as `interrupted`. Run `sweep undo` on the folder before planning again.
 
+If the refused apply cannot record that it was refused, because the state
+folder cannot be written, it tries three times, then removes its record. If
+the record cannot be removed either, it marks every item in it as left in
+place, through the record it still has open. Either way an undo of that
+record moves nothing, so it cannot move back a file the other apply moved.
+It exits 3 with `journal_write_failed`. If the record can be neither
+rewritten, removed nor appended to, it stays as it was: do not undo that id.
+
 The refused one says "FOLDER changed just now, perhaps by another run. Nothing
 was moved. Scan and apply again." A `stash FOLDER` that loses the same race
 before it moves anything also exits 2 with `plan_stale`, and says "Run it

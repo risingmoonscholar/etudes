@@ -1538,6 +1538,14 @@ fn refuse_unmoved_attempt(
     save_refusal(&refused, sl, hold)
 }
 
+fn remove_refused_record(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if crate::journal::test_hooks::REMOVAL_FAILS.with(|fails| fails.replace(false)) {
+        return Err(io::Error::other("injected removal failure"));
+    }
+    fs::remove_file(path)
+}
+
 /// A refused attempt's record that could not be rewritten.
 struct RefusalFailed {
     error: crate::journal::JournalError,
@@ -1554,7 +1562,10 @@ struct RefusalFailed {
 /// removed. Left as it was, its planned entries would let an undo move back
 /// files that another run moved. Nothing replaces a held record's name, so
 /// the name removed is this run's record. A folder it named stays where it
-/// is, unrecorded; that is the lesser loss.
+/// is, unrecorded; that is the lesser loss. If the name cannot be removed
+/// either, as in a folder whose entries can no longer change, each planned
+/// entry is marked held through the open record instead, so undo leaves
+/// every item where it is.
 fn save_refusal(
     refused: &Journal,
     sl: &dyn Sealer,
@@ -1567,13 +1578,21 @@ fn save_refusal(
             Err(error) => {
                 let removed = hold.is_some()
                     && refused.path().is_ok_and(|path| {
-                        fs::remove_file(&path).is_ok() && {
+                        remove_refused_record(&path).is_ok() && {
                             if let Some(folder) = path.parent() {
                                 let _ = crate::journal::sync_record_folder(folder);
                             }
                             true
                         }
                     });
+                if !removed && let Some(file) = hold.as_ref() {
+                    let _ = crate::journal::retire_planned_through(
+                        &refused.tool,
+                        &refused.id,
+                        sl,
+                        file,
+                    );
+                }
                 return Err(RefusalFailed { error, removed });
             }
             Ok(saved) => return Ok(saved),

@@ -828,7 +828,35 @@ pub(crate) mod test_hooks {
         pub(crate) static FINISHES: Cell<usize> = const { Cell::new(0) };
         /// How often a record was published without a lock.
         pub(crate) static UNLOCKED_PUBLISHES: Cell<usize> = const { Cell::new(0) };
+        /// Make the next removal of a refused record fail, as in a folder
+        /// that no longer allows its entries to change.
+        pub(crate) static REMOVAL_FAILS: Cell<bool> = const { Cell::new(false) };
     }
+}
+
+/// Mark every entry still planned in this run's record as held, appending
+/// through `held`, the open descriptor this run still holds. For a record
+/// that could be neither rewritten nor removed: the name may be fixed in
+/// place, but the open file still takes frames. A held entry tells undo the
+/// item never left, so it cannot move back a file another run moved there.
+/// Nothing has moved, so the planned entries follow the done-and-held
+/// prefix in order, as held frames must.
+pub(crate) fn retire_planned_through(
+    tool: &str,
+    id: &str,
+    sealer: &dyn Sealer,
+    held: &fs::File,
+) -> Result<(), JournalError> {
+    let journal = Journal::load_sealed_exact(tool, id, sealer)?;
+    let mut writer = ProgressWriter {
+        file: held.try_clone().map_err(JournalError::Io)?,
+    };
+    for (index, entry) in journal.entries.iter().enumerate() {
+        if entry.state == EntryState::Planned {
+            writer.append(format!("held\t{index}\n").as_bytes(), sealer)?;
+        }
+    }
+    writer.finish()
 }
 
 fn append_progress(
@@ -3015,6 +3043,77 @@ mod tests {
                 Err(error) => matches!(error, JournalError::NotFound),
             },
             "a planned record was left for undo"
+        );
+        assert!(won.is_file(), "the winner's file left its place");
+    }
+
+    /// When the record can be neither rewritten nor removed, as in a folder
+    /// whose entries can no longer change, the open record still takes
+    /// frames: every planned entry is marked held, and undo moves nothing.
+    #[test]
+    fn a_record_that_can_be_neither_rewritten_nor_removed_marks_its_entries_held() {
+        // Fails as many seals as it is told to, then seals again: every
+        // try of the refusal fails, and anything after it would succeed.
+        struct SwitchSeal(std::sync::atomic::AtomicUsize);
+        impl Sealer for SwitchSeal {
+            fn seal(&self, plain: &[u8]) -> Result<Vec<u8>, &'static str> {
+                use std::sync::atomic::Ordering::SeqCst;
+                // One thread seals here, so a load and a store are enough.
+                let left = self.0.load(SeqCst);
+                if left > 0 {
+                    self.0.store(left - 1, SeqCst);
+                    Err("injected seal failure")
+                } else {
+                    Ok(plain.to_vec())
+                }
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("refusal_fixed_name", "txt");
+        let plan = scene.move_plan();
+        let folder = plan.root.join("Collected");
+        let won = folder.join(scene.sources[0].file_name().unwrap());
+        let seal = SwitchSeal(std::sync::atomic::AtomicUsize::new(0));
+        let mut winner = |index: usize, path: &Path| {
+            if index == 0 {
+                // Another run moves the file first; the three tries of the
+                // refusal that follows all fail.
+                fs::rename(path, &won).unwrap();
+                seal.0.store(3, std::sync::atomic::Ordering::SeqCst);
+                test_hooks::REMOVAL_FAILS.with(|fails| fails.set(true));
+            }
+        };
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &plan,
+            "refusalfixedname",
+            Some(&seal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut winner),
+                ..Default::default()
+            },
+        )
+        .expect_err("the beaten apply must not succeed");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::Journal(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(failure.moved, 0);
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("a record that could not be removed keeps its ID");
+        drop(failure);
+        let mut journal = Journal::load_sealed("refusalfixedname", &id, &seal).unwrap();
+        let states: Vec<EntryState> = journal.entries.iter().map(|e| e.state).collect();
+        let undo = crate::apply::undo(&mut journal, &seal);
+        assert_eq!(undo.restored, 0, "undo moved a file this run never moved");
+        assert!(
+            states.iter().all(|state| *state == EntryState::Held),
+            "{states:?}"
         );
         assert!(won.is_file(), "the winner's file left its place");
     }
