@@ -4390,6 +4390,106 @@ fn created_directory_is_removable(j: &Journal, directory: &CreatedDirectory) -> 
         && fs::read_dir(&directory.path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// Resolve `path` to its canonical target, or canonicalize its deepest existing
+/// ancestor and re-attach missing trailing components (e.g. across macOS `/var`
+/// vs `/private/var` after a file or parent directory has been moved away).
+fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut current = path;
+    let mut tail = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(mut canon) = fs::canonicalize(current) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        if current == Path::new(".") {
+            break;
+        }
+    }
+    None
+}
+
+struct PathMatcher<'a> {
+    path: &'a Path,
+    canonical: Option<PathBuf>,
+}
+
+impl<'a> PathMatcher<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            canonical: canonicalize_or_ancestor(path),
+        }
+    }
+
+    fn target_under_self(&self, target: &Path) -> bool {
+        if target.starts_with(self.path)
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| target.starts_with(canon))
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(target).is_some_and(|canon_target| {
+            canon_target.starts_with(self.path)
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon_target.starts_with(canon))
+        })
+    }
+
+    fn self_under(&self, ancestor: &Path) -> bool {
+        if self.path.starts_with(ancestor)
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| canon.starts_with(ancestor))
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(ancestor).is_some_and(|canon_anc| {
+            self.path.starts_with(&canon_anc)
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon.starts_with(&canon_anc))
+        })
+    }
+
+    fn same_path(&self, target: &Path) -> bool {
+        if target == self.path
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| target == canon)
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(target).is_some_and(|canon_target| {
+            canon_target == self.path
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon_target == canon)
+        })
+    }
+}
+
 /// Other live undo records that may still depend on directories remaining intact.
 #[derive(Debug, Default)]
 pub struct OtherLiveJournals {
@@ -4451,24 +4551,14 @@ impl OtherLiveJournals {
         self.unreadable
     }
 
-    /// Whether any loaded live journal (or an unreadable record) still depends on `path`.
+    /// Whether any loaded live journal (or an unreadable record) still depends on directory `path`.
     pub fn needs(&self, path: &Path, device: u64, inode: u64) -> bool {
         if self.unreadable {
             return true;
         }
-        let canonical = fs::canonicalize(path).ok();
+        let matcher = PathMatcher::new(path);
         let matches_dir = |target_path: &Path, target_id: Option<(u64, u64)>| {
-            target_id == Some((device, inode))
-                || target_path.starts_with(path)
-                || canonical
-                    .as_deref()
-                    .is_some_and(|canon| target_path.starts_with(canon))
-                || fs::canonicalize(target_path).is_ok_and(|canon_target| {
-                    canon_target.starts_with(path)
-                        || canonical
-                            .as_deref()
-                            .is_some_and(|canon| canon_target.starts_with(canon))
-                })
+            target_id == Some((device, inode)) || matcher.target_under_self(target_path)
         };
         self.journals.iter().any(|other| {
             other
@@ -4480,10 +4570,46 @@ impl OtherLiveJournals {
                 })
                 || other.entries.iter().enumerate().any(|(i, entry)| {
                     (entry.is_moved() || is_open_move(other, i, entry))
-                        && ((entry.method != Method::Create && matches_dir(&entry.from, None))
+                        && ((entry.method != Method::Create
+                            && (matches_dir(&entry.from, None)
+                                || (entry.tag.is_none() && matcher.self_under(&entry.from))))
                             || matches_dir(&entry.to, None))
                 })
                 || (!crate::output::is_output_record(other) && matches_dir(&other.root, None))
+        })
+    }
+
+    /// Whether any loaded live journal (or an unreadable record) still depends on file `path`.
+    pub fn needs_file(&self, path: &Path, device: Option<u64>, inode: Option<u64>) -> bool {
+        if self.unreadable {
+            return true;
+        }
+        let matcher = PathMatcher::new(path);
+        let target_matches_identity = |target: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (Some(dev), Some(ino)) = (device, inode.filter(|&ino| ino != 0)) else {
+                    return false;
+                };
+                fs::symlink_metadata(target)
+                    .is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (target, device, inode);
+                false
+            }
+        };
+        self.journals.iter().any(|other| {
+            other.entries.iter().enumerate().any(|(i, entry)| {
+                entry.method != Method::Create
+                    && (entry.is_moved() || is_open_move(other, i, entry))
+                    && (matcher.same_path(&entry.from)
+                        || matcher.same_path(&entry.to)
+                        || (entry.tag.is_none() && matcher.self_under(&entry.from))
+                        || target_matches_identity(&entry.to))
+            })
         })
     }
 }
@@ -4500,6 +4626,20 @@ pub fn directory_needed_by_other_journals(
 ) -> bool {
     OtherLiveJournals::load_excluding_as(exclude_tool, exclude_id, sealer, category)
         .needs(path, device, inode)
+}
+
+/// Retain created files needed by another live or unreadable operation.
+pub fn file_needed_by_other_journals(
+    exclude_tool: &str,
+    exclude_id: &str,
+    path: &Path,
+    device: Option<u64>,
+    inode: Option<u64>,
+    sealer: &dyn Sealer,
+    category: &'static str,
+) -> bool {
+    OtherLiveJournals::load_excluding_as(exclude_tool, exclude_id, sealer, category)
+        .needs_file(path, device, inode)
 }
 
 /// Retain directories needed by another live operation. Unreadable history

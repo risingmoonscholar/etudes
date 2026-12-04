@@ -648,31 +648,39 @@ pub fn undo_held(
     if changed.any() {
         return Ok(Outcome::Changed(changed));
     }
-    let live_dirs: Vec<(&Path, (u64, u64))> = journal
-        .entries
-        .iter()
-        .filter(|entry| entry.is_moved())
-        .filter_map(|entry| is_directory_entry(journal, entry).map(|id| (entry.to.as_path(), id)))
-        .collect();
-    if !live_dirs.is_empty() {
-        let others =
-            crate::apply::OtherLiveJournals::load_excluding(&journal.tool, &journal.id, sealer);
-        if live_dirs
-            .iter()
-            .any(|(path, (dev, ino))| others.needs(path, *dev, *ino))
-        {
-            return Ok(Outcome::Incomplete {
-                removed: Removed::default(),
-                why: "a folder is needed by another live or unreadable undo record".to_owned(),
-            });
-        }
-    }
     let devices: HashMap<usize, u64> = journal
         .metadata
         .created
         .iter()
         .map(|digest| (digest.index, digest.device))
         .collect();
+    if journal.entries.iter().any(Entry::is_moved) {
+        let others =
+            crate::apply::OtherLiveJournals::load_excluding(&journal.tool, &journal.id, sealer);
+        for (index, entry) in journal.entries.iter().enumerate() {
+            if !entry.is_moved() {
+                continue;
+            }
+            if let Some((dev, ino)) = is_directory_entry(journal, entry) {
+                if others.needs(&entry.to, dev, ino) {
+                    return Ok(Outcome::Incomplete {
+                        removed: Removed::default(),
+                        why: "a folder is needed by another live or unreadable undo record"
+                            .to_owned(),
+                    });
+                }
+            } else if others.needs_file(
+                &entry.to,
+                devices.get(&index).copied(),
+                (entry.inode != 0).then_some(entry.inode),
+            ) {
+                return Ok(Outcome::Incomplete {
+                    removed: Removed::default(),
+                    why: "an item is needed by another live or unreadable undo record".to_owned(),
+                });
+            }
+        }
+    }
     let mut removed = Removed::default();
     let mut stopped = None;
     for index in (0..journal.entries.len()).rev() {
@@ -681,27 +689,46 @@ pub fn undo_held(
         }
         let entry = journal.entries[index].clone();
         let directory = is_directory_entry(journal, &entry);
+        let item_needed = || {
+            if let Some((dev, ino)) = directory {
+                crate::apply::directory_needed_by_other_journals(
+                    &journal.tool,
+                    &journal.id,
+                    &entry.to,
+                    dev,
+                    ino,
+                    sealer,
+                    "directory_enumeration",
+                )
+                .then(|| "a folder is needed by another live or unreadable undo record".to_owned())
+            } else {
+                crate::apply::file_needed_by_other_journals(
+                    &journal.tool,
+                    &journal.id,
+                    &entry.to,
+                    devices.get(&index).copied(),
+                    (entry.inode != 0).then_some(entry.inode),
+                    sealer,
+                    "directory_enumeration",
+                )
+                .then(|| "an item is needed by another live or unreadable undo record".to_owned())
+            }
+        };
         // Looked at once more, immediately before the delete: the check above
         // read every file, and that takes time.
         let step = match same_item(&entry, directory, devices.get(&index).copied()) {
             Ok(None) => {
-                removed.already_gone += 1;
-                Ok(())
+                if let Some(why) = item_needed() {
+                    Err(why)
+                } else {
+                    removed.already_gone += 1;
+                    Ok(())
+                }
             }
             Ok(Some(false)) => Err("an item changed while undo was working".to_owned()),
             Ok(Some(true)) => {
-                if let Some((dev, ino)) = directory
-                    && crate::apply::directory_needed_by_other_journals(
-                        &journal.tool,
-                        &journal.id,
-                        &entry.to,
-                        dev,
-                        ino,
-                        sealer,
-                        "directory_enumeration",
-                    )
-                {
-                    Err("a folder is needed by another live or unreadable undo record".to_owned())
+                if let Some(why) = item_needed() {
+                    Err(why)
                 } else {
                     let result = if directory.is_some() {
                         fs::remove_dir(&entry.to)
@@ -718,8 +745,12 @@ pub fn undo_held(
                             Ok(())
                         }
                         Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                            removed.already_gone += 1;
-                            Ok(())
+                            if let Some(why) = item_needed() {
+                                Err(why)
+                            } else {
+                                removed.already_gone += 1;
+                                Ok(())
+                            }
                         }
                         Err(error) => Err(error.to_string()),
                     }

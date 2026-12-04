@@ -2282,6 +2282,42 @@ fn hold_record_at(path: &Path, mut on_wait: impl FnMut()) -> Option<std::fs::Fil
     None
 }
 
+/// Take a non-blocking exclusive writable lock on the record `id` for GC.
+/// Fails before any deletion when the record is read-only or held by another
+/// live stash operation.
+fn try_hold_record_for_gc(id: &str) -> Result<std::fs::File, &'static str> {
+    use std::os::unix::fs::MetadataExt;
+    if !etude_core::journal::valid_journal_id(id) {
+        return Err("its undo record cannot be opened");
+    }
+    let path = batches::record_path(id).map_err(|_| "its undo record cannot be opened")?;
+    let file = open_record(&path, true).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::NotFound {
+            "its undo record is missing"
+        } else {
+            "its undo record is not writable"
+        }
+    })?;
+    match flock_record(&file, false) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            return Err("its undo record is currently in use by another stash operation");
+        }
+        Err(_) => return Err("its undo record could not be locked"),
+    }
+    let held = file
+        .metadata()
+        .map_err(|_| "its undo record could not be checked")?;
+    let current = std::fs::symlink_metadata(&path).map_err(|_| "its undo record is missing")?;
+    if !held.is_file()
+        || !current.is_file()
+        || (held.dev(), held.ino()) != (current.dev(), current.ino())
+    {
+        return Err("its undo record changed while gc was preparing");
+    }
+    Ok(file)
+}
+
 /// [`batches::select`], read again when a record changed while it was read.
 /// A stash or a pop writes its record as it goes, so a read made then finds it
 /// changing; that is not a damaged record. A record another run holds is
@@ -2658,16 +2694,20 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         if had_work {
             return restored_by_another_pop(Waited::Restored);
         }
-        let all_purged = j
+        let any_purged = j
             .entries
             .iter()
-            .any(|e| e.state == etude_core::journal::EntryState::Purged)
-            && !j
-                .entries
-                .iter()
-                .any(|e| e.state == etude_core::journal::EntryState::Reversed);
-        if all_purged {
+            .any(|e| e.state == etude_core::journal::EntryState::Purged);
+        let any_reversed = j
+            .entries
+            .iter()
+            .any(|e| e.state == etude_core::journal::EntryState::Reversed);
+        if any_purged && !any_reversed {
             println!("\nNothing to restore. This stash was already purged.");
+        } else if any_purged {
+            println!(
+                "\nNothing to restore. Its remaining items were already popped, and its other items were permanently purged by stash gc."
+            );
         } else {
             println!("\nNothing to restore. This stash was already popped.");
         }
@@ -2838,12 +2878,32 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
                 etude_cli_support::counted(r.restored, "item", "items")
             );
         }
+        let purged_count = j
+            .entries
+            .iter()
+            .filter(|e| e.state == etude_core::journal::EntryState::Purged)
+            .count();
         if no_deadline
             && still_out == 0
             && r.error.is_none()
             && (r.restored > 0 || !r.reconciled.is_empty())
         {
-            println!("{NO_DEADLINE}");
+            if purged_count > 0 {
+                let remaining_word = if r.restored + r.reconciled.len() == 1 {
+                    "item was"
+                } else {
+                    "items were"
+                };
+                println!("This stash had no deadline, so its remaining {remaining_word} restored.");
+            } else {
+                println!("{NO_DEADLINE}");
+            }
+        }
+        if purged_count > 0 {
+            println!(
+                "  {} permanently deleted earlier by stash gc and cannot be restored.",
+                etude_cli_support::counted(purged_count, "item was", "items were")
+            );
         }
         print_pop_left(&j, &r, &sl, latest_any_folder);
         if r.already_reversed > 0 {
@@ -3294,15 +3354,26 @@ fn pop_one_item(
                 "  That item is not where stash left it ({holding}). If you moved that folder, move it back and run: {this_item}\n  If you deleted it, there is nothing to restore."
             );
         }
+        let purged_count = journal
+            .entries
+            .iter()
+            .filter(|e| e.state == etude_core::journal::EntryState::Purged)
+            .count();
         if completed {
             if no_deadline {
-                if fully_undone && report.restored > 0 {
+                if fully_undone && purged_count == 0 && report.restored > 0 {
                     println!("This stash had no deadline, so it was restored.");
                 } else if report.restored > 0 {
                     println!("This stash had no deadline, so that item was restored.");
                 } else {
                     println!("This stash had no deadline, so its record was updated.");
                 }
+            }
+            if fully_undone && purged_count > 0 {
+                println!(
+                    "  {} permanently deleted earlier by stash gc and cannot be restored.",
+                    counted(purged_count, "item was", "items were")
+                );
             }
             if fully_undone {
                 selection::remove_empty_root(journal, sealer);
@@ -3625,6 +3696,51 @@ fn purge_plan_as(
         );
         return result;
     }
+    let _record_hold = if dry_run {
+        None
+    } else {
+        let hold = match try_hold_record_for_gc(&plan.journal.id) {
+            Ok(hold) => hold,
+            Err(why) => {
+                result.complete = false;
+                eprintln!(
+                    "stash: {} cannot be purged: {why}. Kept its undo record.",
+                    plan.journal.id
+                );
+                return result;
+            }
+        };
+        let fresh = match etude_core::Journal::load_sealed_exact("stash", &plan.journal.id, sealer)
+        {
+            Ok(fresh) => fresh,
+            Err(error) => {
+                result.complete = false;
+                eprintln!(
+                    "stash: {} cannot be purged: its undo record could not be reopened: {}. Kept its undo record.",
+                    plan.journal.id,
+                    etude_cli_support::plain_journal_error(&error)
+                );
+                return result;
+            }
+        };
+        let unchanged_items = !fresh.progress_tail_damaged
+            && plan.items.iter().all(|&index| {
+                fresh
+                    .entries
+                    .get(index)
+                    .is_some_and(etude_core::journal::Entry::is_moved)
+            });
+        if !unchanged_items {
+            result.complete = false;
+            eprintln!(
+                "stash: {} cannot be purged: its undo record changed while gc was preparing. Kept its undo record.",
+                plan.journal.id
+            );
+            return result;
+        }
+        plan.journal = fresh;
+        Some(hold)
+    };
     let others = etude_core::apply::OtherLiveJournals::load_excluding_as(
         &plan.journal.tool,
         &plan.journal.id,
@@ -3696,6 +3812,8 @@ fn purge_plan_as(
         let deletion = if dry_run { Ok(()) } else { purge_item(item) };
         match deletion {
             Ok(()) => {
+                result.items += 1;
+                result.bytes = result.bytes.saturating_add(usage.bytes);
                 if !dry_run {
                     match plan.journal.record_purged(index, sealer) {
                         Ok(()) => {
@@ -3709,11 +3827,10 @@ fn purge_plan_as(
                                 plan.journal.id,
                                 etude_cli_support::plain_journal_error(&error)
                             );
+                            break;
                         }
                     }
                 }
-                result.items += 1;
-                result.bytes = result.bytes.saturating_add(usage.bytes);
             }
             Err(error) => {
                 result.complete = false;
@@ -3810,8 +3927,14 @@ struct LazyPurge {
     batches: usize,
     items: usize,
     freed_bytes: u64,
-    /// Expired batches left alone: unsafe to purge, or not fully deleted.
+    /// Expired batches not completely purged: unsafe to purge, or partly deleted.
     skipped: usize,
+    /// Expired batches from which at least one item was deleted (complete or partial).
+    touched_batches: usize,
+    /// Expired batches from which some items were deleted and some were kept.
+    partial_batches: usize,
+    /// Expired batches from which zero items were deleted.
+    untouched_skipped: usize,
 }
 
 /// Purge expired `--ttl` batches, as `stash gc` would, without being asked.
@@ -3838,6 +3961,7 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
     for journal in expired {
         let Ok(mut plan) = gc_plan_as(journal, &sealer, "journal_store_enumeration") else {
             done.skipped += 1;
+            done.untouched_skipped += 1;
             continue;
         };
         let result = purge_plan_as(&mut plan, false, &sealer, "journal_store_enumeration");
@@ -3845,8 +3969,15 @@ fn purge_expired_lazily(keep: Option<&str>) -> Option<LazyPurge> {
         done.freed_bytes = done.freed_bytes.saturating_add(result.bytes);
         if result.complete {
             done.batches += 1;
+            done.touched_batches += 1;
         } else {
             done.skipped += 1;
+            if result.items > 0 {
+                done.touched_batches += 1;
+                done.partial_batches += 1;
+            } else {
+                done.untouched_skipped += 1;
+            }
         }
     }
     Some(done)
@@ -3883,18 +4014,35 @@ fn after_stash(args: &ParsedArgs, code: ExitCode) -> ExitCode {
     if purged.items + purged.batches > 0 {
         etude_cli_support::envelope::effect("batches_purged", purged.batches);
         etude_cli_support::envelope::effect("items_deleted", purged.items);
+        let batch_count = purged.touched_batches.max(purged.batches);
         eprintln!(
             "stash: also deleted {} ({}) from {} whose --ttl had passed. This cannot be undone. --no-gc skips this.",
             etude_cli_support::counted(purged.items, "item", "items"),
             human_bytes(purged.freed_bytes),
-            etude_cli_support::counted(purged.batches, "expired stash", "expired stashes"),
+            etude_cli_support::counted(batch_count, "expired stash", "expired stashes"),
         );
     }
-    if purged.skipped > 0 {
-        eprintln!(
-            "stash: {} left alone; `stash gc` says why.",
-            etude_cli_support::counted(purged.skipped, "expired stash was", "expired stashes were"),
-        );
+    match (purged.partial_batches, purged.untouched_skipped) {
+        (0, 0) => {}
+        (partial, 0) => {
+            eprintln!(
+                "stash: {} only partly purged (remaining items kept); `stash gc` says why.",
+                etude_cli_support::counted(partial, "expired stash was", "expired stashes were"),
+            );
+        }
+        (0, untouched) => {
+            eprintln!(
+                "stash: {} left alone; `stash gc` says why.",
+                etude_cli_support::counted(untouched, "expired stash was", "expired stashes were"),
+            );
+        }
+        (partial, untouched) => {
+            eprintln!(
+                "stash: {} only partly purged (remaining items kept) and {} left alone; `stash gc` says why.",
+                etude_cli_support::counted(partial, "expired stash was", "expired stashes were"),
+                etude_cli_support::counted(untouched, "expired stash was", "expired stashes were"),
+            );
+        }
     }
     code
 }
@@ -3961,6 +4109,8 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
     }
 
     let mut purged_batches = 0usize;
+    let mut touched_batches = 0usize;
+    let mut partial_batches = 0usize;
     let mut purged_items = 0usize;
     let mut freed = 0u64;
     let mut failed = 0usize;
@@ -3974,8 +4124,13 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
         } = purge_plan_as(plan, dry_run, &sl, "directory_enumeration");
         if complete {
             purged_batches += 1;
+            touched_batches += 1;
         } else {
             failed += 1;
+            if deleted > 0 {
+                touched_batches += 1;
+                partial_batches += 1;
+            }
         }
         purged_items += deleted;
         freed = freed.saturating_add(bytes);
@@ -4064,20 +4219,39 @@ fn cmd_gc(args: &ParsedArgs) -> ExitCode {
         return ExitCode::from(1);
     }
     if !args.has("--json") {
-        if dry_run {
+        let batch_count = touched_batches.max(purged_batches);
+        if purged_items == 0 && batch_count == 0 {
             println!(
-                "Would delete {} ({}) from {}. Nothing was deleted; run `stash gc` to do it.",
-                etude_cli_support::counted(purged_items, "item", "items"),
-                human_bytes(freed),
-                etude_cli_support::counted(purged_batches, "expired stash", "expired stashes")
+                "{}",
+                if dry_run {
+                    "Nothing would be deleted."
+                } else {
+                    "Nothing was deleted."
+                }
             );
         } else {
-            println!(
-                "Deleted {} ({}) from {}. This cannot be undone.",
-                etude_cli_support::counted(purged_items, "item", "items"),
-                human_bytes(freed),
-                etude_cli_support::counted(purged_batches, "expired stash", "expired stashes")
-            );
+            let items = etude_cli_support::counted(purged_items, "item", "items");
+            let bytes = human_bytes(freed);
+            let batches =
+                etude_cli_support::counted(batch_count, "expired stash", "expired stashes");
+            let partial = if partial_batches > 0 {
+                if dry_run {
+                    format!(" ({partial_batches} only partly; remaining items would be kept)")
+                } else {
+                    format!(" ({partial_batches} only partly; remaining items kept)")
+                }
+            } else {
+                String::new()
+            };
+            if dry_run {
+                println!(
+                    "Would delete {items} ({bytes}) from {batches}{partial}. Nothing was deleted; run `stash gc` to do it."
+                );
+            } else {
+                println!(
+                    "Deleted {items} ({bytes}) from {batches}{partial}. This cannot be undone."
+                );
+            }
         }
     }
     if failed + skipped.len() + unreadable_ids.len() > 0 {

@@ -1662,3 +1662,154 @@ fn gc_exits_3_incomplete_whenever_any_record_is_unreadable() {
     assert_eq!(query(&clean, "value['details']['purged_batches']"), "1");
     assert!(!held.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn gc_refuses_read_only_journal_without_deleting_items() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    f.write("tree/one.txt", b"first");
+    f.write("tree/two.txt", b"second");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let journals = f.journals();
+    assert_eq!(journals.len(), 1);
+    let journal_path = &journals[0];
+
+    let original_mode = fs::metadata(journal_path).unwrap().permissions().mode();
+    fs::set_permissions(journal_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let gc = f.run(&["gc"]);
+    fs::set_permissions(journal_path, fs::Permissions::from_mode(original_mode)).unwrap();
+
+    assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+    assert!(
+        text(&gc.stdout).contains("Nothing was deleted."),
+        "{}",
+        text(&gc.stdout)
+    );
+    assert_eq!(fs::read(held.join("one.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(held.join("two.txt")).unwrap(), b"second");
+
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(fs::read(f.path("tree/one.txt")).unwrap(), b"first");
+    assert_eq!(fs::read(f.path("tree/two.txt")).unwrap(), b"second");
+}
+
+#[test]
+fn partial_gc_pop_if_due_and_second_pop_report_purged_items_honestly() {
+    // 1. Single-item pop `--if-due --file` followed by whole-stash pop after partial GC.
+    let f = Fixture::new();
+    f.write("tree/unchanged.txt", b"gone-after-gc");
+    f.write("tree/replaced.txt", b"original-bytes");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let orig_aside = f.path("holding/replaced-orig");
+    fs::rename(held.join("replaced.txt"), &orig_aside).unwrap();
+    fs::write(held.join("replaced.txt"), b"different").unwrap();
+
+    let gc = f.run(&["gc", "--json"]);
+    assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+    assert_eq!(query(&gc, "value['details']['purged_items']"), "1");
+
+    fs::remove_file(held.join("replaced.txt")).unwrap();
+    fs::rename(&orig_aside, held.join("replaced.txt")).unwrap();
+
+    let pop_one = f.run(&["pop", "--id", &id, "--if-due", "--file", "replaced.txt"]);
+    assert_eq!(pop_one.status.code(), Some(0), "{}", text(&pop_one.stderr));
+    let one_out = text(&pop_one.stdout);
+    assert!(
+        one_out.contains("This stash had no deadline, so that item was restored."),
+        "{one_out}"
+    );
+    assert!(
+        one_out.contains("permanently deleted earlier by stash gc"),
+        "{one_out}"
+    );
+    assert!(
+        !one_out.contains("This stash had no deadline, so it was restored."),
+        "{one_out}"
+    );
+    assert_eq!(
+        fs::read(f.path("tree/replaced.txt")).unwrap(),
+        b"original-bytes"
+    );
+
+    let pop_again = f.run(&["pop", "--id", &id]);
+    assert_eq!(
+        pop_again.status.code(),
+        Some(1),
+        "{}",
+        text(&pop_again.stderr)
+    );
+    let again_out = text(&pop_again.stdout);
+    assert!(again_out.contains("permanently purged"), "{again_out}");
+    assert!(
+        !again_out.contains("This stash was already popped."),
+        "{again_out}"
+    );
+
+    // 2. Whole-stash pop `--if-due` after partial GC on another fixture.
+    let g = Fixture::new();
+    g.write("tree/unchanged.txt", b"gone-after-gc");
+    g.write("tree/replaced.txt", b"original-bytes");
+    let id2 = g.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held2 = holding(&g.path("tree"));
+    let orig_aside2 = g.path("holding/replaced-orig");
+    fs::rename(held2.join("replaced.txt"), &orig_aside2).unwrap();
+    fs::write(held2.join("replaced.txt"), b"different").unwrap();
+
+    let gc2 = g.run(&["gc", "--json"]);
+    assert_eq!(gc2.status.code(), Some(3), "{}", text(&gc2.stderr));
+    assert_eq!(query(&gc2, "value['details']['purged_items']"), "1");
+
+    fs::remove_file(held2.join("replaced.txt")).unwrap();
+    fs::rename(&orig_aside2, held2.join("replaced.txt")).unwrap();
+
+    let pop_whole = g.run(&["pop", "--id", &id2, "--if-due"]);
+    assert_eq!(
+        pop_whole.status.code(),
+        Some(0),
+        "{}",
+        text(&pop_whole.stderr)
+    );
+    let whole_out = text(&pop_whole.stdout);
+    assert!(
+        whole_out.contains("its remaining item was restored."),
+        "{whole_out}"
+    );
+    assert!(
+        whole_out.contains("permanently deleted earlier by stash gc"),
+        "{whole_out}"
+    );
+    assert!(
+        !whole_out.contains("This stash had no deadline, so it was restored."),
+        "{whole_out}"
+    );
+    assert_eq!(
+        fs::read(g.path("tree/replaced.txt")).unwrap(),
+        b"original-bytes"
+    );
+}
+
+#[test]
+fn lazy_gc_partial_purge_reports_touched_batch_and_not_left_alone() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"unchanged");
+    f.write("tree/b.txt", b"original");
+    let _expired = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    fs::write(held.join("b.txt"), b"edited").unwrap();
+
+    f.write("other/fresh.txt", b"fresh");
+    let trigger = f.run(&[f.path("other").to_str().unwrap()]);
+    assert_eq!(trigger.status.code(), Some(0), "{}", text(&trigger.stderr));
+    let stderr = text(&trigger.stderr);
+    assert!(stderr.contains("from 1 expired stash"), "{stderr}");
+    assert!(stderr.contains("only partly purged"), "{stderr}");
+    assert!(!stderr.contains("from 0 expired stashes"), "{stderr}");
+    assert!(!stderr.contains("left alone"), "{stderr}");
+    assert!(!held.join("a.txt").exists());
+    assert_eq!(fs::read(held.join("b.txt")).unwrap(), b"edited");
+}

@@ -1116,3 +1116,194 @@ fn output_provenance_from_pack_or_nested_unpack_does_not_block_undo() {
     assert!(!sweep_dir.join("Documents").exists());
     assert!(docs_archive.exists());
 }
+
+#[test]
+fn undo_pack_refuses_while_live_stash_holds_archive_and_succeeds_after_pop() {
+    let base = Base::new("undo-pack-stash-file");
+    let source = project(&base, "proj");
+    let holder = base.dir.join("holder");
+    std::fs::create_dir_all(&holder).unwrap();
+    let archive = holder.join("proj.tar.gz");
+    let pack_id = undo_id(&packed(&base, &source, &archive, &[]));
+
+    let stash_out = base.run(Some(KEY_A), &["stash", holder.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        stash_out.status.code(),
+        Some(0),
+        "{}",
+        text(&stash_out.stderr)
+    );
+    let stash_id = query(&text(&stash_out.stdout), "value['details']['stash_id']");
+    assert!(!archive.exists());
+
+    // Undoing the pack while the live stash holds the archive must refuse incomplete
+    // without marking the pack record reversed or consuming it.
+    let blocked = base.run(Some(KEY_A), &["undo", &pack_id, "--json"]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", text(&blocked.stderr));
+    assert_eq!(
+        query(
+            &text(&blocked.stdout),
+            "(value['status'], value['removed_files'], value['already_gone'])"
+        ),
+        "('incomplete', 0, 0)"
+    );
+
+    let pop = base.run(Some(KEY_A), &["stash", "pop", "--id", &stash_id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert!(archive.exists());
+
+    let redo = base.run(Some(KEY_A), &["undo", &pack_id, "--json"]);
+    assert_eq!(redo.status.code(), Some(0), "{}", text(&redo.stderr));
+    assert_eq!(query(&text(&redo.stdout), "value['removed_files']"), "1");
+    assert!(!archive.exists());
+}
+
+#[test]
+fn undo_pack_refuses_while_live_sweep_depends_on_archive() {
+    // 1. Cross-platform: sweep moves the packed archive alongside 2 peer archives into Archives/.
+    let base = Base::new("undo-pack-sweep-move");
+    let source = project(&base, "proj");
+    let sweep_dir = base.dir.join("sweep-dir");
+    std::fs::create_dir_all(&sweep_dir).unwrap();
+    std::fs::write(sweep_dir.join("peer-1.tar.gz"), b"peer1").unwrap();
+    std::fs::write(sweep_dir.join("peer-2.tar.gz"), b"peer2").unwrap();
+    let archive = sweep_dir.join("proj.tar.gz");
+    let pack_id = undo_id(&packed(&base, &source, &archive, &[]));
+
+    base.sweep_apply(Some(KEY_A), &sweep_dir);
+    let moved_archive = sweep_dir.join("Archives/proj.tar.gz");
+    assert!(moved_archive.exists());
+
+    let blocked = base.run(Some(KEY_A), &["undo", &pack_id, "--json"]);
+    assert_eq!(blocked.status.code(), Some(3), "{}", text(&blocked.stderr));
+    assert_eq!(
+        query(
+            &text(&blocked.stdout),
+            "(value['status'], value['removed_files'], value['already_gone'])"
+        ),
+        "('incomplete', 0, 0)"
+    );
+    assert!(moved_archive.exists());
+
+    let sweep_undo = base.run(
+        Some(KEY_A),
+        &["sweep", "undo", sweep_dir.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(
+        sweep_undo.status.code(),
+        Some(0),
+        "{}",
+        text(&sweep_undo.stderr)
+    );
+    assert!(archive.exists());
+
+    let finish_pack = base.run(Some(KEY_A), &["undo", &pack_id, "--json"]);
+    assert_eq!(
+        finish_pack.status.code(),
+        Some(0),
+        "{}",
+        text(&finish_pack.stderr)
+    );
+    assert_eq!(
+        query(&text(&finish_pack.stdout), "value['removed_files']"),
+        "1"
+    );
+    assert!(!archive.exists());
+
+    // 2. macOS Finder-tags: sweep --scheme tags attaches a tag to the packed archive in place.
+    #[cfg(target_os = "macos")]
+    {
+        let tag_base = Base::new("undo-pack-sweep-tags");
+        let tag_source = project(&tag_base, "proj");
+        let tag_dir = tag_base.dir.join("tag-dir");
+        std::fs::create_dir_all(&tag_dir).unwrap();
+        std::fs::write(tag_dir.join("peer-1.tar"), b"peer1").unwrap();
+        std::fs::write(tag_dir.join("peer-2.tar"), b"peer2").unwrap();
+        let tar_archive = tag_dir.join("proj.tar");
+        let tar_pack_id = undo_id(&packed(&tag_base, &tag_source, &tar_archive, &[]));
+
+        let plan_path = tag_base.dir.join("tags.plan");
+        let export = tag_base.run(
+            Some(KEY_A),
+            &[
+                "sweep",
+                tag_dir.to_str().unwrap(),
+                "--scheme",
+                "tags",
+                "--since",
+                "0",
+                "--map",
+                "tar=Blue",
+                "--export-plan",
+                plan_path.to_str().unwrap(),
+                "--json",
+            ],
+        );
+        assert_eq!(export.status.code(), Some(0), "{}", text(&export.stderr));
+        let digest = query(
+            &text(&export.stdout),
+            "value['details']['binding']['plan_digest']",
+        );
+
+        let apply_tags = tag_base.run(
+            Some(KEY_A),
+            &[
+                "sweep",
+                "apply",
+                "--plan",
+                plan_path.to_str().unwrap(),
+                "--plan-digest",
+                &digest,
+                "--yes",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            apply_tags.status.code(),
+            Some(0),
+            "{}",
+            text(&apply_tags.stderr)
+        );
+
+        let blocked_tags = tag_base.run(Some(KEY_A), &["undo", &tar_pack_id, "--json"]);
+        assert_eq!(
+            blocked_tags.status.code(),
+            Some(3),
+            "{}",
+            text(&blocked_tags.stderr)
+        );
+        assert_eq!(
+            query(
+                &text(&blocked_tags.stdout),
+                "(value['status'], value['removed_files'], value['already_gone'])"
+            ),
+            "('incomplete', 0, 0)"
+        );
+        assert!(tar_archive.exists());
+
+        let undo_tags = tag_base.run(
+            Some(KEY_A),
+            &["sweep", "undo", tag_dir.to_str().unwrap(), "--json"],
+        );
+        assert_eq!(
+            undo_tags.status.code(),
+            Some(0),
+            "{}",
+            text(&undo_tags.stderr)
+        );
+        assert!(tar_archive.exists());
+
+        let finish_tagged_pack = tag_base.run(Some(KEY_A), &["undo", &tar_pack_id, "--json"]);
+        assert_eq!(
+            finish_tagged_pack.status.code(),
+            Some(0),
+            "{}",
+            text(&finish_tagged_pack.stderr)
+        );
+        assert_eq!(
+            query(&text(&finish_tagged_pack.stdout), "value['removed_files']"),
+            "1"
+        );
+        assert!(!tar_archive.exists());
+    }
+}
