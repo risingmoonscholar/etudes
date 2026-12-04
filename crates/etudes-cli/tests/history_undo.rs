@@ -1307,3 +1307,114 @@ fn undo_pack_refuses_while_live_sweep_depends_on_archive() {
         assert!(!tar_archive.exists());
     }
 }
+
+#[test]
+fn repacking_a_stashed_pathname_allows_undoing_second_pack_then_popping_stash() {
+    let base = Base::new("repack-stashed-path");
+    let source1 = project(&base, "proj1");
+    let source2 = project(&base, "proj2");
+    std::fs::write(source2.join("extra.txt"), b"second archive content").unwrap();
+
+    let holder = base.dir.join("holder");
+    std::fs::create_dir_all(&holder).unwrap();
+    let archive = holder.join("arc.tar.gz");
+    let pack1_id = undo_id(&packed(&base, &source1, &archive, &[]));
+    let orig_bytes = std::fs::read(&archive).unwrap();
+
+    let stash_out = base.run(Some(KEY_A), &["stash", holder.to_str().unwrap(), "--json"]);
+    assert_eq!(
+        stash_out.status.code(),
+        Some(0),
+        "{}",
+        text(&stash_out.stderr)
+    );
+    let stash_id = query(&text(&stash_out.stdout), "value['details']['stash_id']");
+    assert!(!archive.exists());
+
+    // Pack new content to the vacated pathname while the stash holds the first archive.
+    let pack2_id = undo_id(&packed(&base, &source2, &archive, &[]));
+    assert_ne!(std::fs::read(&archive).unwrap(), orig_bytes);
+
+    let undo2 = base.run(Some(KEY_A), &["undo", &pack2_id, "--json"]);
+    assert_eq!(undo2.status.code(), Some(0), "{}", text(&undo2.stderr));
+    assert_eq!(query(&text(&undo2.stdout), "value['removed_files']"), "1");
+    assert!(!archive.exists());
+
+    let pop = base.run(Some(KEY_A), &["stash", "pop", "--id", &stash_id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(std::fs::read(&archive).unwrap(), orig_bytes);
+
+    let undo1 = base.run(Some(KEY_A), &["undo", &pack1_id, "--json"]);
+    assert_eq!(undo1.status.code(), Some(0), "{}", text(&undo1.stderr));
+    assert_eq!(query(&text(&undo1.stdout), "value['removed_files']"), "1");
+    assert!(!archive.exists());
+}
+
+#[test]
+fn stash_gc_refuses_to_delete_files_owned_by_live_sweep_journal() {
+    let base = Base::new("gc-live-sweep-files");
+    let sweep_dir = base.sweepable("desk");
+    base.sweep_apply(Some(KEY_A), &sweep_dir);
+    let docs = sweep_dir.join("Documents");
+    for i in 1..=3 {
+        assert!(docs.join(format!("secretname_{i}.pdf")).exists());
+    }
+
+    let stash_out = base.run(
+        Some(KEY_A),
+        &[
+            "stash",
+            docs.to_str().unwrap(),
+            "--ttl",
+            "0m",
+            "--no-gc",
+            "--json",
+        ],
+    );
+    assert_eq!(
+        stash_out.status.code(),
+        Some(0),
+        "{}",
+        text(&stash_out.stderr)
+    );
+    let stash_id = query(&text(&stash_out.stdout), "value['details']['stash_id']");
+
+    for args in [
+        vec!["stash", "gc", "--dry-run", "--json"],
+        vec!["stash", "gc", "--json"],
+    ] {
+        let gc = base.run(Some(KEY_A), &args);
+        assert_eq!(gc.status.code(), Some(2), "{}", text(&gc.stderr));
+        assert_eq!(
+            query(&text(&gc.stdout), "value['reason']['code']"),
+            "unsafe_input"
+        );
+        assert_eq!(
+            query(&text(&gc.stdout), "value['details']['purged_items']"),
+            "0"
+        );
+    }
+
+    let pop = base.run(Some(KEY_A), &["stash", "pop", "--id", &stash_id, "--json"]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    for i in 1..=3 {
+        assert!(docs.join(format!("secretname_{i}.pdf")).exists());
+    }
+
+    let sweep_undo = base.run(
+        Some(KEY_A),
+        &["sweep", "undo", sweep_dir.to_str().unwrap(), "--json"],
+    );
+    assert_eq!(
+        sweep_undo.status.code(),
+        Some(0),
+        "{}",
+        text(&sweep_undo.stderr)
+    );
+    for i in 1..=3 {
+        assert_eq!(
+            std::fs::read_to_string(sweep_dir.join(format!("secretname_{i}.pdf"))).unwrap(),
+            format!("document {i}")
+        );
+    }
+}

@@ -1679,9 +1679,16 @@ fn gc_refuses_read_only_journal_without_deleting_items() {
 
     let original_mode = fs::metadata(journal_path).unwrap().permissions().mode();
     fs::set_permissions(journal_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let dry_ro = f.run(&["gc", "--dry-run"]);
     let gc = f.run(&["gc"]);
     fs::set_permissions(journal_path, fs::Permissions::from_mode(original_mode)).unwrap();
 
+    assert_eq!(dry_ro.status.code(), Some(3), "{}", text(&dry_ro.stderr));
+    assert!(
+        text(&dry_ro.stdout).contains("Nothing would be deleted."),
+        "{}",
+        text(&dry_ro.stdout)
+    );
     assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
     assert!(
         text(&gc.stdout).contains("Nothing was deleted."),
@@ -1690,6 +1697,46 @@ fn gc_refuses_read_only_journal_without_deleting_items() {
     );
     assert_eq!(fs::read(held.join("one.txt")).unwrap(), b"first");
     assert_eq!(fs::read(held.join("two.txt")).unwrap(), b"second");
+
+    #[cfg(target_os = "macos")]
+    {
+        let who = Command::new("id").arg("-un").output().unwrap();
+        assert!(who.status.success());
+        let user = text(&who.stdout).trim().to_owned();
+        let acl_rule = format!("{user} deny append");
+        let applied = Command::new("chmod")
+            .args(["+a", &acl_rule, journal_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(applied.success());
+        let dry_acl = f.run(&["gc", "--dry-run"]);
+        let real_acl = f.run(&["gc"]);
+        let cleared = Command::new("chmod")
+            .args(["-N", journal_path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(cleared.success());
+
+        assert_eq!(dry_acl.status.code(), Some(3), "{}", text(&dry_acl.stderr));
+        assert!(
+            text(&dry_acl.stdout).contains("Nothing would be deleted."),
+            "{}",
+            text(&dry_acl.stdout)
+        );
+        assert_eq!(
+            real_acl.status.code(),
+            Some(3),
+            "{}",
+            text(&real_acl.stderr)
+        );
+        assert!(
+            text(&real_acl.stdout).contains("Nothing was deleted."),
+            "{}",
+            text(&real_acl.stdout)
+        );
+        assert_eq!(fs::read(held.join("one.txt")).unwrap(), b"first");
+        assert_eq!(fs::read(held.join("two.txt")).unwrap(), b"second");
+    }
 
     let pop = f.run(&["pop", "--id", &id]);
     assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
@@ -1812,4 +1859,105 @@ fn lazy_gc_partial_purge_reports_touched_batch_and_not_left_alone() {
     assert!(!stderr.contains("left alone"), "{stderr}");
     assert!(!held.join("a.txt").exists());
     assert_eq!(fs::read(held.join("b.txt")).unwrap(), b"edited");
+}
+
+#[test]
+fn gc_refuses_held_directory_with_post_stash_file_added_in_subdir() {
+    let f = Fixture::new();
+    f.write("tree/project/subdir/orig.txt", b"original");
+    let _id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held_project = holding(&f.path("tree")).join("project");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(held_project.join("subdir/new.txt"), b"added-after-stash").unwrap();
+
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
+        let gc = f.run(&args);
+        assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+        assert_eq!(query(&gc, "value['details']['purged_items']"), "0");
+        assert_eq!(
+            query(&gc, "value['details']['batches'][0]['changed_items']"),
+            "[0]"
+        );
+    }
+    assert_eq!(
+        fs::read(held_project.join("subdir/orig.txt")).unwrap(),
+        b"original"
+    );
+    assert_eq!(
+        fs::read(held_project.join("subdir/new.txt")).unwrap(),
+        b"added-after-stash"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn gc_reports_partial_dir_deletion_and_cleanup_only_failure_honestly() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // Part A1: explicit `gc` partly removes a held directory before hitting 0o555.
+    let f = Fixture::new();
+    f.write("tree/dir/a.txt", b"a");
+    f.write("tree/dir/locked/b.txt", b"b");
+    fs::set_permissions(f.path("tree/dir/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let _id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held_dir = holding(&f.path("tree")).join("dir");
+    let locked = held_dir.join("locked");
+
+    let gc = f.run(&["gc"]);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+    let gc_out = text(&gc.stdout);
+    assert!(gc_out.contains("Partly deleted"), "{gc_out}");
+    assert!(!gc_out.contains("Nothing was deleted."), "{gc_out}");
+    assert!(!held_dir.join("a.txt").exists());
+    assert_eq!(fs::read(locked.join("b.txt")).unwrap(), b"b");
+
+    // Part A2: lazy GC partly removes a held directory before hitting 0o555.
+    let g = Fixture::new();
+    g.write("tree/dir/a.txt", b"a");
+    g.write("tree/dir/locked/b.txt", b"b");
+    fs::set_permissions(g.path("tree/dir/locked"), fs::Permissions::from_mode(0o555)).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(10));
+    let _id2 = g.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held_dir2 = holding(&g.path("tree")).join("dir");
+    let locked2 = held_dir2.join("locked");
+    g.write("other/fresh.txt", b"fresh");
+
+    let trigger = g.run(&[g.path("other").to_str().unwrap()]);
+    fs::set_permissions(&locked2, fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(trigger.status.code(), Some(0), "{}", text(&trigger.stderr));
+    let trigger_err = text(&trigger.stderr);
+    assert!(trigger_err.contains("only partly purged"), "{trigger_err}");
+    assert!(!trigger_err.contains("left alone"), "{trigger_err}");
+    assert!(!held_dir2.join("a.txt").exists());
+    assert_eq!(fs::read(locked2.join("b.txt")).unwrap(), b"b");
+
+    // Part B: every item is purged and recorded, and only state-dir unlink (`forget()`) fails.
+    let h = Fixture::new();
+    h.write("tree/only.txt", b"payload");
+    let _id3 = h.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held3 = holding(&h.path("tree"));
+    let state_dir = h.path("state");
+
+    let state_mode = fs::metadata(&state_dir).unwrap().permissions().mode();
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let cleanup_gc = h.run(&["gc"]);
+    fs::set_permissions(&state_dir, fs::Permissions::from_mode(state_mode)).unwrap();
+
+    assert_eq!(
+        cleanup_gc.status.code(),
+        Some(3),
+        "{}",
+        text(&cleanup_gc.stderr)
+    );
+    let cleanup_out = text(&cleanup_gc.stdout);
+    assert!(cleanup_out.contains("cleanup failed"), "{cleanup_out}");
+    assert!(
+        !cleanup_out.contains("remaining items kept"),
+        "{cleanup_out}"
+    );
+    assert!(!held3.join("only.txt").exists());
 }

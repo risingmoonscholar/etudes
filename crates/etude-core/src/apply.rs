@@ -4080,6 +4080,11 @@ fn is_open_move(j: &Journal, i: usize, e: &Entry) -> bool {
         && j.metadata.stopped_before.is_none_or(|stopped| i < stopped)
 }
 
+/// Any planned entry before `stopped_before`, including interrupted tag writes.
+fn is_open_entry(j: &Journal, i: usize, e: &Entry) -> bool {
+    e.state == EntryState::Planned && j.metadata.stopped_before.is_none_or(|stopped| i < stopped)
+}
+
 /// Whether undo can settle the first open entry in place and retire the
 /// entries after it.
 pub fn open_entry_to_settle(j: &Journal) -> bool {
@@ -4533,7 +4538,7 @@ impl OtherLiveJournals {
                         .entries
                         .iter()
                         .enumerate()
-                        .any(|(i, entry)| entry.is_moved() || is_open_move(&other, i, entry))
+                        .any(|(i, entry)| entry.is_moved() || is_open_entry(&other, i, entry))
                     {
                         loaded.journals.push(other);
                     }
@@ -4569,7 +4574,7 @@ impl OtherLiveJournals {
                     matches_dir(&created.path, Some((created.device, created.inode)))
                 })
                 || other.entries.iter().enumerate().any(|(i, entry)| {
-                    (entry.is_moved() || is_open_move(other, i, entry))
+                    (entry.is_moved() || is_open_entry(other, i, entry))
                         && ((entry.method != Method::Create
                             && (matches_dir(&entry.from, None)
                                 || (entry.tag.is_none() && matcher.self_under(&entry.from))))
@@ -4585,6 +4590,10 @@ impl OtherLiveJournals {
             return true;
         }
         let matcher = PathMatcher::new(path);
+        let inode_compatible = |entry: &Entry| match inode.filter(|&ino| ino != 0) {
+            Some(ino) if entry.inode != 0 => entry.inode == ino,
+            _ => true,
+        };
         let target_matches_identity = |target: &Path| {
             #[cfg(unix)]
             {
@@ -4604,10 +4613,15 @@ impl OtherLiveJournals {
         self.journals.iter().any(|other| {
             other.entries.iter().enumerate().any(|(i, entry)| {
                 entry.method != Method::Create
-                    && (entry.is_moved() || is_open_move(other, i, entry))
-                    && (matcher.same_path(&entry.from)
-                        || matcher.same_path(&entry.to)
-                        || (entry.tag.is_none() && matcher.self_under(&entry.from))
+                    && (entry.is_moved() || is_open_entry(other, i, entry))
+                    && ((matcher.same_path(&entry.from) && inode_compatible(entry))
+                        || (matcher.same_path(&entry.to)
+                            && (entry.method == Method::CopyUnlink || inode_compatible(entry)))
+                        || (entry.tag.is_none()
+                            && !matcher.same_path(&entry.from)
+                            && matcher.self_under(&entry.from)
+                            && (fs::symlink_metadata(path).is_err()
+                                || entry.state == EntryState::Planned))
                         || target_matches_identity(&entry.to))
             })
         })

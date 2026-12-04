@@ -1331,4 +1331,60 @@ mod tests {
             (sub_meta.dev(), sub_meta.ino())
         );
     }
+
+    #[test]
+    fn undo_refuses_when_interrupted_tag_journal_is_open() {
+        let f = Fixture::new("open-tag");
+        let archive = f.dir.join("archive.tar");
+        fs::write(&archive, b"tar-bytes").unwrap();
+        let meta = fs::symlink_metadata(&archive).unwrap();
+
+        let recorded =
+            record_files("pack", &f.dir.join("src"), &[(&archive, None)], &Plain).unwrap();
+        let mut sweep = Journal {
+            id: "interrupted-tag-1".into(),
+            tool: "sweep".into(),
+            root: f.dir.clone(),
+            entries: vec![Entry {
+                from: archive.clone(),
+                to: archive.clone(),
+                method: Method::Tag,
+                size: meta.len(),
+                mtime_secs: journal::mtime_seconds(&meta),
+                inode: meta.ino(),
+                edge_hash: 0,
+                state: EntryState::Planned,
+                tag: Some(journal::TagChange {
+                    previous: None,
+                    written: b"Blue".to_vec(),
+                }),
+            }],
+            ..Journal::default()
+        };
+        sweep.save_sealed(&Plain).unwrap();
+
+        let mut pack_journal = Journal::load_sealed("pack", &recorded.id, &Plain).unwrap();
+        let outcome = undo(&mut pack_journal, &Plain).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Incomplete { .. }),
+            "expected Incomplete while open tag journal depends on archive, got {outcome:?}"
+        );
+        assert!(archive.exists());
+
+        sweep.entries[0].state = EntryState::Reversed;
+        sweep.save_sealed(&Plain).unwrap();
+        let finished = undo(&mut pack_journal, &Plain).unwrap();
+        assert!(
+            matches!(
+                finished,
+                Outcome::Removed(Removed {
+                    files: 1,
+                    directories: 0,
+                    already_gone: 0
+                })
+            ),
+            "expected pack undo to remove archive after tag journal settled, got {finished:?}"
+        );
+        assert!(!archive.exists());
+    }
 }

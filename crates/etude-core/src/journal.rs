@@ -1408,6 +1408,12 @@ impl Journal {
         self.progress_writer()?.finish()
     }
 
+    /// Verify the journal file can be opened in append mode without writing bytes
+    /// (catches macOS `deny append` ACLs that still allow read/write opens).
+    pub fn check_progress_appendable(&self) -> Result<(), JournalError> {
+        self.progress_writer().map(|_| ())
+    }
+
     /// Append one sealed "entry i was held and never moved" frame. It takes
     /// the place of a done frame in apply's in-order stream, so the stream of
     /// done frames stays a gap-free prefix.
