@@ -2454,6 +2454,11 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         Err(error) => return refuse_unopened_pop(Some(&j.id), &error, &sl),
     };
     etude_cli_support::envelope::recovery_operation(&j.id);
+    // A record that ended refused is empty: that stash moved nothing, and it
+    // has no deadline or holding folder to read.
+    if j.summary().state == etude_core::journal::JournalState::Refused {
+        return restored_by_another_pop(true);
+    }
     let due = match batches::due(&j) {
         Ok(value) => value,
         Err(error) => return refuse_unopened_pop(Some(&j.id), &error, &sl),
@@ -2488,9 +2493,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     }
     if journal_is_fully_undone(&j) {
         if had_work {
-            return restored_by_another_pop(
-                j.summary().state == etude_core::journal::JournalState::Refused,
-            );
+            return restored_by_another_pop(false);
         } else {
             println!("\nNothing to restore. This stash was already popped.");
         }
@@ -5121,6 +5124,49 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&base);
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+    }
+
+    /// A stash whose record ended refused moved nothing. Popping it by ID
+    /// says so and exits 1; its empty record has no deadline to read, which
+    /// once made this report the record as damaged and exit 3.
+    #[test]
+    fn popping_a_refused_stash_says_it_moved_nothing() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_refused_pop_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        refused.entries.clear();
+        refused.created_directories.clear();
+        refused.save_sealed(&sl).expect("rewritten as refused");
+        assert_eq!(
+            refused.summary().state,
+            etude_core::journal::JournalState::Refused
+        );
+        let words = ["pop", "--id", report.journal_id.as_str()].map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        let code = cmd_pop(&args);
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(code, ExitCode::from(1));
     }
 
     #[test]

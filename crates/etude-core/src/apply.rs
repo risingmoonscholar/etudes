@@ -867,7 +867,7 @@ fn apply_plan_with_structured_progress(
     // it before then would find planned entries with their files moved by
     // whoever beat this attempt, and put those files back.
     let mut record_hold: Option<fs::File> = None;
-    let result = (|| {
+    let mut result = (|| {
         validate(&mut durable_journal_id)?;
         if let Some(hook) = faults.after_validate.as_mut() {
             hook(0, &plan.root);
@@ -1401,14 +1401,19 @@ fn apply_plan_with_structured_progress(
             &created_directories,
         );
         if !any_moved && !move_outcome_unknown && copy_left.is_none() && !plan.applies_tags() {
-            nothing_taken = refuse_unmoved_attempt(
+            match refuse_unmoved_attempt(
                 plan,
                 tool,
                 sealer,
                 durable_journal_id.as_deref(),
                 &created_directories,
                 &mut record_hold,
-            );
+            ) {
+                Ok(taken) => nothing_taken = taken,
+                // The record still reads as planned work. Say so, rather than
+                // the conflict, which a caller would treat as a stale plan.
+                Err(error) => result = Err(ApplyError::Journal(error)),
+            }
         }
     }
     let mut created_folders: Vec<PathBuf> = if result.is_err() && moved > 0 {
@@ -1482,7 +1487,8 @@ fn remove_folders_of_a_failed_attempt(
 /// this attempt made that is still there, the same folder, stays in the
 /// record, so that undo can still remove it once it is empty. If the rewrite
 /// fails the record stays as it was, which undo still reads correctly.
-/// Returns whether the attempt now has no record that reads otherwise.
+/// Returns whether the attempt now has no record that reads otherwise, or
+/// the error of a rewrite that kept failing.
 fn refuse_unmoved_attempt(
     plan: &Plan,
     tool: &str,
@@ -1490,9 +1496,9 @@ fn refuse_unmoved_attempt(
     own_journal: Option<&str>,
     created: &HashMap<PathBuf, (u64, u64)>,
     hold: &mut Option<fs::File>,
-) -> bool {
+) -> Result<bool, crate::journal::JournalError> {
     let (Some(sl), Some(id)) = (sealer, own_journal) else {
-        return true;
+        return Ok(true);
     };
     let mut created_directories: Vec<CreatedDirectory> = created
         .iter()
@@ -1504,7 +1510,7 @@ fn refuse_unmoved_attempt(
         })
         .collect();
     created_directories.sort_by(|a, b| a.path.cmp(&b.path));
-    Journal {
+    let refused = Journal {
         id: id.to_string(),
         tool: tool.to_string(),
         root: plan.root.clone(),
@@ -1513,9 +1519,26 @@ fn refuse_unmoved_attempt(
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
         metadata: Default::default(),
+    };
+    save_refusal(&refused, sl, hold)
+}
+
+/// Rewrite a refused attempt's record under the run's hold, trying again
+/// after a failed write: the hold stays on the old record until a new one is
+/// published, so a retry still finds it held. `Ok(false)`: there was no
+/// hold and another run held the record.
+fn save_refusal(
+    refused: &Journal,
+    sl: &dyn Sealer,
+    hold: &mut Option<fs::File>,
+) -> Result<bool, crate::journal::JournalError> {
+    let mut attempts = 0;
+    loop {
+        match refused.save_held_or_if_free(sl, hold) {
+            Err(_) if attempts < 2 => attempts += 1,
+            other => return other,
+        }
     }
-    .save_held_or_if_free(sl, hold)
-    .unwrap_or(false)
 }
 
 /// Apply a tag plan: add each tag to its files, in place.
@@ -1652,7 +1675,7 @@ fn apply_tags(
             // No file was given a tag, so this attempt changed nothing: its
             // record reads refused, as a move attempt that moved nothing does.
             j.entries.clear();
-            if let Err(save) = j.save_held_or_if_free(sl, record_hold) {
+            if let Err(save) = save_refusal(&j, sl, record_hold) {
                 return Err(ApplyError::Journal(save));
             }
         }
@@ -1703,8 +1726,10 @@ fn tag_each(
             j.record_held(i, sl).map_err(ApplyError::Journal)?;
             continue;
         }
+        // No sealer: the single refusal rewrite is `apply_tags`'s, under its
+        // hold, once this returns.
         if let Err(error) = crate::scan::eligible_member(&path) {
-            return Err(ineligible_member(error, j, Some(sl), None));
+            return Err(ineligible_member(error, j, None, None));
         }
         *write_attempted = true;
         crate::tags::write(&path, &change.written).map_err(ApplyError::Io)?;
@@ -1744,8 +1769,9 @@ fn tag_each(
 /// folder cannot be removed, it is not a refusal: the journal keeps what
 /// happened, the error takes the path every other mid-apply failure takes,
 /// and undo reverses the entries that moved.
-/// `hold`: the run's kept hold on its record, on the move path; `None` on the
-/// tag path, which rewrites the record under its own hold when this returns.
+/// `hold`: the run's kept hold on its record, on the move path. The tag path
+/// passes no sealer: it rewrites the record under its own hold when this
+/// returns.
 fn ineligible_member(
     error: io::Error,
     j: &mut Journal,

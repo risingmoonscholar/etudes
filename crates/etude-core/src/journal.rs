@@ -826,6 +826,8 @@ pub(crate) mod test_hooks {
         pub(crate) static BARRIER_FALLBACKS: Cell<usize> = const { Cell::new(0) };
         /// How often a writer made its frames durable with a full sync.
         pub(crate) static FINISHES: Cell<usize> = const { Cell::new(0) };
+        /// How often a record was published without a lock.
+        pub(crate) static UNLOCKED_PUBLISHES: Cell<usize> = const { Cell::new(0) };
     }
 }
 
@@ -1626,6 +1628,10 @@ impl Journal {
         lock: bool,
     ) -> Result<(fs::File, PathBuf), JournalError> {
         use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(test)]
+        if !lock {
+            test_hooks::UNLOCKED_PUBLISHES.set(test_hooks::UNLOCKED_PUBLISHES.get() + 1);
+        }
         let bytes = sealer
             .seal(self.encode().as_bytes())
             .map_err(JournalError::Seal)?;
@@ -2857,6 +2863,91 @@ mod tests {
         assert!(journal.entries.is_empty());
         drop(lock_when_free(&journal.path().unwrap()));
         drop(failure);
+    }
+
+    /// A destination taken at the first rename makes the run rewrite its
+    /// record as refused. A failed rewrite is tried again under the hold, so
+    /// the record still ends refused and keeps the folder this run made.
+    #[test]
+    fn a_failed_refusal_rewrite_is_tried_again_under_the_hold() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("refusal_retry", "txt");
+        let plan = scene.move_plan();
+        let folder = plan.root.join("Collected");
+        let taken = folder.join(scene.sources[0].file_name().unwrap());
+        let context = crate::plan::BindingContext::new("refusalretry", "0", "p", "c");
+        let bound = crate::plan::BoundPlan::from_plan(plan, context.clone()).unwrap();
+        let mut take = |index: usize, _: &Path| {
+            if index == 0 {
+                fs::write(&taken, b"another file").unwrap();
+                // The refusal rewrite's folder sync is the next one.
+                SYNC_DIR_FAILS.with(|fails| fails.set(true));
+            }
+        };
+        let failure = crate::apply::apply_bound_with_faults_for_tests(
+            &bound,
+            &context,
+            Some(&PlainSeal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut take),
+                ..Default::default()
+            },
+        )
+        .expect_err("the beaten apply must not succeed");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::StalePlan(_)),
+            "{:?}",
+            failure.error
+        );
+        assert!(!SYNC_DIR_FAILS.with(|fails| fails.get()), "the sync failed");
+        let id = failure.durable_journal_id.clone().unwrap();
+        drop(failure);
+        let journal = Journal::load_sealed("refusalretry", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+        assert_eq!(journal.created_directories.len(), 1);
+    }
+
+    /// A tag member that stops being eligible before the first write ends
+    /// the run with one refusal rewrite, under the run's hold: the record is
+    /// never published unlocked.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ineligible_first_tag_member_is_refused_under_the_hold() {
+        let _lock = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let scene = RunScene::new("tag_ineligible", "pdf");
+        let saved = scene.dir.join("saved.pdf");
+        let mut swap = |index: usize, path: &Path| {
+            if index == 0 {
+                fs::rename(path, &saved).unwrap();
+                std::os::unix::fs::symlink(&saved, path).unwrap();
+            }
+        };
+        let before = test_hooks::UNLOCKED_PUBLISHES.get();
+        let failure = crate::apply::apply_with_faults_for_tests(
+            &scene.tag_plan(),
+            "tagineligible",
+            Some(&PlainSeal),
+            crate::apply::ApplyFaults {
+                before_rename: Some(&mut swap),
+                ..Default::default()
+            },
+        )
+        .expect_err("the ineligible member stops the apply");
+        assert!(
+            matches!(failure.error, crate::apply::ApplyError::StalePlan(_)),
+            "{:?}",
+            failure.error
+        );
+        assert_eq!(
+            test_hooks::UNLOCKED_PUBLISHES.get() - before,
+            0,
+            "the record was published unlocked"
+        );
+        let id = failure.durable_journal_id.clone().unwrap();
+        drop(failure);
+        let journal = Journal::load_sealed("tagineligible", &id, &PlainSeal).unwrap();
+        assert_eq!(journal.summary().state, JournalState::Refused);
+        assert!(journal.entries.is_empty());
     }
 
     /// The same on the tag path: published and held before the folder sync,
