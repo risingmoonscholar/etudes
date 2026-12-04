@@ -2314,15 +2314,16 @@ fn restored_while_waiting(
         let journal = etude_core::Journal::load_sealed_exact("stash", id, sl)
             .ok()
             .filter(|journal| fits(journal) && journal_is_fully_undone(journal))?;
-        if journal.summary().state != etude_core::journal::JournalState::Refused {
-            return Some(Waited::Restored);
-        }
         let folder_left = etude_core::apply::has_undo_work(&journal, sl);
-        // The pop below removes that folder under the hold, but only for the
-        // record it chose. A pop by folder or --latest never chooses a
-        // refused record, and must not go on to an older stash instead.
+        // The pop below removes a folder the record still names under the
+        // hold, but only for the record it chose. A pop by folder or --latest
+        // never chooses a refused record, and must not go on to an older
+        // stash instead.
         if folder_left && chosen.is_some_and(|chosen| chosen.id == journal.id) {
             return None;
+        }
+        if journal.summary().state != etude_core::journal::JournalState::Refused {
+            return Some(Waited::Restored);
         }
         Some(Waited::Refused {
             folder_left_by: folder_left.then_some(journal.id),
@@ -5344,6 +5345,63 @@ mod tests {
         let (args, parsed) = parse_cli(&words);
         assert!(parsed.is_ok());
         let code = cmd_pop(&args);
+        let folder_left = holding.exists();
+
+        let _ = std::fs::remove_dir_all(&base);
+        unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        unsafe { std::env::remove_var("ETUDE_JOURNAL_KEY") };
+        assert_eq!(code, ExitCode::from(1));
+        assert!(!folder_left, "the empty holding folder was left");
+    }
+
+    /// The same, for a pop that waited on that stash while another run held
+    /// it: it chose that very record, so it goes on to remove the folder
+    /// rather than say another pop restored it.
+    #[test]
+    fn a_waiting_pop_of_a_stash_whose_items_are_all_held_removes_its_empty_folder() {
+        let _g = lock();
+        let base = std::env::temp_dir().join(format!(
+            "stash_held_waited_{}_{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let root = base.join("folder");
+        let state = base.join("state");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).expect("folder");
+        std::fs::write(root.join("one.txt"), b"one").expect("first file");
+        std::fs::write(root.join("two.txt"), b"two").expect("second file");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+        unsafe { std::env::set_var("ETUDE_JOURNAL_KEY", "3c".repeat(32)) };
+        let sl = sealer(false).expect("key from the environment");
+        let report =
+            etude_core::apply::apply(&stash_plan(&root), &test_binding_context(), Some(&sl), None)
+                .expect("stash");
+        let mut refused =
+            etude_core::Journal::load_sealed_exact("stash", &report.journal_id, &sl).unwrap();
+        assert_eq!(refused.created_directories.len(), 1);
+        let holding = refused.created_directories[0].path.clone();
+        // As if another run took every file before this stash moved any.
+        for entry in &refused.entries {
+            std::fs::rename(&entry.to, &entry.from).expect("file back");
+        }
+        for entry in &mut refused.entries {
+            entry.state = etude_core::journal::EntryState::Held;
+        }
+        refused
+            .save_sealed(&sl)
+            .expect("rewritten with every item held");
+        assert!(journal_is_fully_undone(&refused));
+        assert!(etude_core::apply::has_undo_work(&refused, &sl));
+        let words = ["pop", "--id", report.journal_id.as_str()].map(str::to_owned);
+        let (args, parsed) = parse_cli(&words);
+        assert!(parsed.is_ok());
+        WAITED_ON.lock().unwrap().push(report.journal_id.clone());
+        let code = cmd_pop(&args);
+        WAITED_ON
+            .lock()
+            .unwrap()
+            .retain(|id| id != &report.journal_id);
         let folder_left = holding.exists();
 
         let _ = std::fs::remove_dir_all(&base);

@@ -427,6 +427,46 @@ fn a_failed_journal_write_during_the_return_leaves_the_item_home_and_reported_he
     assert!(s.files[0].exists() && s.files[1].exists());
 }
 
+/// The return of a tagged item could not be recorded, so apply stopped with a
+/// report. It records where it stopped: a later item another run then moves
+/// to its planned place is not taken for a move of this run's.
+#[test]
+fn a_stop_at_an_unrecorded_return_keeps_a_later_contender_out_of_undo() {
+    let _g = lock();
+    let s = scene("return_unrecorded_stop", &["a.txt", "b.txt", "c.txt"]);
+    let plan = plan_of(&s, false);
+    let second = s.files[1].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == second {
+            tag(from);
+        }
+    };
+    let report = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&FailingSeal {
+            prefix: b"returned",
+        }),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            ..Default::default()
+        },
+    )
+    .expect("a report, not an error");
+    assert_eq!(report.hold_record_failed, 1);
+    assert_eq!(report.moved, 1);
+    let third = s.root.join("Collected/c.txt");
+    assert!(s.files[2].exists(), "apply stopped before the third item");
+    fs::rename(&s.files[2], &third).unwrap();
+
+    let mut journal = reload(&report);
+    let undone = apply::undo(&mut journal, &TestSeal);
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.restored, 1, "undo moved a file this run never moved");
+    assert!(s.files[0].exists() && s.files[1].exists());
+    assert!(third.exists(), "the contender's file left its place");
+}
+
 #[test]
 fn a_failed_journal_write_after_a_stranded_item_is_reported() {
     let _g = lock();

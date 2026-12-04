@@ -867,10 +867,14 @@ fn apply_plan_with_structured_progress(
     // Set when a move failed in a way that does not prove the item stayed.
     // Such a journal keeps its entries, so undo can still find the item.
     let mut move_outcome_unknown = false;
-    // Set from the start of a move until its done frame is written, or until
-    // the move fails in a way that proves the item stayed. While it is set,
-    // the entry may have moved without a record.
-    let mut move_in_flight = false;
+    // The first entry this run may not have started: the entry being worked
+    // on, or the one after it once its move has been tried, unless the move
+    // failed in a way that proves the item stayed. A stopped run records it,
+    // so undo infers no unrecorded move from there on.
+    let mut stop_before = 0usize;
+    // Set when the run stopped early without an error: a held, returned or
+    // stranded item could not be recorded.
+    let mut stopped_early = false;
     let mut nothing_taken = false;
     let mut record_removed = false;
     // The run's record stays locked past the run, through a failed attempt's
@@ -1098,6 +1102,7 @@ fn apply_plan_with_structured_progress(
         let mut tagged_not_returned = 0usize;
         let mut hold_record_failed = 0usize;
         for i in 0..j.entries.len() {
+            stop_before = i;
             if fail_at == Some(i) {
                 return Err(ApplyError::Injected(i));
             }
@@ -1220,7 +1225,7 @@ fn apply_plan_with_structured_progress(
                     Some(&mut record_hold),
                 ));
             }
-            move_in_flight = true;
+            stop_before = i + 1;
             let result = if let Some(err) = faults
                 .inject_move_error
                 .as_mut()
@@ -1249,18 +1254,20 @@ fn apply_plan_with_structured_progress(
                     copy_left = left_copy_path(&error, &to);
                     return Err(ApplyError::Io(left_copy_reason(error)));
                 }
+                // Both are refused before the rename: the item stayed.
                 Err(error) if is_folder_changed(&error) => {
+                    stop_before = i;
                     return Err(ApplyError::DestinationDirectoryChanged(
                         to.parent().unwrap_or(&to).to_path_buf(),
                     ));
                 }
                 Err(error) if source_change(&error).is_some() => {
+                    stop_before = i;
                     return Err(source_error(&error, &from));
                 }
                 // A tagged item that would have to cross volumes stays put.
                 // Nothing was copied, or the copy was removed.
                 Err(error) if is_tagged_across_volumes(&error) => {
-                    move_in_flight = false;
                     j.entries[i].state = EntryState::Held;
                     held_cross_volume += 1;
                     if let Some(sl) = sealer {
@@ -1277,7 +1284,7 @@ fn apply_plan_with_structured_progress(
                         error.kind(),
                         io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
                     ) {
-                        move_in_flight = false;
+                        stop_before = i;
                     } else {
                         move_outcome_unknown = true;
                     }
@@ -1301,7 +1308,6 @@ fn apply_plan_with_structured_progress(
                     .map_err(ApplyError::Journal)?;
                 event.journalled += 1;
             }
-            move_in_flight = false;
             if let Some(hook) = faults.after_rename.as_mut() {
                 hook(i, &to);
             }
@@ -1342,6 +1348,7 @@ fn apply_plan_with_structured_progress(
                             // finds the origin holding the recorded file and
                             // reconciles. Stop: the journal cannot be written.
                             hold_record_failed += 1;
+                            stopped_early = true;
                             break;
                         }
                         continue;
@@ -1356,6 +1363,7 @@ fn apply_plan_with_structured_progress(
                             event.completed = moved;
                             event.phase = ProgressPhase::Advancing;
                             progress(event);
+                            stopped_early = true;
                             break;
                         }
                     }
@@ -1439,24 +1447,23 @@ fn apply_plan_with_structured_progress(
             }
         }
     }
-    // A run that moved something and then stopped, with no move of unknown
-    // outcome, never started the entries still planned. Unmarked, the first
-    // of them would get undo's crash recovery, which would move back or
-    // remove a file another run or person put at its destination. With the
-    // stop on record, undo leaves them all where they are and reverses only
-    // the moves on record; the record still reads interrupted.
-    if result.is_err()
-        && any_moved
-        && !move_in_flight
-        && !move_outcome_unknown
-        && copy_left.is_none()
+    // A run that moved something and then stopped never started the entries
+    // after `stop_before`. Unmarked, the first of them would get undo's crash
+    // recovery, which would move back or remove a file another run or person
+    // put at its destination. With the stop on record, undo leaves them all
+    // where they are and reverses only the moves on record (and the one in
+    // flight, if it took effect); the record still reads interrupted. A run
+    // that moved nothing was rewritten as refused above instead.
+    if (result.is_err() || stopped_early)
+        && (any_moved || move_outcome_unknown || copy_left.is_some())
         && !plan.applies_tags()
-        && let (Some(sl), Some(id), Some(file)) =
-            (sealer, durable_journal_id.as_deref(), record_hold.as_ref())
-        && let Err(error) = crate::journal::record_stopped_through(tool, id, sl, file)
+        && record_hold.is_some()
+        && let (Some(sl), Some(id)) = (sealer, durable_journal_id.as_deref())
+        && let Err(error) =
+            crate::journal::record_stopped_at(tool, id, sl, &mut record_hold, stop_before)
     {
-        // The record still lists them as planned. Say so, rather than the
-        // conflict.
+        // The record cannot say where the run stopped. Say so, rather than
+        // the conflict or a finished report.
         result = Err(ApplyError::Journal(error));
     }
     let mut created_folders: Vec<PathBuf> = if result.is_err() && moved > 0 {
@@ -4129,6 +4136,15 @@ fn undo_selected_with_progress(
                     break;
                 }
                 event.journalled += 1;
+                advance!();
+                continue;
+            }
+            // The run is on record as never starting this entry: nothing of
+            // it to check or restore, wherever its folders have gone since.
+            if j.metadata
+                .stopped_before
+                .is_some_and(|stopped| i >= stopped)
+            {
                 advance!();
                 continue;
             }

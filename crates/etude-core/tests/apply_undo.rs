@@ -1569,6 +1569,60 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
     cleanup(&root);
 }
 
+/// An entry the run is on record as never starting is not checked at all: its
+/// source folder may have gone since without stopping the restore of the
+/// moves on record.
+#[test]
+fn an_unstarted_entrys_missing_folder_does_not_block_undo() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("stopped_folder");
+    let files = [root.join("one.txt"), root.join("second.txt")];
+    fs::write(&files[0], b"first").unwrap();
+    fs::write(&files[1], b"second").unwrap();
+    let plan = Plan::with_groups(
+        &scan::scan(
+            &root,
+            &ScanConfig {
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        vec![plan::Group {
+            name: "Collected".into(),
+            signal: plan::Signal::Collected { count: 2 },
+            members: files.to_vec(),
+            accepted: true,
+        }],
+    );
+    let to = root.join("Collected/second.txt");
+    let mut insert_collision = |index, _: &std::path::Path| {
+        if index == 1 {
+            fs::write(&to, b"someone else's").unwrap();
+        }
+    };
+    apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            before_rename: Some(&mut insert_collision),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+    // As if the second item's folder had been renamed away since.
+    journal.entries[1].from = root.join("renamed-away/second.txt");
+    let undo = apply::undo(&mut journal, &TestSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"first");
+    assert_eq!(fs::read(&to).unwrap(), b"someone else's");
+    cleanup(&root);
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn undo_restores_earlier_move_after_an_identical_or_different_eexist_collision() {

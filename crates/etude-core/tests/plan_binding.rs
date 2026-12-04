@@ -1272,6 +1272,188 @@ fn undo_of_an_attempt_that_stopped_after_a_move_leaves_a_contenders_later_move()
     );
 }
 
+/// The contender moved the second file to its planned place and put another
+/// file at its name for a moment, so this attempt refused that item as
+/// changed before renaming it. The record says the attempt stopped there:
+/// once the stand-in is gone, undo still reverses only the first move.
+#[cfg(unix)]
+#[test]
+fn undo_of_an_attempt_refused_on_a_changed_item_leaves_a_contenders_move() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-beaten-changed-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let destinations: Vec<std::path::PathBuf> = bound
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group.members.iter().map(|member| {
+                fixture
+                    .0
+                    .join(&group.name)
+                    .join(member.file_name().unwrap())
+            })
+        })
+        .collect();
+    assert!(destinations.len() >= 2, "the fixture plans two moves");
+    // The contender moves the second file to its planned place just before
+    // this attempt reaches it.
+    let stand_in = std::cell::RefCell::new(None::<std::path::PathBuf>);
+    let mut contender = |index: usize, from: &std::path::Path| {
+        if index == 1 {
+            std::fs::create_dir_all(destinations[1].parent().unwrap()).unwrap();
+            std::fs::rename(from, &destinations[1]).unwrap();
+            std::fs::write(from, b"stand-in").unwrap();
+            *stand_in.borrow_mut() = Some(from.to_path_buf());
+        }
+    };
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults {
+            before_rename: Some(&mut contender),
+            ..Default::default()
+        },
+    )
+    .expect_err("the beaten apply must not succeed");
+    assert!(
+        matches!(failure.error, apply::ApplyError::SourceItemChanged(_)),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(failure.moved, 1);
+    std::fs::remove_file(stand_in.borrow().as_ref().unwrap()).unwrap();
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("the record was durable");
+    drop(failure);
+    let mut journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    assert_eq!(
+        journal.summary().state,
+        etude_core::journal::JournalState::Interrupted
+    );
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(
+        undo.restored, 1,
+        "undo moved a file this attempt never moved"
+    );
+    assert!(
+        destinations[1].is_file(),
+        "the contender's file left its place"
+    );
+}
+
+/// Seals as `TagSeal` does, but refuses every progress frame that records a
+/// stop.
+struct StopFrameRefused;
+impl etude_core::journal::Sealer for StopFrameRefused {
+    fn seal(&self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if bytes.starts_with(b"stopped\t") {
+            return Err("injected seal failure");
+        }
+        TagSeal.seal(bytes)
+    }
+    fn open(&self, bytes: &[u8]) -> Result<Vec<u8>, &'static str> {
+        TagSeal.open(bytes)
+    }
+}
+
+/// The record would not take the stop frame (its seal failed every time), so
+/// the attempt published the record again with the stop in its base. Undo
+/// still reverses only the one move on record.
+#[cfg(unix)]
+#[test]
+fn a_stop_that_cannot_be_appended_is_written_into_a_new_record() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-beaten-stopseal-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let destinations: Vec<std::path::PathBuf> = bound
+        .groups
+        .iter()
+        .flat_map(|group| {
+            group.members.iter().map(|member| {
+                fixture
+                    .0
+                    .join(&group.name)
+                    .join(member.file_name().unwrap())
+            })
+        })
+        .collect();
+    assert!(destinations.len() >= 2, "the fixture plans two moves");
+    // The contender moves the second file to its planned place just before
+    // this attempt reaches it.
+    let mut contender = |index: usize, from: &std::path::Path| {
+        if index == 1 {
+            std::fs::create_dir_all(destinations[1].parent().unwrap()).unwrap();
+            std::fs::rename(from, &destinations[1]).unwrap();
+        }
+    };
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&StopFrameRefused),
+        apply::ApplyFaults {
+            before_rename: Some(&mut contender),
+            ..Default::default()
+        },
+    )
+    .expect_err("the beaten apply must not succeed");
+    assert_eq!(failure.moved, 1);
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("the record was durable");
+    drop(failure);
+    let mut journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+    assert_eq!(
+        journal.summary().state,
+        etude_core::journal::JournalState::Interrupted
+    );
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(
+        undo.restored, 1,
+        "undo moved a file this attempt never moved"
+    );
+    assert!(
+        destinations[1].is_file(),
+        "the contender's file left its place"
+    );
+}
+
 /// A file lands on the destination between the check and the rename. Nothing
 /// moved, so the message must say a file, not a folder, and the journal must
 /// read refused rather than interrupted.

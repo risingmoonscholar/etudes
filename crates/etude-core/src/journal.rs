@@ -881,29 +881,47 @@ fn intact_frames_end(raw: &[u8]) -> Option<usize> {
     Some(offset)
 }
 
-/// Record that this run stopped before its first planned entry, appending
-/// through `held`, the open descriptor this run still holds. Called after a
-/// run moved something and then stopped with an error, with no move of
-/// unknown outcome: the entries from there on never started.
-pub(crate) fn record_stopped_through(
+/// Record that this run stopped before entry `index`: no entry from there on
+/// was started. Appended through the record this run holds, tried three
+/// times; if the open file will not take it, the record is published again
+/// with the stop in its base, under the same hold, also three times. The
+/// error is the last one if neither worked.
+pub(crate) fn record_stopped_at(
     tool: &str,
     id: &str,
     sealer: &dyn Sealer,
-    held: &fs::File,
+    hold: &mut Option<fs::File>,
+    index: usize,
 ) -> Result<(), JournalError> {
-    let journal = load_for_append(tool, id, sealer, held)?;
-    let Some(index) = journal
-        .entries
-        .iter()
-        .position(|entry| entry.state == EntryState::Planned)
-    else {
-        return Ok(());
-    };
-    let mut writer = ProgressWriter {
-        file: held.try_clone().map_err(JournalError::Io)?,
-    };
-    writer.append(format!("stopped\t{index}\n").as_bytes(), sealer)?;
-    writer.finish()
+    let mut last = JournalError::Malformed("the record is not held");
+    for _ in 0..3 {
+        let Some(held) = hold.as_ref() else { break };
+        let appended = load_for_append(tool, id, sealer, held).and_then(|_| {
+            let mut writer = ProgressWriter {
+                file: held.try_clone().map_err(JournalError::Io)?,
+            };
+            writer.append(format!("stopped\t{index}\n").as_bytes(), sealer)?;
+            writer.finish()
+        });
+        match appended {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    for _ in 0..3 {
+        if hold.is_none() {
+            break;
+        }
+        let rewritten = Journal::load_sealed_exact(tool, id, sealer).and_then(|mut journal| {
+            journal.metadata.stopped_before = Some(index);
+            journal.save_sealed_keeping(sealer, hold)
+        });
+        match rewritten {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 /// Load this run's own record to append to it through `held`. A frame cut
@@ -948,7 +966,12 @@ impl Journal {
     /// Serialise. Line-oriented so a truncated write loses at most one entry.
     pub fn encode(&self) -> String {
         let mut s = String::new();
-        if self.entries.iter().any(|entry| {
+        // A stop older readers would skip, and then infer moves past it:
+        // a header they refuse.
+        if self.metadata.stopped_before.is_some() {
+            s.push_str("sweep-journal 4\n");
+            s.push_str(&format!("identity\t{}\t{}\n", self.tool, self.id));
+        } else if self.entries.iter().any(|entry| {
             entry.method == Method::Tag
                 || matches!(
                     entry.state,
@@ -1054,7 +1077,7 @@ impl Journal {
         let mut lines = text.lines();
         match lines.next() {
             Some("sweep-journal 1") => {}
-            Some("sweep-journal 2" | "sweep-journal 3") => {
+            Some("sweep-journal 2" | "sweep-journal 3" | "sweep-journal 4") => {
                 let fields: Vec<_> = lines
                     .next()
                     .ok_or(JournalError::Malformed("missing journal identity"))?
@@ -1206,6 +1229,12 @@ impl Journal {
                 }
                 _ => {}
             }
+        }
+        if j.metadata
+            .stopped_before
+            .is_some_and(|index| index > j.entries.len())
+        {
+            return Err(JournalError::Malformed("stopped index"));
         }
         Ok(j)
     }
@@ -1616,13 +1645,17 @@ impl Journal {
                     self.entries[index].method = method;
                     expected_done += 1;
                 }
-                // Apply's last frame when it stopped with an error after a
-                // move: the entries from this index on never started.
+                // Apply's last frame when it stopped after a move: the
+                // entries from this index on never started. It is the entry
+                // after the last one recorded, or the one after that when
+                // that entry's move may have taken effect unrecorded.
                 Some("stopped") if f.len() == 2 => {
                     let index: usize = f[1].parse().map_err(|_| {
                         JournalError::Malformed("journal damaged: progress record index")
                     })?;
-                    if index != expected_done || index > self.entries.len() {
+                    if !(expected_done..=expected_done + 1).contains(&index)
+                        || index > self.entries.len()
+                    {
                         return Err(JournalError::Malformed(
                             "journal damaged: progress record out of order",
                         ));
@@ -2768,6 +2801,25 @@ mod tests {
             written: vec![1],
         });
         assert!(journal.encode().starts_with("sweep-journal 3\n"));
+    }
+
+    /// A 0.5 reader skips an unknown base line, so it would skip the stop and
+    /// infer moves past it. A stop therefore comes with a header it refuses.
+    #[test]
+    fn a_stop_requires_a_header_older_readers_refuse() {
+        for tool in ["sweep", "stash"] {
+            let mut journal = golden_journal(tool);
+            journal.metadata.stopped_before = Some(1);
+            let text = journal.encode();
+            assert!(text.starts_with("sweep-journal 4\n"), "{text}");
+            let loaded = Journal::decode(&text).unwrap();
+            assert_eq!(loaded.metadata.stopped_before, Some(1));
+            assert_eq!(loaded.tool, tool);
+            assert_eq!(loaded.encode(), text);
+        }
+        let mut journal = golden_journal("sweep");
+        journal.metadata.stopped_before = Some(journal.entries.len() + 1);
+        assert!(Journal::decode(&journal.encode()).is_err());
     }
 
     #[test]
