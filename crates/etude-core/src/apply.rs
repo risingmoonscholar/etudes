@@ -264,6 +264,10 @@ pub struct ApplyFailure {
     /// any, now reads refused. Only then can a vanished source be reported
     /// as a stale plan.
     nothing_taken: bool,
+    /// The attempt's record, still locked as it was through the run, so no
+    /// undo reads it before it says how the attempt ended. Dropped with the
+    /// failure.
+    record_hold: Option<fs::File>,
 }
 
 impl std::fmt::Display for ApplyError {
@@ -470,6 +474,9 @@ pub type MoveErrorHook<'a> = &'a mut dyn FnMut(usize, &Path) -> Option<io::Error
 pub struct ApplyFaults<'a> {
     /// Runs after the plan check and before this attempt's journal exists.
     pub after_validate: Option<FaultHook<'a>>,
+    /// Runs when the run has stopped, before a failed attempt's cleanup and
+    /// its record's rewrite.
+    pub after_run: Option<FaultHook<'a>>,
     /// Runs after this attempt's journal is saved and before anything moves.
     pub after_journal: Option<FaultHook<'a>>,
     /// Runs after the move-time tag check and immediately before the rename.
@@ -684,7 +691,7 @@ fn apply_bound_with_faults(
                 && matches!(&failure.error, ApplyError::Io(error)
                     if error.kind() == io::ErrorKind::AlreadyExists) =>
         {
-            failure.error = refuse_saved_attempt(bound, context, sealer, &failure);
+            failure.error = refuse_saved_attempt(bound, context, sealer, &mut failure);
             Err(failure)
         }
         // A contender moved a file this attempt was about to move. Nothing
@@ -709,7 +716,7 @@ fn refuse_saved_attempt(
     bound: &BoundPlan,
     context: &BindingContext,
     sealer: Option<&dyn Sealer>,
-    failure: &ApplyFailure,
+    failure: &mut ApplyFailure,
 ) -> ApplyError {
     if let (Some(sl), Some(id)) = (sealer, &failure.durable_journal_id) {
         let journal = Journal {
@@ -722,9 +729,8 @@ fn refuse_saved_attempt(
             progress_tail_damaged: false,
             metadata: Default::default(),
         };
-        // Only while no undo holds it, as in `refuse_unmoved_attempt`. A held
-        // record stays as saved, which undo reads correctly.
-        if let Err(error) = journal.save_sealed_if_free(sl) {
+        // Under the hold apply kept, as in `refuse_unmoved_attempt`.
+        if let Err(error) = journal.save_held_or_if_free(sl, &mut failure.record_hold) {
             return ApplyError::Journal(error);
         }
     }
@@ -858,6 +864,11 @@ fn apply_plan_with_structured_progress(
     // Such a journal keeps its entries, so undo can still find the item.
     let mut move_outcome_unknown = false;
     let mut nothing_taken = false;
+    // The run's record stays locked past the run, through a failed attempt's
+    // cleanup and the rewrite that says it was refused. An undo that read
+    // it before then would find planned entries with their files moved by
+    // whoever beat this attempt, and put those files back.
+    let mut record_hold: Option<fs::File> = None;
     let result = (|| {
         validate(&mut durable_journal_id)?;
         if let Some(hook) = faults.after_validate.as_mut() {
@@ -1050,6 +1061,10 @@ fn apply_plan_with_structured_progress(
         let mut progress_writer = if let Some(sl) = sealer {
             let writer = j.save_for_apply(sl).map_err(ApplyError::Journal)?;
             durable_journal_id = Some(id.clone());
+            record_hold =
+                Some(writer.hold().map_err(|error| {
+                    ApplyError::Journal(crate::journal::JournalError::Io(error))
+                })?);
             Some(writer)
         } else {
             None
@@ -1356,6 +1371,9 @@ fn apply_plan_with_structured_progress(
             ..Default::default()
         })
     })();
+    if let Some(hook) = faults.after_run.as_mut() {
+        hook(0, &plan.root);
+    }
     event.phase = if result.is_ok() {
         ProgressPhase::Done
     } else {
@@ -1378,6 +1396,7 @@ fn apply_plan_with_structured_progress(
                 sealer,
                 durable_journal_id.as_deref(),
                 &created_directories,
+                &mut record_hold,
             );
         }
     }
@@ -1399,6 +1418,7 @@ fn apply_plan_with_structured_progress(
         copy_left: copy_left.map(PathBuf::into_boxed_path),
         created_folders: created_folders.into(),
         nothing_taken,
+        record_hold,
     })
 }
 
@@ -1458,6 +1478,7 @@ fn refuse_unmoved_attempt(
     sealer: Option<&dyn Sealer>,
     own_journal: Option<&str>,
     created: &HashMap<PathBuf, (u64, u64)>,
+    hold: &mut Option<fs::File>,
 ) -> bool {
     let (Some(sl), Some(id)) = (sealer, own_journal) else {
         return true;
@@ -1482,9 +1503,7 @@ fn refuse_unmoved_attempt(
         progress_tail_damaged: false,
         metadata: Default::default(),
     }
-    // Only while no undo holds it: apply's own hold ended with its run, and
-    // an undo that took the record since owns what it says.
-    .save_sealed_if_free(sl)
+    .save_held_or_if_free(sl, hold)
     .unwrap_or(false)
 }
 

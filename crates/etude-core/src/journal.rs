@@ -773,6 +773,17 @@ impl<W: DurableWrite> RunWriter<W> {
     }
 }
 
+impl RunWriter<fs::File> {
+    /// A second descriptor for the run's record. A `flock` belongs to the
+    /// open file, which both descriptors share, so the record stays locked
+    /// while either is open: apply keeps this one through the cleanup after
+    /// its run, until the record says how the run ended.
+    /// <https://man7.org/linux/man-pages/man2/flock.2.html>
+    pub(crate) fn hold(&self) -> io::Result<fs::File> {
+        self.writer.file.try_clone()
+    }
+}
+
 impl<W: DurableWrite> Drop for RunWriter<W> {
     fn drop(&mut self) {
         // An error return. The run already has an error to report; a failed
@@ -1140,6 +1151,22 @@ impl Journal {
             return Ok(false);
         }
         self.save_sealed_held(sealer).map(|_published| true)
+    }
+
+    /// Rewrite the record under `hold` when this run still holds it, as
+    /// [`Self::save_sealed_keeping`]; with no hold, only if it is free, as
+    /// [`Self::save_sealed_if_free`]. `Ok(false)`: another run held it, and
+    /// it was left as it was.
+    pub fn save_held_or_if_free(
+        &self,
+        sealer: &dyn Sealer,
+        hold: &mut Option<fs::File>,
+    ) -> Result<bool, JournalError> {
+        if hold.is_some() {
+            self.save_sealed_keeping(sealer, hold).map(|()| true)
+        } else {
+            self.save_sealed_if_free(sealer)
+        }
     }
 
     /// Append one sealed "entry i finished via method" frame to the journal

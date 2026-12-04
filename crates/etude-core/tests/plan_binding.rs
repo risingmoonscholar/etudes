@@ -852,6 +852,107 @@ fn files_moved_by_a_contender_after_the_journal_leave_a_refused_record() {
     assert!(!apply::has_undo_work(&journal, &TestSeal));
 }
 
+/// Two applies of one folder: the winner moves the files after the loser saved
+/// its record. Until the loser's record says refused, its entries read planned
+/// with their files moved, which is what an interrupted move looks like, and an
+/// undo of it would put the winner's files back. So the loser keeps its record
+/// locked from its run through that rewrite, and an undo of the record it
+/// leaves restores nothing.
+#[cfg(unix)]
+#[test]
+fn a_beaten_apply_holds_its_record_until_it_reads_refused_and_undo_leaves_the_winner_alone() {
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-beaten-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state.clone());
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    for group in &mut proposal.groups {
+        group.accepted = true;
+    }
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let mut moved_by_winner = Vec::new();
+    for group in &bound.groups {
+        for member in &group.members {
+            let to = fixture
+                .0
+                .join(&group.name)
+                .join(member.file_name().unwrap());
+            moved_by_winner.push((member.clone(), to));
+        }
+    }
+    let mut winner = |_: usize, _: &std::path::Path| {
+        for (from, to) in &moved_by_winner {
+            std::fs::create_dir_all(to.parent().unwrap()).unwrap();
+            std::fs::rename(from, to).unwrap();
+        }
+    };
+    let mut checked = false;
+    let mut still_held = |_: usize, _: &std::path::Path| {
+        let records: Vec<_> = std::fs::read_dir(&state)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "journal"))
+            .collect();
+        assert_eq!(records.len(), 1, "{records:?}");
+        let record = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&records[0])
+            .unwrap();
+        assert!(
+            matches!(record.try_lock(), Err(std::fs::TryLockError::WouldBlock)),
+            "the beaten apply's record was free before it read refused"
+        );
+        checked = true;
+    };
+    let failure = apply::apply_bound_with_faults_for_tests(
+        &bound,
+        &Fixture::context(),
+        Some(&TagSeal),
+        apply::ApplyFaults {
+            after_journal: Some(&mut winner),
+            after_run: Some(&mut still_held),
+            ..Default::default()
+        },
+    )
+    .expect_err("the beaten apply must not succeed");
+    assert!(checked, "the end of the run was not reached");
+    assert_eq!(failure.moved, 0);
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("the record was durable");
+    drop(failure);
+
+    let mut journal = etude_core::journal::Journal::load_sealed("test", &id, &TagSeal).unwrap();
+    assert_eq!(
+        journal.summary().state,
+        etude_core::journal::JournalState::Refused
+    );
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 0, "undo of the beaten apply restored files");
+    for (from, to) in &moved_by_winner {
+        assert!(to.is_file(), "the winner's file left {}", to.display());
+        assert!(
+            std::fs::symlink_metadata(from).is_err(),
+            "a file came back to {}",
+            from.display()
+        );
+    }
+}
+
 /// The contender moved every file into the folder this attempt had just made,
 /// after the checks and before the first rename. The rename was tried and
 /// moved nothing, so the record must read refused. It still names the folder
