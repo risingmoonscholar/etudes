@@ -496,6 +496,37 @@ fn undo_output(tool: &str, id: &str, json: bool) -> ExitCode {
             );
         }
     };
+    // Held from before it is read to after its last rewrite, so two undos of
+    // one record take turns: the second reads what the first left.
+    let mut hold = None;
+    if etude_core::journal::valid_journal_id(id)
+        && let Ok(dir) = etude_core::journal::state_dir()
+    {
+        let path = dir.join(format!("{tool}-{id}.journal"));
+        if path.exists() {
+            match etude_core::journal::hold_record_path(&path, || {
+                if !json {
+                    eprintln!(
+                        "etudes: another `etudes undo` is working on this record now. Waiting for it to finish.\n\
+                         \x20       Press Ctrl-C to stop waiting; that changes nothing."
+                    );
+                }
+            }) {
+                Ok(file) => hold = Some(file),
+                Err(_) => {
+                    return undo_refuse(
+                        json,
+                        3,
+                        "journal_unreadable",
+                        &format!(
+                            "{}. Nothing was changed.",
+                            etude_cli_support::unheld_record(&path)
+                        ),
+                    );
+                }
+            }
+        }
+    }
     let mut journal = match etude_core::Journal::load_sealed_exact(tool, id, &sealer) {
         Ok(journal) => journal,
         Err(error) => {
@@ -531,7 +562,7 @@ fn undo_output(tool: &str, id: &str, json: bool) -> ExitCode {
         };
     let counted =
         |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-    match output::undo(&mut journal, &sealer) {
+    match output::undo_held(&mut journal, &sealer, &mut hold) {
         Ok(Outcome::Removed(removed)) => {
             let line = format!(
                 "etudes: undid {tool} {id}: removed {} and {}{}. What it was made from is untouched.",

@@ -463,6 +463,44 @@ fn lock_state_file(directory: &Path) -> io::Result<fs::File> {
     Ok(file)
 }
 
+/// Hold the record file at `path` for a run that reads and rewrites it: an
+/// exclusive `flock` on the file there, taken again on the new file when a
+/// save replaced it while this run waited. `on_wait` runs once, before the
+/// first wait. Never follows a link or opens a FIFO.
+/// <https://man7.org/linux/man-pages/man2/flock.2.html>
+pub fn hold_record_path(path: &Path, mut on_wait: impl FnMut()) -> io::Result<fs::File> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut waited = false;
+    // Each turn follows one save by the other run, so a few are plenty.
+    for _ in 0..100 {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
+            .open(path)?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => {
+                if !waited {
+                    waited = true;
+                    on_wait();
+                }
+                file.lock()?;
+            }
+            Err(fs::TryLockError::Error(error)) => return Err(error),
+        }
+        let held = file.metadata()?;
+        let current = fs::symlink_metadata(path)?;
+        if !held.is_file() || !current.is_file() {
+            return Err(io::Error::other("the undo record is not a regular file"));
+        }
+        if (held.dev(), held.ino()) == (current.dev(), current.ino()) {
+            return Ok(file);
+        }
+    }
+    Err(io::Error::other("the undo record kept changing"))
+}
+
 /// Resolve the Linux state directory per the XDG Base Directory Specification
 /// v0.8 (<https://specifications.freedesktop.org/basedir/0.8/>):
 /// - `$XDG_STATE_HOME` is used only when set, non-empty, and an absolute path
@@ -1057,14 +1095,51 @@ impl Journal {
     /// [`Self::save_sealed_held`] for a caller that may already hold a
     /// rewrite: the new file is locked before it is published, and only then
     /// is the hold on the file it replaced let go, so the record at the path
-    /// is never free. On failure the old hold is kept.
+    /// is never free. If nothing was published the old hold is kept; once the
+    /// rename is done the new file is held even if syncing its folder fails.
     pub fn save_sealed_keeping(
         &self,
         sealer: &dyn Sealer,
         hold: &mut Option<fs::File>,
     ) -> Result<(), JournalError> {
-        *hold = Some(self.save_sealed_held(sealer)?);
-        Ok(())
+        let (file, dir) = self.publish_base(sealer, true)?;
+        *hold = Some(file);
+        sync_dir(&dir)
+    }
+
+    /// Rewrite the record only if no other run holds it: take its lock without
+    /// waiting, check it is still the file at the path, and publish the new
+    /// file locked before letting go. A held record is left as it was and
+    /// `Ok(false)` says so; the run holding it owns its contents now. A record
+    /// that is not there is written as by [`Self::save_sealed`], and so is one
+    /// on a volume that cannot lock, as before locks were taken.
+    pub fn save_sealed_if_free(&self, sealer: &dyn Sealer) -> Result<bool, JournalError> {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let path = self.path()?;
+        let current = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK)
+            .open(&path)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return self.save_sealed(sealer).map(|()| true);
+            }
+            Err(error) => return Err(JournalError::Io(error)),
+        };
+        match current.try_lock() {
+            Ok(()) => {}
+            Err(fs::TryLockError::WouldBlock) => return Ok(false),
+            Err(fs::TryLockError::Error(_)) => return self.save_sealed(sealer).map(|()| true),
+        }
+        let held = current.metadata().map_err(JournalError::Io)?;
+        let now = fs::symlink_metadata(&path).map_err(JournalError::Io)?;
+        if !held.is_file() || (held.dev(), held.ino()) != (now.dev(), now.ino()) {
+            // Replaced since it was opened: another run wrote it.
+            return Ok(false);
+        }
+        self.save_sealed_held(sealer).map(|_published| true)
     }
 
     /// Append one sealed "entry i finished via method" frame to the journal
@@ -1482,6 +1557,25 @@ impl Journal {
     }
 
     fn save_base(&self, sealer: &dyn Sealer, lock: bool) -> Result<fs::File, JournalError> {
+        let (file, dir) = self.publish_base(sealer, lock)?;
+        // fsyncing the file's data does not make the rename durable: the
+        // directory entry that makes the new name visible is separate on-disk
+        // state. Without syncing the parent, a crash right after rename can
+        // leave the entry pointing at the old file (or nothing) even though
+        // the new bytes are safely on disk.
+        sync_dir(&dir)?;
+        Ok(file)
+    }
+
+    /// Write the sealed base to a temporary file, locked first when `lock`,
+    /// and rename it over the record. Returns the published file and the
+    /// folder whose entry still has to be synced: a caller that keeps the
+    /// lock takes the file before that sync can fail.
+    fn publish_base(
+        &self,
+        sealer: &dyn Sealer,
+        lock: bool,
+    ) -> Result<(fs::File, PathBuf), JournalError> {
         use std::os::unix::fs::OpenOptionsExt;
         let bytes = sealer
             .seal(self.encode().as_bytes())
@@ -1531,13 +1625,8 @@ impl Journal {
             let _ = fs::remove_file(&tmp);
             return Err(JournalError::Io(error));
         }
-        // fsyncing the file's data does not make the rename durable: the
-        // directory entry that makes the new name visible is separate on-disk
-        // state. Without syncing the parent, a crash right after rename can
-        // leave the entry pointing at the old file (or nothing) even though
-        // the new bytes are safely on disk.
-        sync_dir(p.parent().unwrap_or(&dir))?;
-        Ok(file)
+        let parent = p.parent().map_or(dir, Path::to_path_buf);
+        Ok((file, parent))
     }
 
     pub fn forget(&self) -> Result<(), JournalError> {
@@ -1977,6 +2066,11 @@ pub(crate) static STATE_DIR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new((
 
 #[cfg(test)]
 static SYNC_DIR_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+thread_local! {
+    /// Makes this thread's next folder sync fail, after the rename it follows.
+    static SYNC_DIR_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[cfg(unix)]
 fn restrict(p: &Path) {
@@ -1992,6 +2086,12 @@ fn restrict_dir(p: &Path) {
 fn sync_dir(dir: &Path) -> Result<(), JournalError> {
     #[cfg(test)]
     SYNC_DIR_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    #[cfg(test)]
+    if SYNC_DIR_FAILS.with(|fails| fails.replace(false)) {
+        return Err(JournalError::Io(io::Error::other(
+            "injected folder sync failure",
+        )));
+    }
     let d =
         crate::scan::observe_read("file_open", fs::File::open(dir)).map_err(JournalError::Io)?;
     d.sync_all().map_err(JournalError::Io)
@@ -3473,6 +3573,112 @@ mod tests {
     /// A full `save_sealed` replaces the whole file (base + any appended
     /// progress). Stale progress must not resurrect a done bit the base
     /// explicitly cleared, e.g. after undo flips an entry back to not-done.
+    /// Apply's refusal rewrites go through `save_sealed_if_free`: a record
+    /// another run holds is left exactly as it was, and a free one is written.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_if_free_leaves_a_held_record_alone() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("sweep_if_free_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &dir) };
+        struct Identity;
+        impl Sealer for Identity {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let held = Journal {
+            id: "if-free".into(),
+            tool: "test".into(),
+            root: PathBuf::from("/tmp/held"),
+            ..Journal::default()
+        };
+        held.save_sealed(&Identity).expect("first save");
+        let record = held.path().expect("record path");
+        let before = fs::read(&record).expect("read record");
+        let rewrite = Journal {
+            root: PathBuf::from("/tmp/rewritten"),
+            ..Journal {
+                id: "if-free".into(),
+                tool: "test".into(),
+                ..Journal::default()
+            }
+        };
+
+        let hold = hold_record_path(&record, || panic!("nothing else holds it")).expect("hold");
+        assert!(!rewrite.save_sealed_if_free(&Identity).expect("checked"));
+        assert_eq!(fs::read(&record).expect("read record"), before);
+        drop(hold);
+        assert!(rewrite.save_sealed_if_free(&Identity).expect("written"));
+        assert_ne!(fs::read(&record).expect("read record"), before);
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open")
+            .try_lock()
+            .expect("the rewrite lets go when it is done");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A save that keeps the record held publishes the new file locked and
+    /// takes it into the hold before the folder sync, so a sync that fails
+    /// after the rename still leaves the record at the path held.
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_save_holds_the_published_record_when_the_folder_sync_fails() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("sweep_kept_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        unsafe { std::env::set_var("ETUDE_STATE_DIR", &dir) };
+        struct Identity;
+        impl Sealer for Identity {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+        let j = Journal {
+            id: "kept-sync".into(),
+            tool: "test".into(),
+            root: PathBuf::from("/tmp/root"),
+            ..Journal::default()
+        };
+        j.save_sealed(&Identity).expect("first save");
+        let record = j.path().expect("record path");
+        let first = fs::metadata(&record).expect("stat first");
+
+        let mut hold = None;
+        SYNC_DIR_FAILS.with(|fails| fails.set(true));
+        let saved = j.save_sealed_keeping(&Identity, &mut hold);
+        assert!(saved.is_err(), "the injected sync failure is reported");
+        let held = hold.expect("the published record is held");
+        let published = fs::metadata(&record).expect("stat published");
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(first.ino(), published.ino(), "the rename happened");
+        assert_eq!(held.metadata().expect("stat held").ino(), published.ino());
+        let other = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open the record");
+        assert!(
+            matches!(other.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "the record came free when its folder sync failed"
+        );
+        drop(held);
+        other.try_lock().expect("free once the hold is dropped");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_sealed_discards_prior_progress_frames() {
         let _guard = STATE_DIR_LOCK.lock().unwrap();

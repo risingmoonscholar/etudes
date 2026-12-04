@@ -722,7 +722,9 @@ fn refuse_saved_attempt(
             progress_tail_damaged: false,
             metadata: Default::default(),
         };
-        if let Err(error) = journal.save_sealed(sl) {
+        // Only while no undo holds it, as in `refuse_unmoved_attempt`. A held
+        // record stays as saved, which undo reads correctly.
+        if let Err(error) = journal.save_sealed_if_free(sl) {
             return ApplyError::Journal(error);
         }
     }
@@ -1480,8 +1482,10 @@ fn refuse_unmoved_attempt(
         progress_tail_damaged: false,
         metadata: Default::default(),
     }
-    .save_sealed(sl)
-    .is_ok()
+    // Only while no undo holds it: apply's own hold ended with its run, and
+    // an undo that took the record since owns what it says.
+    .save_sealed_if_free(sl)
+    .unwrap_or(false)
 }
 
 /// Apply a tag plan: add each tag to its files, in place.

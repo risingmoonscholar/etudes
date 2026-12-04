@@ -586,6 +586,17 @@ pub fn check(journal: &Journal) -> io::Result<Changed> {
 /// Remove what `journal` records as made, if all of it that is still there is
 /// unchanged and nothing has been added beside it. Otherwise remove nothing.
 pub fn undo(journal: &mut Journal, sealer: &dyn Sealer) -> Result<Outcome, JournalError> {
+    undo_held(journal, sealer, &mut None)
+}
+
+/// [`undo`] for a run that holds the record (see
+/// [`crate::journal::hold_record_path`]): its last rewrite is published locked
+/// into `hold`, so the record is never free while this run still writes it.
+pub fn undo_held(
+    journal: &mut Journal,
+    sealer: &dyn Sealer,
+    hold: &mut Option<fs::File>,
+) -> Result<Outcome, JournalError> {
     if !is_output_record(journal) {
         return Err(JournalError::Malformed(
             "this record does not describe created output",
@@ -653,7 +664,7 @@ pub fn undo(journal: &mut Journal, sealer: &dyn Sealer) -> Result<Outcome, Journ
     }
     // One whole rewrite, so the record reads the same however many runs it
     // took to finish.
-    journal.save_sealed(sealer)?;
+    journal.save_sealed_keeping(sealer, hold)?;
     Ok(match stopped {
         Some(why) => Outcome::Incomplete { removed, why },
         None => Outcome::Removed(removed),
@@ -776,6 +787,43 @@ mod tests {
             undo(&mut again, &Plain).unwrap(),
             Outcome::NothingToDo
         ));
+    }
+
+    /// `etudes undo` holds the record from before it reads it, and the undo's
+    /// last rewrite is published locked into that hold, so a second undo of
+    /// the same record cannot take it until the first lets go.
+    #[test]
+    fn a_held_undo_keeps_its_record_held_through_its_last_rewrite() {
+        let f = Fixture::new("held");
+        let root = f.tree();
+        let source = f.dir.join("in.zip");
+        fs::write(&source, b"archive").unwrap();
+        let recorded = record_tree("unpack", &source, &root, &Plain).unwrap();
+        let mut journal = f.load(&recorded.id);
+        let path = journal.path().unwrap();
+        let first = journal::hold_record_path(&path, || panic!("nothing else holds it")).unwrap();
+        let mut hold = Some(first);
+        assert!(matches!(
+            undo_held(&mut journal, &Plain, &mut hold).unwrap(),
+            Outcome::Removed(_)
+        ));
+        let other = || {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
+                .unwrap()
+        };
+        assert!(
+            matches!(other().try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "the rewritten record came free before the undo let go"
+        );
+        drop(hold);
+        other().try_lock().expect("free once the undo lets go");
+        assert_eq!(
+            f.load(&recorded.id).summary().state,
+            journal::JournalState::Reversed
+        );
     }
 
     fn refuses(f: &Fixture, root: &Path, id: &str) -> Changed {
