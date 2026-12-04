@@ -1201,6 +1201,7 @@ fn execute_stash(
                 etude_cli_support::envelope::status("refused");
                 match etude_cli_support::problems::report_copy_left(
                     failure.copy_left.as_deref(),
+                    failure.copy_left_uncertain,
                     false,
                     false,
                 ) {
@@ -1224,6 +1225,7 @@ fn execute_stash(
             }
             if let Some(text) = etude_cli_support::problems::report_copy_left(
                 failure.copy_left.as_deref(),
+                failure.copy_left_uncertain,
                 true,
                 false,
             ) {
@@ -1469,6 +1471,7 @@ fn cmd_select(args: &ParsedArgs, words: &[String]) -> ExitCode {
                 etude_cli_support::envelope::status("refused");
                 match etude_cli_support::problems::report_copy_left(
                     failure.copy_left.as_deref(),
+                    failure.copy_left_uncertain,
                     false,
                     true,
                 ) {
@@ -1493,6 +1496,7 @@ fn cmd_select(args: &ParsedArgs, words: &[String]) -> ExitCode {
             }
             if let Some(text) = etude_cli_support::problems::report_copy_left(
                 failure.copy_left.as_deref(),
+                failure.copy_left_uncertain,
                 true,
                 true,
             ) {
@@ -2324,11 +2328,16 @@ fn restored_while_waiting(
             return None;
         }
         // Every item left in place: like a refusal, that stash moved nothing.
-        let moved_nothing = journal.summary().state == etude_core::journal::JournalState::Refused
-            || journal
-                .entries
-                .iter()
-                .all(|entry| entry.state == etude_core::journal::EntryState::Held);
+        use etude_core::journal::EntryState;
+        let moved_nothing = journal
+            .entries
+            .iter()
+            .all(|entry| entry.state == EntryState::Held)
+            || (journal.metadata.stopped_before == Some(0)
+                && journal
+                    .entries
+                    .iter()
+                    .all(|entry| matches!(entry.state, EntryState::Planned | EntryState::Held)));
         if !moved_nothing {
             return Some(Waited::Restored);
         }

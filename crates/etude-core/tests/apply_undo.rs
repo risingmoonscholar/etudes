@@ -1494,7 +1494,7 @@ fn allow_sync_granted_on_an_unsynced_root_still_covers_a_destination_that_looks_
     cleanup(&root);
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(unix)]
 #[test]
 fn undo_keeps_both_names_of_a_half_move_and_names_the_second() {
     // Issue #5's crash shape, which on macOS can now only arise from the

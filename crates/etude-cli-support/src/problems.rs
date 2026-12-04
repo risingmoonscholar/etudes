@@ -85,10 +85,14 @@ pub fn copy_left_text(copy: &Path, moved_any: bool) -> String {
     )
 }
 
-/// Report a copy a failed move left, if there is one: `details.copy_left` in
-/// the `--json` result (the path, or `"<redacted>"` where the result shows no
-/// paths), and the text to print. `None` when no copy was left.
-pub fn report_copy_left(copy: Option<&Path>, moved_any: bool, redacted: bool) -> Option<String> {
+/// Report a copy or an occupied destination whose identity could not be
+/// checked. Record its path (or `"<redacted>"`) in `details.copy_left`.
+pub fn report_copy_left(
+    copy: Option<&Path>,
+    uncertain: bool,
+    moved_any: bool,
+    redacted: bool,
+) -> Option<String> {
     let copy = copy?;
     crate::envelope::detail_field(
         "copy_left",
@@ -98,7 +102,14 @@ pub fn report_copy_left(copy: Option<&Path>, moved_any: bool, redacted: bool) ->
             etude_core::json::path(copy)
         },
     );
-    Some(copy_left_text(copy, moved_any))
+    Some(if uncertain {
+        format!(
+            "{} could not be checked. It may hold an existing file or a copy from the failed move. Undo leaves it in place. Inspect it before making changes.",
+            shown(copy)
+        )
+    } else {
+        copy_left_text(copy, moved_any)
+    })
 }
 
 /// A saved plan no longer matches its folder. Nothing was moved when this prints.
@@ -1090,7 +1101,8 @@ mod tests {
                     ..crate::envelope::Invocation::default()
                 },
             );
-            let text = super::report_copy_left(Some(copy), moved_any, redacted).expect("text");
+            let text =
+                super::report_copy_left(Some(copy), false, moved_any, redacted).expect("text");
             assert!(text.contains("left a copy at"), "{text}");
             let details = crate::envelope::payloads_for_tests();
             assert_eq!(details.len(), 1, "{details:?}");
@@ -1105,8 +1117,39 @@ mod tests {
                 ..crate::envelope::Invocation::default()
             },
         );
-        assert!(super::report_copy_left(None, true, false).is_none());
+        assert!(super::report_copy_left(None, false, true, false).is_none());
         assert!(crate::envelope::payloads_for_tests().is_empty());
+    }
+
+    #[test]
+    fn an_unchecked_destination_is_reported_without_a_delete_command() {
+        let copy = Path::new("/no where/occupied.txt");
+        for (moved_any, redacted) in [(false, false), (true, true)] {
+            crate::envelope::begin(
+                "sweep",
+                "0.5.4",
+                crate::envelope::Invocation {
+                    operation: crate::envelope::Operation::Apply,
+                    json: true,
+                    ..crate::envelope::Invocation::default()
+                },
+            );
+            let text = super::report_copy_left(Some(copy), true, moved_any, redacted).unwrap();
+            assert!(text.contains("/no where/occupied.txt"), "{text}");
+            assert!(text.contains("could not be checked"), "{text}");
+            assert!(text.contains("an existing file or a copy"), "{text}");
+            assert!(text.contains("Undo leaves it in place"), "{text}");
+            assert!(text.contains("Inspect it before making changes"), "{text}");
+            assert!(!text.contains("rm --"), "{text}");
+            let details = crate::envelope::payloads_for_tests();
+            let expected = if redacted {
+                r#""copy_left":"<redacted>""#
+            } else {
+                r#""copy_left":"/no where/occupied.txt""#
+            };
+            assert_eq!(details.len(), 1, "{details:?}");
+            assert!(details[0].contains(expected), "{details:?}");
+        }
     }
 
     #[test]

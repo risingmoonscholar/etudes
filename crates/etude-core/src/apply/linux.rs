@@ -2,7 +2,8 @@
 
 use super::{
     COPY_MISMATCH, Method, MoveOutcome, SourceChanged, SourceCheck, copy_left_behind,
-    folder_changed, open_source, source_changed, split_path,
+    copy_left_uncertain, folder_changed, hard_link_collision, open_source, source_changed,
+    split_path,
 };
 use crate::open_flags::{ELOOP, NOFOLLOW_NONBLOCK, O_DIRECTORY, O_NOFOLLOW, O_PATH, O_TMPFILE};
 use crate::{linux_rename, scan};
@@ -175,17 +176,7 @@ fn move_with(
         // too. Either way the destination is a second name for the pinned
         // file: keep both names, and say the second one was left.
         // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
-        let linked = link_pinned(&pinned, &dst_dir, dst);
-        // If the destination cannot be looked at, that name may be this
-        // link's too: report it the same way.
-        if let Err(e) = &linked
-            && e.kind() == io::ErrorKind::AlreadyExists
-            && identity_at(&dst_dir, dst)
-                .map_or_else(|err| !super::is_absent(&err), |now| now == identity(&md))
-        {
-            return Err(copy_left_behind(io::Error::from_raw_os_error(17), dst));
-        }
-        let e = match linked {
+        let e = match link_pinned(&pinned, &dst_dir, dst) {
             Ok(()) => {
                 let id = identity(&md);
                 let result = super::supported_directory_sync(sync_link(&directory))
@@ -194,6 +185,14 @@ fn move_with(
                     let intact = pinned.metadata().is_ok_and(|md| md.nlink() > 1);
                     rollback_copy(e, intact, &dst_dir, dst, &pinned)
                 });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                return Err(hard_link_collision(
+                    e,
+                    dst,
+                    identity(&md),
+                    identity_at(&dst_dir, dst),
+                ));
             }
             Err(e) => e,
         };
@@ -436,7 +435,7 @@ fn rollback_copy(
     // A name that cannot be looked at may still be the copy: say so rather
     // than report the item as never moved with nothing left behind.
     let unknown = match &now {
-        Err(e) => e.kind() != io::ErrorKind::NotFound,
+        Err(e) => !super::is_absent(e),
         Ok(_) => pinned_id.is_none(),
     };
     if ours {
@@ -444,7 +443,7 @@ fn rollback_copy(
         // name never took it, so no lost reply hides a move.
         copy_left_behind(super::rolled_back(error), name)
     } else if unknown {
-        copy_left_behind(error, name)
+        copy_left_uncertain(error, name)
     } else {
         error
     }
@@ -881,6 +880,23 @@ fn require_free(directory: &File, name: &OsStr) -> io::Result<()> {
     }
 }
 
+fn check_tmpfile_link(
+    error: io::Error,
+    dst: &OsStr,
+    own: (u64, u64),
+    lookup: impl FnOnce() -> io::Result<(u64, u64)>,
+) -> io::Result<()> {
+    if error.kind() != io::ErrorKind::AlreadyExists {
+        return Err(error);
+    }
+    match lookup() {
+        Ok(now) if now == own => Ok(()),
+        Ok(_) => Err(error),
+        Err(err) if super::is_absent(&err) => Err(error),
+        Err(_) => Err(copy_left_uncertain(error, dst)),
+    }
+}
+
 fn copy_unlink(
     src_dir: &File,
     src: &OsStr,
@@ -1032,18 +1048,7 @@ fn copy_unlink(
             // sent again after its reply was lost (NFS) and refused EEXIST.
             // https://man7.org/linux/man-pages/man2/link.2.html (BUGS)
             // https://man7.org/linux/man-pages/man2/open.2.html (O_TMPFILE)
-            let ours = e.kind() == io::ErrorKind::AlreadyExists
-                && identity_at(&directory, dst).is_ok_and(|now| now == identity(&ready));
-            if !ours {
-                // EEXIST where the destination cannot be looked at may still
-                // be this link: the copy may be there, so say so.
-                if e.kind() == io::ErrorKind::AlreadyExists
-                    && identity_at(&directory, dst).is_err_and(|err| !super::is_absent(&err))
-                {
-                    return Err(copy_left_behind(e, dst));
-                }
-                return Err(e);
-            }
+            check_tmpfile_link(e, dst, identity(&ready), || identity_at(&directory, dst))?;
         }
         published = true;
         // Both link and rename can update ctime. Keep the post-sync length
@@ -1856,6 +1861,35 @@ mod tests {
                 .raw_os_error(),
             Some(17)
         );
+    }
+
+    #[test]
+    fn tmpfile_link_collision_checks_the_destination_once() {
+        let own = (1, 2);
+        let dst = OsStr::new("occupied");
+        for (observed, replayed, uncertain) in [
+            (Ok(own), true, false),
+            (Ok((1, 3)), false, false),
+            (Err(2), false, false),
+            (Err(13), false, true),
+        ] {
+            let mut lookups = 0;
+            let result = check_tmpfile_link(io::Error::from_raw_os_error(17), dst, own, || {
+                lookups += 1;
+                observed.map_err(io::Error::from_raw_os_error)
+            });
+            assert_eq!(lookups, 1, "{observed:?}");
+            assert_eq!(result.is_ok(), replayed, "{observed:?}");
+            if let Err(error) = result {
+                assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+                let detail = super::super::copy_left_details(&error);
+                assert_eq!(detail.is_some(), uncertain, "{observed:?}");
+                if let Some(detail) = detail {
+                    assert!(!detail.confirmed);
+                    assert_eq!(detail.leaf, dst);
+                }
+            }
+        }
     }
 
     /// A link that finds the pinned file at the destination (its earlier

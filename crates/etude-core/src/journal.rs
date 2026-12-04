@@ -2007,8 +2007,8 @@ pub fn prune_expired(sealer: &dyn Sealer) -> usize {
 /// destination, the progress tail is whole, and no planned item is on disk at
 /// its destination with an unrecorded move, and no move left open that undo
 /// still has to settle. The same test `stash pop` uses before it says a stash
-/// was already popped. Asks the file system for metadata, and reads the edges
-/// of at most one file (the open entry's origin, to fingerprint it).
+/// was already popped. Asks the file system for metadata and may fingerprint
+/// open moves whose destination exists or cannot be read.
 ///
 pub fn is_finished(j: &Journal) -> bool {
     !j.progress_tail_damaged

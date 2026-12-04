@@ -1753,8 +1753,8 @@ fn an_open_entry_is_not_settled_on_an_unreadable_destination_or_a_changed_origin
 }
 
 /// One file under both names of the first open entry: a link-then-unlink move
-/// cut off between the two (macOS heals it). Undo by id must find that work.
-#[cfg(target_os = "macos")]
+/// cut off between the two. Undo by id must find that work.
+#[cfg(unix)]
 #[test]
 fn an_open_entry_under_both_names_is_undo_work() {
     let _guard = state_lock();
@@ -1803,6 +1803,45 @@ fn a_changed_file_at_an_unrecorded_destination_is_reported() {
     assert_eq!(undo.restored, 0);
     assert_eq!(undo.skipped_changed, vec![e.to.clone()]);
     assert!(e.to.is_file(), "the changed file was left");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unrecorded_move_with_an_occupied_origin_stays_open() {
+    use etude_core::journal::{EntryState, is_finished};
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!("etudes-open-occupied-{}", std::process::id()));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    std::fs::create_dir(fixture.0.join("Screenshots")).unwrap();
+    let (_, _, mut journal) = record_of_a_failed_first_move(&fixture, |_| {
+        std::io::Error::from(std::io::ErrorKind::TimedOut)
+    });
+    let e = journal.entries[0].clone();
+    let original = std::fs::read(&e.from).unwrap();
+    std::fs::rename(&e.from, &e.to).unwrap();
+    std::fs::write(&e.from, b"unrelated replacement").unwrap();
+
+    assert_eq!(apply::unrecorded_moves(&journal), 1);
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert!(!is_finished(&journal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.skipped_occupied, vec![e.to.clone()]);
+    assert_eq!(undo.skipped_occupied_origins, vec![e.from.clone()]);
+    assert!(undo.move_notices.is_empty());
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+    assert!(apply::has_undo_work(&journal, &TagSeal));
+    assert_eq!(std::fs::read(&e.from).unwrap(), b"unrelated replacement");
+    assert_eq!(std::fs::read(&e.to).unwrap(), original);
+
+    std::fs::remove_file(&e.from).unwrap();
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1);
+    assert_eq!(std::fs::read(&e.from).unwrap(), original);
+    assert!(!e.to.exists());
 }
 
 /// A moved file whose destination folder cannot be searched is not gone. With
@@ -1926,9 +1965,11 @@ fn a_later_unrecorded_move_that_undo_passes_over_is_reported() {
 /// The destination's folder was replaced by a link to the origin's folder, so
 /// both of the first open entry's paths reach one name for one file. That is
 /// not a half-move with two names: undo must not remove it.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn one_name_reached_by_both_paths_is_not_taken_for_a_half_move() {
+    use etude_core::journal::EntryState;
+    use std::os::unix::fs::MetadataExt;
     let _guard = state_lock();
     let state = std::env::temp_dir().join(format!("etudes-one-name-{}", std::process::id()));
     unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
@@ -1942,7 +1983,14 @@ fn one_name_reached_by_both_paths_is_not_taken_for_a_half_move() {
     let folder = e.to.parent().unwrap();
     let _ = std::fs::remove_dir(folder);
     std::os::unix::fs::symlink(e.from.parent().unwrap(), folder).unwrap();
-    // Another name elsewhere, so the file has two links, though not these two.
+    assert_eq!(e.from.symlink_metadata().unwrap().nlink(), 1);
+    assert!(!apply::has_undo_work(&journal, &TagSeal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert!(undo.move_notices.is_empty());
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
+
+    // A second link elsewhere still leaves these two paths at one entry.
     let elsewhere = state.join("elsewhere");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::hard_link(&e.from, &elsewhere).unwrap();
@@ -1950,10 +1998,13 @@ fn one_name_reached_by_both_paths_is_not_taken_for_a_half_move() {
         !apply::has_undo_work(&journal, &TagSeal),
         "one name was taken for two"
     );
-    let _ = apply::undo(&mut journal, &TagSeal);
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert!(undo.move_notices.is_empty());
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
     let kept = e.from.is_file();
     let _ = std::fs::remove_file(folder);
-    assert!(kept, "undo removed the file's only name");
+    assert!(kept, "undo removed the name at the origin");
 }
 
 /// A planned destination that cannot be looked at may hold the file: the
@@ -2001,6 +2052,182 @@ fn an_unreadable_planned_destination_keeps_the_record_open() {
         journal.entries[0].state,
         etude_core::journal::EntryState::Planned
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_later_move_in_a_truncated_journal_blocks_undo() {
+    use etude_core::journal::{EntryState, Journal, is_finished};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-truncated-unreadable-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    let members = &proposal.groups[0].members;
+    proposal.groups = ["First", "Second"]
+        .into_iter()
+        .zip(members)
+        .map(|(name, member)| plan::Group {
+            name: name.to_owned(),
+            accepted: true,
+            signal: plan::Signal::Screenshot,
+            members: vec![member.clone()],
+        })
+        .collect();
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let report = apply::apply(&bound, &Fixture::context(), Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 2);
+    let load = || Journal::load_sealed("test", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    assert!(!journal.progress_tail_damaged);
+    assert_eq!(journal.metadata.stopped_before, None);
+    assert!(
+        journal
+            .entries
+            .iter()
+            .all(|e| e.state == EntryState::Planned)
+    );
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    assert_ne!(first.to.parent(), second.to.parent());
+    assert!(!first.from.exists() && !second.from.exists());
+    assert!(first.to.is_file() && second.to.is_file());
+
+    let folder = second.to.parent().unwrap();
+    let permissions = folder.metadata().unwrap().permissions();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    if second.to.symlink_metadata().is_ok() {
+        // A privileged process can still search the folder.
+        fs::set_permissions(folder, permissions).unwrap();
+        return;
+    }
+    let blocked = apply::has_unreadable_destination(&journal);
+    let undo = apply::undo(&mut journal, &TagSeal);
+    let selected_undo = apply::undo_entry(&mut journal, 0, &TagSeal).unwrap();
+    let work = apply::has_undo_work(&journal, &TagSeal);
+    let finished = is_finished(&journal);
+    fs::set_permissions(folder, permissions).unwrap();
+
+    assert!(
+        matches!(undo.error, Some(ApplyError::Io(ref err))
+        if err.kind() == std::io::ErrorKind::PermissionDenied),
+        "{:?}",
+        undo.error
+    );
+    assert!(blocked);
+    assert!(matches!(selected_undo.error, Some(ApplyError::Io(_))));
+    assert_eq!(undo.restored, 0);
+    assert!(work && !finished);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+
+    let mut journal = load();
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert_eq!(undo.unrecorded_moves, 2);
+    assert_eq!(undo.restored, 0);
+    assert!(second.to.is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_later_unrecorded_move_with_occupied_origin_blocks_retiring_it() {
+    use etude_core::journal::{EntryState, Journal, is_finished};
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = state_lock();
+    let state = std::env::temp_dir().join(format!(
+        "etudes-truncated-occupied-later-{}",
+        std::process::id()
+    ));
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let _state_cleanup = StateDir(state);
+    let fixture = Fixture::new();
+    let out = scan::scan(
+        &fixture.0,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut proposal = plan::build(&out);
+    let members = &proposal.groups[0].members;
+    proposal.groups = ["First", "Second"]
+        .into_iter()
+        .zip(members)
+        .map(|(name, member)| plan::Group {
+            name: name.to_owned(),
+            accepted: true,
+            signal: plan::Signal::Screenshot,
+            members: vec![member.clone()],
+        })
+        .collect();
+    let bound = BoundPlan::from_live_plan(proposal, Fixture::context()).unwrap();
+    let report = apply::apply(&bound, &Fixture::context(), Some(&TagSeal), None).unwrap();
+    assert_eq!(report.moved, 2);
+    let load = || Journal::load_sealed("test", &report.journal_id, &TagSeal).unwrap();
+    let path = load().path().unwrap();
+    let raw = fs::read(&path).unwrap();
+    let base_len = u32::from_le_bytes(raw[..4].try_into().unwrap()) as usize;
+    fs::write(&path, &raw[..4 + base_len]).unwrap();
+    let mut journal = load();
+    let [first, second] = journal.entries.clone().try_into().unwrap();
+    assert!(!first.from.exists() && !second.from.exists());
+    assert!(first.to.is_file() && second.to.is_file());
+
+    let second_original = fs::read(&second.to).unwrap();
+    fs::write(&second.from, b"unrelated replacement").unwrap();
+
+    assert_eq!(apply::unrecorded_moves(&journal), 2);
+    assert!(!is_finished(&journal));
+    let undo = apply::undo(&mut journal, &TagSeal);
+    assert_eq!(undo.unrecorded_moves, 2);
+    assert_eq!(undo.restored, 0);
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert_eq!(fs::read(&second.to).unwrap(), second_original);
+
+    let folder = second.to.parent().unwrap();
+    let permissions = folder.metadata().unwrap().permissions();
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000)).unwrap();
+    if second.to.symlink_metadata().is_ok() {
+        // A privileged process can still search the folder.
+        fs::set_permissions(folder, permissions).unwrap();
+        return;
+    }
+    let blocked = apply::has_unreadable_destination(&journal);
+    let finished = is_finished(&journal);
+    let undo = apply::undo(&mut journal, &TagSeal);
+    let selected_undo = apply::undo_entry(&mut journal, 0, &TagSeal).unwrap();
+    fs::set_permissions(folder, permissions).unwrap();
+
+    assert!(blocked);
+    assert!(!finished);
+    assert!(
+        matches!(undo.error, Some(ApplyError::Io(ref err))
+        if err.kind() == std::io::ErrorKind::PermissionDenied),
+        "{:?}",
+        undo.error
+    );
+    assert!(matches!(selected_undo.error, Some(ApplyError::Io(_))));
+    assert_eq!(journal.entries[1].state, EntryState::Planned);
+    assert_eq!(fs::read(&second.to).unwrap(), second_original);
 }
 
 /// A crash left every entry open, with no stop on record. The first entry is
@@ -2093,9 +2320,10 @@ fn a_link_refused_eexist_leaves_a_contenders_move_alone() {
 /// Another process's hard link at the destination; the run's
 /// link fails EEXIST, apply keeps both names (copy-left at destination).
 /// Undo must keep that other process's name.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn undo_keeps_a_second_name_the_run_did_not_make() {
+    use etude_core::journal::EntryState;
     let _guard = state_lock();
     let state = std::env::temp_dir().join(format!("etudes-second-name-{}", std::process::id()));
     unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
@@ -2110,8 +2338,13 @@ fn undo_keeps_a_second_name_the_run_did_not_make() {
     let e = journal.entries[0].clone();
     std::fs::create_dir_all(e.to.parent().unwrap()).unwrap();
     std::fs::hard_link(&e.from, &e.to).unwrap();
+    // The recorded EEXIST stop keeps undo out of the recovery branch.
+    // The half-move test covers keeping both names with no stop recorded.
+    assert_eq!(journal.metadata.stopped_before, Some(0));
     let undo = apply::undo(&mut journal, &TagSeal);
     assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert!(undo.move_notices.is_empty());
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
     assert!(e.to.exists(), "undo removed a name the run did not make");
     assert!(e.from.exists());
 }

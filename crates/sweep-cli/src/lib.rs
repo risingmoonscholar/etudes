@@ -4666,6 +4666,7 @@ fn report_apply(
                     eprintln!("No tags were added, so there is nothing to undo.");
                 } else if let Some(text) = etude_cli_support::problems::report_copy_left(
                     failure.copy_left.as_deref(),
+                    failure.copy_left_uncertain,
                     false,
                     false,
                 ) {
@@ -4710,6 +4711,7 @@ fn report_apply(
             }
             if let Some(text) = etude_cli_support::problems::report_copy_left(
                 failure.copy_left.as_deref(),
+                failure.copy_left_uncertain,
                 true,
                 false,
             ) {
@@ -6257,11 +6259,12 @@ enum NextKind {
 
 fn next_kind(j: &etude_core::Journal) -> NextKind {
     use etude_core::journal::{EntryState, Method};
-    if etude_core::apply::unrecorded_moves(j) > 1 {
+    let unrecorded = etude_core::apply::unrecorded_moves(j);
+    if unrecorded > 1 {
         return NextKind::Refused;
     }
     let files_left = j.progress_tail_damaged
-        || etude_core::apply::unrecorded_moves(j) > 0
+        || unrecorded > 0
         || etude_core::apply::open_entry_to_settle(j)
         || j.entries.iter().any(|entry| {
             entry.is_moved() || (entry.method == Method::Tag && entry.state == EntryState::Planned)
