@@ -143,7 +143,6 @@
   "film": {
     "mov": "films/etudes-0.6.0.mp4",
     "still": "films/etudes-0.6.0.jpg",
-    "poster": "etudes undo",
     "caption": "etudes 0.6.0: real runs of the release candidate, one terminal, then each tool's change.",
     "captions": [
       "unpack prints the step that takes it back.",
