@@ -1885,6 +1885,7 @@ fn unpack_checked(
             &format!("could not remove the private lock file: {error}"),
         );
     }
+    let prepared_undo = prepare_undo(archive, staging, &dest, key.as_ref());
     if let Err(error) = publish_staging(staging, &dest) {
         let cleanup = cleanup_staging(&staged);
         etude_cli_support::envelope::status("refused");
@@ -1912,7 +1913,7 @@ fn unpack_checked(
         selected_kept
     };
     etude_cli_support::envelope::effect("entries_published", kept);
-    let undo = record_undo(archive, &dest, key.as_ref());
+    let undo = save_prepared_undo(prepared_undo, &dest, key.as_ref());
     // The files are whole and stay; what is missing is the promise that they
     // can be taken back, so this is not a success.
     let finish = || match undo {
@@ -2069,24 +2070,53 @@ fn undo_key(no_journal: bool) -> Result<Option<[u8; 32]>, ExitCode> {
     Ok(Some(key))
 }
 
-/// Save the encrypted undo record of a folder that was just published. The
-/// record needs the identity of every published file, so it can only be
-/// written afterwards. When it cannot be, the files stay and the run ends
-/// incomplete.
-fn record_undo(archive: &Path, dest: &Path, key: Option<&[u8; 32]>) -> UndoRecord {
-    let Some(key) = key else {
-        return UndoRecord::Off;
+fn canonical_published_root(dest: &Path) -> Result<PathBuf, String> {
+    let Some(name) = dest.file_name() else {
+        return Err("cannot determine published folder name".to_owned());
     };
+    let parent = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    };
+    parent
+        .canonicalize()
+        .map(|base| base.join(name))
+        .map_err(|e| plain_io_error(&e))
+}
+
+/// Digest and inspect the staging tree prior to atomic publication so files
+/// appearing afterwards in the published destination are never captured as output.
+fn prepare_undo(
+    archive: &Path,
+    staging: &Path,
+    dest: &Path,
+    key: Option<&[u8; 32]>,
+) -> Option<Result<etude_core::output::StagedTree, String>> {
+    key?;
     let source = archive
         .canonicalize()
         .unwrap_or_else(|_| archive.to_path_buf());
-    let saved = dest
-        .canonicalize()
-        .map_err(|e| plain_io_error(&e))
-        .and_then(|root| {
-            etude_core::output::record_tree("unpack", &source, &root, &etude_keep::Keyed(*key))
-                .map_err(|error| error.to_string())
-        });
+    Some(canonical_published_root(dest).and_then(|root| {
+        etude_core::output::prepare_tree("unpack", &source, staging, &root)
+            .map_err(|error| error.to_string())
+    }))
+}
+
+/// Save the encrypted undo record prepared from staging once publication succeeded.
+/// When it cannot be, the files stay and the run ends incomplete.
+fn save_prepared_undo(
+    prepared: Option<Result<etude_core::output::StagedTree, String>>,
+    dest: &Path,
+    key: Option<&[u8; 32]>,
+) -> UndoRecord {
+    let (Some(prepared), Some(key)) = (prepared, key) else {
+        return UndoRecord::Off;
+    };
+    let saved = prepared.and_then(|staged| {
+        staged
+            .save(&etude_keep::Keyed(*key))
+            .map_err(|error| error.to_string())
+    });
     match saved {
         Ok(recorded) => {
             etude_cli_support::envelope::recovery_operation(&recorded.id);

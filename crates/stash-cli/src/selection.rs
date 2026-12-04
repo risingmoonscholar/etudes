@@ -517,7 +517,12 @@ fn created_dir_matches(journal: &etude_core::Journal, path: &Path) -> bool {
         .any(|made| made.path == path && (made.device, made.inode) == identity)
 }
 
-fn remove_empty_verified_root(journal: &etude_core::Journal, allow_active_entries: bool) {
+fn remove_empty_verified_root(
+    journal: &etude_core::Journal,
+    allow_active_entries: bool,
+    sealer: &dyn etude_core::journal::Sealer,
+    category: &'static str,
+) {
     let root = &journal.root;
     if !is_selection_root(root) || journal.entries.is_empty() {
         return;
@@ -528,6 +533,12 @@ fn remove_empty_verified_root(journal: &etude_core::Journal, allow_active_entrie
     if !selection_root_matches(journal) {
         return;
     }
+    let others = etude_core::apply::OtherLiveJournals::load_excluding_as(
+        &journal.tool,
+        &journal.id,
+        sealer,
+        category,
+    );
     let mut directories = std::collections::BTreeSet::new();
     for entry in &journal.entries {
         let Ok(relative) = entry.to.strip_prefix(root) else {
@@ -563,6 +574,11 @@ fn remove_empty_verified_root(journal: &etude_core::Journal, allow_active_entrie
                 }
             }
         }
+        if symlink_dir_identity(&directory)
+            .is_none_or(|(dev, ino)| others.needs(&directory, dev, ino))
+        {
+            continue;
+        }
         if let Err(error) = std::fs::remove_dir(&directory)
             && error.kind() != std::io::ErrorKind::NotFound
         {
@@ -572,13 +588,20 @@ fn remove_empty_verified_root(journal: &etude_core::Journal, allow_active_entrie
     if !selection_root_matches(journal) {
         return;
     }
+    if symlink_dir_identity(root).is_none_or(|(dev, ino)| others.needs(root, dev, ino)) {
+        return;
+    }
     let _ = std::fs::remove_dir(root);
 }
 
-pub fn remove_empty_root(journal: &etude_core::Journal) {
-    remove_empty_verified_root(journal, false);
+pub fn remove_empty_root(journal: &etude_core::Journal, sealer: &dyn etude_core::journal::Sealer) {
+    remove_empty_verified_root(journal, false, sealer, "directory_enumeration");
 }
 
-pub fn remove_empty_root_after_purge(journal: &etude_core::Journal) {
-    remove_empty_verified_root(journal, true);
+pub fn remove_empty_root_after_purge(
+    journal: &etude_core::Journal,
+    sealer: &dyn etude_core::journal::Sealer,
+    category: &'static str,
+) {
+    remove_empty_verified_root(journal, true, sealer, category);
 }

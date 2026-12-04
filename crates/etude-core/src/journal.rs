@@ -141,6 +141,8 @@ pub enum EntryState {
     /// not move it back (the origin was occupied, or the return failed). It is
     /// at the destination, so undo treats it as moved.
     Stranded,
+    /// Garbage collection permanently removed the held copy after its expiration.
+    Purged,
 }
 
 impl Entry {
@@ -1005,7 +1007,10 @@ impl Journal {
             entry.method == Method::Tag
                 || matches!(
                     entry.state,
-                    EntryState::Held | EntryState::Returned | EntryState::Stranded
+                    EntryState::Held
+                        | EntryState::Returned
+                        | EntryState::Stranded
+                        | EntryState::Purged
                 )
         }) {
             s.push_str("sweep-journal 3\n");
@@ -1082,6 +1087,7 @@ impl Journal {
                     EntryState::Held => 3,
                     EntryState::Returned => 4,
                     EntryState::Stranded => 5,
+                    EntryState::Purged => 6,
                 }
             ));
             // Tag entries append two fields. Journals without tag entries are
@@ -1251,6 +1257,7 @@ impl Journal {
                             "3" => EntryState::Held,
                             "4" => EntryState::Returned,
                             "5" => EntryState::Stranded,
+                            "6" => EntryState::Purged,
                             // Anything else is Planned. Journals written
                             // before this only ever wrote 0 or 1.
                             _ => EntryState::Planned,
@@ -1471,6 +1478,10 @@ impl Journal {
     /// to undo".
     pub fn record_undone(&self, index: usize, sealer: &dyn Sealer) -> Result<(), JournalError> {
         append_progress(self, format!("undone\t{index}\n").as_bytes(), sealer)
+    }
+
+    pub fn record_purged(&self, index: usize, sealer: &dyn Sealer) -> Result<(), JournalError> {
+        append_progress(self, format!("purged\t{index}\n").as_bytes(), sealer)
     }
 
     /// Load and unseal. `id` is the bare id; `tool` selects the namespace.
@@ -1729,6 +1740,17 @@ impl Journal {
                 // Undo's frames, written n-1..0 as it walks back. Its own
                 // cursor, counting down, so an out-of-order frame of either
                 // kind is still caught rather than trusted.
+                Some("purged") if f.len() == 2 => {
+                    let index: usize = f[1].parse().map_err(|_| {
+                        JournalError::Malformed("journal damaged: progress record index")
+                    })?;
+                    if index >= self.entries.len() || !self.entries[index].is_moved() {
+                        return Err(JournalError::Malformed(
+                            "journal damaged: progress record index",
+                        ));
+                    }
+                    self.entries[index].state = EntryState::Purged;
+                }
                 Some("undone") if f.len() == 2 => {
                     let index: usize = f[1].parse().map_err(|_| {
                         JournalError::Malformed("journal damaged: progress record index")
@@ -2206,15 +2228,22 @@ pub fn candidates_unordered(tool: &str) -> Result<Vec<JournalCandidate>, Journal
 
 /// Inventory journals across tool namespaces without relying on recency.
 pub fn all_candidates_unordered() -> Result<Vec<(String, JournalCandidate)>, JournalError> {
+    all_candidates_unordered_as("directory_enumeration")
+}
+
+/// [`all_candidates_unordered`], with the listing of the state folder counted
+/// under `category` in the read receipt.
+pub fn all_candidates_unordered_as(
+    category: &'static str,
+) -> Result<Vec<(String, JournalCandidate)>, JournalError> {
     let dir = state_dir()?;
-    let entries =
-        crate::scan::observe_read("directory_enumeration", fs::read_dir(dir)).map_err(|error| {
-            if error.kind() == io::ErrorKind::NotFound {
-                JournalError::NotFound
-            } else {
-                JournalError::Io(error)
-            }
-        })?;
+    let entries = crate::scan::observe_read(category, fs::read_dir(dir)).map_err(|error| {
+        if error.kind() == io::ErrorKind::NotFound {
+            JournalError::NotFound
+        } else {
+            JournalError::Io(error)
+        }
+    })?;
     let mut tools = std::collections::BTreeSet::new();
     for entry in entries {
         let entry = entry.map_err(JournalError::Io)?;
@@ -2231,7 +2260,7 @@ pub fn all_candidates_unordered() -> Result<Vec<(String, JournalCandidate)>, Jou
     }
     let mut result = Vec::new();
     for tool in tools {
-        for candidate in candidates_unordered(&tool)? {
+        for candidate in candidates_unordered_as(&tool, category)? {
             result.push((tool.clone(), candidate));
         }
     }
@@ -5174,6 +5203,115 @@ mod tests {
             legacy_still_there,
             "an explicit ETUDE_STATE_DIR must leave the legacy directory untouched"
         );
+    }
+
+    #[test]
+    fn purged_entries_round_trip_and_replay_from_progress_frames() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("journal_purged_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _env = RestoreEnvVar::set("ETUDE_STATE_DIR", &dir);
+
+        struct Identity;
+        impl Sealer for Identity {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+
+        let entry = |name: &str, state| Entry {
+            from: PathBuf::from(format!("/r/{name}")),
+            to: PathBuf::from(format!("/r/h/{name}")),
+            method: Method::Rename,
+            size: 1,
+            mtime_secs: 1,
+            inode: 1,
+            edge_hash: 1,
+            state,
+            tag: None,
+        };
+        let j = Journal {
+            id: "purged-test".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/r"),
+            entries: vec![
+                entry("a", EntryState::Planned),
+                entry("b", EntryState::Planned),
+                entry("c", EntryState::Planned),
+            ],
+            ..Journal::default()
+        };
+        j.save_sealed(&Identity).unwrap();
+        j.record_done(0, Method::Rename, &Identity).unwrap();
+        j.record_done(1, Method::Rename, &Identity).unwrap();
+        j.record_done(2, Method::Rename, &Identity).unwrap();
+        j.record_purged(0, &Identity).unwrap();
+        j.record_undone(2, &Identity).unwrap();
+
+        let back = Journal::load_sealed("stash", "purged-test", &Identity).unwrap();
+        assert_eq!(back.entries[0].state, EntryState::Purged);
+        assert_eq!(back.entries[1].state, EntryState::Moved);
+        assert_eq!(back.entries[2].state, EntryState::Reversed);
+        assert!(!back.entries[0].is_moved());
+
+        // Saving whole keeps EntryState::Purged and encodes it cleanly.
+        let encoded = back.encode();
+        assert!(encoded.starts_with("sweep-journal 3\n"));
+        let decoded = Journal::decode(&encoded).unwrap();
+        assert_eq!(decoded.entries[0].state, EntryState::Purged);
+
+        // Purging an entry that was not moved (Planned or already Purged) is rejected.
+        back.save_sealed(&Identity).unwrap();
+        back.record_purged(0, &Identity).unwrap();
+        assert!(Journal::load_sealed("stash", "purged-test", &Identity).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_candidates_unordered_as_separates_read_receipt_category() {
+        let _guard = STATE_DIR_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("journal_scan_cat_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let _env = RestoreEnvVar::set("ETUDE_STATE_DIR", &dir);
+
+        struct Identity;
+        impl Sealer for Identity {
+            fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(plaintext.to_vec())
+            }
+            fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+                Ok(sealed.to_vec())
+            }
+        }
+
+        let j = Journal {
+            id: "one".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/r"),
+            ..Journal::default()
+        };
+        j.save_sealed(&Identity).unwrap();
+
+        crate::scan::reset_receipt();
+        let found = all_candidates_unordered_as("journal_store_enumeration").unwrap();
+        assert_eq!(found.len(), 1);
+        let receipt = crate::scan::receipt_json();
+        assert!(
+            !receipt.contains("\"directory_enumeration\""),
+            "unexpected directory_enumeration in {receipt}"
+        );
+        assert!(
+            receipt.contains("\"journal_store_enumeration\""),
+            "expected journal_store_enumeration in {receipt}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
 

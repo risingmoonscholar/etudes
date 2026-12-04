@@ -287,6 +287,7 @@ pub fn held(journal: &Journal) -> Result<usize, JournalError> {
             journal::EntryState::Reversed
                 | journal::EntryState::Held
                 | journal::EntryState::Returned
+                | journal::EntryState::Purged
         ) {
             continue;
         }
@@ -409,6 +410,7 @@ pub fn usage(journal: &Journal) -> Result<Usage, JournalError> {
             journal::EntryState::Reversed
                 | journal::EntryState::Held
                 | journal::EntryState::Returned
+                | journal::EntryState::Purged
         ) {
             continue;
         }

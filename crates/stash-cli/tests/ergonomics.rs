@@ -36,9 +36,12 @@ impl Fixture {
         path
     }
     fn run(&self, args: &[&str]) -> Output {
+        self.run_with_key(&"3c".repeat(32), args)
+    }
+    fn run_with_key(&self, key: &str, args: &[&str]) -> Output {
         test_tool::keyed_tool(env!("CARGO_BIN_EXE_stash"))
             .env("ETUDE_STATE_DIR", self.0.join("state"))
-            .env("ETUDE_JOURNAL_KEY", "3c".repeat(32))
+            .env("ETUDE_JOURNAL_KEY", key)
             .current_dir(&self.0)
             .stdin(Stdio::null())
             .args(args)
@@ -1293,4 +1296,369 @@ fn pop_file_reconciliation_succeeds_and_if_due_handles_already_popped_and_partia
         "{}",
         text(&if_due_item.stdout)
     );
+}
+
+#[test]
+fn select_pop_preserves_slot_needed_by_another_live_selection_stash() {
+    let f = Fixture::new();
+    let src = f.write("other/a.txt", b"from-a");
+    let out_a = f.run(&[
+        "select",
+        "--into",
+        f.path("holding").to_str().unwrap(),
+        src.to_str().unwrap(),
+        "--no-gc",
+        "--json",
+    ]);
+    assert_eq!(out_a.status.code(), Some(0), "{}", text(&out_a.stderr));
+    let id_a = query(&out_a, "value['details']['stash_id']");
+    let sel_root = fs::read_dir(f.path("holding"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| {
+            p.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".stash-selection-")
+        })
+        .unwrap();
+    let slot_a = holding(&sel_root).join("00000000");
+
+    // Stash B selects a file directly from stash A's numbered slot.
+    let from_slot = slot_a.join("sibling.txt");
+    fs::write(&from_slot, b"from-slot").unwrap();
+    let dest_b = f.path("other/dest-b");
+    fs::create_dir_all(&dest_b).unwrap();
+    let out_b = f.run(&[
+        "select",
+        "--into",
+        dest_b.to_str().unwrap(),
+        from_slot.to_str().unwrap(),
+        "--no-gc",
+        "--json",
+    ]);
+    assert_eq!(out_b.status.code(), Some(0), "{}", text(&out_b.stderr));
+    let id_b = query(&out_b, "value['details']['stash_id']");
+
+    // Popping A succeeds, but leaves A's slot and selection root intact for B.
+    let pop_a = f.run(&["pop", "--id", &id_a]);
+    assert_eq!(pop_a.status.code(), Some(0), "{}", text(&pop_a.stderr));
+    assert_eq!(fs::read(&src).unwrap(), b"from-a");
+    assert!(slot_a.is_dir(), "popping A deleted B's origin slot");
+
+    // Popping B succeeds because A preserved `slot_a`.
+    let pop_b = f.run(&["pop", "--id", &id_b]);
+    assert_eq!(pop_b.status.code(), Some(0), "{}", text(&pop_b.stderr));
+    assert_eq!(fs::read(&from_slot).unwrap(), b"from-slot");
+}
+
+#[test]
+fn pop_unrecorded_messages_name_sole_item_and_all_multi_origin_pairs() {
+    // 1. Selecting the sole unrecorded item blames "That item", not "Another item".
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    f.write("tree/b.txt", b"bbb");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    truncate_to_base_frame(&f.journals()[0]);
+    fs::rename(held.join("a.txt"), f.path("tree/a.txt")).unwrap();
+
+    let single = f.run(&["pop", "--id", &id, "--file", "b.txt"]);
+    assert_eq!(single.status.code(), Some(2), "{}", text(&single.stderr));
+    let single_out = text(&single.stdout);
+    assert!(
+        single_out.contains("That item has an unrecorded move in "),
+        "{single_out}"
+    );
+    assert!(!single_out.contains("Another item"), "{single_out}");
+
+    // 2. Multi-origin unrecorded refusal with identical basenames lists all exact pairs without truncation.
+    let f2 = Fixture::new();
+    let mut files = Vec::new();
+    for i in 1..=4 {
+        files.push(f2.write(
+            &format!("other/dir{i}/report.txt"),
+            format!("r{i}").as_bytes(),
+        ));
+    }
+    let hold2 = f2.path("holding");
+    let mut args = vec!["select", "--into", hold2.to_str().unwrap()];
+    let strs: Vec<String> = files
+        .iter()
+        .map(|p| p.to_str().unwrap().to_owned())
+        .collect();
+    args.extend(strs.iter().map(String::as_str));
+    args.extend(["--no-gc", "--json"]);
+    let stashed = f2.run(&args);
+    assert_eq!(stashed.status.code(), Some(0), "{}", text(&stashed.stderr));
+    let id2 = query(&stashed, "value['details']['stash_id']");
+    truncate_to_base_frame(&f2.journals()[0]);
+
+    let pop = f2.run(&["pop", "--id", &id2]);
+    assert_eq!(pop.status.code(), Some(3), "{}", text(&pop.stderr));
+    let stderr = text(&pop.stderr);
+    assert!(!stderr.contains("more folder"), "{stderr}");
+    for i in 1..=4 {
+        let orig = format!("dir{i}/report.txt");
+        assert!(
+            stderr.contains(&orig) && stderr.contains(" -> "),
+            "missing pair for {orig}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn gc_refuses_when_expired_held_folder_contains_another_stash() {
+    let f = Fixture::new();
+    f.write("tree/project/nested/keep.txt", b"precious-inner");
+    let id_outer = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held_outer = holding(&f.path("tree"));
+    let inner_dir = held_outer.join("project/nested");
+    assert!(inner_dir.is_dir());
+
+    // Create a second non-expiring stash directly inside the held nested directory.
+    let inner_stash = f.run(&["--no-gc", "--json", inner_dir.to_str().unwrap()]);
+    assert_eq!(
+        inner_stash.status.code(),
+        Some(0),
+        "{}",
+        text(&inner_stash.stderr)
+    );
+    let id_inner = query(&inner_stash, "value['details']['stash_id']");
+
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
+        let gc = f.run(&args);
+        assert_eq!(gc.status.code(), Some(2), "{}", text(&gc.stderr));
+        assert_eq!(query(&gc, "value['reason']['code']"), "unsafe_input");
+        assert_eq!(query(&gc, "value['details']['purged_batches']"), "0");
+        assert_eq!(query(&gc, "value['details']['purged_items']"), "0");
+        assert_eq!(query(&gc, "len(value['details']['skipped'])"), "1");
+    }
+
+    let pop_inner = f.run(&["pop", "--id", &id_inner]);
+    assert_eq!(
+        pop_inner.status.code(),
+        Some(0),
+        "{}",
+        text(&pop_inner.stderr)
+    );
+    assert_eq!(
+        fs::read(inner_dir.join("keep.txt")).unwrap(),
+        b"precious-inner"
+    );
+
+    let pop_outer = f.run(&["pop", "--id", &id_outer]);
+    assert_eq!(
+        pop_outer.status.code(),
+        Some(0),
+        "{}",
+        text(&pop_outer.stderr)
+    );
+    assert_eq!(
+        fs::read(f.path("tree/project/nested/keep.txt")).unwrap(),
+        b"precious-inner"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn status_id_rejects_different_inode_replacement_with_matching_size_and_mtime() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"precious");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    truncate_to_base_frame(&f.journals()[0]);
+
+    let held_file = held.join("a.txt");
+    let mtime = fs::symlink_metadata(&held_file)
+        .unwrap()
+        .modified()
+        .unwrap();
+    let parked = f.path("holding/parked");
+    fs::rename(&held, &parked).unwrap();
+
+    // Same 8-byte size and exact same mtime at origin, but a brand new inode.
+    let replacement = f.write("tree/a.txt", b"REPLACED");
+    fs::File::options()
+        .write(true)
+        .open(&replacement)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(mtime))
+        .unwrap();
+
+    let status_json = f.run(&["status", "--id", &id, "--json"]);
+    assert_eq!(
+        status_json.status.code(),
+        Some(0),
+        "{}",
+        text(&status_json.stderr)
+    );
+    assert_eq!(
+        query(&status_json, "value['details']['resume_or_undo']"),
+        "None"
+    );
+
+    let status_text = f.run(&["status", "--id", &id]);
+    assert!(!text(&status_text.stdout).contains("stash pop --id"));
+}
+
+#[test]
+fn if_due_partial_pop_does_not_claim_whole_stash_restored_while_missing_item_remains() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"aaa");
+    f.write("tree/b.txt", b"bbb");
+    let id = f.stash("tree", &["--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let parked_b = f.path("holding/parked-b");
+    fs::rename(held.join("b.txt"), &parked_b).unwrap();
+
+    let part = f.run(&["pop", "--id", &id, "--file", "a.txt", "--if-due"]);
+    assert_eq!(part.status.code(), Some(0), "{}", text(&part.stderr));
+    let out = text(&part.stdout);
+    assert!(
+        out.contains("This stash had no deadline, so that item was restored."),
+        "{out}"
+    );
+    assert!(!out.contains("so it was restored."), "{out}");
+    assert!(!out.contains("0 items remain held"), "{out}");
+    assert!(out.contains("unresolved in the undo record"), "{out}");
+
+    let rest = f.run(&["pop", "--id", &id]);
+    assert_eq!(rest.status.code(), Some(3), "{}", text(&rest.stderr));
+}
+
+#[test]
+fn partial_gc_records_purged_items_so_later_pop_restores_remaining_items() {
+    let f = Fixture::new();
+    f.write("tree/unchanged.txt", b"gone-after-gc");
+    f.write("tree/replaced.txt", b"original-bytes");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let orig_aside = f.path("holding/replaced-orig");
+    fs::rename(held.join("replaced.txt"), &orig_aside).unwrap();
+    fs::write(held.join("replaced.txt"), b"different").unwrap();
+
+    let gc = f.run(&["gc", "--json"]);
+    assert_eq!(gc.status.code(), Some(3), "{}", text(&gc.stderr));
+    assert_eq!(query(&gc, "value['details']['purged_items']"), "1");
+    assert!(!held.join("unchanged.txt").exists());
+    assert_eq!(f.journals().len(), 1);
+
+    let inspect = f.run(&["inspect", "--id", &id, "--json"]);
+    assert_eq!(inspect.status.code(), Some(0), "{}", text(&inspect.stderr));
+    assert_eq!(
+        query(
+            &inspect,
+            "sorted(i['state'] for i in value['details']['items'])"
+        ),
+        "['held', 'purged']"
+    );
+
+    let pop_purged = f.run(&["pop", "--id", &id, "--file", "unchanged.txt"]);
+    assert_eq!(pop_purged.status.code(), Some(1));
+    assert!(
+        text(&pop_purged.stdout).contains("permanently deleted by stash gc"),
+        "{}",
+        text(&pop_purged.stdout)
+    );
+
+    // Return the original file for the replaced entry and pop the whole stash.
+    fs::remove_file(held.join("replaced.txt")).unwrap();
+    fs::rename(&orig_aside, held.join("replaced.txt")).unwrap();
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(
+        fs::read(f.path("tree/replaced.txt")).unwrap(),
+        b"original-bytes"
+    );
+    assert!(!held.exists());
+}
+
+#[test]
+fn gc_refuses_when_held_item_is_missing_and_keeps_journal_for_recovery() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"precious");
+    let id = f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let held = holding(&f.path("tree"));
+    let parked = f.path("holding/parked-a.txt");
+    fs::rename(held.join("a.txt"), &parked).unwrap();
+
+    for args in [vec!["gc", "--dry-run", "--json"], vec!["gc", "--json"]] {
+        let gc = f.run(&args);
+        assert_eq!(gc.status.code(), Some(2), "{}", text(&gc.stderr));
+        assert_eq!(query(&gc, "value['reason']['code']"), "unsafe_input");
+        assert_eq!(query(&gc, "value['details']['purged_batches']"), "0");
+        assert_eq!(query(&gc, "value['details']['purged_items']"), "0");
+        assert_eq!(query(&gc, "len(value['details']['skipped'])"), "1");
+        assert_eq!(f.journals().len(), 1);
+    }
+
+    fs::rename(&parked, held.join("a.txt")).unwrap();
+    let pop = f.run(&["pop", "--id", &id]);
+    assert_eq!(pop.status.code(), Some(0), "{}", text(&pop.stderr));
+    assert_eq!(fs::read(f.path("tree/a.txt")).unwrap(), b"precious");
+}
+
+#[test]
+fn gc_exits_3_incomplete_whenever_any_record_is_unreadable() {
+    // 1. One unreadable record alone exits 3 without printing "Nothing has expired".
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"precious");
+    f.stash("tree", &["--ttl", "0m", "--no-gc"]);
+    let wrong_key = "4d".repeat(32);
+
+    let alone_text = f.run_with_key(&wrong_key, &["gc"]);
+    assert_eq!(
+        alone_text.status.code(),
+        Some(3),
+        "{}",
+        text(&alone_text.stderr)
+    );
+    assert!(
+        !text(&alone_text.stdout).contains("Nothing has expired"),
+        "{}",
+        text(&alone_text.stdout)
+    );
+    let alone_json = f.run_with_key(&wrong_key, &["gc", "--json"]);
+    assert_eq!(
+        alone_json.status.code(),
+        Some(3),
+        "{}",
+        text(&alone_json.stderr)
+    );
+    assert_eq!(query(&alone_json, "value['status']"), "incomplete");
+    assert_eq!(
+        query(&alone_json, "value['reason']['code']"),
+        "journal_unreadable"
+    );
+    assert_eq!(
+        query(&alone_json, "len(value['details']['unreadable'])"),
+        "1"
+    );
+
+    // 2. One unreadable record plus one readable expired record conservatively
+    //    leaves the readable batch intact (gc cannot prove it is independent)
+    //    and exits 3 incomplete.
+    let unreadable = f.path("state/stash-other-unreadable.journal");
+    fs::write(&unreadable, b"not-sealed-with-main-key").unwrap();
+    let held = holding(&f.path("tree"));
+    let mixed = f.run(&["gc", "--json"]);
+    assert_eq!(mixed.status.code(), Some(3), "{}", text(&mixed.stderr));
+    assert_eq!(query(&mixed, "value['status']"), "incomplete");
+    assert_eq!(
+        query(&mixed, "value['reason']['code']"),
+        "operation_incomplete"
+    );
+    assert_eq!(query(&mixed, "value['details']['purged_batches']"), "0");
+    assert_eq!(query(&mixed, "len(value['details']['unreadable'])"), "1");
+    assert_eq!(query(&mixed, "len(value['details']['skipped'])"), "1");
+    assert_eq!(fs::read(held.join("a.txt")).unwrap(), b"precious");
+
+    // Once the unreadable record is resolved, gc purges the readable expired batch cleanly.
+    fs::remove_file(&unreadable).unwrap();
+    let clean = f.run(&["gc", "--json"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", text(&clean.stderr));
+    assert_eq!(query(&clean, "value['status']"), "done");
+    assert_eq!(query(&clean, "value['details']['purged_batches']"), "1");
+    assert!(!held.exists());
 }

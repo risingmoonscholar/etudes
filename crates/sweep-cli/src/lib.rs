@@ -6550,6 +6550,7 @@ fn run_undo(
     // refused below, before anything moves.
     let unrecorded_folders = etude_core::apply::unrecorded_move_folders(j);
     let unrecorded_origins = etude_core::apply::unrecorded_move_origin_folders(j);
+    let unrecorded_pairs = etude_core::apply::unrecorded_move_pairs(j);
     let unrecorded_clean = etude_core::apply::unrecorded_moves_match_for_manual_restore(j);
     if tail_was_torn && etude_core::apply::unrecorded_moves(j) <= 1 {
         println!(
@@ -6585,32 +6586,79 @@ fn run_undo(
         );
     }
     if r.unrecorded_moves > 1 {
-        let folders = unrecorded_folders
-            .iter()
-            .map(|path| format!("  {}", etude_cli_support::shown(path)))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let origins = if unrecorded_origins.is_empty() {
-            folder.clone()
-        } else {
-            folder_phrase(unrecorded_origins)
-        };
-        if unrecorded_clean {
+        let single_folder_move = unrecorded_origins.len() <= 1
+            && (unrecorded_pairs.is_empty()
+                || unrecorded_pairs
+                    .iter()
+                    .all(|(from, to)| from.file_name() == to.file_name()));
+        if single_folder_move {
+            let folders = unrecorded_folders
+                .iter()
+                .map(|path| format!("  {}", etude_cli_support::shown(path)))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let origins = if unrecorded_origins.is_empty() {
+                folder.clone()
+            } else {
+                folder_phrase(unrecorded_origins)
+            };
+            if unrecorded_clean {
+                eprintln!(
+                    "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
+                     the folders below, but the record says they were never moved. Undo could reach only\n\
+                     the first of them, so it moved nothing. Nothing is lost.\n\
+                     {folders}\n\
+                     To restore them, move them back by hand into {origins}.",
+                    n = r.unrecorded_moves,
+                );
+            } else {
+                eprintln!(
+                    "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
+                     the folders below, but the record says they were never moved, and some files do not match\n\
+                     what sweep recorded, their original places in {origins} are already occupied, or an original folder moved or was replaced. Undo moved nothing.\n\
+                     {folders}\n\
+                     Inspect the files in both folders by hand before moving or overwriting anything.",
+                    n = r.unrecorded_moves,
+                );
+            }
+        } else if unrecorded_clean {
+            let mapping = unrecorded_pairs
+                .iter()
+                .map(|(from, to)| {
+                    format!(
+                        "  {} -> {}",
+                        etude_cli_support::shown(to),
+                        etude_cli_support::shown(from),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             eprintln!(
                 "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
-                 the folders below, but the record says they were never moved. Undo could reach only\n\
+                 the locations below, but the record says they were never moved. Undo could reach only\n\
                  the first of them, so it moved nothing. Nothing is lost.\n\
-                 {folders}\n\
-                 To restore them, move them back by hand into {origins}.",
+                 {mapping}\n\
+                 To restore them, move each file back by hand to its original path shown above.",
                 n = r.unrecorded_moves,
             );
         } else {
+            let mapping = unrecorded_pairs
+                .iter()
+                .map(|(from, to)| {
+                    format!(
+                        "  {} (recorded origin: {})",
+                        etude_cli_support::shown(to),
+                        etude_cli_support::shown(from),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
             eprintln!(
                 "sweep: cannot undo: this undo record is missing more than one entry. {n} files are in\n\
-                 the folders below, but the record says they were never moved, and some files do not match\n\
-                 what sweep recorded, their original places in {origins} are already occupied, or an original folder moved or was replaced. Undo moved nothing.\n\
-                 {folders}\n\
-                 Inspect the files in both folders by hand before moving or overwriting anything.",
+                 the locations below, but the record says they were never moved, and some files do not match\n\
+                 what sweep recorded, their original places are already occupied, or an original folder moved or was replaced. Undo moved nothing.\n\
+                 {mapping}\n\
+                 Inspect each file and its recorded original path by hand before moving or overwriting anything.",
                 n = r.unrecorded_moves,
             );
         }

@@ -4275,6 +4275,14 @@ pub fn unrecorded_move_origin_folders(j: &Journal) -> Vec<PathBuf> {
     folders
 }
 
+/// Recorded `(from, to)` path pairs for entries that appear moved on disk
+/// without a completed move frame in `j`.
+pub fn unrecorded_move_pairs(j: &Journal) -> Vec<(PathBuf, PathBuf)> {
+    unrecorded_entries(j)
+        .map(|e| (e.from.clone(), e.to.clone()))
+        .collect()
+}
+
 /// Whether every unrecorded move still has an absent origin, an intact
 /// recorded origin folder, and matches what apply recorded at its destination,
 /// making plain manual move-back safe.
@@ -4382,6 +4390,117 @@ fn created_directory_is_removable(j: &Journal, directory: &CreatedDirectory) -> 
         && fs::read_dir(&directory.path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// Other live undo records that may still depend on directories remaining intact.
+#[derive(Debug, Default)]
+pub struct OtherLiveJournals {
+    journals: Vec<Journal>,
+    unreadable: bool,
+}
+
+impl OtherLiveJournals {
+    /// Load every other live journal in the state store using the default
+    /// `"directory_enumeration"` read-receipt category.
+    pub fn load_excluding(tool: &str, id: &str, sealer: &dyn Sealer) -> Self {
+        Self::load_excluding_as(tool, id, sealer, "directory_enumeration")
+    }
+
+    /// Load every other live journal in the state store, recording directory
+    /// listings under `category`.
+    pub fn load_excluding_as(
+        tool: &str,
+        id: &str,
+        sealer: &dyn Sealer,
+        category: &'static str,
+    ) -> Self {
+        let histories = match crate::journal::all_candidates_unordered_as(category) {
+            Ok(histories) => histories,
+            Err(crate::journal::JournalError::NotFound) => return Self::default(),
+            Err(_) => {
+                return Self {
+                    journals: Vec::new(),
+                    unreadable: true,
+                };
+            }
+        };
+        let mut loaded = Self::default();
+        for (other_tool, candidate) in histories {
+            if other_tool == tool && candidate.id == id {
+                continue;
+            }
+            match candidate.load(&other_tool, sealer) {
+                Ok(other) => {
+                    if other
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .any(|(i, entry)| entry.is_moved() || is_open_move(&other, i, entry))
+                    {
+                        loaded.journals.push(other);
+                    }
+                }
+                Err(_) => {
+                    loaded.unreadable = true;
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Whether the state store or any other candidate journal could not be read.
+    pub fn has_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Whether any loaded live journal (or an unreadable record) still depends on `path`.
+    pub fn needs(&self, path: &Path, device: u64, inode: u64) -> bool {
+        if self.unreadable {
+            return true;
+        }
+        let canonical = fs::canonicalize(path).ok();
+        let matches_dir = |target_path: &Path, target_id: Option<(u64, u64)>| {
+            target_id == Some((device, inode))
+                || target_path.starts_with(path)
+                || canonical
+                    .as_deref()
+                    .is_some_and(|canon| target_path.starts_with(canon))
+                || fs::canonicalize(target_path).is_ok_and(|canon_target| {
+                    canon_target.starts_with(path)
+                        || canonical
+                            .as_deref()
+                            .is_some_and(|canon| canon_target.starts_with(canon))
+                })
+        };
+        self.journals.iter().any(|other| {
+            other
+                .validated_directories
+                .iter()
+                .any(|guard| matches_dir(&guard.path, Some((guard.device, guard.inode))))
+                || other.created_directories.iter().any(|created| {
+                    matches_dir(&created.path, Some((created.device, created.inode)))
+                })
+                || other.entries.iter().enumerate().any(|(i, entry)| {
+                    (entry.is_moved() || is_open_move(other, i, entry))
+                        && (matches_dir(&entry.from, None) || matches_dir(&entry.to, None))
+                })
+                || matches_dir(&other.root, None)
+        })
+    }
+}
+
+/// Retain directories needed by another live or unreadable operation.
+pub fn directory_needed_by_other_journals(
+    exclude_tool: &str,
+    exclude_id: &str,
+    path: &Path,
+    device: u64,
+    inode: u64,
+    sealer: &dyn Sealer,
+    category: &'static str,
+) -> bool {
+    OtherLiveJournals::load_excluding_as(exclude_tool, exclude_id, sealer, category)
+        .needs(path, device, inode)
+}
+
 /// Retain directories needed by another live operation. Unreadable history
 /// cannot establish that removing a directory is safe.
 fn created_directory_is_needed(
@@ -4389,37 +4508,15 @@ fn created_directory_is_needed(
     directory: &CreatedDirectory,
     sealer: &dyn Sealer,
 ) -> bool {
-    let histories = match crate::journal::all_candidates_unordered() {
-        Ok(histories) => histories,
-        Err(crate::journal::JournalError::NotFound) => return false,
-        Err(_) => return true,
-    };
-    for (tool, candidate) in histories {
-        if tool == j.tool && candidate.id == j.id {
-            continue;
-        }
-        let other = match candidate.load(&tool, sealer) {
-            Ok(other) => other,
-            Err(_) => return true,
-        };
-        if other
-            .entries
-            .iter()
-            .any(|entry| entry.is_moved() || entry.state == EntryState::Planned)
-            && (other.validated_directories.iter().any(|guard| {
-                (guard.device == directory.device && guard.inode == directory.inode)
-                    || guard.path.starts_with(&directory.path)
-                    || fs::canonicalize(&guard.path)
-                        .is_ok_and(|path| path.starts_with(&directory.path))
-            }) || other.entries.iter().any(|entry| {
-                entry.from.starts_with(&directory.path)
-                    && (entry.is_moved() || entry.state == EntryState::Planned)
-            }))
-        {
-            return true;
-        }
-    }
-    false
+    directory_needed_by_other_journals(
+        &j.tool,
+        &j.id,
+        &directory.path,
+        directory.device,
+        directory.inode,
+        sealer,
+        "directory_enumeration",
+    )
 }
 
 /// Select from newest-first journals, restoring a recorded owner before a
@@ -4637,9 +4734,12 @@ fn undo_selected_with_progress(
             continue;
         }
         if !e.is_moved() {
-            // Held and returned entries are at their origins: apply left them
-            // there. There is nothing to put back and no recovery to infer.
-            if matches!(e.state, EntryState::Held | EntryState::Returned) {
+            // Held, returned, and GC-purged entries have nothing at the
+            // destination to put back and no recovery to infer.
+            if matches!(
+                e.state,
+                EntryState::Held | EntryState::Returned | EntryState::Purged
+            ) {
                 advance!();
                 continue;
             }
@@ -5095,7 +5195,7 @@ fn undo_tag_entry(
         .as_ref()
         .expect("only tag entries are handled here");
     match entry.state {
-        EntryState::Held | EntryState::Returned => return,
+        EntryState::Held | EntryState::Returned | EntryState::Purged => return,
         EntryState::Reversed => {
             report.already_reversed += 1;
             return;

@@ -315,12 +315,23 @@ impl Builder {
         metadata: &fs::Metadata,
         known: Option<[u8; 32]>,
     ) -> Result<(), RecordError> {
+        self.push_at(source, path, path, metadata, known)
+    }
+
+    fn push_at(
+        &mut self,
+        source: &Path,
+        read_path: &Path,
+        record_path: &Path,
+        metadata: &fs::Metadata,
+        known: Option<[u8; 32]>,
+    ) -> Result<(), RecordError> {
         let kind = metadata.file_type();
         let index = self.journal.entries.len();
-        let ((size, mtime_secs, inode, edge_hash), read_back) = reading(path, || {
-            let fingerprint = journal::fingerprint(path)?;
+        let ((size, mtime_secs, inode, edge_hash), read_back) = reading(read_path, || {
+            let fingerprint = journal::fingerprint(read_path)?;
             let read_back = if known.is_none() && (kind.is_file() || kind.is_symlink()) {
-                Some(digest(path, metadata)?)
+                Some(digest(read_path, metadata)?)
             } else {
                 None
             };
@@ -334,7 +345,7 @@ impl Builder {
         }
         if kind.is_dir() {
             self.journal.created_directories.push(CreatedDirectory {
-                path: path.to_path_buf(),
+                path: record_path.to_path_buf(),
                 device: metadata.dev(),
                 inode,
             });
@@ -356,7 +367,7 @@ impl Builder {
         }
         self.journal.entries.push(Entry {
             from: source.to_path_buf(),
-            to: path.to_path_buf(),
+            to: record_path.to_path_buf(),
             method: Method::Create,
             size,
             mtime_secs,
@@ -380,6 +391,45 @@ impl Builder {
     }
 }
 
+/// Prepared created-tree undo record built from a staging folder prior to
+/// atomic publication at its final destination.
+pub struct StagedTree {
+    builder: Builder,
+}
+
+impl StagedTree {
+    /// Seal and persist this undo record after publication has succeeded.
+    pub fn save(self, sealer: &dyn Sealer) -> Result<Recorded, RecordError> {
+        self.builder.save(sealer)
+    }
+}
+
+/// Inspect and digest `staging_root` before it is published at `published_root`,
+/// producing an undo record bound to the final published paths.
+pub fn prepare_tree(
+    tool: &str,
+    source: &Path,
+    staging_root: &Path,
+    published_root: &Path,
+) -> Result<StagedTree, RecordError> {
+    let metadata = fs::symlink_metadata(staging_root).map_err(RecordError::Io)?;
+    if !metadata.is_dir() {
+        return Err(RecordError::Unsupported("the output is not a folder"));
+    }
+    let mut found = Vec::new();
+    walk(staging_root, &mut found).map_err(RecordError::Io)?;
+    let mut builder = Builder::new(tool, published_root);
+    builder.push_at(source, staging_root, published_root, &metadata, None)?;
+    for (path, metadata) in &found {
+        let relative = path
+            .strip_prefix(staging_root)
+            .map_err(|_| RecordError::Unsupported("unexpected path in staging folder"))?;
+        let record_path = published_root.join(relative);
+        builder.push_at(source, path, &record_path, metadata, None)?;
+    }
+    Ok(StagedTree { builder })
+}
+
 /// Record a folder `tool` just published at `root`, made from `source`:
 /// the folder, and everything inside it.
 pub fn record_tree(
@@ -388,18 +438,7 @@ pub fn record_tree(
     root: &Path,
     sealer: &dyn Sealer,
 ) -> Result<Recorded, RecordError> {
-    let metadata = fs::symlink_metadata(root).map_err(RecordError::Io)?;
-    if !metadata.is_dir() {
-        return Err(RecordError::Unsupported("the output is not a folder"));
-    }
-    let mut found = Vec::new();
-    walk(root, &mut found).map_err(RecordError::Io)?;
-    let mut builder = Builder::new(tool, root);
-    builder.push(source, root, &metadata, None)?;
-    for (path, metadata) in &found {
-        builder.push(source, path, metadata, None)?;
-    }
-    builder.save(sealer)
+    prepare_tree(tool, source, root, root)?.save(sealer)
 }
 
 /// Record files `tool` just published, made from `source`. A digest the
@@ -609,6 +648,25 @@ pub fn undo_held(
     if changed.any() {
         return Ok(Outcome::Changed(changed));
     }
+    let live_dirs: Vec<(&Path, (u64, u64))> = journal
+        .entries
+        .iter()
+        .filter(|entry| entry.is_moved())
+        .filter_map(|entry| is_directory_entry(journal, entry).map(|id| (entry.to.as_path(), id)))
+        .collect();
+    if !live_dirs.is_empty() {
+        let others =
+            crate::apply::OtherLiveJournals::load_excluding(&journal.tool, &journal.id, sealer);
+        if live_dirs
+            .iter()
+            .any(|(path, (dev, ino))| others.needs(path, *dev, *ino))
+        {
+            return Ok(Outcome::Incomplete {
+                removed: Removed::default(),
+                why: "a folder is needed by another live or unreadable undo record".to_owned(),
+            });
+        }
+    }
     let devices: HashMap<usize, u64> = journal
         .metadata
         .created
@@ -632,25 +690,39 @@ pub fn undo_held(
             }
             Ok(Some(false)) => Err("an item changed while undo was working".to_owned()),
             Ok(Some(true)) => {
-                let result = if directory.is_some() {
-                    fs::remove_dir(&entry.to)
+                if let Some((dev, ino)) = directory
+                    && crate::apply::directory_needed_by_other_journals(
+                        &journal.tool,
+                        &journal.id,
+                        &entry.to,
+                        dev,
+                        ino,
+                        sealer,
+                        "directory_enumeration",
+                    )
+                {
+                    Err("a folder is needed by another live or unreadable undo record".to_owned())
                 } else {
-                    fs::remove_file(&entry.to)
-                };
-                match result {
-                    Ok(()) if directory.is_some() => {
-                        removed.directories += 1;
-                        Ok(())
+                    let result = if directory.is_some() {
+                        fs::remove_dir(&entry.to)
+                    } else {
+                        fs::remove_file(&entry.to)
+                    };
+                    match result {
+                        Ok(()) if directory.is_some() => {
+                            removed.directories += 1;
+                            Ok(())
+                        }
+                        Ok(()) => {
+                            removed.files += 1;
+                            Ok(())
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                            removed.already_gone += 1;
+                            Ok(())
+                        }
+                        Err(error) => Err(error.to_string()),
                     }
-                    Ok(()) => {
-                        removed.files += 1;
-                        Ok(())
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                        removed.already_gone += 1;
-                        Ok(())
-                    }
-                    Err(error) => Err(error.to_string()),
                 }
             }
             Err(error) => Err(error.to_string()),
@@ -1138,5 +1210,94 @@ mod tests {
         });
         assert!(!is_output_record(&journal));
         assert!(undo(&mut journal, &Plain).is_err());
+    }
+
+    #[test]
+    fn prepared_staged_tree_ignores_files_added_after_publish_and_undo_refuses() {
+        let f = Fixture::new("staged-tree");
+        let staging = f.dir.join("staging");
+        fs::create_dir_all(staging.join("sub")).unwrap();
+        fs::write(staging.join("a.txt"), b"alpha").unwrap();
+        fs::write(staging.join("sub/b.txt"), b"beta").unwrap();
+        let dest = f.dir.join("dest");
+
+        let prepared = prepare_tree("unpack", &f.dir.join("archive.zip"), &staging, &dest).unwrap();
+        fs::rename(&staging, &dest).unwrap();
+        // Simulate a file appearing right after publish, before the journal is saved.
+        fs::write(dest.join("added.txt"), b"important user file").unwrap();
+
+        let recorded = prepared.save(&Plain).unwrap();
+        let mut journal = f.load(&recorded.id);
+        let outcome = undo(&mut journal, &Plain).unwrap();
+        match outcome {
+            Outcome::Changed(changed) => {
+                assert_eq!(changed.added, 1);
+                assert_eq!(changed.modified, 0);
+                assert_eq!(changed.added_examples, vec![dest.join("added.txt")]);
+            }
+            other => panic!("expected Changed refusing to remove added.txt, got {other:?}"),
+        }
+        assert_eq!(
+            fs::read(dest.join("added.txt")).unwrap(),
+            b"important user file"
+        );
+        assert_eq!(fs::read(dest.join("a.txt")).unwrap(), b"alpha");
+    }
+
+    #[test]
+    fn undo_leaves_extracted_directory_needed_by_another_live_journal() {
+        let f = Fixture::new("needed-parent");
+        let dest = f.dir.join("extracted");
+        let sub = dest.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("a.txt"), b"payload").unwrap();
+
+        let recorded = record_tree("unpack", &f.dir.join("archive.zip"), &dest, &Plain).unwrap();
+        let sub_meta = fs::symlink_metadata(&sub).unwrap();
+        let hold_dir = f.dir.join("hold");
+        fs::create_dir_all(&hold_dir).unwrap();
+        let held_file = hold_dir.join("a.txt");
+        let file_meta = fs::symlink_metadata(sub.join("a.txt")).unwrap();
+        let edge_hash = journal::edge_hash(&sub.join("a.txt"), file_meta.len()).unwrap();
+        fs::rename(sub.join("a.txt"), &held_file).unwrap();
+
+        let stash = Journal {
+            id: "live-stash-1".into(),
+            tool: "stash".into(),
+            root: sub.clone(),
+            validated_directories: vec![journal::ValidatedDirectory {
+                path: sub.clone(),
+                device: sub_meta.dev(),
+                inode: sub_meta.ino(),
+            }],
+            entries: vec![Entry {
+                from: sub.join("a.txt"),
+                to: held_file,
+                method: Method::Rename,
+                size: file_meta.len(),
+                mtime_secs: journal::mtime_seconds(&file_meta),
+                inode: file_meta.ino(),
+                edge_hash,
+                state: EntryState::Moved,
+                tag: None,
+            }],
+            ..Journal::default()
+        };
+        stash.save_sealed(&Plain).unwrap();
+
+        let mut journal = f.load(&recorded.id);
+        let outcome = undo(&mut journal, &Plain).unwrap();
+        match outcome {
+            Outcome::Incomplete { removed, .. } => {
+                assert_eq!(removed.files, 0);
+                assert_eq!(removed.directories, 0);
+            }
+            other => panic!("expected Incomplete leaving needed folder intact, got {other:?}"),
+        }
+        let after_meta = fs::symlink_metadata(&sub).unwrap();
+        assert_eq!(
+            (after_meta.dev(), after_meta.ino()),
+            (sub_meta.dev(), sub_meta.ino())
+        );
     }
 }

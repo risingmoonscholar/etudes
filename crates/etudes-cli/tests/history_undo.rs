@@ -962,3 +962,77 @@ fn sweep_forget_removes_unpack_and_pack_records_and_what_they_made_stays() {
         "['stash']"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn undo_unpack_leaves_extracted_directory_needed_by_another_live_stash() {
+    use std::os::unix::fs::MetadataExt;
+    let base = Base::new("undo-unpack-stash-parent");
+    let source = project(&base, "proj");
+    let archive = base.dir.join("proj.tar.gz");
+    packed(&base, &source, &archive, &["--no-journal"]);
+    let dest = base.dir.join("out");
+    let unpack_id = undo_id(&unpacked(&base, &archive, &dest, &[]));
+    let target = dest.join("src/secretname.rs");
+    let parent = dest.join("src");
+    let parent_meta = std::fs::symlink_metadata(&parent).unwrap();
+    let dest_meta = std::fs::symlink_metadata(&dest).unwrap();
+
+    let stash_hold = base.dir.join("stash-hold");
+    std::fs::create_dir_all(&stash_hold).unwrap();
+    let stash_out = base.run(
+        Some(KEY_A),
+        &[
+            "stash",
+            "select",
+            "--into",
+            stash_hold.to_str().unwrap(),
+            target.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert_eq!(
+        stash_out.status.code(),
+        Some(0),
+        "{}",
+        text(&stash_out.stderr)
+    );
+    let stash_id = query(&text(&stash_out.stdout), "value['details']['stash_id']");
+    assert!(!target.exists());
+
+    // `etudes undo` on the unpack record must not delete `dest/src` (or `dest`)
+    // while `stash_id` needs `dest/src` intact as its authenticated origin parent.
+    let undo_out = base.run(Some(KEY_A), &["undo", &unpack_id, "--json"]);
+    assert_eq!(
+        undo_out.status.code(),
+        Some(3),
+        "{}",
+        text(&undo_out.stderr)
+    );
+    let after_parent = std::fs::symlink_metadata(&parent).unwrap();
+    let after_dest = std::fs::symlink_metadata(&dest).unwrap();
+    assert_eq!(
+        (after_parent.dev(), after_parent.ino()),
+        (parent_meta.dev(), parent_meta.ino())
+    );
+    assert_eq!(
+        (after_dest.dev(), after_dest.ino()),
+        (dest_meta.dev(), dest_meta.ino())
+    );
+    assert!(dest.join("README.md").exists());
+
+    // Popping the stash restores `src/secretname.rs` into the preserved parent.
+    let pop_out = base.run(Some(KEY_A), &["stash", "pop", "--id", &stash_id, "--json"]);
+    assert_eq!(pop_out.status.code(), Some(0), "{}", text(&pop_out.stderr));
+    assert_eq!(std::fs::read(&target).unwrap(), b"fn main() {}\n");
+
+    // Once the stash is no longer live, undoing the unpack succeeds cleanly.
+    let retry_undo = base.run(Some(KEY_A), &["undo", &unpack_id, "--json"]);
+    assert_eq!(
+        retry_undo.status.code(),
+        Some(0),
+        "{}",
+        text(&retry_undo.stderr)
+    );
+    assert!(!dest.exists());
+}
