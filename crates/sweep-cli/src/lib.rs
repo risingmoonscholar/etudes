@@ -6493,7 +6493,8 @@ fn run_undo(
     }
 
     let tag_journal = j.entries.iter().any(|entry| entry.tag.is_some());
-    let r = etude_core::apply::undo_with_structured_progress(j, sl, |event| progress.update(event));
+    let mut r =
+        etude_core::apply::undo_with_structured_progress(j, sl, |event| progress.update(event));
     progress.settle();
     etude_cli_support::envelope::move_notices(&r.move_notices);
     let root = j.root.clone();
@@ -6835,7 +6836,11 @@ fn run_undo(
     // succeeded changes what we can honestly tell the user next -- claiming
     // "resumable" while the save failed would repeat the exact lie this fix
     // exists to remove, just moved one line later.
-    let saved = j.save_sealed(sl);
+    // Locked before it is published, and held to the end of this run with
+    // any rewrite undo made: this run's own hold is on the record it opened,
+    // which a rewrite replaces, and another undo must not take the record
+    // between undo's last write and this one.
+    let saved = j.save_sealed_keeping(sl, &mut r.record_hold);
     // After the save, so the walk below sees what this undo did.
     let after = after_undo(j, sl);
     for line in &after.lines {

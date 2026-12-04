@@ -3302,6 +3302,10 @@ fn move_one_link_unlink_with(
 #[must_use = "check `error`: undo() no longer returns a Result, so a failed \
               partial restore is silent unless this field is inspected"]
 pub struct UndoReport {
+    /// The record this undo rewrote, still locked. The caller's own hold is on
+    /// the file the rewrite replaced, so it keeps this until its last write
+    /// to the record, which it makes with [`Journal::save_sealed_keeping`].
+    pub record_hold: Option<fs::File>,
     /// Per-item notices from moves completed before this report.
     pub move_notices: Vec<MoveNotice>,
     pub restored: usize,
@@ -3787,9 +3791,6 @@ fn undo_selected_with_progress(
     let mut r = UndoReport::default();
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     let stages = stage_notice::for_journal(j);
-    // The record this undo rewrote, held until the undo returns. The caller's
-    // hold is on the file the rewrite replaced.
-    let mut _rewritten_hold: Option<fs::File> = None;
 
     // Apply can be interrupted between moving the first planned item and
     // appending its done frame. Later planned items never started.
@@ -3895,12 +3896,9 @@ fn undo_selected_with_progress(
                         later.state = EntryState::Held;
                     }
                 }
-                match j.save_sealed_held(sealer) {
-                    Ok(file) => _rewritten_hold = Some(file),
-                    Err(err) => {
-                        r.error = Some(ApplyError::Journal(err));
-                        break;
-                    }
+                if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
+                    r.error = Some(ApplyError::Journal(err));
+                    break;
                 }
                 event.journalled += 1;
                 advance!();

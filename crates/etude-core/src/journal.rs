@@ -1054,6 +1054,19 @@ impl Journal {
         self.save_base(sealer, true)
     }
 
+    /// [`Self::save_sealed_held`] for a caller that may already hold a
+    /// rewrite: the new file is locked before it is published, and only then
+    /// is the hold on the file it replaced let go, so the record at the path
+    /// is never free. On failure the old hold is kept.
+    pub fn save_sealed_keeping(
+        &self,
+        sealer: &dyn Sealer,
+        hold: &mut Option<fs::File>,
+    ) -> Result<(), JournalError> {
+        *hold = Some(self.save_sealed_held(sealer)?);
+        Ok(())
+    }
+
     /// Append one sealed "entry i finished via method" frame to the journal
     /// file. Apply walks entries in index order, so an in-order prefix of
     /// these frames is exactly the done-prefix of the entry list.

@@ -2506,7 +2506,7 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
     }
 
     let mut progress = etude_cli_support::progress::Reporter::for_operation("stash pop", "pop");
-    let r = etude_core::apply::undo_with_structured_progress(&mut j, &sl, |event| {
+    let mut r = etude_core::apply::undo_with_structured_progress(&mut j, &sl, |event| {
         progress.update(event)
     });
     progress.settle();
@@ -2591,7 +2591,9 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         // succeeded changes what we can honestly tell the user next -- claiming
         // "resumable" while the save failed would repeat the exact lie this fix
         // exists to remove, just moved one line later.
-        let saved = j.save_sealed(&sl);
+        // Locked before it is published and held to the end of this run, as
+        // `sweep undo` does: this run's hold is on the record it opened.
+        let saved = j.save_sealed_keeping(&sl, &mut r.record_hold);
         let step = format!("stash pop --id {}", j.id);
         let next_pop_corrects = format!(
             "The next `{step}` will see which items are already home and correct the record."
@@ -2832,7 +2834,7 @@ fn pop_one_item(
         .map(etude_cli_support::shown)
         .unwrap_or_default();
     let mut progress = etude_cli_support::progress::Reporter::for_operation("stash pop", "pop");
-    let report = match etude_core::apply::undo_entry_with_structured_progress(
+    let mut report = match etude_core::apply::undo_entry_with_structured_progress(
         journal,
         index,
         sealer,
@@ -2851,7 +2853,8 @@ fn pop_one_item(
         if report.unrecorded_moves > 1 {
             return refuse_missing_entries(journal, report.unrecorded_moves);
         }
-        let saved = journal.save_sealed(sealer);
+        // Locked before it is published, as for a whole pop.
+        let saved = journal.save_sealed_keeping(sealer, &mut report.record_hold);
         let remaining = match batches::held(journal) {
             Ok(value) => value,
             Err(error) => {

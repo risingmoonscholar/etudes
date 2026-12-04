@@ -3015,9 +3015,10 @@ fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
 /// retires the rest of the plan by rewriting the record, then goes on to put
 /// earlier moves back. The rewrite is a new file at the record's path, and the
 /// caller's hold is a `flock` on the old one, so the new file must be locked
-/// before it is published and stay locked until undo returns. Otherwise a
-/// second `sweep undo` locks it, reads the earlier move as still to do, and
-/// restores it alongside this one.
+/// before it is published and stay locked until the caller's last save, which
+/// rewrites it again. Otherwise a second `sweep undo` locks it, reads the
+/// earlier move as still to do, and restores it alongside this one, or the
+/// caller's save writes over the second undo's progress.
 #[cfg(target_os = "linux")]
 #[test]
 fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
@@ -3084,7 +3085,7 @@ fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
         );
         checked = true;
     };
-    let undo = apply::undo_with_faults_for_tests(&mut j, &TestSeal, &mut try_second_hold);
+    let mut undo = apply::undo_with_faults_for_tests(&mut j, &TestSeal, &mut try_second_hold);
 
     assert!(checked, "the restore of the recorded move was not reached");
     assert!(undo.error.is_none(), "{:?}", undo.error);
@@ -3094,12 +3095,28 @@ fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
         b"origin"
     );
     assert_eq!(fs::read(group.join("b.qoi")).expect("copy kept"), b"copy");
-    // Once undo returns, the record is free for the next one.
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&record)
-        .expect("open the record");
-    file.try_lock()
-        .expect("the record is released when undo returns");
+    let open_record = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open the record")
+    };
+    let held = |why: &str| {
+        assert!(
+            matches!(open_record().try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "{why}"
+        );
+    };
+    // The caller's hold is on the replaced file, so the report keeps the
+    // record held after undo returns, and through the caller's own last save,
+    // which `sweep undo` and `stash pop` make this way.
+    held("the record came free when undo returned, before the caller's save");
+    j.save_sealed_keeping(&TestSeal, &mut undo.record_hold)
+        .expect("the caller's last save");
+    held("the record came free across the caller's last save");
+    drop(undo);
+    open_record()
+        .try_lock()
+        .expect("the record is released when the caller lets the report go");
 }
