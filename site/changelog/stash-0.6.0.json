@@ -87,9 +87,9 @@
         "command": "stash status desk",
         "output": [
           "3 items in 1 operation stashed from the selected folder.",
-          "    1796254487492544000-79890-0-6789420357adb6e4: 18 bytes held, stashed 0s ago",
-          "    1796254487492544000-79890-0-6789420357adb6e4: reason: clearing the desk",
-          "    1796254487492544000-79890-0-6789420357adb6e4: expires 2026-12-09T23:34:47Z; after that `stash gc` deletes what it holds"
+          "    1796438126142702000-13243-0-53b90dc49ec23ef2: 18 bytes held, stashed 0s ago",
+          "    1796438126142702000-13243-0-53b90dc49ec23ef2: reason: clearing the desk",
+          "    1796438126142702000-13243-0-53b90dc49ec23ef2: expires 2026-12-12T02:35:26Z; after that `stash gc` deletes what it holds"
         ],
         "exit": 0
       }
@@ -131,9 +131,9 @@
       "sha256": "6b5254d7e1bac49b90218d57365aed78000bf2f5e0b0877b5da65b0f0065ee98"
     },
     "after": {
-      "commit": "c482622",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "sha256": "4a7b33112ae8e604d09dd37844fd970cf530c5cfdd51fa5adaabceb7738720c5"
+      "commit": "9fe2522",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "sha256": "aeb3bf711603ca9c64a20a0f1ff10a0cd5245951a928681dd60286421be14220"
     }
   },
   "runs_note": "Each ran the same commands on a fresh copy of one synthetic folder, desk: 3 small text files. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."

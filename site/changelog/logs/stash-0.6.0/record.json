@@ -26,12 +26,12 @@
     },
     "after": {
       "ref": "HEAD",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "commit": "c482622",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "commit": "9fe2522",
       "tag": null,
       "build": "cargo build --release --locked -p stash-cli",
       "version_output": "stash 0.6.0",
-      "sha256": "4a7b33112ae8e604d09dd37844fd970cf530c5cfdd51fa5adaabceb7738720c5"
+      "sha256": "aeb3bf711603ca9c64a20a0f1ff10a0cd5245951a928681dd60286421be14220"
     }
   },
   "sides": {
@@ -76,13 +76,13 @@
           "command": "stash desk --ttl 7d --reason 'clearing the desk'",
           "exit": 0,
           "log": "after-1.txt",
-          "sha256": "fcc317d0e94b7215a63ceaf424c226af9010f3e09d90f705092d8eb35bcef10d"
+          "sha256": "00fc7b385a70c96822d480981bb2b31e0dfb8937a9d04bf66e37c44f64012e76"
         },
         {
           "command": "stash status desk",
           "exit": 0,
           "log": "after-2.txt",
-          "sha256": "edcd425d4b9c86508f4b48999c4650b938b00012eb97983beb030a50162b2380"
+          "sha256": "a9839a7173788193dc07960ca7cddd3992fe1672b35ed79333f60b3040282502"
         }
       ],
       "result_files": [
