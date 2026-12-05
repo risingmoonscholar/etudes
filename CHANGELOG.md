@@ -41,6 +41,7 @@ The five release tags (`sweep-v0.6.0`, `stash-v0.6.0`, `unpack-v0.6.0`, `pack-v0
 
 ### Changed
 
+- **stash:** before `stash gc` deletes a held item, it records that deletion has started. If cleanup is interrupted or recursive deletion fails, `stash inspect` identifies the item as `partly_purged` and shows whether it is still held. `stash pop` leaves a possibly incomplete item in holding and reports it as skipped.
 - **sweep:** `--plan --intent TEXT` can now change the saved plan, and can read the first 4 KiB of eligible text files to do it (see the built-in proposer above). To record an intent and keep sweep's own grouping, as before, add `--proposer none`.
 - **stash:** a stash can now delete what an earlier `--ttl` stash holds once that time has passed, without `stash gc` being run. Add `--no-gc` to keep deletion to the explicit command.
 - **pack:** a folder left with nothing in it because `.gitignore` or `--exclude` took all of its contents is no longer packed as an empty folder. A folder that is empty in SOURCE is still packed. An archive of a tree with such folders has different bytes than before.

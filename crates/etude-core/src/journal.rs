@@ -782,6 +782,30 @@ impl<W: DurableWrite> ProgressWriter<W> {
     }
 }
 
+impl ProgressWriter<fs::File> {
+    /// Append one complete progress frame, rolling back any partial trailing
+    /// bytes if `write_all` fails (e.g. `EFBIG` under `RLIMIT_FSIZE` or `ENOSPC`)
+    /// so the journal stays on a clean frame boundary.
+    fn append_or_rollback(
+        &mut self,
+        payload: &[u8],
+        sealer: &dyn Sealer,
+    ) -> Result<(), JournalError> {
+        let sealed = sealer.seal(payload).map_err(JournalError::Seal)?;
+        let len = u32::try_from(sealed.len())
+            .map_err(|_| JournalError::Malformed("progress record too large"))?;
+        let mut frame = Vec::with_capacity(4 + sealed.len());
+        frame.extend_from_slice(&len.to_le_bytes());
+        frame.extend_from_slice(&sealed);
+        let prev_len = self.file.metadata().map_err(JournalError::Io)?.len();
+        if let Err(err) = self.file.write_all(&frame) {
+            self.file.set_len(prev_len).map_err(JournalError::Io)?;
+            return Err(JournalError::Io(err));
+        }
+        self.file.barrier().map_err(JournalError::Io)
+    }
+}
+
 /// The progress writer of one apply. Every frame it, or any other writer,
 /// added to the journal is made durable once when the run ends, whichever way
 /// it ends: by [`RunWriter::finish`] on success, which reports a failed flush,
@@ -992,6 +1016,16 @@ fn append_progress(
     sealer: &dyn Sealer,
 ) -> Result<(), JournalError> {
     journal.progress_writer()?.append(payload, sealer)
+}
+
+fn append_progress_clean(
+    journal: &Journal,
+    payload: &[u8],
+    sealer: &dyn Sealer,
+) -> Result<(), JournalError> {
+    journal
+        .progress_writer()?
+        .append_or_rollback(payload, sealer)
 }
 
 impl Journal {
@@ -1498,17 +1532,31 @@ impl Journal {
     }
 
     pub fn record_purged(&self, index: usize, sealer: &dyn Sealer) -> Result<(), JournalError> {
-        append_progress(self, format!("purged\t{index}\n").as_bytes(), sealer)
+        append_progress_clean(self, format!("purged\t{index}\n").as_bytes(), sealer)
     }
 
-    /// Append one sealed frame recording that GC removed some files inside held
-    /// directory `index` before hitting an error.
+    /// Append one sealed frame recording that GC is purging or removed some files
+    /// inside held item `index`.
     pub fn record_partly_purged(
         &self,
         index: usize,
         sealer: &dyn Sealer,
     ) -> Result<(), JournalError> {
-        append_progress(self, format!("partly_purged\t{index}\n").as_bytes(), sealer)
+        append_progress_clean(self, format!("partly_purged\t{index}\n").as_bytes(), sealer)
+    }
+
+    /// Append one sealed frame reverting a write-ahead `partly_purged` marker
+    /// when deletion failed before removing any entry.
+    pub fn record_purge_reverted(
+        &self,
+        index: usize,
+        sealer: &dyn Sealer,
+    ) -> Result<(), JournalError> {
+        append_progress_clean(
+            self,
+            format!("purge_reverted\t{index}\n").as_bytes(),
+            sealer,
+        )
     }
 
     /// Load and unseal. `id` is the bare id; `tool` selects the namespace.
@@ -1574,7 +1622,9 @@ impl Journal {
 
     /// Read only the sealed base frame of `tool-{id}.journal` to recover its `root`
     /// without failing when another writer is appending progress lines to its tail.
+    /// Falls back to decoding a legacy pre-framing single-blob journal.
     pub fn peek_sealed_root(tool: &str, id: &str, sealer: &dyn Sealer) -> Option<PathBuf> {
+        use std::io::{Seek, SeekFrom};
         const MAX_BASE_FRAME_BYTES: usize = 64 * 1024 * 1024;
         validate_id(id).ok()?;
         if !valid_component(tool, 64) {
@@ -1593,19 +1643,35 @@ impl Journal {
         if !meta.is_file() {
             return None;
         }
+        let decode_blob = |blob: &[u8]| -> Option<PathBuf> {
+            let plain = sealer.open(blob).ok()?;
+            let text = String::from_utf8(plain).ok()?;
+            let mut j = Journal::decode(&text).ok()?;
+            j.bind_requested_identity(tool, id).ok()?;
+            Some(j.root)
+        };
         let mut len_buf = [0u8; 4];
-        file.read_exact(&mut len_buf).ok()?;
-        let base_len = u32::from_le_bytes(len_buf) as usize;
-        if base_len == 0 || base_len > MAX_BASE_FRAME_BYTES {
+        if file.read_exact(&mut len_buf).is_ok() {
+            let base_len = u32::from_le_bytes(len_buf) as usize;
+            if base_len > 0 && base_len <= MAX_BASE_FRAME_BYTES {
+                let mut frame = vec![0u8; base_len];
+                if file.read_exact(&mut frame).is_ok()
+                    && let Some(root) = decode_blob(&frame)
+                {
+                    return Some(root);
+                }
+            }
+        }
+        // Fallback for legacy pre-framing single-blob journals.
+        file.seek(SeekFrom::Start(0)).ok()?;
+        let mut raw = Vec::new();
+        file.take((MAX_BASE_FRAME_BYTES + 1) as u64)
+            .read_to_end(&mut raw)
+            .ok()?;
+        if raw.is_empty() || raw.len() > MAX_BASE_FRAME_BYTES {
             return None;
         }
-        let mut frame = vec![0u8; base_len];
-        file.read_exact(&mut frame).ok()?;
-        let plain = sealer.open(&frame).ok()?;
-        let text = String::from_utf8(plain).ok()?;
-        let mut j = Journal::decode(&text).ok()?;
-        j.bind_requested_identity(tool, id).ok()?;
-        Some(j.root)
+        decode_blob(&raw)
     }
 
     fn decode_sealed(
@@ -1807,7 +1873,10 @@ impl Journal {
                     let index: usize = f[1].parse().map_err(|_| {
                         JournalError::Malformed("journal damaged: progress record index")
                     })?;
-                    if index >= self.entries.len() || !self.entries[index].is_moved() {
+                    if index >= self.entries.len()
+                        || (!self.entries[index].is_moved()
+                            && self.entries[index].state != EntryState::PartlyPurged)
+                    {
                         return Err(JournalError::Malformed(
                             "journal damaged: progress record index",
                         ));
@@ -1824,6 +1893,19 @@ impl Journal {
                         ));
                     }
                     self.entries[index].state = EntryState::PartlyPurged;
+                }
+                Some("purge_reverted") if f.len() == 2 => {
+                    let index: usize = f[1].parse().map_err(|_| {
+                        JournalError::Malformed("journal damaged: progress record index")
+                    })?;
+                    if index >= self.entries.len()
+                        || self.entries[index].state != EntryState::PartlyPurged
+                    {
+                        return Err(JournalError::Malformed(
+                            "journal damaged: progress record index",
+                        ));
+                    }
+                    self.entries[index].state = EntryState::Moved;
                 }
                 Some("undone") if f.len() == 2 => {
                     let index: usize = f[1].parse().map_err(|_| {
@@ -5411,6 +5493,39 @@ mod tests {
         let decoded = Journal::decode(&encoded).unwrap();
         assert_eq!(decoded.entries[0].state, EntryState::PartlyPurged);
         assert!(!is_finished(&decoded));
+
+        // Write-ahead transitions: PartlyPurged -> Moved (purge_reverted),
+        // then PartlyPurged -> Purged (completed deletion).
+        j.record_purge_reverted(0, &Identity).unwrap();
+        let reverted = Journal::load_sealed("stash", "partly-purged-test", &Identity).unwrap();
+        assert_eq!(reverted.entries[0].state, EntryState::Moved);
+        assert!(reverted.entries[0].is_moved());
+        assert!(!is_finished(&reverted));
+
+        j.record_partly_purged(0, &Identity).unwrap();
+        j.record_purged(0, &Identity).unwrap();
+        let finished = Journal::load_sealed("stash", "partly-purged-test", &Identity).unwrap();
+        assert_eq!(finished.entries[0].state, EntryState::Purged);
+        assert!(is_finished(&finished));
+
+        // Legacy pre-framing single-blob journal fallback in peek_sealed_root.
+        let legacy = Journal {
+            id: "legacy-peek-test".into(),
+            tool: "stash".into(),
+            root: PathBuf::from("/legacy-root"),
+            entries: vec![entry("a", EntryState::Moved)],
+            ..Journal::default()
+        };
+        let legacy_path = dir.join("stash-legacy-peek-test.journal");
+        fs::write(
+            &legacy_path,
+            Identity.seal(legacy.encode().as_bytes()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            Journal::peek_sealed_root("stash", "legacy-peek-test", &Identity),
+            Some(PathBuf::from("/legacy-root"))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

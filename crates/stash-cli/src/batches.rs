@@ -309,7 +309,7 @@ pub fn origins(journal: &Journal) -> Vec<std::path::PathBuf> {
     let folders: std::collections::BTreeSet<_> = journal
         .entries
         .iter()
-        .filter(|entry| entry.is_moved())
+        .filter(|entry| entry.is_moved() || entry.state == journal::EntryState::PartlyPurged)
         .filter_map(|entry| entry.from.parent().map(std::path::Path::to_path_buf))
         .collect();
     folders.into_iter().take(MAX_ORIGINS).collect()
