@@ -16,10 +16,19 @@ pub mod apply;
 pub mod classify;
 pub mod journal;
 pub mod json;
+#[cfg(target_os = "linux")]
+pub mod linux_iflags;
+#[cfg(target_os = "linux")]
+mod linux_permissions;
+#[cfg(target_os = "linux")]
+pub mod linux_rename;
+pub mod open_flags;
+pub mod output;
 pub mod plan;
 pub mod proposal;
 pub mod redact;
 pub mod scan;
+pub mod sha256;
 pub mod tags;
 
 pub use apply::{ApplyFailure, ApplyReport, UndoReport};
@@ -34,6 +43,32 @@ pub fn shown_text(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() { '?' } else { c })
         .collect()
+}
+
+/// A path as one shell word for a printed next step, always quoted. A name that
+/// holds a control character or invalid UTF-8 uses `$'...'` escapes, so the step
+/// still works when pasted and no raw control byte reaches the terminal.
+pub fn quoted_path(path: &std::path::Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let bytes = path.as_os_str().as_bytes();
+    match std::str::from_utf8(bytes) {
+        Ok(text) if !text.chars().any(char::is_control) => {
+            format!("'{}'", text.replace('\'', "'\\''"))
+        }
+        _ => {
+            let mut word = String::from("$'");
+            for byte in bytes {
+                match byte {
+                    b'\'' => word.push_str("\\'"),
+                    b'\\' => word.push_str("\\\\"),
+                    0x20..=0x7e => word.push(char::from(*byte)),
+                    _ => word.push_str(&format!("\\x{byte:02x}")),
+                }
+            }
+            word.push('\'');
+            word
+        }
+    }
 }
 
 /// Why sweep declined to act on a file.
@@ -68,6 +103,10 @@ pub enum Untouched {
     /// document could not reference (Documents, Archives, Installers) still
     /// sorts. Carries the marker's name so the output can say WHY.
     NearProjectDocument(String),
+    /// In a file family (Media, Images, Scripts, Data) sitting directly beside
+    /// a locked sibling folder whose contents were not entered; a project
+    /// document inside that locked folder might reference it.
+    NearLockedFolder,
     /// A tag plan only: the file already carries the tag the plan would add,
     /// so there is nothing to add.
     TagAlreadyPresent,

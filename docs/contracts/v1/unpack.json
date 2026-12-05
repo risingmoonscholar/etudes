@@ -61,7 +61,7 @@
     "details": "may contain operation paths; treat as sensitive"
   },
   "details": {
-    "schema_version": 9,
+    "schema_version": 13,
     "tool_version": "<manifest-version>",
     "operation_id": "<per-invocation>",
     "status": "done",
@@ -146,6 +146,24 @@
         "why": "The input appears to still be downloading and may be checked later."
       },
       {
+        "code": "journal_key_unavailable",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "extract"
+        ],
+        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY, unlock the login keychain (macOS), or check journal.key (Linux)."
+      },
+      {
+        "code": "journal_write_failed",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "extract"
+        ],
+        "why": "The journal could not be written; free space or fix the state directory before retrying."
+      },
+      {
         "code": "unsafe_input",
         "retry": "after_change",
         "subject_kind": "input",
@@ -211,14 +229,18 @@
     "observation_scope": {
       "default_user_content": "archive_bytes",
       "content_exceptions": [
-        "system_extractor_reads_private_archive_copy"
+        "system_extractor_reads_private_archive_copy",
+        "published_files_read_in_full_for_the_undo_record_unless_--no-journal"
       ],
       "symlinks": "refuse_or_skip",
       "environment": [
         "HOME",
-        "TMPDIR"
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "XDG_STATE_HOME",
+        "ETUDE_JOURNAL_KEY"
       ],
-      "subprocess_environment": "inherited"
+      "subprocess_environment": "env_clear_with_fixed_PATH_trusted_dirs_and_LC_ALL=C_for_archive_and_df_tools;_inherited_by_/usr/bin/security_for_keychain_(macos_only)"
     },
     "mutation_scope": {
       "operations": [
@@ -247,14 +269,18 @@
             "volume_free_space",
             "staging_tree_metadata",
             "staging_quarantine_metadata",
-            "os_random_bytes"
+            "os_random_bytes",
+            "journal_key",
+            "new_destination_tree_bytes"
           ],
           "writes": [
             "private_archive_copy",
             "private_staging_tree",
             "verified_abandoned_staging_for_same_destination",
             "staging_quarantine_attributes",
-            "new_destination_tree"
+            "new_destination_tree",
+            "journal_store",
+            "keychain_if_no_supplied_key"
           ]
         }
       ],
@@ -268,19 +294,21 @@
       "policy": "none",
       "runtime_enforcement": "none",
       "subprocesses": [
-        "/usr/bin/unzip",
-        "/usr/bin/tar",
-        "/usr/bin/gunzip"
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/unzip_(info-zip;_never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/tar_(gnu_tar_or_bsdtar_version_allowlist;_never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/gzip_-d_-c_(never_path)",
+        "/usr/bin_or_/bin_or_/run/current-system/sw/bin/df_(free_space;_never_path)",
+        "/usr/bin/security_for_the_journal_key_unless_--no-journal_(macos_only)"
       ],
       "subprocess_network_verified": false
     },
     "overwrite": {
       "user_destinations": "refused",
-      "owned_state": "private_staging_only"
+      "owned_state": "private_staging_and_a_new_undo_record"
     },
     "deletion": {
       "source_entries": "never",
-      "user_payloads": "never",
+      "user_payloads": "never_by_unpack;_etudes_undo_removes_the_extracted_folder_only_while_unchanged",
       "owned_artifacts": [
         "private_archive_copy",
         "failed_staging_tree",
@@ -289,17 +317,26 @@
       ]
     },
     "reversibility": {
-      "mode": "no_undo",
+      "mode": "etudes_undo_removes_the_extracted_folder_while_unchanged",
       "conditions": [
-        "source_archive_retained"
+        "source_archive_retained",
+        "readable_journal",
+        "same_key",
+        "every_extracted_file_folder_and_link_unchanged",
+        "nothing_added_to_the_extracted_folder",
+        "journal_not_expired"
       ],
-      "disabled_by": []
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss",
+        "undo_record_not_saved"
+      ]
     },
     "persistent_state": {
-      "journal_store": "none",
-      "journal_namespace": "none",
-      "journal_ttl_days": null,
-      "key": "none",
+      "journal_store": "ETUDE_STATE_DIR;_else_macos:HOME/Library/Application Support/etudes;_linux:XDG_STATE_HOME/etudes_or_HOME/.local/state/etudes_(or_existing_HOME/Library/Application Support/etudes_until_moved);_unconfigured_store_refuses_journal_operations_with_missing_input",
+      "journal_namespace": "unpack",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_macos_shared_login_keychain;_on_linux_or_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
       "result_artifacts": [
         "destination_tree"
       ]
@@ -342,7 +379,7 @@
       }
     },
     "limits": {
-      "platform": "macos",
+      "platform": "macos_and_linux",
       "inspection_max_bytes": null,
       "extraction_budget": "monitored_soft_limit_not_hard_cap"
     },
@@ -387,10 +424,32 @@
       "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
     },
     "status_lookup": {
-      "support": "unsupported",
-      "why": "unpack does not persist an operation journal"
+      "support": "etudes_history",
+      "why": "unpack has no status command; etudes history --tool unpack lists its undo records without names"
+    },
+    "undo": {
+      "record": "written_after_the_one_rename_that_publishes;_encrypted_in_the_journal_store_as_unpack-ID.journal;_one_entry_for_the_extracted_folder_and_each_folder_file_and_link_in_it",
+      "identity": "device_inode_size_modified_second_first_and_last_4096_bytes_hash_and_sha256_of_each_file's_whole_content;_sha256_of_a_link's_target;_device_and_inode_of_each_folder",
+      "key": "acquired_before_anything_is_written_unless_--no-journal;_an_unusable_key_refuses_exit_2_reason_journal_key_unavailable_and_nothing_is_extracted",
+      "unreadable_file": "an_extracted_file_whose_mode_denies_its_owner_read_is_still_recorded:_owner_read_is_added_while_it_is_hashed_and_the_mode_is_put_back_exactly;_etudes_undo_does_the_same_to_check_it",
+      "store": "checked_before_anything_is_written_unless_--no-journal:_the_state_folder_is_made_and_one_empty_file_is_created_in_it_and_removed;_a_store_that_cannot_be_written_refuses_status_refused_exit_3_reason_journal_write_failed_and_nothing_is_extracted",
+      "not_saved": "--no-journal:_exit_0_details.undo.recorded_false_reason_no_journal;_a_record_that_still_cannot_be_written_after_publication,_as_when_the_disk_fills:_the_extraction_stays,_status_incomplete_exit_3_reason_journal_write_failed,_stderr_says_so,_details.undo.recorded_false_reason_record_not_saved",
+      "result": "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
+      "command": "etudes_undo_ID_or_etudes_undo;_unpack_has_no_undo_verb",
+      "removes": "the_extracted_folder_and_everything_recorded_in_it,_contents_before_folders;_never_the_archive",
+      "refuses": "exit_3_reason_output_changed_removing_nothing_when_any_recorded_item_still_there_differs_in_identity_or_sha256_or_anything_not_recorded_is_inside_a_recorded_folder;_an_item_already_gone_does_not_refuse",
+      "disabled_by": "--no-journal;_--list_records_nothing"
+    },
+    "selection": {
+      "list_filter": "--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list",
+      "extract_filter": "--only_PATTERN_repeatable;_a_member_is_selected_when_it_or_a_folder_it_is_inside_matches_any;_refused_with_--list",
+      "syntax": "slash_separated;_*_and_?_within_one_segment;_a_whole_**_segment_spans_zero_or_more_segments;_[abc]_[a-z]_[!a-z]_[^a-z];_backslash_escapes;_at_most_1024_bytes",
+      "judgement": "every_member_of_the_whole_archive_is_judged_before_any_write;_one_unsafe_member_refuses_all_of_it",
+      "staging": "the_judged_archive_is_extracted_into_private_staging_and_audited;_unselected_paths_are_removed_from_staging_without_following_links;_then_junk_removal_quarantine_audit_and_one_rename_publish_as_without_a_filter",
+      "no_match": "nothing_to_do_exit_1_before_any_destination_or_staging_is_created"
     },
     "quarantine": {
+      "platform": "macos_only;_reported_as_not_applicable_on_linux",
       "source": "captured_from_same_nofollow_descriptor_as_archive_bytes",
       "changed_during_copy": "refused_before_extraction",
       "output": "captured_attribute_applied_to_every_final_file_and_directory_and_readback_verified_before_publication",

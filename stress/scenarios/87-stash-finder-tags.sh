@@ -7,12 +7,21 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 
 W=$(workdir) || exit 1; trap 'rm -rf "$W"' EXIT
 TAGATTR=com.apple.metadata:_kMDItemUserTags
+if [ "$(uname -s)" = Linux ]; then
+  unproven "stash and pop preserve native Finder tags" "Finder tags require macOS"
+  TAGATTR="user.$TAGATTR"
+  write_tag() { python3 -c 'import os, sys; os.setxattr(sys.argv[3], sys.argv[1], sys.argv[2].encode())' "$TAGATTR" "$@"; }
+  read_tag() { python3 -c 'import os, sys; print(os.getxattr(sys.argv[2], sys.argv[1]).decode())' "$TAGATTR" "$1"; }
+else
+  write_tag() { xattr -w "$TAGATTR" "$@"; }
+  read_tag() { xattr -p "$TAGATTR" "$1"; }
+fi
 F="$W/folder"; mkdir -p "$F/tagged-folder"
 printf 'synthetic plain file\n' > "$F/plain.txt"
 printf 'synthetic tagged report\n' > "$F/tagged.pdf"
 printf 'synthetic nested file\n' > "$F/tagged-folder/inside.txt"
-xattr -w "$TAGATTR" 'opaque-red' "$F/tagged.pdf"
-xattr -w "$TAGATTR" 'opaque-blue' "$F/tagged-folder"
+write_tag 'opaque-red' "$F/tagged.pdf"
+write_tag 'opaque-blue' "$F/tagged-folder"
 
 CODE=0; OUT=$("$STASH" "$F" 2>&1) || CODE=$?
 printf '%s\n' "$OUT"
@@ -25,8 +34,8 @@ grep -q 'The selected folder is clear\.' <<<"$OUT" \
 grep -q 'NOT clear' <<<"$OUT" && fail "stash called a cleared folder not clear" || pass "and did not hedge"
 
 HOLD=$(find "$F" -mindepth 1 -maxdepth 1 -name '.stash-*' | head -1)
-if [ -n "$HOLD" ] && [ "$(xattr -p "$TAGATTR" "$HOLD/tagged.pdf" 2>/dev/null)" = 'opaque-red' ] \
-  && [ "$(xattr -p "$TAGATTR" "$HOLD/tagged-folder" 2>/dev/null)" = 'opaque-blue' ]; then
+if [ -n "$HOLD" ] && [ "$(read_tag "$HOLD/tagged.pdf" 2>/dev/null)" = 'opaque-red' ] \
+  && [ "$(read_tag "$HOLD/tagged-folder" 2>/dev/null)" = 'opaque-blue' ]; then
   pass "tagged file and tagged folder are in the holding folder with their tags"
 else
   fail "the holding folder is missing a tagged item or its tag"
@@ -38,14 +47,14 @@ grep -q '"status":"nothing_to_do"' <<<"$JSON" \
   || fail "second stash was not nothing_to_do: $(head -c 200 <<<"$JSON")"
 
 assert_exit 0 "pop succeeds" -- "$STASH" pop "$F"
-[ "$(xattr -p "$TAGATTR" "$F/tagged.pdf" 2>/dev/null)" = 'opaque-red' ] \
-  && [ "$(xattr -p "$TAGATTR" "$F/tagged-folder" 2>/dev/null)" = opaque-blue ] \
+[ "$(read_tag "$F/tagged.pdf" 2>/dev/null)" = 'opaque-red' ] \
+  && [ "$(read_tag "$F/tagged-folder" 2>/dev/null)" = opaque-blue ] \
   && [ -f "$F/tagged-folder/inside.txt" ] && [ -f "$F/plain.txt" ] \
   && pass "pop restored everything with the tags intact" \
   || fail "pop did not restore the tagged items intact"
 
 G="$W/json-folder"; mkdir -p "$G"
-printf 'synthetic\n' > "$G/tagged.txt"; xattr -w "$TAGATTR" 'opaque-green' "$G/tagged.txt"
+printf 'synthetic\n' > "$G/tagged.txt"; write_tag 'opaque-green' "$G/tagged.txt"
 JSON=$("$STASH" "$G" --json 2>&1) || true
 grep -q '"clear":true' <<<"$JSON" && grep -q '"held_cross_volume":0' <<<"$JSON" \
   && pass "the JSON result says clear and counts nothing held" \

@@ -1,0 +1,104 @@
+{
+  "tool": "etudes",
+  "version": "0.6.0",
+  "fixture": "etudes-0.6.0.fixture",
+  "runs_sha256": "c769c8a4e60f927a6f60db1396de230b0a15fdd23c0eec6a1567852154de38ac",
+  "env": [
+    "PATH=<scratch>/bin:/usr/bin:/bin:/usr/sbin:/sbin (bin holds a security that only refuses)",
+    "HOME=<scratch>/home",
+    "ETUDE_STATE_DIR=<scratch>/state",
+    "ETUDE_JOURNAL_KEY=<64 random hex, not recorded>",
+    "TMPDIR=<scratch>/tmp/",
+    "LANG=en_US.UTF-8",
+    "stdin closed",
+    "sandbox-exec: no file writes outside the scratch folder, no exec of /usr/bin/security"
+  ],
+  "logs": "each log is the command's output with the scratch folder's path written as <scratch>",
+  "builds": {
+    "after": {
+      "ref": "HEAD",
+      "rev": "bb9c6ab12cfaff9216958a47ae9af75d9e39bf44",
+      "commit": "bb9c6ab",
+      "tag": null,
+      "build": "cargo build --release --locked -p etudes-cli",
+      "version_output": "etudes 0.6.0",
+      "sha256": "b20ff4ec2dc66b44ef3fb86f0b0b67c984611241b5a141ddb2f4dbe0c0e3f55e"
+    }
+  },
+  "sides": {
+    "after": {
+      "listing_before": [
+        "desk/",
+        "desk/doc1.txt",
+        "desk/doc2.txt",
+        "desk/doc3.txt",
+        "photos.zip",
+        "tools-list.jsonl"
+      ],
+      "runs": [
+        {
+          "command": "etudes unpack photos.zip",
+          "exit": 0,
+          "log": "after-1.txt",
+          "sha256": "a1b742934aa43d57c569dce283cbccb869dc8ca00afcdfed7b536f5f38dd9383"
+        },
+        {
+          "command": "etudes stash desk",
+          "exit": 0,
+          "log": "after-2.txt",
+          "sha256": "0f97f508bed73913d8637f0eb8367c82ad9a452cba60d57b6043147d3f85897b"
+        },
+        {
+          "command": "etudes pack desk",
+          "exit": 0,
+          "log": "after-3.txt",
+          "sha256": "e225afb620030d82b545759612f851fc7dacc09011bb66f30eff92693c060663"
+        },
+        {
+          "command": "etudes history",
+          "exit": 0,
+          "log": "after-4.txt",
+          "sha256": "89f3e6884343854db383b5b2d827d6b1542ac003b9dbe1aa76d91e911e85f199"
+        },
+        {
+          "command": "etudes undo",
+          "exit": 0,
+          "log": "after-5.txt",
+          "sha256": "b6fca939f3f9bcfac389d7a2f97be9f4ef2e9fa2d75f45ed923b55209afafd09"
+        },
+        {
+          "command": "etudes undo 1796269327249157000-17314-0-c002daca20f784d8",
+          "exit": 0,
+          "log": "after-6.txt",
+          "sha256": "5b74913359deb0d2fa35046153a6b7563b8070d735622c213a1ab31fa7064bdf"
+        },
+        {
+          "command": "etudes mcp < tools-list.jsonl",
+          "exit": 0,
+          "log": "after-7.txt",
+          "sha256": "234190a5041b10306063a79b01a9f4c48c055672226787338cbf8b01a98ec5fd"
+        }
+      ],
+      "result_files": [
+        "doc1.txt",
+        "doc2.txt",
+        "doc3.txt"
+      ],
+      "listing_after": [
+        "desk/",
+        "desk/.stash-0-stash-17321-1796269327275504000/",
+        "desk/.stash-0-stash-17321-1796269327275504000/doc1.txt",
+        "desk/.stash-0-stash-17321-1796269327275504000/doc2.txt",
+        "desk/.stash-0-stash-17321-1796269327275504000/doc3.txt",
+        "photos.zip",
+        "tools-list.jsonl"
+      ]
+    }
+  },
+  "next": {
+    "command": "etudes history",
+    "exit": 0,
+    "log": "next.txt",
+    "sha256": "822e8e0323481644bdadc54af8d3719f0e7a7c69fde83ae0bfb9e8e3bc8c13f3"
+  }
+}

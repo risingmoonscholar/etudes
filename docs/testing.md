@@ -2,13 +2,13 @@
 
 Back to the [README](../README.md).
 
-## Check the claims in a minute
+## Run the tests
 
-Every étude ships the same two witnesses. Neither is a promise; both are
-commands you can run.
+The workspace tests cover sweep, stash, unpack, pack and the multi-call
+`etudes` binary. Run the suite and its network-denial check with these commands.
 
 ```sh
-cargo test --all                # 933 tests
+cargo test --all                # 1344 tests
 scripts/no-network-test.sh      # all but the process-control test under socket denial
 ```
 
@@ -20,17 +20,91 @@ the script runs it separately outside denial. That witness makes no network
 calls. Two more tests are skipped there: one runs stash with no key, and the
 other checks the no-key helper on a harmless program. Both set up their own
 keychain block, which cannot be set up inside another one; the keychain run
-covers them. The denied suite witnesses that its exercised
-code paths open no sockets; it does not exercise the `security`, `unzip`, `gunzip`, or `tar`
-subprocess call sites.
+covers them. The denied suite checks the code paths these fixtures exercise. A pass
+does not establish what an untested invocation of a system tool can do.
 
-It uses `sandbox-exec`, so it is macOS like everything else here. Run it
-anywhere else and it exits `2` saying the claim cannot be made on this host,
-rather than passing. A witness that quietly passes where it cannot observe
-anything is worse than no witness.
+On macOS it uses `sandbox-exec`. On Linux it uses
+`unshare --user --map-current-user --net` (`unshare(1)`, `user_namespaces(7)`,
+`network_namespaces(7)`), creating an unprivileged user namespace first so
+`CLONE_NEWNET` succeeds with an isolated empty network stack while keeping the
+caller's real non-root UID/GID (unlike `unshare -rn`, which maps to UID 0 and
+would trip the root guard and `CAP_DAC_OVERRIDE`). On Ubuntu 24.04 and similar
+kernels where AppArmor restricts unprivileged user namespaces by default
+(`kernel.apparmor_restrict_unprivileged_userns=1`), or inside containers whose
+seccomp profile blocks `unshare(2)`, the script exits `2` saying the claim
+cannot be made on this host, rather than passing. A witness that quietly passes
+where it cannot observe anything is worse than no witness.
 
-Beyond that, `etude-core` has **zero dependencies**, asserted by a test. There is no third-party code in the path that decides what happens
-to your files.
+The `etude-core` library declares **zero dependencies** for its classification
+and planning code. The tests use the workspace fixture generator.
+
+### Linux stress fixtures
+
+Run `stress/run.sh` as an ordinary user. To require the lock scenarios in CI,
+give that user `CAP_LINUX_IMMUTABLE` on a filesystem supporting `chattr +i`,
+install `chattr` and `lsattr`, and set `ETUDE_REQUIRE_LINUX_IMMUTABLE_TESTS=1`.
+The suite sets and clears the flag on a scratch file first. A failed probe
+fails a required run. On an unprovisioned host the affected checks are
+unproven. The tools inspect immutable flags and print commands for identifying
+locked items. [chattr(1)](https://man7.org/linux/man-pages/man1/chattr.1.html),
+[lsattr(1)](https://man7.org/linux/man-pages/man1/lsattr.1.html),
+[statx(2)](https://man7.org/linux/man-pages/man2/statx.2.html).
+
+The collision fixtures check whether a second spelling resolves to the
+first file in the scratch tree. When both names can coexist, apply must
+move both payloads under their exact names and undo must restore both.
+Case folding can be configured per directory on ext4. The non-UTF-8
+fixture uses an actual filename where the filesystem permits its bytes.
+[ext4(5)](https://man7.org/linux/man-pages/man5/ext4.5.html),
+[pathname(7)](https://man7.org/linux/man-pages/man7/pathname.7.html).
+
+Finder scenarios record native Finder checks as unproven on Linux. They
+also plant ordinary `user.*` attributes to check metadata-only planning
+and preservation across moves. System-folder message checks use `/etc`.
+[xattr(7)](https://man7.org/linux/man-pages/man7/xattr.7.html),
+[hier(7)](https://man7.org/linux/man-pages/man7/hier.7.html).
+
+Size, inode, permission and modification-time fixtures use the same
+metadata fields on both systems. The unusual-name fixture accounts for the
+inherited umask on Linux, and scale measurements use a monotonic clock.
+[inode(7)](https://man7.org/linux/man-pages/man7/inode.7.html),
+[mkdir(2)](https://man7.org/linux/man-pages/man2/mkdir.2.html),
+[utimensat(2)](https://man7.org/linux/man-pages/man2/utimensat.2.html),
+[clock_gettime(2)](https://man7.org/linux/man-pages/man2/clock_gettime.2.html).
+
+The concurrent undo and pop scenarios read the kernel's process state to
+confirm the first process is stopped partway through restoration before
+checking the second process. [proc_pid_status(5)](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html),
+[flock(2)](https://man7.org/linux/man-pages/man2/flock.2.html).
+
+### Linux cross-filesystem moves
+
+Both Ubuntu CI jobs mount a second filesystem and require the selection test
+to run. They run the suite with umask 0002. The group and ENOSPC tests need
+additional provisioning.
+
+| Variable | Value to supply in a provisioned CI job |
+| --- | --- |
+| `ETUDE_TEST_SECOND_FS` | A writable second filesystem outside refused system roots, e.g. `/mnt/other` with Docker's `--tmpfs /mnt/other:rw,size=32m,mode=1777`. The selection test checks the device numbers and runs stash and pop. |
+| `ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS` | `1` to make an unusable default second filesystem fail the selection test. An explicitly configured second filesystem also makes setup failure fatal. |
+| `ETUDE_TEST_SECOND_GID` | A supplementary group different from the primary group. For example, run as `--user 1000:1000 --group-add 1001` and supply `1001`. This exercises actual ownership, setgid inheritance and interruption. |
+| `ETUDE_TEST_SMALL_TMPFS` | A dedicated writable tmpfs smaller than 12 MiB for the ENOSPC test, e.g. `/mnt/small` with `--tmpfs /mnt/small:rw,size=4m,mode=1777`. |
+
+Run as UID 1000 and export the values above. Run `cargo test --all`, then
+`cargo test -p etude-core --lib apply::linux::tests -- --ignored` to include
+the provisioned tests. The crash tests set `ETUDE_TEST_KILL_COPY_IN` and
+`ETUDE_TEST_NAMED_COPY_IN` only for their child processes.
+
+For the FAT recovery check, mount a fresh vfat or exFAT volume at the only
+entry in a disposable, writable test folder. Supply its mount path and the
+directory containing the Linux binaries to
+`python3 scripts/test-linux-move-recovery.py MOUNT BIN_DIR`. The test runs
+both tools as the current unprivileged user. It stops the real move process
+with SIGKILL at file sync, publication and source unlink, then runs the
+ordinary restore commands. Use mount options `uid=1000,gid=1000` and run
+once each with `umask=0002` and `umask=0000`. Also run with
+`fmask=0133,dmask=0022` to verify that a Unix executable held on the mount
+regains mode 0755 and that a read-only file can be restored to the mount.
 
 ## Tests never use your keychain
 
@@ -55,26 +129,28 @@ contain this check.
 
 The fixture generator builds a deliberately adversarial tree: tax forms,
 medical records, an identity document, a filename containing a tab, a 200-character
-filename, symlinks that point outside the directory. No real file of yours is
-read during development or testing.
+filename, symlinks that point outside the directory. The generator supplies its own file contents.
 
 ```sh
 cargo run -p fixtures --bin mkfx -- /tmp/demo
 cargo run -p sweep-cli --bin sweep -- /tmp/demo
+cargo run -p etudes-cli --bin etudes -- pack /tmp/demo --dry-run
 # stash keeps an undo journal, so it needs a journal key (see above)
 export ETUDE_JOURNAL_KEY="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 cargo run -p stash-cli --bin stash -- /tmp/demo --for 3d
 ```
 
-## What is broken
+The pack dry run exits 2 with `secrets_found`. The fixture includes a file
+named `.ssh/id_rsa` and a PEM private-key header in `notes-d.txt`.
 
-I wrote an adversarial harness and pointed it at my own tools: 95 scenarios
-covering macOS filesystem hazards, crashes mid-apply, races between plan and
+## Filesystem stress tests
+
+The stress harness runs 103 scenarios covering macOS filesystem hazards, crashes mid-apply, races between plan and
 apply, exact item-cap boundaries, and real disk images for full, read-only and
 case-sensitive volumes.
 
 ```sh
-bash stress/run.sh        # 95 scenarios
+bash stress/run.sh        # 103 scenarios
 ```
 
 Every failed assertion is actionable. Timing is recorded as a measurement, but
@@ -111,11 +187,13 @@ Runs with only unproven assertions exit 2; a run with no assertions fails.
 ```
 crates/
   etude-core/    scan, plan, apply, journal-first undo, zero dependencies
-  etude-keep/    journal encryption (XChaCha20-Poly1305, keychain or supplied key)
+  etude-keep/    journal encryption (XChaCha20-Poly1305, supplied, local or keychain key)
   etude-read/    content inspection, mlock'd, zeroed, never persisted
   etude-cli-support/ the progress layer, result envelope, refusal codes and contracts shared by the CLIs
   sweep-cli/     bin: sweep
   stash-cli/     bin: stash
-  unpack-cli/    bin: unpack, dispatches to system tools, parses nothing
-  fixtures/      synthetic adversarial trees; no real file is read in testing
+  unpack-cli/    bin: unpack, checks archive members and runs system extractors
+  pack-cli/      bin: pack, writes tar and gzip-compressed tar archives
+  etudes-cli/    bin: etudes, runs the four tools, history, undo, proposer and MCP
+  fixtures/      builds synthetic adversarial trees
 ```

@@ -329,6 +329,10 @@ impl TreeSnapshot {
                 || is_hidden(&name)
                 || never_enter(&name)
                 || is_refused_system_location(&absolute)
+                || !matches!(
+                    check_lock_entry(&absolute, metadata),
+                    Ok(LockState::Unlocked | LockState::NotInspectable)
+                )
             {
                 continue;
             }
@@ -336,7 +340,7 @@ impl TreeSnapshot {
             let inflight = IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix));
-            let bundle = name_matches(&name, BUNDLE_MARKERS);
+            let bundle = name_matches(&name, BUNDLE_MARKERS) || is_document_package(&name);
             let document_probe = !named_package && !bundle && !inflight;
             let project_probe = self.whole_units
                 || (!named_package && !inflight && !bundle && !os_says_package(&absolute));
@@ -468,6 +472,13 @@ const PACKAGE_SUFFIXES: &[&str] = &[
     ".xcodeproj",
     ".playground",
 ];
+
+/// Apple iWork document formats that macOS can store as directory packages
+/// rather than single files. Checked ONLY on directories so that regular files
+/// (`server.key`, single-file `note.pages`, `budget.numbers`) keep their normal
+/// file handling (credential refusal for `.key`, Documents/Data for single-file
+/// `.pages`/`.numbers`).
+const DOCUMENT_PACKAGE_SUFFIXES: &[&str] = &[".pages", ".numbers", ".key"];
 
 /// Suffixes a downloader writes while a transfer is still running.
 ///
@@ -682,11 +693,13 @@ fn project_marker_in(dir: &Path) -> Result<Option<String>, Unreadable> {
 struct DocumentScope {
     marker: Option<String>,
     unreadable: bool,
+    locked_sibling: bool,
 }
 
 impl DocumentScope {
     fn merge(&mut self, other: Self) {
         self.unreadable |= other.unreadable;
+        self.locked_sibling |= other.locked_sibling;
         if let Some(marker) = other.marker
             && self.marker.as_ref().is_none_or(|old| marker < *old)
         {
@@ -711,10 +724,7 @@ fn check_access(path: &Path, meta: &fs::Metadata) -> Result<(), Unreadable> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            #[cfg(target_os = "macos")]
-            options.custom_flags(0x100 | 0x4); // O_NOFOLLOW | O_NONBLOCK
-            #[cfg(not(target_os = "macos"))]
-            options.custom_flags(0x20000 | 0x800); // O_NOFOLLOW | O_NONBLOCK
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
         }
         observe_read("file_open", options.open(path)).map_err(|_| Unreadable)?;
     }
@@ -758,10 +768,12 @@ fn document_scope(root: &Path, dir: &Path) -> DocumentScope {
         Ok(marker) => DocumentScope {
             marker,
             unreadable: false,
+            locked_sibling: false,
         },
         Err(Unreadable) => DocumentScope {
             marker: None,
             unreadable: true,
+            locked_sibling: false,
         },
     }
 }
@@ -783,11 +795,25 @@ fn member_document_scope(root: &Path, dir: &Path) -> DocumentScope {
             && entry.file_type().map(|kind| kind.is_dir()).unwrap_or(true)
             && !is_package(&name)
             && !name_matches(&name, BUNDLE_MARKERS)
+            && !is_document_package(&name)
             && !IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
         {
-            scope.merge(document_scope(root, &entry.path()));
+            let child = entry.path();
+            match check_lock_at(&child) {
+                Ok(LockState::Unlocked | LockState::NotInspectable) => {
+                    scope.merge(document_scope(root, &child));
+                }
+                Ok(LockState::Locked(_)) => {
+                    // Never enter a locked folder; hold only direct sibling
+                    // reference-family assets in this parent scope.
+                    scope.locked_sibling = true;
+                }
+                Ok(LockState::Unknown) | Err(_) => {
+                    scope.unreadable = true;
+                }
+            }
         }
     }
     scope
@@ -800,7 +826,7 @@ fn reference_file(e: &Entry) -> bool {
 }
 
 fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentScope) {
-    if scope.marker.is_none() && !scope.unreadable {
+    if scope.marker.is_none() && !scope.unreadable && !scope.locked_sibling {
         return;
     }
     let candidates = out.entries.split_off(start);
@@ -810,7 +836,9 @@ fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentS
         let link = observe_read("metadata", fs::symlink_metadata(&e.path))
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(true);
-        if document || nested || e.is_dir || link || reference_file(&e) {
+        if (scope.marker.is_some() || scope.unreadable)
+            && (document || nested || e.is_dir || link || reference_file(&e))
+        {
             if scope.unreadable {
                 out.skipped_unreadable += 1;
             } else {
@@ -821,6 +849,17 @@ fn hold_scope(out: &mut ScanOutcome, start: usize, dir: &Path, scope: &DocumentS
                 };
                 out.project_holds.push((e.path, reason));
             }
+        } else if scope.locked_sibling && !nested && (document || reference_file(&e)) {
+            // Narrow hold for a locked sibling folder: hold only direct
+            // document-referenceable assets in the locked folder's parent
+            // scope, with their own reason (never marking unrelated nested
+            // candidates like PDFs in ordinary sibling directories unreadable).
+            let reason = if document {
+                crate::Untouched::ProjectDocument
+            } else {
+                crate::Untouched::NearLockedFolder
+            };
+            out.project_holds.push((e.path, reason));
         } else {
             out.entries.push(e);
         }
@@ -939,10 +978,50 @@ pub enum ScanError {
     Io(io::Error),
 }
 
-/// Whether the file or folder at `path` is locked. A missing or unreadable path
-/// counts as not locked. Moving a locked item gives EPERM.
+/// Mechanism enforcing an OS-level immutable or append-only lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockKind {
+    /// Generic macOS flags (`UF_IMMUTABLE` / `SF_IMMUTABLE`, cleared via
+    /// Finder / `chflags`) or Linux inode flags (`FS_IMMUTABLE_FL` /
+    /// `FS_APPEND_FL`, cleared via `sudo chattr`).
+    Standard,
+    /// Linux `vfat`/`msdos` DOS system attribute (`ATTR_SYS`) enforced as
+    /// `S_IMMUTABLE` by the `-o sys_immutable` mount option (inspected/cleared
+    /// via `fatattr` / `sudo fatattr -s`, or by remounting without
+    /// `sys_immutable`).
+    FatSysImmutable,
+}
+
+/// Outcome of querying whether an entry carries an OS-level lock flag.
+///
+/// Guiding rule: return [`LockState::Unknown`] **only** when the filesystem
+/// CAN enforce an immutable or append-only lock that we cannot read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockState {
+    /// Confirmed locked by flag, carrying the mechanism so advice names the
+    /// right tool (`chflags` / `chattr` vs `fatattr`).
+    Locked(LockKind),
+    /// Confirmed not locked (attributes clear, FAT `ATTR_SYS` clear or mount
+    /// lacks `sys_immutable`, kernel source has no path setting `S_IMMUTABLE`/
+    /// `S_APPEND`, or entry is not a regular file/directory).
+    Unlocked,
+    /// Network, FUSE (without `FS_IOC_GETFLAGS`), or host-shared volume where
+    /// the server or daemon enforces locks we cannot locally inspect. Callers
+    /// let items proceed and rely on move-time errors plus journal rollback.
+    NotInspectable,
+    /// Flag state could not be determined on a filesystem that CAN enforce an
+    /// immutable or append-only lock (e.g. a denied or blocked read on Linux,
+    /// unverified FAT mountinfo, or unknown filesystem). Callers must not
+    /// treat this as provably unlocked.
+    Unknown,
+}
+
+/// Whether the file or folder at `path` is confirmed locked. Missing or
+/// unreadable paths return `false` here; callers that decide whether to move
+/// or descend must use [`check_lock_at`] so unknown states are never assumed
+/// unlocked.
 pub fn is_locked(path: &Path) -> bool {
-    is_locked_at(path).unwrap_or(false)
+    matches!(check_lock_at(path), Ok(LockState::Locked(_)))
 }
 
 /// How many entries the count below reads before it stops. It only decides a
@@ -979,11 +1058,16 @@ pub fn downloads_in_progress<'a>(items: impl IntoIterator<Item = &'a PathBuf>) -
 }
 
 /// What a person can do about a denied read, by the errno that denied it. macOS
-/// privacy protection gives EPERM, and file modes give EACCES. The settings path
-/// is from Apple's "Control access to files and folders on Mac". A denied move
-/// has one more cause; see `problems::move_denied_advice` in etude-cli-support.
+/// privacy protection gives EPERM, and file modes give EACCES. On Linux, EPERM
+/// can come from immutable/append-only attributes or security policy. A denied
+/// move has one more cause; see `problems::move_denied_advice` in etude-cli-support.
 pub fn permission_advice(error: &io::Error) -> Option<&'static str> {
     match error.raw_os_error() {
+        #[cfg(target_os = "linux")]
+        Some(1) => Some(
+            "Check file attributes with `lsattr` and permissions with `ls -ld`, then run this again.",
+        ),
+        #[cfg(not(target_os = "linux"))]
         Some(1) => Some(
             "macOS may be blocking the app running this command. Check System Settings > \
              Privacy & Security > Files & Folders for that app, then run this again.",
@@ -1076,9 +1160,10 @@ impl std::fmt::Display for ScanError {
                 "refused: {} is inside a cloud-synced folder; pass --allow-sync to override",
                 crate::redact::path(p)
             ),
-            ScanError::RefusedRunningAsRoot => {
-                write!(f, "refused: will not run as root")
-            }
+            ScanError::RefusedRunningAsRoot => write!(
+                f,
+                "refused: will not run as root. To allow it, for example in a container, set ETUDE_ALLOW_ROOT=1; system folders stay refused"
+            ),
             ScanError::TooManyEntries { found, cap } => {
                 write!(f, "refused: {found} items exceeds the {cap} item cap")
             }
@@ -1112,6 +1197,9 @@ pub struct ScanOutcome {
     /// How many of those carry the system flag (`schg`), which only an
     /// administrator can clear. They need a different step.
     pub locked_system: usize,
+    /// How many of those are Linux FAT `ATTR_SYS` + `sys_immutable` locks,
+    /// which need `fatattr` / remount advice instead of `lsattr`/`chattr`.
+    pub locked_fat: usize,
     /// Entries refused by POLICY: a credential/noise directory by name
     /// (`.ssh`, `node_modules`, ...) or an absolute system location
     /// (`/System`, `~/Library`, ...). sweep could have looked and chose not
@@ -1229,12 +1317,24 @@ impl MemberEligibility {
                         && !is_hidden(&name)
                         && !never_enter(&name)
                         && !is_package(&name)
+                        && !is_document_package(&name)
                         && !name_matches(&name, BUNDLE_MARKERS)
                         && !IN_FLIGHT_SUFFIXES
                             .iter()
                             .any(|suffix| name.to_ascii_lowercase().ends_with(suffix))
                         && !os_says_package(dir);
-                    structural && matches!(root_marker_in(dir), Ok(None))
+                    // A locked folder is held whole, like the scan, which
+                    // never enters one. The kernel only guards a locked
+                    // folder's own entries, so a member deeper inside could
+                    // otherwise be renamed out of an unlocked subfolder.
+                    // Anything but a confirmed or uninspectable-but-unlocked
+                    // state holds it.
+                    let unlocked = dir == boundary
+                        || matches!(
+                            check_lock_at(dir),
+                            Ok(LockState::Unlocked | LockState::NotInspectable)
+                        );
+                    structural && unlocked && matches!(root_marker_in(dir), Ok(None))
                 });
             if !safe {
                 return Err(io::Error::other(
@@ -1245,14 +1345,21 @@ impl MemberEligibility {
                 .scopes
                 .entry(dir.to_path_buf())
                 .or_insert_with(|| member_document_scope(boundary, dir));
-            if (scope.marker.is_some() || scope.unreadable)
+            let held_by_doc = (scope.marker.is_some() || scope.unreadable)
                 && (path.parent() != Some(dir)
                     || e.is_dir
                     || reference_file(&e)
-                    || is_document_marker(&e.name))
-            {
+                    || is_document_marker(&e.name));
+            let held_by_locked_sibling = scope.locked_sibling
+                && path.parent() == Some(dir)
+                && (reference_file(&e) || is_document_marker(&e.name));
+            if held_by_doc || held_by_locked_sibling {
                 return Err(io::Error::other(
-                    "plan member is held by a project document; replan required",
+                    if held_by_locked_sibling && !held_by_doc {
+                        "plan member is beside a locked folder whose documents may reference it; replan required"
+                    } else {
+                        "plan member is held by a project document; replan required"
+                    },
                 ));
             }
             if dir == boundary {
@@ -1282,9 +1389,14 @@ pub fn sync_marker(path: &Path) -> Option<&'static str> {
     SYNC_MARKERS.iter().copied().find(|m| s.contains(m))
 }
 
-fn is_package(name: &str) -> bool {
+pub(crate) fn is_package(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
+}
+
+pub(crate) fn is_document_package(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    DOCUMENT_PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
 /// Is this directory a package, asked of the OS?
@@ -1299,18 +1411,156 @@ fn is_package(name: &str) -> bool {
 /// floor; this widens coverage on machines that have the apps. Swapping the
 /// list for this would fail open exactly where the user is least likely to
 /// notice: a video project on a machine without the editor.
+///
+/// Asked of LaunchServices through `kCFURLIsPackageKey`, not of Spotlight.
+/// The first version ran `mdls`, which reads the Spotlight store: a folder
+/// Spotlight has not imported yet -- every folder an AirDrop, an unzip or a
+/// test fixture made a moment ago, and every folder on a Mac with indexing
+/// off -- answered "could not find", and sweep walked INTO an `Example.pages`
+/// and listed its `index.xml` as a loose file. Measured on a Mac without
+/// Pages installed: LaunchServices still knows `.pages` is a package (the
+/// system declares the iWork types), so the answer never needed the index.
+/// `mdls` stays only as the fallback for a CoreFoundation call that fails.
 #[cfg(target_os = "macos")]
 fn os_says_package(path: &Path) -> bool {
-    use std::process::Command;
-    Command::new("mdls")
-        .args(["-name", "kMDItemContentTypeTree", "-raw"])
-        .arg(path)
+    match macos_package::is_package(path) {
+        Some(answer) => answer,
+        None => mdls_says_package(path),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn mdls_command(path: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("/usr/bin/mdls");
+    command.env_clear();
+    command.env("PATH", "/usr/bin:/bin:/run/current-system/sw/bin");
+    command.env("LC_ALL", "C");
+    command
+        .args(["-name", "kMDItemContentTypeTree", "-raw", "--"])
+        .arg(path);
+    command
+}
+
+#[cfg(target_os = "macos")]
+fn mdls_says_package(path: &Path) -> bool {
+    mdls_command(path)
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("com.apple.package"))
         .unwrap_or(false)
 }
 
+#[cfg(all(test, target_os = "macos"))]
+#[test]
+fn mdls_fallback_uses_fixed_path_and_fixed_environment() {
+    use std::ffi::OsStr;
+    let cmd = mdls_command(Path::new("/tmp/-weird.pages"));
+    assert_eq!(cmd.get_program(), OsStr::new("/usr/bin/mdls"));
+    assert_eq!(
+        cmd.get_args().collect::<Vec<_>>(),
+        vec![
+            OsStr::new("-name"),
+            OsStr::new("kMDItemContentTypeTree"),
+            OsStr::new("-raw"),
+            OsStr::new("--"),
+            OsStr::new("/tmp/-weird.pages"),
+        ]
+    );
+    let envs: Vec<(&OsStr, Option<&OsStr>)> = cmd.get_envs().collect();
+    assert_eq!(envs.len(), 2, "unexpected mdls envs: {envs:?}");
+    assert!(envs.contains(&(
+        OsStr::new("PATH"),
+        Some(OsStr::new("/usr/bin:/bin:/run/current-system/sw/bin"))
+    )));
+    assert!(envs.contains(&(OsStr::new("LC_ALL"), Some(OsStr::new("C")))));
+}
+
+#[cfg(target_os = "macos")]
+mod macos_package {
+    use std::ffi::c_void;
+    use std::os::raw::c_uchar;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    type CFIndex = isize;
+    type CFTypeRef = *const c_void;
+    type CFStringRef = *const c_void;
+    type CFURLRef = *const c_void;
+    type CFAllocatorRef = *const c_void;
+    type CFErrorRef = *mut c_void;
+    type Boolean = c_uchar;
+
+    #[link(name = "CoreFoundation", kind = "framework")]
+    unsafe extern "C" {
+        static kCFURLIsPackageKey: CFStringRef;
+        fn CFURLCreateFromFileSystemRepresentation(
+            alloc: CFAllocatorRef,
+            buffer: *const c_uchar,
+            buf_len: CFIndex,
+            is_directory: Boolean,
+        ) -> CFURLRef;
+        fn CFURLCopyResourcePropertyForKey(
+            url: CFURLRef,
+            key: CFStringRef,
+            property_value_type_ref_ptr: *mut CFTypeRef,
+            error: *mut CFErrorRef,
+        ) -> Boolean;
+        fn CFBooleanGetTypeID() -> usize;
+        fn CFGetTypeID(cf: CFTypeRef) -> usize;
+        fn CFBooleanGetValue(boolean: CFTypeRef) -> Boolean;
+        fn CFRelease(cf: CFTypeRef);
+    }
+
+    /// `Some(answer)` from LaunchServices, or `None` when the question could
+    /// not be asked (the caller falls back rather than guessing).
+    pub fn is_package(path: &Path) -> Option<bool> {
+        let bytes = path.as_os_str().as_bytes();
+        // SAFETY: every pointer handed to CF is valid for the call; every
+        // non-null CF object created or copied here is released exactly once
+        // on every path, and the value is type-checked before it is read.
+        unsafe {
+            let url = CFURLCreateFromFileSystemRepresentation(
+                std::ptr::null(),
+                bytes.as_ptr(),
+                bytes.len() as CFIndex,
+                1,
+            );
+            if url.is_null() {
+                return None;
+            }
+            let mut value: CFTypeRef = std::ptr::null();
+            let mut error: CFErrorRef = std::ptr::null_mut();
+            let ok =
+                CFURLCopyResourcePropertyForKey(url, kCFURLIsPackageKey, &mut value, &mut error);
+            CFRelease(url);
+            if !error.is_null() {
+                CFRelease(error as CFTypeRef);
+            }
+            if ok == 0 || value.is_null() {
+                if !value.is_null() {
+                    CFRelease(value);
+                }
+                return None;
+            }
+            let answer = if CFGetTypeID(value) == CFBooleanGetTypeID() {
+                Some(CFBooleanGetValue(value) != 0)
+            } else {
+                None
+            };
+            CFRelease(value);
+            answer
+        }
+    }
+}
+
+/// Linux has no OS-level directory-package registry analogous to macOS
+/// LaunchServices (`kCFURLIsPackageKey` / `com.apple.package`): desktop apps
+/// and document containers are single files (ELF, AppImage, OpenDocument ZIP)
+/// rather than opaque directory bundles. `mdls` is never compiled or spawned
+/// on Linux. Suffix rules (`PACKAGE_SUFFIXES`, `DOCUMENT_PACKAGE_SUFFIXES`,
+/// `BUNDLE_MARKERS`) still hold copied macOS bundles and iWork directory
+/// packages (e.g. `Foo.app`, `Track.logicx`, `Report.pages/`, `Budget.numbers/`,
+/// `Deck.key/`) whole.
 #[cfg(not(target_os = "macos"))]
 fn os_says_package(_path: &Path) -> bool {
     false
@@ -1320,37 +1570,90 @@ fn is_hidden(name: &str) -> bool {
     name.starts_with('.')
 }
 
+/// Per-volume top-directory trash `<topdir>/.Trash-<uid>` from the FreeDesktop
+/// Trash Specification 1.0 (<https://specifications.freedesktop.org/trash/1.0/>,
+/// section "Trash directories" (2)), where `<uid>` is a numeric user ID.
+/// Matched case-insensitively so FAT/exFAT removable volumes are covered too.
+/// (`<topdir>/.Trash/<uid>` from section (1) is already covered by `.Trash` in
+/// `NEVER_ENTER`.)
+#[cfg(any(target_os = "linux", test))]
+fn is_freedesktop_volume_trash_name(name: &str) -> bool {
+    let Some(prefix) = name.as_bytes().get(..7) else {
+        return false;
+    };
+    if !prefix.eq_ignore_ascii_case(b".trash-") {
+        return false;
+    }
+    let uid = &name[7..];
+    !uid.is_empty() && uid.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn never_enter(name: &str) -> bool {
-    NEVER_ENTER.iter().any(|d| d.eq_ignore_ascii_case(name))
+    let common = NEVER_ENTER.iter().any(|d| d.eq_ignore_ascii_case(name));
+    #[cfg(target_os = "linux")]
+    {
+        common || is_freedesktop_volume_trash_name(name)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        common
+    }
 }
 
 /// Absolute system roots refused outright, regardless of `$HOME`. `/Library`
 /// is the system-wide counterpart to `$HOME/Library` (LaunchDaemons, root-
 /// owned Application Support, etc.). It is a different directory from any
 /// user's home Library, but no less sensitive.
+#[cfg(not(target_os = "linux"))]
 const SYSTEM_ROOTS: &[&str] = &["/System", "/Applications", "/Library"];
+/// The directories the system owns, from the Filesystem Hierarchy Standard
+/// 3.0 (https://refspecs.linuxfoundation.org/FHS_3.0/fhs-3.0.txt), section 3.2
+/// "Requirements" and 3.3 "Specific Options" for the root filesystem, and
+/// 6.1.5 and 6.1.7 for Linux's /proc and /sys. lib<qual> (3.10) covers the
+/// /lib32, /lib64 and /libx32 forms. Left open, because they hold people's
+/// and agents' own files: /home, /root, /tmp, /srv, /mnt and /media.
+#[cfg(target_os = "linux")]
+const SYSTEM_ROOTS: &[&str] = &[
+    "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/opt", "/proc",
+    "/run", "/sbin", "/sys", "/usr", "/var",
+];
 
-/// Whether `path` is a system location that is never organised.
-///
-/// This deliberately does NOT consult `$HOME`. An earlier version did, and it
-/// meant a wrong `HOME` silently unprotected the real `~/Library`. The
-/// environment became a safety input. It failed open. There is no way to
-/// validate `HOME` from inside the process, so the honest fix is not to need it.
-///
-/// The rule instead: a `Library` component is refused wherever it appears,
-/// unless it is immediately followed by `Mobile Documents`. That pair is
-/// unmistakably iCloud Drive, which is user documents that Apple happens to
-/// store under Library, and it identifies itself without anyone having to say
-/// where home is.
-///
-/// The cost is that a folder of your own named `Library` is refused, which is
-/// what happened before this was ever split apart. Refusing to organise a
-/// folder is a small harm; organising `~/Library` because an environment
-/// variable lied is not.
-fn is_refused_system_location(path: &Path) -> bool {
-    if SYSTEM_ROOTS.iter().any(|r| path.starts_with(r)) {
-        return true;
+/// Whether this process may organise files while running as root. Root is
+/// refused unless the person says otherwise with ETUDE_ALLOW_ROOT=1: a
+/// container or agent sandbox often runs as root and nothing else. The
+/// variable only lifts this one refusal; every system location above is
+/// refused for root exactly as for anyone else, and the check never reads
+/// HOME or any other variable to decide what is protected.
+pub fn root_refused(uid: u32, allow_root: Option<&std::ffi::OsStr>) -> bool {
+    uid == 0 && allow_root != Some(std::ffi::OsStr::new("1"))
+}
+
+#[cfg(unix)]
+fn refuse_root() -> Result<(), ScanError> {
+    // SAFETY: getuid reads a process property and takes no pointers.
+    let uid = unsafe { libc_getuid() };
+    if root_refused(uid, std::env::var_os("ETUDE_ALLOW_ROOT").as_deref()) {
+        return Err(ScanError::RefusedRunningAsRoot);
     }
+    Ok(())
+}
+
+/// Home trash directory from the FreeDesktop Trash Specification 1.0
+/// (<https://specifications.freedesktop.org/trash/1.0/>, section "Trash
+/// directories"): `$XDG_DATA_HOME/Trash`, defaulting to
+/// `$HOME/.local/share/Trash` when `$XDG_DATA_HOME` is unset, empty, or
+/// relative (XDG Base Directory Specification v0.8,
+/// <https://specifications.freedesktop.org/basedir-spec/0.8/>).
+///
+/// The default `.local/share/Trash` consecutive component sequence is also
+/// matched fail-closed regardless of `$HOME` or `$XDG_DATA_HOME`, so an unset
+/// or redirected environment variable cannot expose a user's default Trash.
+#[cfg(any(target_os = "linux", test))]
+fn is_freedesktop_home_trash_with(
+    path: &Path,
+    xdg_data_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
+) -> bool {
     let comps: Vec<_> = path
         .components()
         .filter_map(|c| match c {
@@ -1358,15 +1661,93 @@ fn is_refused_system_location(path: &Path) -> bool {
             _ => None,
         })
         .collect();
-    for (i, c) in comps.iter().enumerate() {
-        if c.eq_ignore_ascii_case("Library") {
-            let is_icloud = comps
-                .get(i + 1)
-                .is_some_and(|n| n.eq_ignore_ascii_case("Mobile Documents"));
-            if !is_icloud {
-                return true;
+    if comps
+        .windows(3)
+        .any(|w| w[0] == ".local" && w[1] == "share" && w[2] == "Trash")
+    {
+        return true;
+    }
+    let matches_trash_dir = |base: &Path| {
+        let trash = base.join("Trash");
+        if path.starts_with(&trash) {
+            return true;
+        }
+        if let Ok(canon_base) = fs::canonicalize(base)
+            && path.starts_with(canon_base.join("Trash"))
+        {
+            return true;
+        }
+        false
+    };
+    if let Some(xdg) = xdg_data_home
+        && !xdg.is_empty()
+    {
+        let base = Path::new(xdg);
+        if base.is_absolute() && matches_trash_dir(base) {
+            return true;
+        }
+    }
+    if let Some(home) = home
+        && !home.is_empty()
+    {
+        let base = Path::new(home).join(".local").join("share");
+        if base.is_absolute() && matches_trash_dir(&base) {
+            return true;
+        }
+    }
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn is_freedesktop_home_trash(path: &Path) -> bool {
+    is_freedesktop_home_trash_with(
+        path,
+        std::env::var_os("XDG_DATA_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
+/// Whether `path` is a system location that is never organised.
+///
+/// On macOS, a `Library` component is refused wherever it appears (without
+/// consulting `$HOME`, which could lie and fail open), unless immediately
+/// followed by `Mobile Documents` (iCloud Drive). That rule is macOS-only: on
+/// Linux, `Library` is an ordinary user folder name.
+///
+/// On Linux, FHS system roots and the FreeDesktop home trash
+/// (`$XDG_DATA_HOME/Trash`, default `~/.local/share/Trash`) are refused here;
+/// per-volume `.Trash/$uid` and `.Trash-$uid` are refused via `never_enter`.
+fn is_refused_system_location(path: &Path) -> bool {
+    // The filesystem root itself: every system folder is one level below it.
+    if path == Path::new("/") {
+        return true;
+    }
+    if SYSTEM_ROOTS.iter().any(|r| path.starts_with(r)) {
+        return true;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let comps: Vec<_> = path
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(n) => Some(n.to_string_lossy().to_string()),
+                _ => None,
+            })
+            .collect();
+        for (i, c) in comps.iter().enumerate() {
+            if c.eq_ignore_ascii_case("Library") {
+                let is_icloud = comps
+                    .get(i + 1)
+                    .is_some_and(|n| n.eq_ignore_ascii_case("Mobile Documents"));
+                if !is_icloud {
+                    return true;
+                }
             }
         }
+    }
+    #[cfg(target_os = "linux")]
+    if is_freedesktop_home_trash(path) {
+        return true;
     }
     false
 }
@@ -1392,12 +1773,20 @@ pub fn refused_location(path: &Path) -> Option<RefusedLocation> {
     if let Some(name) = names().find(|name| never_enter(name)) {
         return Some(RefusedLocation::NamedFolder(name));
     }
+    if path == Path::new("/") {
+        return Some(RefusedLocation::SystemRoot("/"));
+    }
     if let Some(root) = SYSTEM_ROOTS.iter().find(|r| path.starts_with(r)) {
         return Some(RefusedLocation::SystemRoot(root));
     }
+    #[cfg(target_os = "macos")]
     if is_refused_system_location(path) {
         let library = names().find(|name| name.eq_ignore_ascii_case("Library"))?;
         return Some(RefusedLocation::NamedFolder(library));
+    }
+    #[cfg(target_os = "linux")]
+    if is_freedesktop_home_trash(path) {
+        return Some(RefusedLocation::NamedFolder("Trash".to_owned()));
     }
     None
 }
@@ -1406,12 +1795,7 @@ pub fn refused_location(path: &Path) -> Option<RefusedLocation> {
 /// Parent aliases resolve for overlap checks; a terminal symlink remains the chosen link.
 pub fn selected_object(path: &Path) -> Result<(PathBuf, fs::Metadata), ScanError> {
     #[cfg(unix)]
-    {
-        // SAFETY: getuid reads a process property and takes no pointers.
-        if unsafe { libc_getuid() } == 0 {
-            return Err(ScanError::RefusedRunningAsRoot);
-        }
-    }
+    refuse_root()?;
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1473,15 +1857,10 @@ pub fn scan_for_live_apply(root: &Path, cfg: &ScanConfig) -> Result<ScanOutcome,
 }
 
 fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, ScanError> {
+    // A filesystem-mutating tool running as root is a blast radius nobody
+    // asked for, unless they asked: see root_refused.
     #[cfg(unix)]
-    {
-        // Ownership preservation would need root, and a filesystem-mutating tool
-        // running as root is a blast radius nobody asked for.
-        // SAFETY: getuid is always safe; it reads a process property.
-        if unsafe { libc_getuid() } == 0 {
-            return Err(ScanError::RefusedRunningAsRoot);
-        }
-    }
+    refuse_root()?;
 
     let root = root.canonicalize().map_err(ScanError::Io)?;
     if !root.is_dir() {
@@ -1501,6 +1880,10 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
 
     // Refuse system locations outright, by absolute position. See
     // `is_refused_system_location`.
+    if is_refused_system_location(&root) {
+        return Err(ScanError::RefusedSystemLocation(root.clone()));
+    }
+
     // A project as the SCAN ROOT is the case depth alone cannot cover. Not
     // descending protects a project that sits inside the folder being swept;
     // it does nothing when the project IS that folder, which is what happens
@@ -1522,7 +1905,7 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
     {
         return Err(ScanError::RefusedInFlightRoot(root.clone()));
     }
-    if is_package(&root_name) || os_says_package(&root) {
+    if is_package(&root_name) || is_document_package(&root_name) || os_says_package(&root) {
         // The root's own name, not a synthetic label. The message decides
         // between "X is in it" and "it is a project bundle" by comparing the
         // marker against the root's name, and a synthetic string never
@@ -1555,10 +1938,6 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
         });
     }
 
-    if is_refused_system_location(&root) {
-        return Err(ScanError::RefusedSystemLocation(root.clone()));
-    }
-
     let root_is_synced = is_synced(&root);
     if root_is_synced && !cfg.allow_sync {
         return Err(ScanError::RefusedSyncRoot(root.clone()));
@@ -1587,6 +1966,7 @@ fn scan_inner(root: &Path, cfg: &ScanConfig, live: bool) -> Result<ScanOutcome, 
         aliases_skipped: 0,
         locked_skipped: 0,
         locked_system: 0,
+        locked_fat: 0,
         skipped_system: 0,
         skipped_project: 0,
         skipped_in_flight: 0,
@@ -1672,18 +2052,37 @@ fn walk(
             && item.file_type().map(|t| t.is_dir()).unwrap_or(true)
             && !is_package(&name)
             && !name_matches(&name, BUNDLE_MARKERS)
+            && !is_document_package(&name)
             && !IN_FLIGHT_SUFFIXES
                 .iter()
                 .any(|s| name.to_ascii_lowercase().ends_with(s))
         {
+            // Never enter a locked folder (or one whose lock state cannot be
+            // verified) even for document-marker enumeration. A locked folder
+            // narrows protection to direct reference-family siblings in this
+            // parent scope (rather than marking unrelated nested files
+            // unreadable); an unknown/errored lock state marks the scope
+            // unreadable.
+            let child_path = item.path();
+            match check_lock_at(&child_path) {
+                Ok(LockState::Unlocked | LockState::NotInspectable) => {}
+                Ok(LockState::Locked(_)) => {
+                    scope.locked_sibling = true;
+                    continue;
+                }
+                Ok(LockState::Unknown) | Err(_) => {
+                    scope.unreadable = true;
+                    continue;
+                }
+            }
             #[cfg(test)]
             BEFORE_CHILD_DOCUMENT_PROBE.with(|hook| {
                 if let Some(hook) = hook.borrow_mut().take() {
-                    hook(&item.path());
+                    hook(&child_path);
                 }
             });
-            children.push(item.path());
-            scope.merge(document_scope(root, &item.path()));
+            children.push(child_path.clone());
+            scope.merge(document_scope(root, &child_path));
         }
     }
     #[cfg(test)]
@@ -1731,14 +2130,27 @@ fn walk(
             continue;
         }
         // A locked item cannot be renamed and a locked folder cannot have
-        // entries moved out of it, so neither is a candidate. The flag comes
-        // from the metadata already read above: no further syscall.
-        if has_lock_flag(&meta) {
-            out.locked_skipped += 1;
-            if has_system_flag(&meta) {
-                out.locked_system += 1;
+        // entries moved out of it, so neither is a candidate. On macOS the
+        // flag comes from metadata already read above; on Linux it is read
+        // from the inode via `statx(2)` (with a safe `O_PATH` + `FS_IOC_GETFLAGS`
+        // fallback). An unknown or errored flag read is held as unreadable
+        // rather than assumed unlocked.
+        match check_lock_entry(&path, &meta) {
+            Ok(LockState::Locked(kind)) => {
+                out.locked_skipped += 1;
+                if has_system_flag(&meta) {
+                    out.locked_system += 1;
+                }
+                if kind == LockKind::FatSysImmutable {
+                    out.locked_fat += 1;
+                }
+                continue;
             }
-            continue;
+            Ok(LockState::Unlocked | LockState::NotInspectable) => {}
+            Ok(LockState::Unknown) | Err(_) => {
+                out.skipped_unreadable += 1;
+                continue;
+            }
         }
         if !cfg.whole_units && meta.is_file() {
             match is_finder_alias(&path) {
@@ -1801,7 +2213,7 @@ fn walk(
                 out.skipped_in_flight += 1;
                 continue;
             }
-            if os_says_package(&path) {
+            if os_says_package(&path) || is_document_package(&name) {
                 out.skipped_package += 1;
                 continue;
             }
@@ -1864,7 +2276,17 @@ fn walk(
     // Filtering after traversal also retracts assets visited before a holder.
     scope.merge(document_scope(root, dir));
     for child in children {
-        scope.merge(document_scope(root, &child));
+        match check_lock_at(&child) {
+            Ok(LockState::Unlocked | LockState::NotInspectable) => {
+                scope.merge(document_scope(root, &child));
+            }
+            Ok(LockState::Locked(_)) => {
+                scope.locked_sibling = true;
+            }
+            Ok(LockState::Unknown) | Err(_) => {
+                scope.unreadable = true;
+            }
+        }
     }
     hold_scope(out, start, dir, &scope);
     Ok(())
@@ -1919,10 +2341,49 @@ fn flags_system_lock(flags: u32) -> bool {
     flags & SF_IMMUTABLE != 0
 }
 
-/// Other platforms have no `st_flags`; nothing is ever locked by flag.
+/// Other platforms have no `st_flags` in `stat(2)`; Linux inode flags are
+/// queried via [`check_lock_at`].
 #[cfg(not(target_os = "macos"))]
 pub fn has_lock_flag(_: &fs::Metadata) -> bool {
     false
+}
+
+#[cfg(target_os = "linux")]
+fn from_linux_lock_state(state: crate::linux_iflags::LockState) -> LockState {
+    match state {
+        crate::linux_iflags::LockState::Locked(crate::linux_iflags::LockKind::Standard) => {
+            LockState::Locked(LockKind::Standard)
+        }
+        crate::linux_iflags::LockState::Locked(crate::linux_iflags::LockKind::FatSysImmutable) => {
+            LockState::Locked(LockKind::FatSysImmutable)
+        }
+        crate::linux_iflags::LockState::Unlocked => LockState::Unlocked,
+        crate::linux_iflags::LockState::NotInspectable => LockState::NotInspectable,
+        crate::linux_iflags::LockState::Unknown => LockState::Unknown,
+    }
+}
+
+/// Query lock state for `path` using already-fetched `meta` where possible.
+fn check_lock_entry(path: &Path, meta: &fs::Metadata) -> io::Result<LockState> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = path;
+        Ok(if has_lock_flag(meta) {
+            LockState::Locked(LockKind::Standard)
+        } else {
+            LockState::Unlocked
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = meta;
+        crate::linux_iflags::check_lock_at(path).map(from_linux_lock_state)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (path, meta);
+        Ok(LockState::Unlocked)
+    }
 }
 
 /// Whether the entry at `path` carries the system flag, which only an
@@ -1942,10 +2403,74 @@ fn has_system_flag(_: &fs::Metadata) -> bool {
     false
 }
 
-/// Whether the entry at `path` is locked by flag, without following links.
-/// One `lstat`; apply uses it to check again just before each move.
+/// Query whether the entry at `path` is locked by flag, without following links.
+/// On macOS this is one `lstat`; on Linux it uses `statx(2)` relative to a
+/// pinned parent directory descriptor (falling back safely to `O_PATH` +
+/// `fstatfs` + verified `/proc/self/fd` reopen + `FS_IOC_GETFLAGS` /
+/// `FAT_IOCTL_GET_ATTRIBUTES` only when `statx` cannot answer).
+///
+/// Guiding rule: returns [`LockState::Unknown`] only when the filesystem CAN
+/// enforce an immutable or append-only lock that we cannot read.
+pub fn check_lock_at(path: &Path) -> io::Result<LockState> {
+    #[cfg(target_os = "macos")]
+    {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(if has_lock_flag(&meta) {
+            LockState::Locked(LockKind::Standard)
+        } else {
+            LockState::Unlocked
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_iflags::check_lock_at(path).map(from_linux_lock_state)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fs::symlink_metadata(path)?;
+        Ok(LockState::Unlocked)
+    }
+}
+
+/// Query whether the pinned descriptor `fd` is locked by flag without any
+/// pathname re-lookup.
+#[cfg(unix)]
+pub(crate) fn check_lock_fd(fd: std::os::fd::RawFd) -> io::Result<LockState> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::BorrowedFd;
+        // SAFETY: caller guarantees `fd` is open for the duration of this call.
+        let dup = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+        let file = fs::File::from(dup);
+        let meta = observe_read("metadata", file.metadata())?;
+        Ok(if has_lock_flag(&meta) {
+            LockState::Locked(LockKind::Standard)
+        } else {
+            LockState::Unlocked
+        })
+    }
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_iflags::check_lock_fd(fd).map(from_linux_lock_state)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = fd;
+        Ok(LockState::Unlocked)
+    }
+}
+
+/// Boolean helper over [`check_lock_at`]: `Locked` -> `Ok(true)`,
+/// `Unlocked | NotInspectable` -> `Ok(false)`, `Unknown` -> `Err(PermissionDenied)`.
 pub fn is_locked_at(path: &Path) -> io::Result<bool> {
-    fs::symlink_metadata(path).map(|meta| has_lock_flag(&meta))
+    match check_lock_at(path)? {
+        LockState::Locked(_) => Ok(true),
+        LockState::Unlocked | LockState::NotInspectable => Ok(false),
+        LockState::Unknown => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "could not verify lock attributes",
+        )),
+    }
 }
 
 /// Read only FinderInfo, never the alias payload or its target. Finder's
@@ -2066,9 +2591,84 @@ unsafe extern "C" {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn root_is_refused_unless_etudes_allow_root_is_exactly_1() {
+        use std::ffi::OsStr;
+        assert!(root_refused(0, None));
+        assert!(root_refused(0, Some(OsStr::new("0"))));
+        assert!(root_refused(0, Some(OsStr::new("yes"))));
+        assert!(root_refused(0, Some(OsStr::new(""))));
+        assert!(!root_refused(0, Some(OsStr::new("1"))));
+        // Anyone else is never refused for being root, whatever the variable says.
+        assert!(!root_refused(501, None));
+        assert!(!root_refused(1000, Some(OsStr::new("0"))));
+    }
+
+    #[test]
+    fn the_filesystem_root_is_refused() {
+        reset_receipt();
+        assert!(matches!(
+            scan(Path::new("/"), &ScanConfig::default()),
+            Err(ScanError::RefusedSystemLocation(_))
+        ));
+        assert!(!receipt_json().contains("directory_enumeration"));
+        assert!(is_refused_system_location(Path::new("/")));
+        assert_eq!(
+            refused_location(Path::new("/")),
+            Some(RefusedLocation::SystemRoot("/"))
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_system_folders_are_refused_and_home_tmp_srv_are_not() {
+        for p in [
+            "/etc",
+            "/etc/ssh",
+            "/usr/lib",
+            "/var/lib/postgresql",
+            "/proc/1",
+            "/sys/class",
+            "/boot",
+            "/opt/app",
+            "/lib64",
+            "/run/user/1000",
+            "/dev/shm",
+            "/bin",
+            "/sbin",
+        ] {
+            assert!(
+                is_refused_system_location(Path::new(p)),
+                "{p} must be refused"
+            );
+        }
+        for p in [
+            "/home/me/Downloads",
+            "/root/work",
+            "/tmp/scratch",
+            "/srv/data",
+            "/mnt/disk",
+            "/media/usb",
+            "/workspace",
+            "/usrlocal",
+            "/variables",
+        ] {
+            assert!(
+                !is_refused_system_location(Path::new(p)),
+                "{p} must stay open"
+            );
+        }
+    }
+    #[test]
     fn permission_advice_depends_on_which_errno_denied_it() {
-        let privacy = permission_advice(&io::Error::from_raw_os_error(1)).unwrap();
-        assert!(privacy.contains("Files & Folders"));
+        let eperm = permission_advice(&io::Error::from_raw_os_error(1)).unwrap();
+        #[cfg(target_os = "linux")]
+        {
+            assert!(eperm.contains("lsattr"), "{eperm}");
+            assert!(!eperm.contains("macOS"), "{eperm}");
+            assert!(!eperm.contains("Files & Folders"), "{eperm}");
+        }
+        #[cfg(not(target_os = "linux"))]
+        assert!(eperm.contains("Files & Folders"), "{eperm}");
         let modes = permission_advice(&io::Error::from_raw_os_error(13)).unwrap();
         assert!(modes.contains("ls -ld"));
         assert!(permission_advice(&io::Error::from_raw_os_error(2)).is_none());
@@ -2087,6 +2687,98 @@ mod tests {
     }
 
     use super::*;
+
+    /// A folder made a moment ago has no Spotlight record yet. The package
+    /// answer must not wait for one: a fresh `Example.pages` was walked into.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fresh_package_folder_is_known_without_the_spotlight_index() {
+        let root = std::env::temp_dir().join(format!("etude-fresh-package-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let pages = root.join("Example.pages");
+        fs::create_dir(&pages).unwrap();
+        fs::write(pages.join("index.xml"), b"synthetic").unwrap();
+        let plain = root.join("Example folder");
+        fs::create_dir(&plain).unwrap();
+        let file = root.join("note.pages");
+        fs::write(&file, b"synthetic").unwrap();
+        assert_eq!(macos_package::is_package(&pages), Some(true));
+        assert!(os_says_package(&pages));
+        assert_eq!(macos_package::is_package(&plain), Some(false));
+        assert!(!os_says_package(&plain));
+        assert_ne!(macos_package::is_package(&file), Some(true));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Package and bundle suffix rules hold copied macOS bundles (e.g. `Foo.app`,
+    /// `Track.logicx`) whole on Linux as well as macOS, without entering them even
+    /// at depth 2, and refuse them as sweep roots. On Linux `os_says_package` is a
+    /// cheap `false` and never spawns `mdls`.
+    #[test]
+    fn copied_mac_packages_and_bundles_stay_whole_on_every_platform() {
+        let root = std::env::temp_dir().join(format!("etude-package-rules-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let app = root.join("Foo.app");
+        let app_contents = app.join("Contents/MacOS");
+        fs::create_dir_all(&app_contents).unwrap();
+        for i in 1..=4 {
+            fs::write(app_contents.join(format!("img{i}.png")), b"png").unwrap();
+            fs::write(app.join(format!("shot{i}.png")), b"png").unwrap();
+        }
+        let logic = root.join("Track.logicx");
+        fs::create_dir_all(&logic).unwrap();
+        for i in 1..=4 {
+            fs::write(logic.join(format!("bounce{i}.wav")), b"wav").unwrap();
+        }
+        for i in 1..=3 {
+            fs::write(root.join(format!("doc{i}.pdf")), b"pdf").unwrap();
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(!os_says_package(&app));
+            assert!(!os_says_package(&logic));
+        }
+
+        // Depth 2 scan must NOT descend into Foo.app or Track.logicx.
+        let cfg = ScanConfig {
+            depth: 2,
+            grace: None,
+            ..Default::default()
+        };
+        let out = scan(&root, &cfg).expect("scan root");
+        let names: Vec<String> = out.entries.iter().map(|e| e.name.clone()).collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.ends_with(".png") || n.ends_with(".wav")),
+            "internals of Foo.app or Track.logicx leaked into entries: {names:?}"
+        );
+        let app_entry = out
+            .entries
+            .iter()
+            .find(|e| e.name == "Foo.app")
+            .expect("Foo.app appears as one package entry");
+        assert!(app_entry.is_package);
+        assert!(app_entry.is_dir);
+        assert_eq!(
+            out.skipped_package, 1,
+            "Track.logicx counted as skipped package"
+        );
+
+        // Sweeping inside Foo.app or Track.logicx as the root must refuse.
+        assert!(matches!(
+            scan(&app, &cfg),
+            Err(ScanError::RefusedProjectRoot { .. })
+        ));
+        assert!(matches!(
+            scan(&logic, &cfg),
+            Err(ScanError::RefusedProjectRoot { .. })
+        ));
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_tree_changed_during_readonly_scan_cannot_supply_a_bound_plan() {
@@ -2542,6 +3234,11 @@ mod tests {
     #[test]
     fn is_refusal_separates_policy_from_io() {
         assert!(ScanError::RefusedRunningAsRoot.is_refusal());
+        assert!(
+            ScanError::RefusedRunningAsRoot
+                .to_string()
+                .contains("ETUDE_ALLOW_ROOT=1")
+        );
         assert!(!ScanError::NotADirectory(PathBuf::from("/tmp/x")).is_refusal());
     }
 
@@ -2549,6 +3246,7 @@ mod tests {
     // synthetic absolute paths. No real /System, /Applications, or /Library
     // is ever touched. No real $HOME is ever used as the `home` argument.
 
+    #[cfg(not(target_os = "linux"))]
     #[test]
     fn system_and_applications_and_library_stay_refused() {
         assert!(is_refused_system_location(Path::new(
@@ -2565,6 +3263,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_home_library_is_refused_except_the_icloud_carve_out() {
         let home = Path::new("/Users/fixture");
@@ -2576,6 +3275,7 @@ mod tests {
         ));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_folder_of_your_own_named_library_is_refused_and_that_is_the_trade() {
         // Deliberate. Telling `~/Projects/Library` apart from `~/Library` needs
@@ -2589,6 +3289,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn icloud_drive_is_reachable_without_knowing_where_home_is() {
         // `Library/Mobile Documents` as consecutive components identifies iCloud
@@ -2601,6 +3302,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn a_lied_about_home_cannot_unprotect_a_library() {
         // The regression this replaced: the check took a home argument, and
@@ -2614,6 +3316,7 @@ mod tests {
         )));
     }
 
+    #[cfg(target_os = "macos")]
     #[test]
     fn without_a_trustworthy_home_library_is_refused_anywhere_fail_closed() {
         // No known $HOME (unset, empty, or relative: home_dir() returns
@@ -2637,6 +3340,158 @@ mod tests {
         assert!(!is_refused_system_location(Path::new(
             "/Users/fixture/LibraryOfBabel"
         )));
+    }
+
+    #[test]
+    fn freedesktop_trash_matchers_cover_xdg_home_and_per_volume_layouts() {
+        use std::ffi::OsStr;
+
+        // Per-volume .Trash-<uid>
+        assert!(is_freedesktop_volume_trash_name(".Trash-1000"));
+        assert!(is_freedesktop_volume_trash_name(".Trash-0"));
+        assert!(is_freedesktop_volume_trash_name(".trash-1000"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-abc"));
+        assert!(!is_freedesktop_volume_trash_name(".Trash-1000-extra"));
+        assert!(!is_freedesktop_volume_trash_name("Trash-1000"));
+
+        // Home trash: $XDG_DATA_HOME/Trash and default ~/.local/share/Trash
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/home/me/.local/share/Trash"),
+            None,
+            Some(OsStr::new("/home/me"))
+        ));
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/home/me/.local/share/Trash/files/old.pdf"),
+            None,
+            None // fail-closed even when HOME is unset
+        ));
+        assert!(is_freedesktop_home_trash_with(
+            Path::new("/srv/data/Trash/files"),
+            Some(OsStr::new("/srv/data")),
+            Some(OsStr::new("/home/me"))
+        ));
+        // Relative XDG_DATA_HOME is invalid per XDG Base Directory Spec v0.8.
+        assert!(!is_freedesktop_home_trash_with(
+            Path::new("/home/me/rel/Trash"),
+            Some(OsStr::new("rel")),
+            Some(OsStr::new("/home/me"))
+        ));
+        // An ordinary folder named Trash elsewhere is not refused.
+        assert!(!is_freedesktop_home_trash_with(
+            Path::new("/home/me/Projects/Trash"),
+            None,
+            Some(OsStr::new("/home/me"))
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_allows_library_component_and_refuses_freedesktop_trash() {
+        assert!(!is_refused_system_location(Path::new("/home/me/Library")));
+        assert!(!is_refused_system_location(Path::new(
+            "/home/me/Projects/Library"
+        )));
+        assert!(is_refused_system_location(Path::new(
+            "/home/me/.local/share/Trash"
+        )));
+        assert!(is_refused_system_location(Path::new(
+            "/home/me/.local/share/Trash/files"
+        )));
+        assert_eq!(
+            refused_location(Path::new("/home/me/.local/share/Trash")),
+            Some(RefusedLocation::NamedFolder("Trash".to_owned()))
+        );
+        assert_eq!(
+            refused_location(Path::new("/mnt/usb/.Trash-1000/files")),
+            Some(RefusedLocation::NamedFolder(".Trash-1000".to_owned()))
+        );
+        assert_eq!(
+            refused_location(Path::new("/mnt/usb/.Trash/1000/files")),
+            Some(RefusedLocation::NamedFolder(".Trash".to_owned()))
+        );
+    }
+
+    /// iWork directory packages (`.pages`, `.numbers`, `.key` directories) must
+    /// stay whole (not entered, refused as roots) on every platform, while
+    /// regular files with the same suffixes—especially `.key` private keys—must
+    /// keep their normal regular-file handling.
+    #[test]
+    fn iwork_directory_packages_stay_whole_without_misfiring_on_regular_files() {
+        let root =
+            std::env::temp_dir().join(format!("etude-iwork-packages-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let pages_dir = root.join("Report.pages");
+        let numbers_dir = root.join("Budget.numbers");
+        let key_dir = root.join("Deck.key");
+        for dir in [&pages_dir, &numbers_dir, &key_dir] {
+            fs::create_dir_all(dir.join("Data")).unwrap();
+            fs::write(dir.join("index.xml"), b"xml").unwrap();
+            fs::write(dir.join("Data/slide.png"), b"png").unwrap();
+            assert!(
+                MemberEligibility::default()
+                    .check(&root, &dir.join("Data/slide.png"))
+                    .is_err()
+            );
+        }
+
+        // Regular files with the same suffixes.
+        fs::write(root.join("server.key"), b"key-bytes").unwrap();
+        fs::write(root.join("note.pages"), b"single-file-pages").unwrap();
+        fs::write(root.join("sheet.numbers"), b"single-file-numbers").unwrap();
+        for i in 1..=3 {
+            fs::write(root.join(format!("doc{i}.pdf")), b"pdf").unwrap();
+        }
+
+        let cfg = ScanConfig {
+            depth: 2,
+            grace: None,
+            ..Default::default()
+        };
+        let out = scan(&root, &cfg).expect("scan root");
+        assert_eq!(
+            out.skipped_package, 3,
+            "all three iWork directory packages should be held whole"
+        );
+        let names: Vec<&str> = out.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| *n == "index.xml" || *n == "slide.png"),
+            "internals of iWork directory packages leaked into entries: {names:?}"
+        );
+        for regular in ["server.key", "note.pages", "sheet.numbers"] {
+            let entry = out
+                .entries
+                .iter()
+                .find(|e| e.name == regular)
+                .unwrap_or_else(|| {
+                    panic!("regular file {regular} missing from entries: {names:?}")
+                });
+            assert!(!entry.is_dir, "{regular} must stay a regular file");
+            assert!(
+                !entry.is_package,
+                "{regular} must not be marked as a package"
+            );
+        }
+
+        // Regular `.key` file must still be classified as a credential.
+        let key_entry = out.entries.iter().find(|e| e.name == "server.key").unwrap();
+        assert_eq!(
+            crate::classify::sensitive(key_entry),
+            Some(crate::Category::Credential)
+        );
+
+        // Each iWork directory package is refused as a scan root.
+        for dir in [&pages_dir, &numbers_dir, &key_dir] {
+            assert!(
+                matches!(scan(dir, &cfg), Err(ScanError::RefusedProjectRoot { .. })),
+                "scanning inside {} should refuse",
+                dir.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

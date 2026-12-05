@@ -40,19 +40,70 @@ PY
 # The unavailable-keychain control. The real login keychain stays out of this:
 # inside the fence /usr/bin/security cannot start. The Rust source test
 # additionally proves that supplied keys never invoke the keychain.
+#
+# With no keychain and no undo records yet, the first run mints a local
+# journal.key (0600) and keeps undo. With undo records already present and no
+# key file, a new key would strand them, so both tools refuse.
 make_tree "$W/control"
 if keychain_fence_works; then
   out=$(keychain_fenced "$SWEEP" apply "$W/control" --yes 2>&1); code=$?
-  assert_eq 2 "$code" 'login keychain unavailable: unsupplied apply refuses'
-  [[ "$out" == *keychain* ]] && pass 'sweep refusal names the keychain' || fail "sweep refusal hides the keychain: $out"
+  assert_eq 0 "$code" 'login keychain unavailable, clean state: apply keeps undo with a local key'
+  [[ "$out" == *"created local journal key at $ETUDE_STATE_DIR/journal.key (0600)"* ]] \
+    && pass 'first run says where the local key went' || fail "first run hides the local key: $out"
+  mode=$(stat -f '%Lp' "$ETUDE_STATE_DIR/journal.key" 2>/dev/null)
+  assert_eq 600 "$mode" 'local journal key is private'
+  [ -L "$ETUDE_STATE_DIR/journal.key" ] && fail 'local journal key is a symlink' || pass 'local journal key is a regular file'
+  encrypted sweep
+  out=$(keychain_fenced "$SWEEP" undo "$W/control" 2>&1); code=$?
+  assert_eq 0 "$code" 'local-key undo without the keychain'
+  restored "$W/control" 'local-key undo restores original bytes'
+
+  # Existing undo records, key file gone, keychain unreachable: refuse.
+  out=$(keychain_fenced "$SWEEP" apply "$W/control" --yes 2>&1); code=$?
+  assert_eq 0 "$code" 'a second local-key apply leaves an undo record behind'
+  rm -f "$ETUDE_STATE_DIR/journal.key"
+  keychain_fenced "$SWEEP" undo "$W/control" >/dev/null 2>&1
+  make_tree "$W/split"
+  out=$(keychain_fenced "$SWEEP" apply "$W/split" --yes 2>&1); code=$?
+  assert_eq 2 "$code" 'existing records and no reachable key: apply refuses'
+  [[ "$out" == *keychain* && "$out" == *strand* ]] && pass 'sweep refusal names the keychain and the stranding' || fail "sweep refusal hides why: $out"
   [[ "$out" == *'only alternative is --no-journal'* && "$out" == *'removes undo'* ]] && pass 'sweep refusal names loss of undo' || fail "sweep refusal hides loss of undo: $out"
-  out=$(keychain_fenced "$STASH" "$W/control" 2>&1); code=$?
-  assert_eq 2 "$code" 'unsupplied stash refuses'
+  out=$(keychain_fenced "$STASH" "$W/split" 2>&1); code=$?
+  assert_eq 2 "$code" 'existing records and no reachable key: stash refuses'
   [[ "$out" == *'only alternative is --no-journal'* && "$out" == *'removes undo'* ]] && pass 'stash refusal names loss of undo' || fail "stash refusal hides loss of undo: $out"
-  restored "$W/control" 'keychain refusals move nothing'
+  [ -e "$ETUDE_STATE_DIR/journal.key" ] && fail 'a refusal minted a second key' || pass 'refusals mint no second key'
+  restored "$W/split" 'keychain refusals move nothing'
+
+  # A caller reading only standard output must learn of the key file too: the
+  # result of the run that made it has the effects counter
+  # journal_key_files_created, and a later run that made none does not. Each
+  # tool gets its own fresh state folder, so each one is the first run there.
+  key_field() { printf '%s\n' "$1" | tail -n 1 | python3 -c 'import json,sys; print([c["count"] for c in json.load(sys.stdin)["effects"]["counters"] if c["name"] == "journal_key_files_created"])' 2>/dev/null || echo unreadable; }
+  make_tree "$W/key-stash"; make_tree "$W/key-sweep"; make_tree "$W/key-pack"
+  mkdir -p "$W/key-unpack"; printf 'archive payload' > "$W/key-unpack/payload.txt"
+  tar -cf "$W/key-unpack.tar" -C "$W/key-unpack" payload.txt; rm -rf "$W/key-unpack"
+  for tool in stash sweep unpack pack; do
+    state="$W/key-state-$tool"
+    case "$tool" in
+      stash)  first=("$STASH" "$W/key-stash" --json);             again=("$STASH" pop "$W/key-stash" --json) ;;
+      sweep)  first=("$SWEEP" apply "$W/key-sweep" --yes --json); again=("$SWEEP" undo "$W/key-sweep" --json) ;;
+      unpack) first=("$UNPACK" "$W/key-unpack.tar" --json);       again=("${first[@]}") ;;
+      pack)   first=("$PACK" "$W/key-pack" -o "$W/key-pack.tar.gz" --json);               again=("${first[@]}") ;;
+    esac
+    out=$(ETUDE_STATE_DIR="$state" keychain_fenced "${first[@]}" 2>/dev/null); code=$?
+    assert_eq 0 "$code" "$tool first keyless run with --json"
+    assert_eq '[1]' "$(key_field "$out")" "$tool result counts the key file it made"
+    [ -f "$state/journal.key" ] && pass "$tool key file counted in the result exists" || fail "$tool counted a key file that is not there"
+    # Clear the first run's output so the second run journals again.
+    rm -rf "$W/key-unpack" "$W/key-pack.tar.gz"
+    out=$(ETUDE_STATE_DIR="$state" keychain_fenced "${again[@]}" 2>/dev/null); code=$?
+    assert_eq 0 "$code" "$tool second keyless run with --json"
+    assert_eq '[]' "$(key_field "$out")" "$tool later run counts no key file"
+  done
 else
   unproven 'keychain unavailable control' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
 fi
+rm -f "$ETUDE_STATE_DIR/journal.key"
 rm -f "$ETUDE_STATE_DIR"/*.journal
 
 make_tree "$W/sweep"
@@ -293,13 +344,15 @@ assert_eq 0 "$(find "$ETUDE_STATE_DIR" -name '*.journal' | wc -l | tr -d ' ')" '
 # supplied-key environment and prove it leaves the encrypted history alone.
 make_tree "$W/unpack-history"
 assert_exit 0 'unpack control records an encrypted sweep' -- "$SWEEP" apply "$W/unpack-history" --yes
-journals=$(shasum "$ETUDE_STATE_DIR"/*.journal)
+journals=$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)
 mkdir -p "$W/unpack-input" "$W/unpack-source"
 printf 'archive payload' > "$W/unpack-source/payload.txt"
 tar -cf "$W/unpack-input/example.tar" -C "$W/unpack-source" payload.txt
 assert_exit 0 'unpack apply with supplied journal key' -- "$UNPACK" "$W/unpack-input/example.tar"
 assert_eq 'archive payload' "$(cat "$W/unpack-input/example/payload.txt" 2>/dev/null)" 'unpack extracted original bytes'
-assert_eq "$journals" "$(shasum "$ETUDE_STATE_DIR"/*.journal)" 'unpack leaves encrypted journal bytes unchanged'
+# unpack writes its own undo record; every other tool's record must be untouched.
+assert_eq "$journals" "$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)" 'unpack leaves encrypted journal bytes unchanged'
+assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name 'unpack-*.journal' | wc -l | tr -d ' ')" 'unpack wrote one undo record of its own'
 assert_exit 0 'sweep undo after unpack restores' -- "$SWEEP" undo "$W/unpack-history"
 restored "$W/unpack-history" 'sweep restores after unpack'
 
@@ -307,7 +360,10 @@ restored "$W/unpack-history" 'sweep restores after unpack'
 # shipped (release) binaries must not contain that check at all. With the flag
 # set, a keyless run inside the fence still gives the ordinary keychain
 # refusal, never the test-build stop, and keyed runs behave as before.
-rm -f "$ETUDE_STATE_DIR"/*.journal
+# The undo records above stay in the state folder: with none there, a keyless
+# run that cannot use the keychain makes a local journal.key and does not
+# refuse. With records there it must refuse and make no key.
+assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name '*.journal' | head -1 | wc -l | tr -d ' ')" 'the state folder holds an undo record before the keyless runs'
 make_tree "$W/release-guard"
 if keychain_fence_works; then
   out=$(keychain_fenced env ETUDE_TEST_NO_KEYCHAIN=1 "$SWEEP" apply "$W/release-guard" --yes 2>&1); code=$?
@@ -317,6 +373,7 @@ if keychain_fence_works; then
   assert_eq 2 "$code" 'release stash with the test flag refuses as before, not with the test-build stop'
   [[ "$out" != *'off-limits in tests'* ]] && pass 'release stash gives the ordinary keychain refusal' || fail "release stash honoured the test-build flag: $out"
   restored "$W/release-guard" 'release keychain refusals with the test flag move nothing'
+  assert_eq 0 "$(find "$ETUDE_STATE_DIR" -name 'journal.key' | wc -l | tr -d ' ')" 'the refused keyless runs made no local key'
 else
   unproven 'release builds ignore the test-build flag' 'sandbox-exec could not block /usr/bin/security here, and this suite never reaches the real keychain'
 fi

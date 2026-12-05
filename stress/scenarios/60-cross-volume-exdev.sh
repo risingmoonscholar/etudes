@@ -121,7 +121,7 @@ for f in bravo charlie delta echo; do : > "$OUTER/interrupt_$f.txt"; done
 # sort before plain top-level filenames -- so this file is scanned FIRST.
 # Prove that selection on a tiny payload before allocating anything expensive.
 INTERRUPT="$INNER/interrupt_zzzbig.txt"
-DEST_PARTIAL="$OUTER/Documents/interrupt_zzzbig.txt"
+DEST_FINAL="$OUTER/Documents/interrupt_zzzbig.txt"
 printf 'selected-before-bulk-allocation\n' > "$INTERRUPT"
 INTERRUPT_PLAN=$("$SWEEP" "$OUTER" --depth 2 --json 2>&1)
 if python3 -c '
@@ -155,7 +155,7 @@ start_copy_probe() {
   rm -f "$W/copy-pid" "$W/watcher-ready" "$W/watcher-result"
   mkfifo "$W/copy-pid" || return 1
   python3 "$(dirname "${BASH_SOURCE[0]}")/../copy-window.py" \
-    "$W/copy-pid" "$W/watcher-ready" "$DEST_PARTIAL" "$SRC_SIZE_BEFORE" \
+    "$W/copy-pid" "$W/watcher-ready" "$DEST_FINAL" "$SRC_SIZE_BEFORE" \
     >"$W/watcher-result" &
   WATCHER_PID=$!
   for _ in $(seq 1 1000); do
@@ -178,7 +178,8 @@ pause_on_partial_copy() {
     return 1
   fi
   WATCHER_PID=""
-  read -r PAUSE_CONFIRMED PAUSE_STATE < "$W/watcher-result"
+  read -r PAUSE_CONFIRMED PAUSE_STATE stage_name < "$W/watcher-result"
+  STAGE="${DEST_FINAL%/*}/$stage_name"
   tail -n +2 "$W/watcher-result"
   [ "$PAUSE_CONFIRMED" = 1 ]
 }
@@ -194,7 +195,7 @@ restore_missed_copy() {
   wait "$pid" 2>/dev/null || wait_status=$?
   LIVE_PID=""
   dest_size=0
-  [ -f "$DEST_PARTIAL" ] && dest_size=$(stat -f "%z" "$DEST_PARTIAL" 2>/dev/null || echo 0)
+  [ -f "$DEST_FINAL" ] && dest_size=$(stat -f "%z" "$DEST_FINAL" 2>/dev/null || echo 0)
   if [ "$wait_status" != 0 ]; then
     fail "cross-volume: apply exited $wait_status before a confirmed partial-copy kill; output: $(tail -n 12 "$apply_log" 2>/dev/null | tr '\n' ' ')"
     return 1
@@ -220,7 +221,7 @@ PAYLOAD_MIB=0
 MISS_REASON="copies through 32MiB, 96MiB, 256MiB, and 512MiB completed before a stopped partial copy could be witnessed"
 # One payload at a time, at most 512MiB on the 768MiB source image.
 for mib in 32 96 256 512; do
-  rm -f "$INTERRUPT" "$DEST_PARTIAL"
+  rm -f "$INTERRUPT" "$DEST_FINAL"
   dd if=/dev/urandom of="$INTERRUPT" bs=1m count="$mib" >/dev/null 2>&1
   SRC_SIZE_BEFORE=$(stat -f "%z" "$INTERRUPT")
   SRC_HASH_BEFORE=$(shasum -a 256 "$INTERRUPT" | awk '{print $1}')
@@ -230,7 +231,7 @@ for mib in 32 96 256 512; do
     mkdir -p "$CONTROL_STATE"
     start_copy_probe "$CONTROL_STATE" "$W/control-apply.log" || { fail "cross-volume: watcher could not start"; exit 0; }
     if pause_on_partial_copy; then
-      CONTROL_DEST_SIZE=$(stat -f "%z" "$DEST_PARTIAL" 2>/dev/null || echo 0)
+      CONTROL_DEST_SIZE=$(stat -f "%z" "$STAGE" 2>/dev/null || echo 0)
       if ! source_matches_snapshot "$INTERRUPT" "$SRC_SIZE_BEFORE" "$SRC_HASH_BEFORE"; then
         if [ "$CONTROL_DEST_SIZE" -gt 0 ] && [ "$CONTROL_DEST_SIZE" -lt "$SRC_SIZE_BEFORE" ]; then
           kill -9 "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; LIVE_PID=""
@@ -246,6 +247,7 @@ for mib in 32 96 256 512; do
         restore_missed_copy "$PID" "$CONTROL_STATE" "$SRC_SIZE_BEFORE" "$SRC_HASH_BEFORE" "$W/control-apply.log" "$mib" "$MISS_REASON" || exit 0
         continue
       fi
+      cmp -s <(head -c 4096 "$INTERRUPT") <(head -c 4096 "$STAGE") || { fail "the frozen stage did not copy the selected payload"; exit 1; }
       CONTROL_RESCUE="$INNER/interrupt-control-rescue.txt"
       if ! mv "$INTERRUPT" "$CONTROL_RESCUE"; then
         kill -CONT "$PID" 2>/dev/null || true
@@ -279,6 +281,7 @@ for mib in 32 96 256 512; do
       # group before reaching the large source. Replay its own journal, then
       # clear only this scenario's generated destination tree before the real
       # positive probe starts.
+      rm -- "$STAGE" || exit 1
       ETUDE_STATE_DIR="$CONTROL_STATE" assert_exit 0 "cross-volume: negative-control cleanup restores earlier group members" -- "$SWEEP" undo
       if ! source_matches_snapshot "$INTERRUPT" "$SRC_SIZE_BEFORE" "$SRC_HASH_BEFORE"; then
         fail "cross-volume: negative-control cleanup did not restore the original byte-identical source"
@@ -306,7 +309,7 @@ sys.exit(0 if any(str(m).endswith("interrupt_zzzbig.txt") for m in members) else
   fi
   start_copy_probe "$POSITIVE_STATE" "$W/positive-apply.log" || { fail "cross-volume: watcher could not start"; exit 0; }
   if pause_on_partial_copy; then
-    STOPPED_DEST_SIZE=$(stat -f "%z" "$DEST_PARTIAL" 2>/dev/null || echo 0)
+    STOPPED_DEST_SIZE=$(stat -f "%z" "$STAGE" 2>/dev/null || echo 0)
     if ! source_matches_snapshot "$INTERRUPT" "$SRC_SIZE_BEFORE" "$SRC_HASH_BEFORE"; then
       if [ "$STOPPED_DEST_SIZE" -gt 0 ] && [ "$STOPPED_DEST_SIZE" -lt "$SRC_SIZE_BEFORE" ]; then
         kill -9 "$PID" 2>/dev/null || true; wait "$PID" 2>/dev/null || true; LIVE_PID=""
@@ -331,6 +334,7 @@ sys.exit(0 if any(str(m).endswith("interrupt_zzzbig.txt") for m in members) else
         fail "cross-volume: confirmed-stopped copy did not exit from SIGKILL (pid=$PID wait=$KILL_WAIT)"
         exit 0
       fi
+      cmp -s <(head -c 4096 "$INTERRUPT") <(head -c 4096 "$STAGE") || { fail "the interrupted stage did not copy the selected payload"; exit 1; }
       KILLED=1
       PAYLOAD_MIB=$mib
       pass "cross-volume: SIGKILL delivered to confirmed-stopped copy pid=$PID state=$PAUSE_STATE destination=$STOPPED_DEST_SIZE/$SRC_SIZE_BEFORE bytes wait=$KILL_WAIT"
@@ -358,25 +362,23 @@ else
 did not protect the source"
   fi
 
-  # A retry must not silently clobber or silently "succeed" over the partial
-  # artifact the kill left behind at the destination.
-  DEST_SIZE_BEFORE_RETRY=$(stat -f "%z" "$DEST_PARTIAL" 2>/dev/null || echo MISSING)
-  DEST_HASH_BEFORE_RETRY=$(shasum -a 256 "$DEST_PARTIAL" 2>/dev/null | awk '{print $1}')
-  RETRY_OUT=$("$SWEEP" apply "$OUTER" --yes --depth 2 2>&1)
-  RETRY_CODE=$?
-  assert_eq 2 "$RETRY_CODE" "retry refuses the occupied destination"
-  assert_no_panic "cross-volume retry" "$RETRY_OUT"
-  if [ "$RETRY_CODE" = 0 ]; then
-    fail "cross-volume: retrying apply after an interrupted copy reported success (exit 0) without checking for the stray partial destination file: $RETRY_OUT"
+  # Undo identifies the interrupted operation's private stage. The final
+  # name is never visible during the copy and the operator owns cleanup.
+  [ ! -e "$DEST_FINAL" ] && pass "partial copy never reached its final name" || fail "partial copy was published"
+  STAGE_HASH=$(shasum -a 256 "$STAGE" | awk '{print $1}')
+  UNDO_OUT=$(ETUDE_STATE_DIR="$POSITIVE_STATE" "$SWEEP" undo "$OUTER" 2>&1)
+  UNDO_CODE=$?
+  assert_eq 3 "$UNDO_CODE" "undo reports an interrupted stage"
+  assert_no_panic "cross-volume undo" "$UNDO_OUT"
+  # sweep prints canonical paths. Resolve the scratch folder's /var alias.
+  STAGE="$(cd "${STAGE%/*}" && pwd -P)/${STAGE##*/}"
+  if [[ "$UNDO_OUT" == *"rm -- '$STAGE'"* ]]; then
+    pass "undo's removal command names the surviving stage"
   else
-    pass "cross-volume: retrying apply after an interrupted copy refused rather than silently overwriting/succeeding (exit $RETRY_CODE)"
+    fail "undo did not identify the stage: $UNDO_OUT"
   fi
-  DEST_SIZE_AFTER_RETRY=$(stat -f "%z" "$DEST_PARTIAL" 2>/dev/null || echo MISSING)
-  DEST_HASH_AFTER_RETRY=$(shasum -a 256 "$DEST_PARTIAL" 2>/dev/null | awk '{print $1}')
-  assert_eq "$DEST_SIZE_BEFORE_RETRY" "$DEST_SIZE_AFTER_RETRY" "cross-volume: refused retry leaves the partial destination size unchanged"
-  assert_eq "$DEST_HASH_BEFORE_RETRY" "$DEST_HASH_AFTER_RETRY" "cross-volume: refused retry leaves the partial destination byte-identical"
-  SRC_HASH_FINAL=$(shasum -a 256 "$INTERRUPT" 2>/dev/null | awk '{print $1}')
-  assert_eq "$SRC_HASH_BEFORE" "$SRC_HASH_FINAL" "cross-volume: source is still byte-identical after the refused retry"
+  assert_eq "$STAGE_HASH" "$(shasum -a 256 "$STAGE" | awk '{print $1}')" "undo leaves the partial stage byte-identical"
+  assert_eq "$SRC_HASH_BEFORE" "$(shasum -a 256 "$INTERRUPT" | awk '{print $1}')" "undo leaves the original byte-identical"
 fi
 
 

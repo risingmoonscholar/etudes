@@ -1,23 +1,28 @@
 # JSON, exit codes and refusal reasons
 
-The result format that sweep, stash and unpack share. Back to the [README](../README.md). How to drive the tools from a script or an agent is in [driving the tools from a program](agents.md); each command's own keys and reason codes are on its tool's reference page.
+The result format that sweep, stash, unpack and pack share, run directly or through `etudes`. Back to the [README](../README.md). How to drive the tools from a script, an agent or an MCP client is in [driving the tools from a program](agents.md); each command's own keys and reason codes are on its tool's reference page.
 
 ## The result
 
-**Structured output.** `--json` on every tool prints one result on stdout.
+**Structured output.** `--json` on every tool prints one result on stdout. Human diagnostics go to
+stderr. `etudes history --json` uses `schema: "etudes.history/1"`.
+`etudes undo ID --json` returns the sweep or stash envelope when it dispatches
+to those tools. For pack or unpack records, and for an empty undo history,
+it returns `schema: "etudes.undo/1"` with a string `reason`.
 
 **Versioned capability contracts.** `sweep contract --json`, `stash contract
---json` and `unpack contract --json` declare observation and mutation scope,
+--json`, `unpack contract --json` and `pack contract --json` declare observation and mutation scope,
 network policy, overwrite, deletion, reversibility, persistent state and exact
 supported formats. Contract queries have no application-state side effects.
 Each carries `schema_version`, `tool_version`, `operation_id` and `status`.
 Binary probes in the test suite compare declarations with exercised filesystem
 behaviour and pin each contract's schema; deliberate schema and behaviour mutants
 must fail those probes. The declaration is not a receipt or proof of no access.
-**Breaking in 0.5.4 for JSON consumers:** every JSON result uses schema version 4,
-including errors and refusals. Check the outer `schema_version` before parsing.
-Operation fields move under `details` (for example, `details.groups`,
-`details.moved`, and `details.paths_audited`). The shared envelope adds `scope`,
+
+The four tools use outer envelope version 4, including for refusals and
+errors. Check `schema_version` before parsing. Operation fields live under
+`details` (for example, `details.groups`, `details.moved` and
+`details.paths_audited`). The envelope includes `scope`,
 `observations`, `effects`, named `verification` claims, `recovery`, `disclosure`
 and `reason`.
 Status is `done`, `nothing_to_do`, `refused`, `incomplete` or `error`.
@@ -27,16 +32,17 @@ keys or environment values. Zero counts do not prove absence of access. See [the
 
 ## Exit codes
 
-**Meaningful exit codes**, uniform across the tools: `0` done · `1` nothing to
-do · `2` refused · `3` error. "Refused" is distinct from "error" on purpose.
-An agent must be able to tell a safety stop from a crash. Exit 0 means the whole
-request was done. A missing folder gets one answer on every command: `no folder
-at PATH`, exit 3, `missing_input`. `stash` refuses your home folder unless you
-pass `--allow-home`.
+**Exit codes.** Exit 0 means the request finished. Exit 1 means there was
+nothing to do. Exit 2 reports a refusal.
+Exit 3 can mean an error, a refusal or an incomplete operation. For example, an unwritable state folder stops
+pack or unpack before publication, and if another writer takes the manifest
+name or the undo record fails after pack publishes the archive, the archive
+stays and pack exits 3 with status `incomplete`. Check
+`status` for `refused` or `incomplete` and inspect `details.undo` when present.
 
 ### Whether to try again: `reason`
 
-Every `--json` result has a top-level `reason`. It holds a stable `code` and a
+The shared envelope has a top-level `reason`. It holds a stable `code` and a
 `retry` class, so a caller can decide what to do next without reading the
 message text:
 
@@ -80,18 +86,17 @@ mislabelled archive, `size_limit_exceeded` is a limit reached while extracting,
 not read, so run the same command again), and `insufficient_space` is only ever about
 the disk.
 
-Exit codes keep their meaning. `reason` adds the part an exit code cannot
-carry.
+Pack reports `secrets_found` when an included file matches a protected
+name or PEM header. An occupied archive or manifest gives `destination_exists`.
+See [pack](pack.md) for the exact matches and undo conditions.
 
-The full list is in each tool's contract: `sweep contract --json`, `stash
-contract --json` and `unpack contract --json` list every code under
-`details.refusal_codes`, with its retry class, its subject kind, the operations
-it applies to and one line on why. `scripts/check-tool-contracts.py` makes each
-tool return the codes it lists and compares the answer with the contract. It
-prints which codes it proved and names the ones it could not reach. A contract
-lists only codes the tool has a code path for; the few the check cannot reach
-need a missing login keychain, an internal fault or a race it cannot stage.
+Each tool's `contract --json` lists its refusal and error codes in
+`details.refusal_codes`, with the retry class, subject kind and operations.
+`scripts/check-tool-contracts.py` reports which codes its probes exercised.
 
 ## Progress
 
-Every operation that takes time or writes takes `--progress-json`: `sweep apply`, `review` and `undo`, `stash`, `stash select`, `stash pop` and `restore`, and `unpack` extraction and `--list`. One shared layer writes versioned, bounded records on stderr; `--json` stdout remains one result envelope. Records distinguish planned entries, completed steps and journal records written, say so when a count is not known yet, and never state a count nobody observed. Unpack still parses nothing while extracting: it counts planned members in its private staging, from the walk its soft limit already makes. See [structured progress](progress.md) for the schema, what a killed run leaves, and measured cost. Journal records are ordered behind their moves with a barrier sync and a finished run is flushed once; see [undo and journals](undo-and-journals.md).
+Sweep apply, review and undo, stash, select, pop and restore, and unpack
+extraction and listing accept `--progress-json`. They write bounded progress
+records on stderr. Pack refuses the flag with exit 2 and `unknown_option`.
+See [structured progress](progress.md) for the schema and [undo and journals](undo-and-journals.md) for how moves are recorded.

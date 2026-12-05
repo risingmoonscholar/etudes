@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-11-04T02:04:01.554782+00:00",
-  "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+  "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
   "candidate": "0.5.4",
   "machine": {
     "os": "macOS",
@@ -17,7 +17,7 @@
   "commands": {
     "fmt": {
       "command": "cargo fmt --all --check",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:44:40.812234+00:00",
       "completed_at": "2026-11-04T01:44:41.195476+00:00",
@@ -28,7 +28,7 @@
     },
     "clippy": {
       "command": "cargo clippy --all-targets --all-features -- -D warnings",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:44:41.195753+00:00",
       "completed_at": "2026-11-04T01:44:41.471051+00:00",
@@ -43,7 +43,7 @@
     },
     "tests": {
       "command": "cargo test --all",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:44:41.471276+00:00",
       "completed_at": "2026-11-04T01:48:04.186508+00:00",
@@ -68,14 +68,14 @@
     },
     "candidate_install": {
       "command": "python3 scripts/check-release.py --candidate",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:48:04.186715+00:00",
       "completed_at": "2026-11-04T01:48:05.974047+00:00",
       "result": "PASS",
       "log_sha256": "56d9bc7234abb9d81aa5eb44a5c63d4780629873346bc16c6b00131ba10854ea",
       "stdout": [
-        "mode=candidate checkout=b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+        "mode=candidate checkout=6aba4cb59495abe6962edd420d1d06d7c34506b4",
         "installing sweep 0.5.4",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.4",
@@ -93,7 +93,7 @@
     },
     "claims": {
       "command": "bash scripts/check-claims.sh",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:48:05.974286+00:00",
       "completed_at": "2026-11-04T01:51:21.339279+00:00",
@@ -118,7 +118,7 @@
     },
     "transcripts": {
       "command": "bash scripts/check-transcripts-reproduce.sh",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:51:21.339571+00:00",
       "completed_at": "2026-11-04T01:51:23.256173+00:00",
@@ -135,7 +135,7 @@
     },
     "no_network": {
       "command": "bash scripts/no-network-test.sh",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:51:23.256387+00:00",
       "completed_at": "2026-11-04T01:54:37.903332+00:00",
@@ -160,7 +160,7 @@
     },
     "tool_contracts": {
       "command": "python3 scripts/check-tool-contracts.py",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:54:37.903575+00:00",
       "completed_at": "2026-11-04T01:54:52.897059+00:00",
@@ -185,7 +185,7 @@
     },
     "agent_demo": {
       "command": "python3 scripts/check-agent-demo.py --base sweep-v0.5.3",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:54:52.897347+00:00",
       "completed_at": "2026-11-04T01:54:52.987634+00:00",
@@ -204,7 +204,7 @@
     },
     "full_stress": {
       "command": "bash scripts/stress-ratchet.sh",
-      "revision": "b3fc6fab20098ce8a5f9eeb4cb25de25ae6e56cc",
+      "revision": "6aba4cb59495abe6962edd420d1d06d7c34506b4",
       "exit_code": 0,
       "started_at": "2026-11-04T01:54:52.987850+00:00",
       "completed_at": "2026-11-04T02:04:01.554782+00:00",

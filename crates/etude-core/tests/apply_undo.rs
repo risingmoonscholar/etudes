@@ -1494,16 +1494,18 @@ fn allow_sync_granted_on_an_unsynced_root_still_covers_a_destination_that_looks_
     cleanup(&root);
 }
 
+#[cfg(unix)]
 #[test]
-fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
+fn undo_keeps_both_names_of_a_half_move_and_names_the_second() {
     // Issue #5's crash shape, which on macOS can now only arise from the
     // link+unlink FALLBACK path (renamex_np unsupported) or a journal written
     // before the atomic move landed: two syscalls, a signal between them, the
-    // file at BOTH paths with the same inode. Undo used to walk away from it.
+    // file at BOTH paths with the same inode.
     //
-    // Same inode at both paths is not ambiguity. It is proof they are one
-    // file, and that the unlink half never ran. Removing the destination link
-    // finishes the reversal rather than abandoning it.
+    // Same inode at both paths proves one file, but not that this run made
+    // the second name: a link another process made, or one a link fallback
+    // found on EEXIST, looks the same. Undo used to remove it; now, as on
+    // Linux, it keeps both names, names the second, and retires the entry.
     let _g = lock();
     let root = std::env::temp_dir().join(format!("sweep_halfmove_{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -1546,25 +1548,448 @@ fn undo_collapses_a_half_move_instead_of_leaving_a_duplicate() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
 
     let r = apply::undo(&mut j, &TestSeal);
 
-    assert!(
-        !to.exists(),
-        "the duplicate at the destination survived undo: one file is still \
-         reachable by two names and nothing tracks it"
-    );
+    assert!(to.exists(), "undo removed a name it cannot show it made");
     assert!(from.exists(), "the file must remain at its origin");
-    assert_eq!(
-        r.healed.len(),
-        1,
-        "a collapsed half-move is healed, not restored: nothing moved, an extra \
-         name was removed"
-    );
+    assert!(r.healed.is_empty());
+    assert_eq!(r.move_notices.len(), 1, "the second name is named");
+    assert_eq!(r.move_notices[0].path, to);
     assert_eq!(r.restored, 0, "nothing was moved back");
+    assert_eq!(j.entries[0].state, etude_core::journal::EntryState::Held);
 
     cleanup(&root);
+}
+
+/// Two files collected into one folder, for the tests below.
+fn collected_pair(root: &std::path::Path) -> (Plan, [PathBuf; 2], PathBuf) {
+    let files = [root.join("one.txt"), root.join("second.txt")];
+    fs::write(&files[0], b"first").unwrap();
+    fs::write(&files[1], b"second").unwrap();
+    let plan = Plan::with_groups(
+        &scan::scan(
+            root,
+            &ScanConfig {
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        vec![plan::Group {
+            name: "Collected".into(),
+            signal: plan::Signal::Collected { count: 2 },
+            members: files.to_vec(),
+            accepted: true,
+        }],
+    );
+    (plan, files, root.join("Collected/second.txt"))
+}
+
+/// A rename refused for permission changed nothing, so the run stopped
+/// before that entry. A file another run puts at its destination later is not
+/// taken for this run's move.
+#[cfg(unix)]
+#[test]
+fn a_rename_refused_for_permission_is_not_taken_for_a_move() {
+    use std::os::unix::fs::PermissionsExt;
+    let _guard = lock();
+    let (root, _fixture, _) = setup("permission_stop");
+    let (plan, files, to) = collected_pair(&root);
+    let folder = to.parent().unwrap().to_path_buf();
+    let mut lock_folder = |index, _: &std::path::Path| {
+        if index == 1 {
+            fs::set_permissions(&folder, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            before_rename: Some(&mut lock_folder),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied),
+        "{failure:?}"
+    );
+    assert_eq!(failure.moved, 1);
+    drop(failure);
+    fs::rename(&files[1], &to).unwrap();
+    let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+    let undo = apply::undo(&mut journal, &TestSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1, "undo moved a file this run never moved");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
+/// Seals as `TestSeal` does, but refuses the done frame of the second entry,
+/// as when a move lands and its record does not.
+struct SecondDoneRefused;
+impl etude_core::journal::Sealer for SecondDoneRefused {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if plaintext.starts_with(b"done\t1\t") {
+            return Err("injected seal failure");
+        }
+        TestSeal.seal(plaintext)
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        TestSeal.open(sealed)
+    }
+}
+
+/// Undo recovers a move whose record was lost once. It retires that entry,
+/// so undoing the same record again does not recover a file put at the
+/// destination since.
+#[test]
+fn a_recovered_move_is_not_recovered_twice() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("recovered_once");
+    let (plan, files, to) = collected_pair(&root);
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&SecondDoneRefused),
+        Default::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(failure.error, ApplyError::Journal(_)),
+        "{failure:?}"
+    );
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("a durable record");
+    drop(failure);
+    // Another file keeps the folder, so it is still the folder the record
+    // names when the second undo looks.
+    fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
+    let mut journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    let first = apply::undo(&mut journal, &TestSeal);
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(first.restored, 2);
+    // Another run moves the second file to the same place.
+    fs::rename(&files[1], &to).unwrap();
+    let mut again = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    // History keeps the recovery as a reversal.
+    assert_eq!(
+        again.entries[1].state,
+        etude_core::journal::EntryState::Reversed
+    );
+    let second = apply::undo(&mut again, &TestSeal);
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.restored, 0, "the recovered move was recovered again");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
+/// A move that failed with a timeout may have taken effect, so the record
+/// keeps that entry open. When undo then finds the file still at its origin,
+/// it records that, so undoing the same record again does not take a file
+/// put at that destination since for this run's move.
+#[test]
+fn an_entry_found_at_its_origin_is_not_recovered_on_a_later_undo() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("origin_settled");
+    let (plan, files, to) = collected_pair(&root);
+    let mut timed_out = |index: usize, _: &std::path::Path| {
+        (index == 1).then(|| std::io::Error::from(std::io::ErrorKind::TimedOut))
+    };
+    let failure = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            inject_move_error: Some(&mut timed_out),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let id = failure
+        .durable_journal_id
+        .clone()
+        .expect("a durable record");
+    drop(failure);
+    let mut journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(2));
+    // Another file keeps the folder, so it is still the folder the record
+    // names when the second undo looks.
+    fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
+    let first = apply::undo(&mut journal, &TestSeal);
+    assert!(first.error.is_none(), "{:?}", first.error);
+    assert_eq!(first.restored, 1);
+    fs::rename(&files[1], &to).unwrap();
+    let mut again = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+    let second = apply::undo(&mut again, &TestSeal);
+    assert!(second.error.is_none(), "{:?}", second.error);
+    assert_eq!(second.restored, 0, "undo took a file this run never moved");
+    assert_eq!(fs::read(&to).unwrap(), b"second");
+    cleanup(&root);
+}
+
+/// Only an error that can stand for a lost reply leaves the move's outcome
+/// open. Any other refusal of the rename, here EINVAL, changed nothing, so
+/// the run stops at that entry; EIO keeps it open for recovery, as does
+/// EHOSTDOWN, a network error with no `io::ErrorKind` of its own (64 on
+/// macOS, `sys/errno.h`; 112 on Linux, `asm-generic/errno.h`).
+#[cfg(unix)]
+#[test]
+fn only_a_lost_reply_leaves_a_failed_move_open() {
+    let _guard = lock();
+    let ehostdown = if cfg!(target_os = "linux") { 112 } else { 64 };
+    for (case, errno, stop) in [
+        ("einval", 22, 1),
+        ("eio", 5, 2),
+        ("ehostdown", ehostdown, 2),
+    ] {
+        let (root, _fixture, _) = setup(&format!("errno_{case}"));
+        let (plan, _files, _to) = collected_pair(&root);
+        let mut refuse = |index: usize, _: &std::path::Path| {
+            (index == 1).then(|| std::io::Error::from_raw_os_error(errno))
+        };
+        let failure = apply::apply_with_faults_for_tests(
+            &plan,
+            "test",
+            Some(&TestSeal),
+            apply::ApplyFaults {
+                inject_move_error: Some(&mut refuse),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        let id = failure
+            .durable_journal_id
+            .clone()
+            .expect("a durable record");
+        drop(failure);
+        let journal = Journal::load_sealed("test", &id, &TestSeal).unwrap();
+        assert_eq!(journal.metadata.stopped_before, Some(stop), "{case}");
+        cleanup(&root);
+    }
+}
+
+/// An entry the run is on record as never starting is not checked at all: its
+/// source folder may have gone since without stopping the restore of the
+/// moves on record.
+#[test]
+fn an_unstarted_entrys_missing_folder_does_not_block_undo() {
+    let _guard = lock();
+    let (root, _fixture, _) = setup("stopped_folder");
+    let files = [root.join("one.txt"), root.join("second.txt")];
+    fs::write(&files[0], b"first").unwrap();
+    fs::write(&files[1], b"second").unwrap();
+    let plan = Plan::with_groups(
+        &scan::scan(
+            &root,
+            &ScanConfig {
+                grace: None,
+                ..Default::default()
+            },
+        )
+        .unwrap(),
+        vec![plan::Group {
+            name: "Collected".into(),
+            signal: plan::Signal::Collected { count: 2 },
+            members: files.to_vec(),
+            accepted: true,
+        }],
+    );
+    let to = root.join("Collected/second.txt");
+    let mut insert_collision = |index, _: &std::path::Path| {
+        if index == 1 {
+            fs::write(&to, b"someone else's").unwrap();
+        }
+    };
+    apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&TestSeal),
+        apply::ApplyFaults {
+            before_rename: Some(&mut insert_collision),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+    assert_eq!(journal.metadata.stopped_before, Some(1));
+    // As if the second item's folder had been renamed away since.
+    journal.entries[1].from = root.join("renamed-away/second.txt");
+    let undo = apply::undo(&mut journal, &TestSeal);
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(undo.restored, 1);
+    assert_eq!(fs::read(&files[0]).unwrap(), b"first");
+    assert_eq!(fs::read(&to).unwrap(), b"someone else's");
+    cleanup(&root);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_restores_earlier_move_after_an_identical_or_different_eexist_collision() {
+    use std::os::unix::fs::MetadataExt;
+    let _guard = lock();
+    for (case, collision) in [
+        ("identical", b"second".as_slice()),
+        ("different", b"unique"),
+    ] {
+        let (root, _fixture, _) = setup(case);
+        let files = [root.join("one.txt"), root.join("second.txt")];
+        fs::write(&files[0], b"first").unwrap();
+        fs::write(&files[1], b"second").unwrap();
+        let plan = Plan::with_groups(
+            &scan::scan(
+                &root,
+                &ScanConfig {
+                    grace: None,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+            vec![plan::Group {
+                name: "Collected".into(),
+                signal: plan::Signal::Collected { count: 2 },
+                members: files.to_vec(),
+                accepted: true,
+            }],
+        );
+        let to = root.join("Collected/second.txt");
+        let mut insert_collision = |index, _: &std::path::Path| {
+            if index == 1 {
+                fs::write(&to, collision).unwrap();
+            }
+        };
+        let failure = apply::apply_with_faults_for_tests(
+            &plan,
+            "test",
+            Some(&TestSeal),
+            apply::ApplyFaults {
+                before_rename: Some(&mut insert_collision),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            matches!(&failure.error, ApplyError::Io(e) if e.kind() == std::io::ErrorKind::AlreadyExists),
+            "{failure:?}"
+        );
+        let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+        let ino = to.metadata().unwrap().ino();
+        assert!(!files[0].exists());
+        assert_eq!(
+            journal.entries[1].state,
+            etude_core::journal::EntryState::Planned
+        );
+        let undo = apply::undo(&mut journal, &TestSeal);
+        assert!(undo.error.is_none(), "{:?}", undo.error);
+        assert_eq!(undo.restored, 1);
+        // The record says the run stopped before the second move, so undo
+        // leaves the colliding file without asking whether that move happened.
+        assert!(undo.move_notices.is_empty(), "{:?}", undo.move_notices);
+        assert_eq!(fs::read(&files[0]).unwrap(), b"first");
+        assert_eq!(fs::read(&files[1]).unwrap(), b"second");
+        assert_eq!(fs::read(&to).unwrap(), collision);
+        assert_eq!(to.metadata().unwrap().ino(), ino);
+        let loaded = Journal::latest_sealed("test", &TestSeal).unwrap();
+        assert!(!apply::has_undo_work(&loaded, &TestSeal));
+        cleanup(&root);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires ETUDE_TEST_FAT_DESTINATION mounted in an empty writable fixture"]
+fn fat_move_writes_a_released_three_field_done_frame() {
+    use etude_core::journal::Sealer;
+    let _guard = lock();
+    let destination = PathBuf::from(std::env::var_os("ETUDE_TEST_FAT_DESTINATION").unwrap());
+    let root = destination.parent().unwrap();
+    let source = root.join("epoch.qoi");
+    let file = fs::File::create_new(&source).unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    file.set_modified(std::time::UNIX_EPOCH).unwrap();
+    drop(file);
+    let scan = scan::scan(
+        root,
+        &ScanConfig {
+            grace: None,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let plan = Plan::with_groups(
+        &scan,
+        vec![plan::Group {
+            name: destination
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_owned(),
+            signal: plan::Signal::Collected { count: 1 },
+            members: vec![source.clone()],
+            accepted: true,
+        }],
+    );
+    let applied =
+        apply::apply_with_faults_for_tests(&plan, "test", Some(&TestSeal), Default::default())
+            .unwrap();
+    let mut journal = Journal::load_sealed("test", &applied.journal_id, &TestSeal).unwrap();
+    assert_eq!(journal.entries[0].method, Method::CopyUnlink);
+    assert_eq!(journal.entries[0].mtime_secs, 0);
+    let raw = fs::read(journal.path().unwrap()).unwrap();
+    let mut frames = raw.as_slice();
+    let mut done = Vec::new();
+    while !frames.is_empty() {
+        let len = u32::from_le_bytes(frames[..4].try_into().unwrap()) as usize;
+        let plain = TestSeal.open(&frames[4..4 + len]).unwrap();
+        if plain.starts_with(b"done\t") {
+            done.push(String::from_utf8(plain).unwrap());
+        }
+        frames = &frames[4 + len..];
+    }
+    // sweep-v0.5.5 and stash-v0.5.5 apply_progress accept exactly three fields.
+    assert_eq!(done, ["done\t0\tcopy\n"]);
+    assert_eq!(apply::items_not_as_left(&journal), 0);
+    assert_eq!(apply::undo(&mut journal, &TestSeal).restored, 1);
+    assert_eq!(
+        source.metadata().unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
+    // Old journals lack an original mode. The mode granted by the holding
+    // mount must not silently become the restored file's permissions.
+    let applied =
+        apply::apply_with_faults_for_tests(&plan, "test", Some(&TestSeal), Default::default())
+            .unwrap();
+    let mut legacy = Journal::load_sealed("test", &applied.journal_id, &TestSeal).unwrap();
+    legacy.metadata.original_modes.clear();
+    legacy.save_sealed(&TestSeal).unwrap();
+    let held = fs::metadata(&legacy.entries[0].to)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o7777;
+    let report = apply::undo(&mut legacy, &TestSeal);
+    assert_eq!(report.restored, 1, "{:?}", report.error);
+    let restored = source.metadata().unwrap().permissions().mode() & 0o7777;
+    assert_eq!(restored, held & 0o600);
+    assert_eq!(
+        report
+            .move_notices
+            .iter()
+            .any(|n| n.message.contains("No original mode")),
+        held != restored
+    );
+    fs::remove_file(source).unwrap();
 }
 
 #[test]
@@ -1630,6 +2055,7 @@ fn a_users_own_hard_link_is_never_deleted_by_recovery() {
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
 
     let r = apply::undo(&mut j, &TestSeal);
@@ -1678,6 +2104,26 @@ fn a_plain_rename_never_replaces_this() {
     );
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[test]
+fn moving_a_folder_preserves_an_existing_empty_destination() {
+    use std::os::unix::fs::MetadataExt;
+    let root = std::env::temp_dir().join(format!("etudes_folder_collision_{}", std::process::id()));
+    let source = root.join("source");
+    let occupied = root.join("occupied");
+    fs::create_dir(&root).unwrap();
+    fs::create_dir(&source).unwrap();
+    fs::create_dir(&occupied).unwrap();
+    fs::write(source.join("note"), b"source contents").unwrap();
+    let before = fs::metadata(&occupied).unwrap().ino();
+    let err = apply::move_one_for_tests(&source, &occupied).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::metadata(&occupied).unwrap().ino(), before);
+    assert_eq!(fs::read_dir(&occupied).unwrap().count(), 0);
+    assert_eq!(fs::read(source.join("note")).unwrap(), b"source contents");
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
@@ -1729,6 +2175,7 @@ fn a_killed_undo_resumes_where_it_stopped_instead_of_starting_over() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1813,6 +2260,7 @@ fn a_reversal_survives_being_saved_and_reloaded() {
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1883,6 +2331,7 @@ fn a_skip_between_two_reversals_still_reloads() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&sealer).expect("save");
 
@@ -1952,6 +2401,7 @@ fn selective_undo_records_holes_and_preserves_unselected_entries() {
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&root)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     journal.save_sealed(&sealer).expect("save base journal");
 
@@ -2024,7 +2474,8 @@ fn a_torn_final_frame_still_lets_undo_restore_everything() {
     // record whose body never arrives. Four bytes, exactly what CI showed.
     let jpath = Journal::load_sealed("test", &rep.journal_id, &TestSeal)
         .expect("journal loads")
-        .path();
+        .path()
+        .unwrap();
     let mut raw = fs::read(&jpath).expect("read journal");
     raw.extend_from_slice(&4144u32.to_le_bytes());
     fs::write(&jpath, &raw).expect("write torn journal");
@@ -2086,7 +2537,7 @@ fn a_journal_missing_several_records_restores_nothing() {
     // Cut back to the base frame plus nothing: every entry reads Planned while
     // every file is at its destination. A truncation on a frame boundary, so
     // the tail does not even register as torn.
-    let jpath = full.path();
+    let jpath = full.path().unwrap();
     let raw = fs::read(&jpath).expect("read");
     let base_len = u32::from_le_bytes(raw[0..4].try_into().unwrap()) as usize;
     fs::write(&jpath, &raw[..4 + base_len]).expect("truncate");
@@ -2358,7 +2809,7 @@ fn a_single_contended_destination_is_restored_by_its_recorded_owner() {
 fn unjournalled_moves_and_unproven_owners_still_refuse() {
     let _g = lock();
     let (root, mut journals) = contended_journals("unproven", 5);
-    let before = fs::read(journals[0].path()).unwrap();
+    let before = fs::read(journals[0].path().unwrap()).unwrap();
     // The files exist, but the process that moved them left no journal.
     assert_eq!(apply::next_undo_journal(&journals[..1], &TestSeal), Some(0));
     assert_eq!(apply::undo(&mut journals[0], &TestSeal).unrecorded_moves, 4);
@@ -2374,7 +2825,7 @@ fn unjournalled_moves_and_unproven_owners_still_refuse() {
     }
     assert_eq!(apply::next_undo_journal(&journals, &TestSeal), Some(0));
     assert_eq!(apply::undo(&mut journals[0], &TestSeal).unrecorded_moves, 4);
-    assert_eq!(fs::read(journals[0].path()).unwrap(), before);
+    assert_eq!(fs::read(journals[0].path().unwrap()).unwrap(), before);
     for i in 0..5 {
         assert!(!root.join(format!("file-{i}")).exists());
         assert_eq!(
@@ -2545,6 +2996,7 @@ fn undo_refuses_a_source_folder_swapped_for_an_outside_link_just_before_the_move
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&origin)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&TestSeal).expect("save journal");
 
@@ -2748,6 +3200,7 @@ fn undo_refuses_a_moved_location_swapped_for_an_outside_link_just_before_the_mov
         created_directories: Vec::new(),
         validated_directories: vec![directory_guard(&origin)],
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     j.save_sealed(&TestSeal).expect("save journal");
 
@@ -2777,5 +3230,168 @@ fn undo_refuses_a_moved_location_swapped_for_an_outside_link_just_before_the_mov
         matches!(undo.error, Some(ApplyError::SourceDirectoryChanged(ref folder)) if *folder == group),
         "{:?}",
         undo.error
+    );
+}
+
+#[test]
+fn apply_seals_the_plans_reason_and_expiry_and_undo_keeps_them() {
+    let _g = lock();
+    let tag = "metadata";
+    let root = std::env::temp_dir().join(format!("sweep_au_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let _fx = fixtures::build(&root).expect("fixture");
+    let state = std::env::temp_dir().join(format!("sweep_state_{tag}_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&state);
+    unsafe { std::env::set_var("ETUDE_STATE_DIR", &state) };
+    let out = scan::scan(&root, &ScanConfig::default()).expect("scan");
+    let mut p = plan::build(&out);
+    for g in &mut p.groups {
+        g.accepted = true;
+    }
+    let metadata = etude_core::journal::Metadata {
+        reason: Some("tidy before the demo".into()),
+        expires_at: Some(4_000_000_000),
+        ..Default::default()
+    };
+    p.journal_metadata = metadata.clone();
+    let p = BoundPlan::from_plan(p, context()).expect("bind fixture plan");
+
+    let rep = apply::apply(&p, &context(), Some(&TestSeal), None).expect("apply");
+    let mut j = Journal::load_sealed("test", &rep.journal_id, &TestSeal).expect("journal loads");
+    assert_eq!(j.metadata.reason, metadata.reason);
+    assert_eq!(j.metadata.expires_at, metadata.expires_at);
+    assert_eq!(j.metadata.created, metadata.created);
+    let raw = fs::read(j.path().unwrap()).unwrap();
+    assert!(
+        !raw.windows(b"tidy before".len())
+            .any(|w| w == b"tidy before"),
+        "the reason is stored in plain text"
+    );
+    let ur = apply::undo(&mut j, &TestSeal);
+    assert!(ur.error.is_none(), "{:?}", ur.error);
+    j.save_sealed(&TestSeal).unwrap();
+    let again = Journal::load_sealed("test", &rep.journal_id, &TestSeal).unwrap();
+    assert_eq!(again.metadata, j.metadata, "a rewrite dropped the metadata");
+    cleanup(&root);
+}
+
+/// When undo finds a file left at both ends of the first unrecorded move, it
+/// retires the rest of the plan by rewriting the record, then goes on to put
+/// earlier moves back. The rewrite is a new file at the record's path, and the
+/// caller's hold is a `flock` on the old one, so the new file must be locked
+/// before it is published and stay locked until the caller's last save, which
+/// rewrites it again. Otherwise a second `sweep undo` locks it, reads the
+/// earlier move as still to do, and restores it alongside this one, or the
+/// caller's save writes over the second undo's progress.
+#[cfg(target_os = "linux")]
+#[test]
+fn undo_keeps_the_record_it_rewrites_held_while_it_restores_earlier_moves() {
+    let _g = lock();
+    let (_cleanup, root, _outside) = swap_scene("undo_rewrite_hold");
+    let origin = root.join("Inbox");
+    let group = root.join("Reading");
+    fs::create_dir(&origin).expect("create origin folder");
+    fs::create_dir(&group).expect("create destination");
+    // Entry 0 moved and recorded; entry 1 is at both ends, unrecorded.
+    fs::write(group.join("a.qoi"), b"moved").expect("write moved file");
+    fs::write(origin.join("b.qoi"), b"origin").expect("write origin copy");
+    fs::write(group.join("b.qoi"), b"copy").expect("write destination copy");
+    let entry = |name: &str, at: &std::path::Path, state| {
+        let (size, mtime_secs, inode, edge_hash) =
+            etude_core::journal::fingerprint(at).expect("fingerprint");
+        Entry {
+            from: origin.join(name),
+            to: group.join(name),
+            method: Method::Rename,
+            size,
+            mtime_secs,
+            inode,
+            edge_hash,
+            state,
+            tag: None,
+        }
+    };
+    let mut j = Journal {
+        id: "undo-rewrite-hold".into(),
+        tool: "test".into(),
+        root: root.clone(),
+        entries: vec![
+            entry(
+                "a.qoi",
+                &group.join("a.qoi"),
+                etude_core::journal::EntryState::Moved,
+            ),
+            entry(
+                "b.qoi",
+                &origin.join("b.qoi"),
+                etude_core::journal::EntryState::Planned,
+            ),
+        ],
+        created_directories: Vec::new(),
+        validated_directories: vec![directory_guard(&origin), directory_guard(&group)],
+        progress_tail_damaged: false,
+        metadata: Default::default(),
+    };
+    j.save_sealed(&TestSeal).expect("save journal");
+    let record = j.path().expect("record path");
+
+    let mut checked = false;
+    let mut try_second_hold = |index: usize, _: &std::path::Path| {
+        assert_eq!(index, 0, "only the recorded move is put back");
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open the record at its path");
+        assert!(
+            matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "another undo could hold the rewritten record while this one restores"
+        );
+        checked = true;
+    };
+    let mut undo = apply::undo_with_faults_for_tests(&mut j, &TestSeal, &mut try_second_hold);
+
+    assert!(checked, "the restore of the recorded move was not reached");
+    assert!(undo.error.is_none(), "{:?}", undo.error);
+    assert_eq!(fs::read(origin.join("a.qoi")).expect("restored"), b"moved");
+    assert_eq!(
+        fs::read(origin.join("b.qoi")).expect("origin kept"),
+        b"origin"
+    );
+    assert_eq!(fs::read(group.join("b.qoi")).expect("copy kept"), b"copy");
+    let open_record = || {
+        fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&record)
+            .expect("open the record")
+    };
+    let held = |why: &str| {
+        assert!(
+            matches!(open_record().try_lock(), Err(fs::TryLockError::WouldBlock)),
+            "{why}"
+        );
+    };
+    // The caller's hold is on the replaced file, so the report keeps the
+    // record held after undo returns, and through the caller's own last save,
+    // which `sweep undo` and `stash pop` make this way.
+    held("the record came free when undo returned, before the caller's save");
+    j.save_sealed_keeping(&TestSeal, &mut undo.record_hold)
+        .expect("the caller's last save");
+    held("the record came free across the caller's last save");
+    drop(undo);
+    // Released when the report goes. A child process another test starts
+    // shares this process's open files, and their locks, until it execs, so
+    // allow that moment.
+    let released = (0..500).any(|_| {
+        let free = open_record().try_lock().is_ok();
+        if !free {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        free
+    });
+    assert!(
+        released,
+        "the record stayed locked after the report was dropped"
     );
 }

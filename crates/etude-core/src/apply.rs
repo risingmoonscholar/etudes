@@ -30,7 +30,82 @@ use crate::journal::{
 };
 use crate::plan::{BindingContext, BoundPlan, Plan};
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+use linux::{identity_at, move_into_validated, open_checked_folder};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod stage_notice;
+
 const COPY_MISMATCH: &str = "cross-device copy size mismatch";
+
+// Some filesystems have no directory fsync operation. File sync errors
+// still propagate before publication. https://man7.org/linux/man-pages/man2/fsync.2.html
+// https://github.com/torvalds/linux/blob/v6.14/fs/sync.c (vfs_fsync_range)
+fn supported_directory_sync(result: io::Result<()>) -> io::Result<()> {
+    match result {
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
+fn finish_copy(source_sync: io::Result<()>, mut outcome: MoveOutcome) -> MoveOutcome {
+    if let Err(error) = supported_directory_sync(source_sync) {
+        outcome.notices.push(format!(
+            "The move finished, but syncing the source directory failed: {error}"
+        ));
+    }
+    outcome
+}
+
+#[cfg(target_os = "macos")]
+fn sync_file(file: &fs::File) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // Rust uses F_FULLFSYNC without a fallback. Some filesystems implement only fsync.
+    // https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/fs/unix.rs
+    // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fcntl.2
+    full_sync_or_fsync(file.sync_all(), || {
+        unsafe extern "C" {
+            fn fsync(fd: i32) -> i32;
+        }
+        loop {
+            // SAFETY: the borrowed file owns this descriptor throughout the call.
+            if unsafe { fsync(file.as_raw_fd()) } == 0 {
+                return Ok(());
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != io::ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn full_sync_or_fsync(
+    result: io::Result<()>,
+    fsync: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    match result {
+        // Darwin sys/errno.h: ENOTTY (25), for an unsupported control operation.
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+            ) || e.raw_os_error() == Some(25) =>
+        {
+            fsync()
+        }
+        result => result,
+    }
+}
 
 /// A Finder tag arrived on the original while it was copied to another
 /// disk, and the copy could not be removed. The original keeps its tag.
@@ -44,34 +119,102 @@ pub fn is_copy_mismatch(error: &io::Error) -> bool {
         .is_some_and(|inner| inner.to_string() == COPY_MISMATCH)
 }
 
-/// A move failed after it had made a copy or a second name at the
-/// destination, and that copy could not be removed, or was kept because the
-/// source was gone and it was the only one left. It wraps the error that
-/// stopped the move.
+/// A failed move left a copy or second name, or hit an occupied destination
+/// whose identity could not be checked. Wraps the error that stopped the move.
 #[derive(Debug)]
-struct CopyLeftBehind(io::Error);
+struct CopyLeftBehind {
+    cause: io::Error,
+    leaf: std::ffi::OsString,
+    confirmed: bool,
+}
 
 impl std::fmt::Display for CopyLeftBehind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}; a copy remains at the destination", self.0)
+        let detail = if self.confirmed {
+            "a copy remains at the destination"
+        } else {
+            "the occupied destination could not be checked"
+        };
+        write!(f, "{}; {detail}", self.cause)
     }
 }
 
 impl std::error::Error for CopyLeftBehind {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(&self.cause)
     }
 }
 
-fn copy_left_behind(error: io::Error) -> io::Error {
-    io::Error::new(error.kind(), CopyLeftBehind(error))
+fn copy_left_behind(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
+    copy_left_error(error, leaf, true)
 }
 
-/// True when a failed move left a copy or a second name at its destination.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn copy_left_uncertain(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
+    copy_left_error(error, leaf, false)
+}
+
+fn copy_left_error(error: io::Error, leaf: &std::ffi::OsStr, confirmed: bool) -> io::Error {
+    io::Error::new(
+        error.kind(),
+        CopyLeftBehind {
+            cause: error,
+            leaf: leaf.to_owned(),
+            confirmed,
+        },
+    )
+}
+
+/// A hard link that found its own inode may be a replay or another process's
+/// link. Keep both names, and mark it uncertain because another process may
+/// have created that link. An unreadable destination also needs inspection.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn hard_link_collision(
+    error: io::Error,
+    leaf: &std::ffi::OsStr,
+    source: (u64, u64),
+    destination: io::Result<(u64, u64)>,
+) -> io::Error {
+    match destination {
+        Ok(found) if found == source => copy_left_uncertain(error, leaf),
+        Err(err) if !is_absent(&err) => copy_left_uncertain(error, leaf),
+        _ => error,
+    }
+}
+
+/// `error` as the rename or link that makes a move would return it: marked
+/// when its reply may have been lost. For tests.
+#[doc(hidden)]
+pub fn reply_may_be_lost_for_tests(error: io::Error) -> io::Error {
+    reply_may_be_lost(error)
+}
+
+/// A move error that says it left a copy under `leaf` in the destination's
+/// folder, as a failed cross-volume move reports one. For tests.
+#[doc(hidden)]
+pub fn copy_left_behind_for_tests(error: io::Error, leaf: &std::ffi::OsStr) -> io::Error {
+    copy_left_behind(error, leaf)
+}
+
+/// True when a failed move left a copy or second name, or its occupied
+/// destination could not be checked.
 pub fn is_copy_left_behind(error: &io::Error) -> bool {
-    error
-        .get_ref()
-        .is_some_and(|inner| inner.is::<CopyLeftBehind>())
+    copy_left_details(error).is_some()
+}
+
+fn copy_left_details(error: &io::Error) -> Option<&CopyLeftBehind> {
+    error.get_ref()?.downcast_ref()
+}
+
+/// Why a move that left a copy failed.
+#[cfg(all(test, target_os = "macos"))]
+fn copy_left_cause(error: &io::Error) -> Option<&io::Error> {
+    Some(&copy_left_details(error)?.cause)
+}
+
+#[cfg(all(test, target_os = "macos"))]
+fn left_copy_path(error: &io::Error, destination: &Path) -> Option<PathBuf> {
+    Some(destination.with_file_name(&copy_left_details(error)?.leaf))
 }
 
 /// Why a move that left a copy failed, for the caller to print beside the
@@ -95,7 +238,7 @@ fn without_copy_left(error: io::Error) -> io::Error {
         .into_inner()
         .map(|inner| inner.downcast::<CopyLeftBehind>())
     {
-        Some(Ok(left)) => left.0,
+        Some(Ok(left)) => left.cause,
         _ => unreachable!("checked to be a CopyLeftBehind just above"),
     }
 }
@@ -120,7 +263,7 @@ pub enum ApplyError {
     SourceItemChanged(PathBuf),
     /// The root or a destination folder carries the immutable flag, so no
     /// entry can be renamed into or out of it. Refused before any move.
-    DestinationLocked(PathBuf),
+    DestinationLocked(Box<(PathBuf, crate::scan::LockKind)>),
     /// The OS could not tell us a filename's normalized form, so whether two
     /// destinations collide is unknown. Refusing is the only honest answer:
     /// guessing "they don't" is the guess that moves files.
@@ -158,31 +301,53 @@ pub fn is_folder_appeared(error: &io::Error) -> bool {
 
 /// An apply failure and the durable journal, if one had already been saved.
 ///
-/// `durable_journal_id` is present only after the corresponding sealed journal
-/// was successfully written. It is absent for failures before that write, for
-/// failed journal writes, and when no journal was requested.
+/// `durable_journal_id` is present once the sealed journal has been published
+/// under its name, even if the folder sync that follows failed: the record
+/// then reads refused. It is absent for failures before publication, for a
+/// failed publication, for a record removed because its refusal could not be
+/// written, and when no journal was requested.
 #[derive(Debug)]
 pub struct ApplyFailure {
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Box<[MoveNotice]>,
     pub error: ApplyError,
     pub durable_journal_id: Option<String>,
     /// Items that had left their original place, or files that had a tag
     /// written, when the apply stopped. Zero means the folder is as it was: any
     /// empty folder this attempt made has been removed again.
     pub moved: usize,
-    /// The destination of an item that was not moved, where the failed move
-    /// left a copy or a second name it could not remove. The original is
-    /// still at its own path unless it was deleted during the move. Undo does
-    /// not know about this copy.
-    pub copy_left: Option<PathBuf>,
+    /// Where a failed move left a copy or a second name, or found an occupied
+    /// destination that it could not check.
+    pub copy_left: Option<Box<Path>>,
+    /// The destination was occupied and could not be checked for the copy.
+    pub copy_left_uncertain: bool,
     /// Folders this apply created that are still there, still the folder it
     /// made, when it stopped after moving something. The journal records each
     /// one, so undo removes it once it is empty. Empty when nothing moved: a
     /// failure that moved nothing removes the folders it made.
-    pub created_folders: Vec<PathBuf>,
+    pub created_folders: Box<[PathBuf]>,
     /// The attempt took nothing from its place and its saved journal, if
     /// any, now reads refused. Only then can a vanished source be reported
     /// as a stale plan.
     nothing_taken: bool,
+    /// The record was removed because its refusal could not be written. The
+    /// ID is then absent although a record was published, and nothing may
+    /// stand in for the journal error.
+    record_removed: bool,
+    /// The attempt's record, still locked as it was through the run, so no
+    /// undo reads it before it says how the attempt ended. Released by
+    /// [`ApplyFailure::released`] before the failure is returned.
+    record_hold: Option<fs::File>,
+}
+
+impl ApplyFailure {
+    /// Let go of the record once its last rewrite is done, before the
+    /// failure is returned: a caller that keeps the failure while it undoes
+    /// the record must not wait on its own hold.
+    fn released(mut self) -> Self {
+        self.record_hold = None;
+        self
+    }
 }
 
 impl std::fmt::Display for ApplyError {
@@ -259,18 +424,53 @@ impl std::fmt::Display for ApplyError {
                 "refused: destination {} is inside a cloud-synced folder",
                 crate::redact::path(p)
             ),
-            ApplyError::DestinationLocked(p) => write!(
+            ApplyError::DestinationLocked(locked) => write!(
                 f,
                 "refused: folder {} is locked; nothing moved",
-                crate::redact::path(p)
+                crate::redact::path(&locked.0)
             ),
             ApplyError::Injected(n) => write!(f, "injected failure at move {n}"),
         }
     }
 }
 
+#[derive(Debug)]
+pub struct MoveNotice {
+    /// Zero-based index in the original plan and journal.
+    pub index: usize,
+    pub path: PathBuf,
+    pub message: String,
+}
+
+#[derive(Debug)]
+struct MoveOutcome {
+    method: Method,
+    notices: Vec<String>,
+}
+
+impl MoveOutcome {
+    fn report_notices(self, notices: &mut Vec<MoveNotice>, index: usize, path: &Path) {
+        notices.extend(self.notices.into_iter().map(|message| MoveNotice {
+            index,
+            path: path.to_owned(),
+            message,
+        }));
+    }
+}
+
+impl From<Method> for MoveOutcome {
+    fn from(method: Method) -> Self {
+        Self {
+            method,
+            notices: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct ApplyReport {
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Vec<MoveNotice>,
     /// Items now at their destinations. An item that was tagged during its
     /// move and could not be returned is still counted here, because it is
     /// there; it is also counted in `tagged_not_returned`.
@@ -342,6 +542,11 @@ pub type FailAt = Option<usize>;
 #[doc(hidden)]
 pub type FaultHook<'a> = &'a mut dyn FnMut(usize, &Path);
 
+/// A fault-injection callback that optionally returns a synthetic I/O error
+/// before a move executes (e.g. `EPERM` from a server-side lock on NFS/FUSE).
+#[doc(hidden)]
+pub type MoveErrorHook<'a> = &'a mut dyn FnMut(usize, &Path) -> Option<io::Error>;
+
 /// Deterministic fault-injection points inside the move loop. Production
 /// callers never supply one; `apply_with_faults_for_tests` is the only way in.
 #[doc(hidden)]
@@ -349,6 +554,9 @@ pub type FaultHook<'a> = &'a mut dyn FnMut(usize, &Path);
 pub struct ApplyFaults<'a> {
     /// Runs after the plan check and before this attempt's journal exists.
     pub after_validate: Option<FaultHook<'a>>,
+    /// Runs when the run has stopped, before a failed attempt's cleanup and
+    /// its record's rewrite.
+    pub after_run: Option<FaultHook<'a>>,
     /// Runs after this attempt's journal is saved and before anything moves.
     pub after_journal: Option<FaultHook<'a>>,
     /// Runs after the move-time tag check and immediately before the rename.
@@ -359,6 +567,8 @@ pub struct ApplyFaults<'a> {
     pub force_link_unlink: bool,
     /// Runs after hard_link succeeds and before the source is removed.
     pub after_hard_link: Option<FaultHook<'a>>,
+    /// If it returns `Some(err)`, fails move `i` with `err` instead of moving.
+    pub inject_move_error: Option<MoveErrorHook<'a>>,
 }
 
 /// `apply` for an unbound plan with fault-injection points.
@@ -370,6 +580,20 @@ pub fn apply_with_faults_for_tests(
     mut faults: ApplyFaults<'_>,
 ) -> Result<ApplyReport, ApplyFailure> {
     apply_plan_with_structured_progress(plan, tool, sealer, None, |_| {}, &mut faults, |_| Ok(()))
+        .map_err(ApplyFailure::released)
+}
+
+/// [`apply_with_faults_for_tests`], reporting progress.
+#[doc(hidden)]
+pub fn apply_with_faults_and_progress_for_tests(
+    plan: &Plan,
+    tool: &str,
+    sealer: Option<&dyn Sealer>,
+    mut faults: ApplyFaults<'_>,
+    progress: impl FnMut(StructuredProgress),
+) -> Result<ApplyReport, ApplyFailure> {
+    apply_plan_with_structured_progress(plan, tool, sealer, None, progress, &mut faults, |_| Ok(()))
+        .map_err(ApplyFailure::released)
 }
 
 /// The error a move returns when the item carries a Finder tag and would have
@@ -538,10 +762,11 @@ fn apply_bound_with_faults(
     // attempt's journal exists. Look again, so that the loser of that race ends
     // the same way as one the check above caught. Unchanged contents keep the
     // original error, because the folder did not cause it.
-    match result {
+    let result = match result {
         Err(mut failure)
             if bound.is_live()
                 && failure.durable_journal_id.is_none()
+                && !failure.record_removed
                 && bound.contents_changed() =>
         {
             failure.error = live_conflict(
@@ -553,15 +778,18 @@ fn apply_bound_with_faults(
             );
             Err(failure)
         }
-        // The contender made a group folder after this attempt's journal was
-        // saved. Nothing moved, so that journal must say refused, not interrupted.
+        // The contender made a group folder, or put a file at a destination,
+        // after this attempt's journal was saved. Nothing moved, and the run
+        // has already rewritten that journal as refused under its hold,
+        // keeping any folder it made that is still there for undo to remove.
+        // This only names the conflict; it does not write the record again.
         Err(mut failure)
-            if failure.moved == 0
+            if failure.nothing_taken
                 && failure.durable_journal_id.is_some()
                 && matches!(&failure.error, ApplyError::Io(error)
                     if error.kind() == io::ErrorKind::AlreadyExists) =>
         {
-            failure.error = refuse_saved_attempt(bound, context, sealer, &failure);
+            failure.error = beaten_to_a_destination(&failure.error);
             Err(failure)
         }
         // A contender moved a file this attempt was about to move. Nothing
@@ -578,31 +806,15 @@ fn apply_bound_with_faults(
             Err(failure)
         }
         other => other,
-    }
+    };
+    // Every rewrite of the record is done.
+    result.map_err(ApplyFailure::released)
 }
 
-/// Empty an attempt's saved journal after a contender beat it before any move.
-fn refuse_saved_attempt(
-    bound: &BoundPlan,
-    context: &BindingContext,
-    sealer: Option<&dyn Sealer>,
-    failure: &ApplyFailure,
-) -> ApplyError {
-    if let (Some(sl), Some(id)) = (sealer, &failure.durable_journal_id) {
-        let journal = Journal {
-            id: id.clone(),
-            tool: context.tool.clone(),
-            root: bound.root.clone(),
-            entries: Vec::new(),
-            created_directories: Vec::new(),
-            validated_directories: Vec::new(),
-            progress_tail_damaged: false,
-        };
-        if let Err(error) = journal.save_sealed(sl) {
-            return ApplyError::Journal(error);
-        }
-    }
-    let what = match &failure.error {
+/// The stale-plan error for an attempt a contender beat to a destination
+/// before any move.
+fn beaten_to_a_destination(error: &ApplyError) -> ApplyError {
+    let what = match error {
         ApplyError::Io(error) if is_folder_appeared(error) => {
             "a folder it needed appeared after the plan was made"
         }
@@ -631,6 +843,7 @@ fn live_conflict(
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         if let Err(error) = journal.save_sealed(sl) {
             return ApplyError::Journal(error);
@@ -666,6 +879,7 @@ pub fn record_refused_plan_with_id(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     }
     .save_sealed(sealer)
     .map_err(ApplyError::Journal)?;
@@ -702,6 +916,7 @@ pub fn apply_with_structured_progress_outcome(
         &mut ApplyFaults::default(),
         |_| Ok(()),
     )
+    .map_err(ApplyFailure::released)
 }
 
 fn apply_plan_with_structured_progress(
@@ -719,8 +934,10 @@ fn apply_plan_with_structured_progress(
         journalled: 0,
         phase: ProgressPhase::Planning,
     };
+    let mut move_notices = Vec::new();
     let mut durable_journal_id = None;
     let mut copy_left = None;
+    let mut copy_left_uncertain = false;
     let mut created_directories = HashMap::new();
     // Set once any move of this attempt has completed, even one later put
     // back. A journal that ever held a done move is never emptied.
@@ -728,8 +945,24 @@ fn apply_plan_with_structured_progress(
     // Set when a move failed in a way that does not prove the item stayed.
     // Such a journal keeps its entries, so undo can still find the item.
     let mut move_outcome_unknown = false;
+    // The first entry this run may not have started: the entry being worked
+    // on, or the one after it once its move has been tried, unless the move
+    // failed in a way that proves the item stayed. A stopped run records it,
+    // so undo infers no unrecorded move from there on.
+    let mut stop_before = 0usize;
+    // Set when the run stopped early without an error: a held, returned or
+    // stranded item could not be recorded.
+    let mut stopped_early = false;
+    // An item put back at its origin whose return could not be recorded.
+    let mut unrecorded_return = None;
     let mut nothing_taken = false;
-    let result = (|| {
+    let mut record_removed = false;
+    // The run's record stays locked past the run, through a failed attempt's
+    // cleanup and the rewrite that says it was refused. An undo that read
+    // it before then would find planned entries with their files moved by
+    // whoever beat this attempt, and put those files back.
+    let mut record_hold: Option<fs::File> = None;
+    let mut result = (|| {
         validate(&mut durable_journal_id)?;
         if let Some(hook) = faults.after_validate.as_mut() {
             hook(0, &plan.root);
@@ -758,21 +991,17 @@ fn apply_plan_with_structured_progress(
                 &mut progress,
                 faults,
                 &mut durable_journal_id,
+                &mut record_hold,
+                &mut record_removed,
             );
         }
         // Every entrypoint, including unbound selection plans, shares this
         // destination rule. Sources intentionally may come from other roots.
         let resolved_root = fs::canonicalize(&plan.root).map_err(ApplyError::Io)?;
+        let root_fd = pin_root_dir(&resolved_root)?;
         for group in plan.groups.iter().filter(|group| group.accepted) {
+            let _ = relative_destination_components(&group.name)?;
             let destination = plan.root.join(&group.name);
-            if Path::new(&group.name).is_absolute()
-                || group
-                    .name
-                    .split('/')
-                    .any(|part| part.is_empty() || part == "..")
-            {
-                return Err(destination_outside_root());
-            }
             ensure_destination_under_root(&destination, &resolved_root)?;
         }
         let id = journal_id(plan);
@@ -785,7 +1014,54 @@ fn apply_plan_with_structured_progress(
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: plan.journal_metadata.clone(),
         };
+
+        // A locked root, existing destination folder, or source parent refuses
+        // renames (or on Linux +a lets files be created without being removed).
+        // Check every required folder through pinned descriptors BEFORE
+        // `folds_case(&plan.root)` writes its probe file and BEFORE any move.
+        // Walking from `root_fd` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`
+        // / `O_NOFOLLOW` applies the same ancestor policy to every destination
+        // path and refuses intermediate symlinks before any move or `mkdirat`.
+        let mut checked_folders = HashSet::new();
+        check_folder_fd_unlocked(root_fd.as_raw_fd(), &plan.root)?;
+        checked_folders.insert(plan.root.clone());
+        for g in plan.groups.iter().filter(|g| g.accepted) {
+            let dest_dir = plan.root.join(&g.name);
+            if crate::scan::is_synced(&dest_dir) && !plan.allow_sync {
+                return Err(ApplyError::DestinationIsSynced(dest_dir));
+            }
+            check_destination_ancestors_under_root(
+                root_fd.as_raw_fd(),
+                plan,
+                &g.name,
+                &mut checked_folders,
+            )?;
+            for src in &g.members {
+                // Removing a name from an immutable or append-only source parent
+                // fails with EPERM (Linux fs/namei.c `may_delete`). Check every
+                // source parent before moving anything.
+                if let Some(parent) = src.parent()
+                    && checked_folders.insert(parent.to_path_buf())
+                {
+                    check_folder_unlocked(parent)?;
+                }
+                // If an item's lock state cannot be verified or its probe errors
+                // (e.g. a denied flag read or EIO), propagate before `folds_case`
+                // and before moving earlier items rather than stopping partway.
+                // `NotInspectable` (NFS/CIFS/FUSE without GETFLAGS) proceeds and
+                // relies on move-time errors plus journal rollback.
+                match crate::scan::check_lock_at(src).map_err(ApplyError::Io)? {
+                    crate::scan::LockState::Unknown => {
+                        return Err(ApplyError::Io(unknown_lock_error(src)));
+                    }
+                    crate::scan::LockState::Locked(_)
+                    | crate::scan::LockState::Unlocked
+                    | crate::scan::LockState::NotInspectable => {}
+                }
+            }
+        }
 
         // Build the full entry list first, so the journal describes the whole
         // intended operation before any of it happens.
@@ -803,33 +1079,30 @@ fn apply_plan_with_structured_progress(
             })
             .map(|group| plan.root.join(&group.name))
             .collect();
-        // A locked folder refuses every rename into or out of it. Ask once
-        // per folder, before anything moves: one lstat each.
-        if crate::scan::is_locked_at(&plan.root).map_err(ApplyError::Io)? {
-            return Err(ApplyError::DestinationLocked(plan.root.clone()));
-        }
         for g in plan.groups.iter().filter(|g| g.accepted) {
             let dest_dir = plan.root.join(&g.name);
-            if crate::scan::is_synced(&dest_dir) && !plan.allow_sync {
-                return Err(ApplyError::DestinationIsSynced(dest_dir));
-            }
-            if matches!(fs::symlink_metadata(&dest_dir), Ok(meta) if meta.is_dir() && crate::scan::has_lock_flag(&meta))
-            {
-                return Err(ApplyError::DestinationLocked(dest_dir));
-            }
             for src in &g.members {
                 let Some(name) = src.file_name() else {
                     continue;
                 };
                 let dst = dest_dir.join(name);
-                if dst.exists() {
+                if dst.symlink_metadata().is_ok() {
                     return Err(ApplyError::DestinationExists(dst));
                 }
                 if !planned_destinations.insert(dedupe_key(&dst, folds)?) {
                     return Err(ApplyError::DestinationCollision(dst));
                 }
                 let (size, mtime_secs, inode, edge_hash) = if sealer.is_some() {
-                    fingerprint(src).map_err(ApplyError::Io)?
+                    let md = crate::scan::observe_read("metadata", src.symlink_metadata())
+                        .map_err(ApplyError::Io)?;
+                    #[cfg(target_os = "linux")]
+                    if md.is_file() {
+                        use std::os::unix::fs::MetadataExt;
+                        j.metadata
+                            .original_modes
+                            .insert(j.entries.len(), md.mode() & 0o7777);
+                    }
+                    crate::journal::fingerprint_metadata(src, &md).map_err(ApplyError::Io)?
                 } else {
                     // Without a journal there is nowhere to retain this content
                     // fingerprint, so do not open the user's file just to discard it.
@@ -849,6 +1122,10 @@ fn apply_plan_with_structured_progress(
             }
         }
 
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        for stage in stage_notice::find(j.entries.iter().filter_map(|e| e.to.parent()), None) {
+            eprintln!("{}", stage_notice::notice(&stage));
+        }
         event.planned = j.entries.len();
         for entry in &j.entries {
             if let Some(parent) = entry.from.parent() {
@@ -866,6 +1143,19 @@ fn apply_plan_with_structured_progress(
                 }
             }
         }
+        if let Some(root_identity) = plan
+            .observed_directory_identity(&plan.root)
+            .or_else(|| directory_identity(&plan.root))
+        {
+            let root_guard = ValidatedDirectory {
+                path: plan.root.clone(),
+                device: root_identity.0,
+                inode: root_identity.1,
+            };
+            if !j.validated_directories.contains(&root_guard) {
+                j.validated_directories.push(root_guard);
+            }
+        }
         progress(event);
         if j.entries.is_empty() {
             return Ok(ApplyReport {
@@ -876,20 +1166,27 @@ fn apply_plan_with_structured_progress(
             });
         }
 
-        // Journal first. Nothing has moved yet.
-        if let Some(sl) = sealer {
-            j.save_sealed(sl).map_err(ApplyError::Journal)?;
+        let mut progress_writer = if let Some(sl) = sealer {
+            // Published locked, and held out here before anything else can
+            // fail: a failure from here on still ends with the record
+            // rewritten under this lock. The writer appends through a second
+            // descriptor; a `flock` belongs to the open file both share.
+            // <https://man7.org/linux/man-pages/man2/flock.2.html>
+            let (file, folder) = j.publish_for_apply(sl).map_err(ApplyError::Journal)?;
             durable_journal_id = Some(id.clone());
-        }
+            let held = record_hold.insert(file);
+            let writer =
+                crate::journal::RunWriter::new(held.try_clone().map_err(|error| {
+                    ApplyError::Journal(crate::journal::JournalError::Io(error))
+                })?);
+            crate::journal::sync_record_folder(&folder).map_err(ApplyError::Journal)?;
+            Some(writer)
+        } else {
+            None
+        };
         if let Some(hook) = faults.after_journal.as_mut() {
             hook(0, &plan.root);
         }
-
-        // Flushes once when this run ends, an error return included.
-        let mut progress_writer = sealer
-            .map(|_| j.run_writer())
-            .transpose()
-            .map_err(ApplyError::Journal)?;
 
         let mut moved = 0usize;
         let mut held_tagged = 0usize;
@@ -898,6 +1195,7 @@ fn apply_plan_with_structured_progress(
         let mut tagged_not_returned = 0usize;
         let mut hold_record_failed = 0usize;
         for i in 0..j.entries.len() {
+            stop_before = i;
             if fail_at == Some(i) {
                 return Err(ApplyError::Injected(i));
             }
@@ -929,16 +1227,24 @@ fn apply_plan_with_structured_progress(
                 }
                 continue;
             }
-            // Move-time flag check, one lstat: an item locked after the scan
-            // is held and counted, whatever the plan's tag policy. The OS
-            // would refuse the rename anyway; this names the reason first.
-            if crate::scan::is_locked_at(&from).map_err(ApplyError::Io)? {
-                j.entries[i].state = EntryState::Held;
-                held_locked += 1;
-                if let Some(sl) = sealer {
-                    j.record_held(i, sl).map_err(ApplyError::Journal)?;
+            // Move-time flag check: an item locked after the scan is held and
+            // counted, whatever the plan's tag policy. An unknown lock state
+            // stops the apply rather than moving an unverified item.
+            // `NotInspectable` (NFS/CIFS/FUSE without GETFLAGS) proceeds; any
+            // server-side EPERM stops cleanly with prior moves journalled.
+            match crate::scan::check_lock_at(&from).map_err(ApplyError::Io)? {
+                crate::scan::LockState::Locked(_) => {
+                    j.entries[i].state = EntryState::Held;
+                    held_locked += 1;
+                    if let Some(sl) = sealer {
+                        j.record_held(i, sl).map_err(ApplyError::Journal)?;
+                    }
+                    continue;
                 }
-                continue;
+                crate::scan::LockState::Unknown => {
+                    return Err(ApplyError::Io(unknown_lock_error(&from)));
+                }
+                crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => {}
             }
             // The identity of the destination folder as checked here. The
             // move below is made into the folder with this identity, not into
@@ -957,7 +1263,18 @@ fn apply_plan_with_structured_progress(
                 let existed_at_scan =
                     existing_destinations.contains(parent) || observed_identity.is_some();
                 if !existed_at_scan && !created_directories.contains_key(parent) {
-                    create_destination_dirs(parent, &mut j, sealer, &mut created_directories)?;
+                    let rel = parent
+                        .strip_prefix(&plan.root)
+                        .map_err(|_| destination_outside_root())?;
+                    let rel_str = rel.to_str().ok_or_else(destination_outside_root)?;
+                    create_destination_dirs_under_root(
+                        root_fd.as_raw_fd(),
+                        &plan.root,
+                        rel_str,
+                        &mut j,
+                        sealer,
+                        &mut created_directories,
+                    )?;
                 }
                 let expected =
                     observed_identity.or_else(|| created_directories.get(parent).copied());
@@ -976,6 +1293,12 @@ fn apply_plan_with_structured_progress(
             // and lock checks. The move below takes the item out of that
             // folder only while both hold.
             let source = SourceCheck {
+                #[cfg(any(target_os = "linux", target_os = "macos"))]
+                operation: &id,
+                #[cfg(target_os = "linux")]
+                permissions: linux::CopyPermissions::Forward(
+                    j.metadata.original_modes.get(&i).copied(),
+                ),
                 path: &from,
                 folder: from
                     .parent()
@@ -988,36 +1311,71 @@ fn apply_plan_with_structured_progress(
             if tool != "stash"
                 && let Err(error) = crate::scan::eligible_member(&from)
             {
-                return Err(ineligible_member(error, &mut j, sealer));
+                return Err(ineligible_member(
+                    error,
+                    &mut j,
+                    sealer,
+                    Some(&mut record_hold),
+                ));
             }
-            let result = if faults.force_link_unlink {
-                move_one_link_unlink_with(&from, &to, || {
+            stop_before = i + 1;
+            let result = if let Some(err) = faults
+                .inject_move_error
+                .as_mut()
+                .and_then(|hook| hook(i, &from))
+            {
+                // As if the move's own rename had failed this way.
+                Err(reply_may_be_lost(err))
+            } else if faults.force_link_unlink {
+                let after_link = || {
                     if let Some(hook) = faults.after_hard_link.as_mut() {
                         hook(i, &to);
                     }
-                })
+                };
+                #[cfg(target_os = "linux")]
+                let result = linux::move_with_link(source, &to, checked_folder, after_link);
+                #[cfg(not(target_os = "linux"))]
+                let result = move_one_link_unlink_with(&from, &to, after_link).map(Into::into);
+                result
             } else {
                 move_into_validated(source, &to, checked_folder)
             };
-            let method = match result {
-                Ok(method) => method,
-                // The move failed and could not take back the copy it made.
-                // Stop, and name that copy: the item was not moved.
+            let outcome = match result {
+                Ok(outcome) => outcome,
                 Err(error) if is_copy_left_behind(&error) => {
-                    copy_left = Some(to.clone());
+                    let left = copy_left_details(&error).expect("copy-left error");
+                    copy_left = Some(to.with_file_name(&left.leaf));
+                    copy_left_uncertain = !left.confirmed;
+                    // A copy left under its private stage name never reached
+                    // the destination, unless the rename that publishes it
+                    // lost its reply: otherwise the item stayed, so recovery
+                    // stops before this entry.
+                    // So does a second name that a link refused with EEXIST
+                    // found there: that link did not make it (another apply's
+                    // link may have), so undo must not take it for this move.
+                    let refused_link = left.cause.kind() == io::ErrorKind::AlreadyExists;
+                    if (copy_left.as_deref() != Some(to.as_path()) || refused_link)
+                        && !move_outcome_may_be_hidden(&left.cause)
+                    {
+                        stop_before = i;
+                    }
                     return Err(ApplyError::Io(left_copy_reason(error)));
                 }
+                // Both are refused before the rename: the item stayed.
                 Err(error) if is_folder_changed(&error) => {
+                    stop_before = i;
                     return Err(ApplyError::DestinationDirectoryChanged(
                         to.parent().unwrap_or(&to).to_path_buf(),
                     ));
                 }
                 Err(error) if source_change(&error).is_some() => {
+                    stop_before = i;
                     return Err(source_error(&error, &from));
                 }
                 // A tagged item that would have to cross volumes stays put.
                 // Nothing was copied, or the copy was removed.
                 Err(error) if is_tagged_across_volumes(&error) => {
+                    stop_before = i;
                     j.entries[i].state = EntryState::Held;
                     held_cross_volume += 1;
                     if let Some(sl) = sealer {
@@ -1026,19 +1384,22 @@ fn apply_plan_with_structured_progress(
                     continue;
                 }
                 Err(error) => {
-                    // Gone at the source, or taken at the destination: the
-                    // item never left. Any other error from the move itself
-                    // (a network volume that timed out, say) may hide a move
-                    // that took effect, so the record must keep its entries.
-                    if !matches!(
-                        error.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists
-                    ) {
+                    // A failed rename or link changed nothing, and every
+                    // step after one that took effect either takes it back
+                    // or comes back as copy-left, above. Only a reply that
+                    // may have been lost (a network volume that timed out,
+                    // say) can hide a move that took effect, so only then
+                    // does the record keep this entry open for recovery.
+                    if move_outcome_may_be_hidden(&error) {
                         move_outcome_unknown = true;
+                    } else {
+                        stop_before = i;
                     }
                     return Err(ApplyError::Io(error));
                 }
             };
+            let method = outcome.method;
+            outcome.report_notices(&mut move_notices, i, &to);
             j.entries[i].method = method;
             j.entries[i].state = EntryState::Moved;
             any_moved = true;
@@ -1070,12 +1431,19 @@ fn apply_plan_with_structured_progress(
                     .parent()
                     .and_then(|parent| validated_identity(&j, parent));
                 let back = SourceCheck {
+                    #[cfg(any(target_os = "linux", target_os = "macos"))]
+                    operation: &id,
+                    #[cfg(target_os = "linux")]
+                    permissions: linux::CopyPermissions::Restore(
+                        j.metadata.original_modes.get(&i).copied(),
+                    ),
                     path: &to,
                     folder: checked_folder,
                     item: file_identity(&to),
                 };
                 match move_into_validated(back, &from, origin) {
-                    Ok(_) => {
+                    Ok(back) => {
+                        back.report_notices(&mut move_notices, i, &from);
                         moved -= 1;
                         event.completed = moved;
                         held_tagged += 1;
@@ -1087,6 +1455,8 @@ fn apply_plan_with_structured_progress(
                             // finds the origin holding the recorded file and
                             // reconciles. Stop: the journal cannot be written.
                             hold_record_failed += 1;
+                            stopped_early = true;
+                            unrecorded_return = Some(i);
                             break;
                         }
                         continue;
@@ -1101,6 +1471,7 @@ fn apply_plan_with_structured_progress(
                             event.completed = moved;
                             event.phase = ProgressPhase::Advancing;
                             progress(event);
+                            stopped_early = true;
                             break;
                         }
                     }
@@ -1129,6 +1500,7 @@ fn apply_plan_with_structured_progress(
             writer.finish().map_err(ApplyError::Journal)?;
         }
         Ok(ApplyReport {
+            move_notices: std::mem::take(&mut move_notices),
             moved,
             held_tagged,
             held_locked,
@@ -1136,16 +1508,16 @@ fn apply_plan_with_structured_progress(
             tagged_not_returned,
             hold_record_failed,
             journal_id: id,
-            journal_path: sealer.map(|_| j.path()),
+            journal_path: sealer
+                .map(|_| j.path())
+                .transpose()
+                .map_err(ApplyError::Journal)?,
             ..Default::default()
         })
     })();
-    event.phase = if result.is_ok() {
-        ProgressPhase::Done
-    } else {
-        ProgressPhase::Error
-    };
-    progress(event);
+    if let Some(hook) = faults.after_run.as_mut() {
+        hook(0, &plan.root);
+    }
     let moved = event.completed;
     if result.is_err() && moved == 0 {
         remove_folders_of_a_failed_attempt(
@@ -1156,15 +1528,60 @@ fn apply_plan_with_structured_progress(
             &created_directories,
         );
         if !any_moved && !move_outcome_unknown && copy_left.is_none() && !plan.applies_tags() {
-            nothing_taken = refuse_unmoved_attempt(
+            match refuse_unmoved_attempt(
                 plan,
                 tool,
                 sealer,
                 durable_journal_id.as_deref(),
                 &created_directories,
-            );
+                &mut record_hold,
+            ) {
+                Ok(taken) => nothing_taken = taken,
+                // Say the record could not be written, rather than the
+                // conflict, which a caller would treat as a stale plan.
+                Err(RefusalFailed { error, removed }) => {
+                    if removed {
+                        durable_journal_id = None;
+                        record_removed = true;
+                    }
+                    result = Err(ApplyError::Journal(error));
+                }
+            }
         }
     }
+    // A run that moved something and then stopped never started the entries
+    // after `stop_before`. Unmarked, the first of them would get undo's crash
+    // recovery, which would move back or remove a file another run or person
+    // put at its destination. With the stop on record, undo leaves them all
+    // where they are and reverses only the moves on record (and the one in
+    // flight, if it took effect); the record still reads interrupted. A run
+    // that moved nothing was rewritten as refused above instead.
+    if (result.is_err() || stopped_early)
+        && (any_moved || move_outcome_unknown || copy_left.is_some())
+        && !plan.applies_tags()
+        && record_hold.is_some()
+        && let (Some(sl), Some(id)) = (sealer, durable_journal_id.as_deref())
+        && let Err(error) = crate::journal::record_stopped_at(
+            tool,
+            id,
+            sl,
+            &mut record_hold,
+            stop_before,
+            unrecorded_return,
+        )
+    {
+        // The record cannot say where the run stopped. Say so, rather than
+        // the conflict or a finished report.
+        result = Err(ApplyError::Journal(error));
+    }
+    // Only now is the outcome final: a stop that could not be recorded turns
+    // a finished report into an error.
+    event.phase = if result.is_ok() {
+        ProgressPhase::Done
+    } else {
+        ProgressPhase::Error
+    };
+    progress(event);
     let mut created_folders: Vec<PathBuf> = if result.is_err() && moved > 0 {
         created_directories
             .iter()
@@ -1176,12 +1593,16 @@ fn apply_plan_with_structured_progress(
     };
     created_folders.sort();
     result.map_err(|error| ApplyFailure {
+        move_notices: move_notices.into(),
         error,
         durable_journal_id,
         moved,
-        copy_left,
-        created_folders,
+        copy_left: copy_left.map(PathBuf::into_boxed_path),
+        copy_left_uncertain,
+        created_folders: created_folders.into(),
         nothing_taken,
+        record_removed,
+        record_hold,
     })
 }
 
@@ -1205,6 +1626,7 @@ fn remove_folders_of_a_failed_attempt(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     let mut folders: Vec<_> = created.iter().collect();
     folders.sort_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
@@ -1233,16 +1655,18 @@ fn remove_folders_of_a_failed_attempt(
 /// this attempt made that is still there, the same folder, stays in the
 /// record, so that undo can still remove it once it is empty. If the rewrite
 /// fails the record stays as it was, which undo still reads correctly.
-/// Returns whether the attempt now has no record that reads otherwise.
+/// Returns whether the attempt now has no record that reads otherwise, or
+/// how a rewrite that kept failing ended.
 fn refuse_unmoved_attempt(
     plan: &Plan,
     tool: &str,
     sealer: Option<&dyn Sealer>,
     own_journal: Option<&str>,
     created: &HashMap<PathBuf, (u64, u64)>,
-) -> bool {
+    hold: &mut Option<fs::File>,
+) -> Result<bool, RefusalFailed> {
     let (Some(sl), Some(id)) = (sealer, own_journal) else {
-        return true;
+        return Ok(true);
     };
     let mut created_directories: Vec<CreatedDirectory> = created
         .iter()
@@ -1254,7 +1678,7 @@ fn refuse_unmoved_attempt(
         })
         .collect();
     created_directories.sort_by(|a, b| a.path.cmp(&b.path));
-    Journal {
+    let refused = Journal {
         id: id.to_string(),
         tool: tool.to_string(),
         root: plan.root.clone(),
@@ -1262,9 +1686,71 @@ fn refuse_unmoved_attempt(
         created_directories,
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
+    };
+    save_refusal(&refused, sl, hold)
+}
+
+fn remove_refused_record(path: &Path) -> io::Result<()> {
+    #[cfg(test)]
+    if crate::journal::test_hooks::REMOVAL_FAILS.with(|fails| fails.replace(false)) {
+        return Err(io::Error::other("injected removal failure"));
     }
-    .save_sealed(sl)
-    .is_ok()
+    fs::remove_file(path)
+}
+
+/// A refused attempt's record that could not be rewritten.
+struct RefusalFailed {
+    error: crate::journal::JournalError,
+    /// The record was removed instead, so no ID should be reported.
+    removed: bool,
+}
+
+/// Rewrite a refused attempt's record under the run's hold, trying again
+/// after a failed write: the hold stays on the old record until a new one is
+/// published, so a retry still finds it held. `Ok(false)`: there was no
+/// hold and another run held the record.
+///
+/// If every attempt fails while this run holds the record, the record is
+/// removed. Left as it was, its planned entries would let an undo move back
+/// files that another run moved. Nothing replaces a held record's name, so
+/// the name removed is this run's record. A folder it named stays where it
+/// is, unrecorded; that is the lesser loss. If the name cannot be removed
+/// either, as in a folder whose entries can no longer change, each planned
+/// entry is marked held through the open record instead, so undo leaves
+/// every item where it is.
+fn save_refusal(
+    refused: &Journal,
+    sl: &dyn Sealer,
+    hold: &mut Option<fs::File>,
+) -> Result<bool, RefusalFailed> {
+    let mut attempts = 0;
+    loop {
+        match refused.save_held_or_if_free(sl, hold) {
+            Err(_) if attempts < 2 => attempts += 1,
+            Err(error) => {
+                let removed = hold.is_some()
+                    && refused.path().is_ok_and(|path| {
+                        remove_refused_record(&path).is_ok() && {
+                            if let Some(folder) = path.parent() {
+                                let _ = crate::journal::sync_record_folder(folder);
+                            }
+                            true
+                        }
+                    });
+                if !removed && let Some(file) = hold.as_ref() {
+                    let _ = crate::journal::retire_planned_through(
+                        &refused.tool,
+                        &refused.id,
+                        sl,
+                        file,
+                    );
+                }
+                return Err(RefusalFailed { error, removed });
+            }
+            Ok(saved) => return Ok(saved),
+        }
+    }
 }
 
 /// Apply a tag plan: add each tag to its files, in place.
@@ -1285,6 +1771,8 @@ fn apply_tags(
     progress: &mut impl FnMut(StructuredProgress),
     faults: &mut ApplyFaults<'_>,
     durable_journal_id: &mut Option<String>,
+    record_hold: &mut Option<fs::File>,
+    record_removed: &mut bool,
 ) -> Result<ApplyReport, ApplyError> {
     let Some(sl) = sealer else {
         return Err(ApplyError::Io(io::Error::new(
@@ -1301,6 +1789,7 @@ fn apply_tags(
         created_directories: Vec::new(),
         validated_directories: Vec::new(),
         progress_tail_damaged: false,
+        metadata: Default::default(),
     };
     let mut report = ApplyReport::default();
     let mut seen = HashSet::new();
@@ -1366,11 +1855,67 @@ fn apply_tags(
     if j.entries.is_empty() {
         return Ok(report);
     }
-    // Journal first. Nothing has been written yet.
-    j.save_sealed(sl).map_err(ApplyError::Journal)?;
+    // Journal first. Nothing has been written yet. Published locked and held
+    // before anything else can fail, as on the move path, so a failure before
+    // the first tag write ends with the record rewritten as refused under
+    // this lock and never readable as planned work.
+    let (file, folder) = j.publish_for_apply(sl).map_err(ApplyError::Journal)?;
     *durable_journal_id = Some(id);
-    // Flushes once when this run ends, an error return included.
-    let mut progress_writer = j.run_writer().map_err(ApplyError::Journal)?;
+    let held = record_hold.insert(file);
+    let mut write_attempted = false;
+    let result = (|| {
+        let mut progress_writer = crate::journal::RunWriter::new(
+            held.try_clone()
+                .map_err(|error| ApplyError::Journal(crate::journal::JournalError::Io(error)))?,
+        );
+        crate::journal::sync_record_folder(&folder).map_err(ApplyError::Journal)?;
+        tag_each(
+            &mut j,
+            &mut progress_writer,
+            sl,
+            fail_at,
+            event,
+            progress,
+            faults,
+            &mut report,
+            &mut write_attempted,
+        )?;
+        progress_writer.finish().map_err(ApplyError::Journal)?;
+        Ok(())
+    })();
+    if let Err(error) = result {
+        if !write_attempted {
+            // No file was given a tag, so this attempt changed nothing: its
+            // record reads refused, as a move attempt that moved nothing does.
+            j.entries.clear();
+            if let Err(RefusalFailed { error, removed }) = save_refusal(&j, sl, record_hold) {
+                if removed {
+                    *durable_journal_id = None;
+                    *record_removed = true;
+                }
+                return Err(ApplyError::Journal(error));
+            }
+        }
+        return Err(error);
+    }
+    report.journal_path = Some(j.path().map_err(ApplyError::Journal)?);
+    Ok(report)
+}
+
+/// Write each journalled tag in turn. `write_attempted` turns true just
+/// before the first tag write, whether or not that write succeeds.
+#[allow(clippy::too_many_arguments)]
+fn tag_each(
+    j: &mut Journal,
+    progress_writer: &mut crate::journal::RunWriter<fs::File>,
+    sl: &dyn Sealer,
+    fail_at: FailAt,
+    event: &mut StructuredProgress,
+    progress: &mut impl FnMut(StructuredProgress),
+    faults: &mut ApplyFaults<'_>,
+    report: &mut ApplyReport,
+    write_attempted: &mut bool,
+) -> Result<(), ApplyError> {
     for i in 0..j.entries.len() {
         if fail_at == Some(i) {
             return Err(ApplyError::Injected(i));
@@ -1398,9 +1943,12 @@ fn apply_tags(
             j.record_held(i, sl).map_err(ApplyError::Journal)?;
             continue;
         }
+        // No sealer: the single refusal rewrite is `apply_tags`'s, under its
+        // hold, once this returns.
         if let Err(error) = crate::scan::eligible_member(&path) {
-            return Err(ineligible_member(error, &mut j, Some(sl)));
+            return Err(ineligible_member(error, j, None, None));
         }
+        *write_attempted = true;
         crate::tags::write(&path, &change.written).map_err(ApplyError::Io)?;
         // Counted at once: a failed read-back below still leaves this file tagged.
         event.completed = report.tagged + 1;
@@ -1425,25 +1973,32 @@ fn apply_tags(
         event.phase = ProgressPhase::Advancing;
         progress(*event);
     }
-    progress_writer.finish().map_err(ApplyError::Journal)?;
-    report.journal_path = Some(j.path());
-    Ok(report)
+    Ok(())
 }
 
 /// A member that stopped being eligible while the apply was running.
 ///
-/// Before anything changed, this is still a refusal: no entry has left
-/// `Planned`, and the folders this apply created for the first move are
+/// Before anything changed, this is still a refusal: every entry is still
+/// `Planned`, or `Held` where it was, and the folders this apply created for the first move are
 /// still empty and come away again, as they do for a held item. The saved
 /// journal is rewritten as the zero-entry record a refusal leaves, and the
 /// caller replans. After the first move or tag write, or when a created
 /// folder cannot be removed, it is not a refusal: the journal keeps what
 /// happened, the error takes the path every other mid-apply failure takes,
 /// and undo reverses the entries that moved.
-fn ineligible_member(error: io::Error, j: &mut Journal, sealer: Option<&dyn Sealer>) -> ApplyError {
+/// `hold`: the run's kept hold on its record, on the move path. The tag path
+/// passes no sealer: it rewrites the record under its own hold when this
+/// returns.
+fn ineligible_member(
+    error: io::Error,
+    j: &mut Journal,
+    sealer: Option<&dyn Sealer>,
+    hold: Option<&mut Option<fs::File>>,
+) -> ApplyError {
+    // A held entry was left where it was, so it changed nothing either.
     if j.entries
         .iter()
-        .any(|entry| entry.state != EntryState::Planned)
+        .any(|entry| !matches!(entry.state, EntryState::Planned | EntryState::Held))
     {
         return ApplyError::Io(error);
     }
@@ -1459,7 +2014,13 @@ fn ineligible_member(error: io::Error, j: &mut Journal, sealer: Option<&dyn Seal
     j.created_directories.clear();
     if let Some(sl) = sealer {
         j.entries.clear();
-        if let Err(error) = j.save_sealed(sl) {
+        // Under the run's kept hold where there is one, so the record is not
+        // free between this rewrite and the run's end.
+        let saved = match hold {
+            Some(hold) if hold.is_some() => j.save_sealed_keeping(sl, hold),
+            _ => j.save_sealed(sl),
+        };
+        if let Err(error) = saved {
             return ApplyError::Journal(error);
         }
     }
@@ -1500,55 +2061,400 @@ fn ensure_destination_under_root(destination: &Path, root: &Path) -> Result<(), 
     }
 }
 
-fn create_destination_dirs(
-    destination: &Path,
+fn relative_destination_components(name: &str) -> Result<Vec<&str>, ApplyError> {
+    if name.is_empty() || Path::new(name).is_absolute() || name.contains('\0') {
+        return Err(destination_outside_root());
+    }
+    let mut parts = Vec::new();
+    for part in name.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(destination_outside_root());
+        }
+        parts.push(part);
+    }
+    if parts.is_empty() {
+        return Err(destination_outside_root());
+    }
+    Ok(parts)
+}
+
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
+
+#[cfg(unix)]
+enum ChildOpenError {
+    NotFound,
+    SymlinkOrEscape,
+    NotDirectory,
+    Io(io::Error),
+}
+
+/// Pin the plan root directory into a descriptor so every destination ancestor
+/// check and `mkdirat(2)` walks strictly beneath this pinned root inode.
+#[cfg(unix)]
+fn pin_root_dir(resolved_root: &Path) -> Result<OwnedFd, ApplyError> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_os = "linux")]
+    const AT_FDCWD: c_int = -100;
+    #[cfg(target_os = "macos")]
+    const AT_FDCWD: c_int = -2;
+
+    #[cfg(target_os = "linux")]
+    let flags: c_int =
+        crate::open_flags::O_PATH | crate::open_flags::O_DIRECTORY | crate::open_flags::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags: c_int = crate::open_flags::O_DIRECTORY | crate::open_flags::O_CLOEXEC;
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    let c_root = CString::new(resolved_root.as_os_str().as_bytes())
+        .map_err(|_| destination_outside_root())?;
+    // SAFETY: `AT_FDCWD` is valid, `c_root` is NUL-terminated, and `O_CREAT` is unset.
+    let fd = unsafe { openat(AT_FDCWD, c_root.as_ptr(), flags, 0 as c_uint) };
+    if fd < 0 {
+        return Err(ApplyError::Io(io::Error::last_os_error()));
+    }
+    // SAFETY: `openat` returned a fresh open descriptor.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Check whether `name` inside pinned `parent_fd` is a symlink without opening
+/// it (safe against devices and FIFOs; POSIX `readlinkat(2)`).
+#[cfg(unix)]
+fn is_symlink_at(parent_fd: RawFd, name: &std::ffi::CStr) -> io::Result<Option<bool>> {
+    use std::ffi::{c_char, c_int};
+
+    #[cfg(target_os = "linux")]
+    const EINVAL: i32 = 22;
+    #[cfg(target_os = "macos")]
+    const EINVAL: i32 = 22;
+    #[cfg(target_os = "linux")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const ENOENT: i32 = 2;
+
+    unsafe extern "C" {
+        fn readlinkat(dirfd: c_int, path: *const c_char, buf: *mut c_char, bufsiz: usize) -> isize;
+    }
+
+    let mut byte: c_char = 0;
+    // SAFETY: `parent_fd` is a live directory fd, `name` is NUL-terminated,
+    // and `&mut byte` is a 1-byte writable buffer.
+    let n = unsafe { readlinkat(parent_fd, name.as_ptr(), &mut byte, 1) };
+    if n >= 0 {
+        return Ok(Some(true));
+    }
+    let err = io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(EINVAL) => Ok(Some(false)),
+        Some(ENOENT) => Ok(None),
+        _ => Err(err),
+    }
+}
+
+/// Open a single validated relative component directly beneath pinned
+/// `parent_fd` as a directory without ever following symlinks or escaping the
+/// pinned tree.
+///
+/// - **Linux**: calls `openat2(2)` (Linux >= 5.6; `include/uapi/linux/openat2.h`
+///   v6.14 L18-33; `__NR_openat2 = 437` on all supported CPUs in
+///   `scripts/syscall.tbl` v6.14 L380) with `O_PATH | O_DIRECTORY | O_CLOEXEC`
+///   and `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`. Falls back on `ENOSYS`
+///   (kernel < 5.6) or `EPERM` (seccomp) to
+///   `openat(parent_fd, name, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)`.
+/// - **macOS**: calls `openat(parent_fd, name, O_SEARCH | O_NOFOLLOW | O_CLOEXEC)`.
+///   Darwin returns `ENOTDIR` for symlinks under `O_DIRECTORY | O_NOFOLLOW`, so
+///   `ENOTDIR` is disambiguated via `readlinkat(2)` on `parent_fd`.
+#[cfg(unix)]
+fn open_child_dir_nofollow(
+    parent_fd: RawFd,
+    name: &std::ffi::CStr,
+) -> Result<OwnedFd, ChildOpenError> {
+    use std::ffi::{c_char, c_int, c_uint};
+
+    #[cfg(target_os = "linux")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "macos")]
+    const ENOENT: i32 = 2;
+    #[cfg(target_os = "linux")]
+    const EXDEV: i32 = 18;
+    #[cfg(target_os = "macos")]
+    const EXDEV: i32 = 18;
+    #[cfg(target_os = "linux")]
+    const ENOTDIR: i32 = 20;
+    #[cfg(target_os = "macos")]
+    const ENOTDIR: i32 = 20;
+
+    unsafe extern "C" {
+        fn openat(dirfd: c_int, path: *const c_char, flags: c_int, ...) -> c_int;
+    }
+
+    #[cfg(target_os = "linux")]
+    let raw_result: Result<c_int, io::Error> = {
+        use std::ffi::c_long;
+
+        // `openat2(2)` (Linux 5.6+): syscall 437 across all supported Linux CPUs
+        // (`scripts/syscall.tbl` v6.14 L380, `arch/*/syscalls/syscall*.tbl`).
+        const NR_OPENAT2: c_long = 437;
+        const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+        const RESOLVE_BENEATH: u64 = 0x08;
+        const EPERM: i32 = 1;
+        const ENOSYS: i32 = 38;
+
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+
+        unsafe extern "C" {
+            fn syscall(number: c_long, ...) -> c_long;
+        }
+
+        let path_flags = crate::open_flags::O_PATH
+            | crate::open_flags::O_DIRECTORY
+            | crate::open_flags::O_CLOEXEC;
+        let how = OpenHow {
+            flags: path_flags as u64,
+            mode: 0,
+            resolve: RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS,
+        };
+        // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `how` is a valid
+        // UAPI `struct open_how` (24 bytes), and 6 `c_long` args satisfy musl.
+        let rc = unsafe {
+            syscall(
+                NR_OPENAT2,
+                parent_fd as c_long,
+                name.as_ptr() as usize as c_long,
+                (&how as *const OpenHow) as usize as c_long,
+                core::mem::size_of::<OpenHow>() as c_long,
+                0 as c_long,
+                0 as c_long,
+            )
+        };
+        if rc >= 0 {
+            Ok(rc as c_int)
+        } else {
+            let err = io::Error::last_os_error();
+            if matches!(err.raw_os_error(), Some(ENOSYS | EPERM)) {
+                let fallback_flags = path_flags | crate::open_flags::O_NOFOLLOW;
+                // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `O_CREAT` unset.
+                let fd = unsafe { openat(parent_fd, name.as_ptr(), fallback_flags, 0 as c_uint) };
+                if fd >= 0 {
+                    Ok(fd)
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            } else {
+                Err(err)
+            }
+        }
+    };
+
+    #[cfg(target_os = "macos")]
+    let raw_result: Result<c_int, io::Error> = {
+        // A writable, searchable destination may deny listing (mode 0300).
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11417.101.15/bsd/sys/fcntl.h
+        let flags: c_int =
+            at::O_SEARCH | crate::open_flags::O_NOFOLLOW | crate::open_flags::O_CLOEXEC;
+        // SAFETY: `parent_fd` is live, `name` is NUL-terminated, `O_CREAT` unset.
+        let fd = unsafe { openat(parent_fd, name.as_ptr(), flags, 0 as c_uint) };
+        if fd >= 0 {
+            Ok(fd)
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    };
+
+    match raw_result {
+        // SAFETY: syscall returned a fresh open descriptor.
+        Ok(fd) => Ok(unsafe { OwnedFd::from_raw_fd(fd) }),
+        Err(err) => match err.raw_os_error() {
+            Some(ENOENT) => Err(ChildOpenError::NotFound),
+            Some(code) if code == crate::open_flags::ELOOP || code == EXDEV => {
+                Err(ChildOpenError::SymlinkOrEscape)
+            }
+            Some(ENOTDIR) => match is_symlink_at(parent_fd, name) {
+                Ok(Some(true)) => Err(ChildOpenError::SymlinkOrEscape),
+                Ok(Some(false)) => Err(ChildOpenError::NotDirectory),
+                Ok(None) => Err(ChildOpenError::NotFound),
+                Err(e) => Err(ChildOpenError::Io(e)),
+            },
+            _ => Err(ChildOpenError::Io(err)),
+        },
+    }
+}
+
+#[cfg(unix)]
+fn mkdirat_fd(parent_fd: RawFd, name: &std::ffi::CStr) -> io::Result<()> {
+    use std::ffi::{c_char, c_int};
+
+    // Darwin SDK `sys/_types/_mode_t.h` defines `mode_t` as `u16`; Linux uses `u32`.
+    #[cfg(target_os = "macos")]
+    type ModeT = u16;
+    #[cfg(not(target_os = "macos"))]
+    type ModeT = u32;
+
+    unsafe extern "C" {
+        fn mkdirat(dirfd: c_int, path: *const c_char, mode: ModeT) -> c_int;
+    }
+
+    // SAFETY: `parent_fd` is a live directory fd and `name` is NUL-terminated.
+    if unsafe { mkdirat(parent_fd, name.as_ptr(), 0o777 as ModeT) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+fn fd_directory_identity(fd: RawFd) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    // SAFETY: `fd` is open for the duration of this call.
+    let dup = unsafe { BorrowedFd::borrow_raw(fd) }
+        .try_clone_to_owned()
+        .ok()?;
+    let file = fs::File::from(dup);
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_dir() {
+        return None;
+    }
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Walk every existing ancestor component of `rel_name` starting from the
+/// pinned `root_fd` without following symlinks, lock-checking each pinned
+/// ancestor descriptor. Refuses intermediate symlinks uniformly.
+#[cfg(unix)]
+fn check_destination_ancestors_under_root(
+    root_fd: RawFd,
+    plan: &Plan,
+    rel_name: &str,
+    checked_folders: &mut HashSet<PathBuf>,
+) -> Result<(), ApplyError> {
+    use std::ffi::CString;
+
+    let components = relative_destination_components(rel_name)?;
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut current_path = plan.root.clone();
+
+    for comp in components {
+        current_path.push(comp);
+        let comp_c = CString::new(comp).map_err(|_| destination_outside_root())?;
+        let parent_fd = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+        match open_child_dir_nofollow(parent_fd, &comp_c) {
+            Ok(next_fd) => {
+                if checked_folders.insert(current_path.clone()) {
+                    check_folder_fd_unlocked(next_fd.as_raw_fd(), &current_path)?;
+                }
+                cur_fd = Some(next_fd);
+            }
+            Err(ChildOpenError::NotFound) => {
+                // Remaining components do not exist yet; nothing more to check.
+                return Ok(());
+            }
+            Err(ChildOpenError::NotDirectory) => {
+                // A non-symlink file holds this name; `create_destination_dirs_under_root`
+                // will return `DestinationBlocked` with this path.
+                return Ok(());
+            }
+            Err(ChildOpenError::SymlinkOrEscape) => {
+                // Preserve the named refusal when an observed real directory
+                // was replaced by a symlink since planning.
+                if plan.observed_directory_identity(&current_path).is_some() {
+                    return Err(ApplyError::DestinationDirectoryChanged(current_path));
+                }
+                return Err(destination_outside_root());
+            }
+            Err(ChildOpenError::Io(err)) => return Err(ApplyError::Io(err)),
+        }
+    }
+    Ok(())
+}
+
+/// Create missing destination directories strictly beneath the pinned `root_fd`
+/// using `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` / `openat(O_NOFOLLOW)`
+/// + `mkdirat(2)`, lock-checking every pinned ancestor descriptor along the walk.
+#[cfg(unix)]
+fn create_destination_dirs_under_root(
+    root_fd: RawFd,
+    root_path: &Path,
+    rel_name: &str,
     journal: &mut Journal,
     sealer: Option<&dyn Sealer>,
     created_this_apply: &mut HashMap<PathBuf, (u64, u64)>,
 ) -> Result<(), ApplyError> {
-    let mut missing = Vec::new();
-    let mut current = destination.to_path_buf();
-    loop {
-        match fs::metadata(&current) {
-            Ok(metadata) if metadata.is_dir() => {
-                if current == destination && !created_this_apply.contains_key(&current) {
+    use std::ffi::CString;
+
+    let components = relative_destination_components(rel_name)?;
+    check_folder_fd_unlocked(root_fd, root_path)?;
+
+    let mut cur_fd: Option<OwnedFd> = None;
+    let mut current_path = root_path.to_path_buf();
+
+    for (idx, comp) in components.iter().enumerate() {
+        let is_last = idx + 1 == components.len();
+        current_path.push(comp);
+        let comp_c = CString::new(*comp).map_err(|_| destination_outside_root())?;
+        let parent_fd = cur_fd.as_ref().map_or(root_fd, AsRawFd::as_raw_fd);
+
+        match open_child_dir_nofollow(parent_fd, &comp_c) {
+            Ok(next_fd) => {
+                if is_last && !created_this_apply.contains_key(&current_path) {
                     return Err(ApplyError::Io(folder_appeared_error()));
                 }
-                break;
+                check_folder_fd_unlocked(next_fd.as_raw_fd(), &current_path)?;
+                cur_fd = Some(next_fd);
             }
-            Ok(_) => {
-                return Err(ApplyError::DestinationBlocked(current));
+            Err(ChildOpenError::SymlinkOrEscape) => {
+                return Err(destination_outside_root());
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => missing.push(current.clone()),
-            Err(error) => return Err(ApplyError::Io(error)),
-        }
-        let Some(parent) = current.parent() else {
-            break;
-        };
-        if parent == current {
-            break;
-        }
-        current = parent.to_path_buf();
-    }
-    for directory in missing.into_iter().rev() {
-        match fs::create_dir(&directory) {
-            Ok(()) => {
-                let identity = directory_identity(&directory)
-                    .ok_or_else(|| ApplyError::DestinationDirectoryChanged(directory.clone()))?;
-                if let Some(sealer) = sealer {
-                    journal
-                        .record_created_dir(&directory, identity.0, identity.1, sealer)
-                        .map_err(ApplyError::Journal)?;
+            Err(ChildOpenError::NotDirectory) => {
+                return Err(ApplyError::DestinationBlocked(current_path));
+            }
+            Err(ChildOpenError::Io(err)) => return Err(ApplyError::Io(err)),
+            Err(ChildOpenError::NotFound) => match mkdirat_fd(parent_fd, &comp_c) {
+                Ok(()) => {
+                    let next_fd = match open_child_dir_nofollow(parent_fd, &comp_c) {
+                        Ok(fd) => fd,
+                        Err(ChildOpenError::SymlinkOrEscape) => {
+                            return Err(destination_outside_root());
+                        }
+                        Err(_) => {
+                            return Err(ApplyError::DestinationDirectoryChanged(current_path));
+                        }
+                    };
+                    let identity = fd_directory_identity(next_fd.as_raw_fd()).ok_or_else(|| {
+                        ApplyError::DestinationDirectoryChanged(current_path.clone())
+                    })?;
+                    if let Some(sealer) = sealer {
+                        journal
+                            .record_created_dir(&current_path, identity.0, identity.1, sealer)
+                            .map_err(ApplyError::Journal)?;
+                    }
+                    created_this_apply.insert(current_path.clone(), identity);
+                    cur_fd = Some(next_fd);
                 }
-                created_this_apply.insert(directory, identity);
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                return Err(match fs::metadata(&directory) {
-                    Ok(metadata) if !metadata.is_dir() => ApplyError::DestinationBlocked(directory),
-                    _ => ApplyError::Io(folder_appeared_error()),
-                });
-            }
-            Err(error) => return Err(ApplyError::Io(error)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(match open_child_dir_nofollow(parent_fd, &comp_c) {
+                        Err(ChildOpenError::SymlinkOrEscape) => destination_outside_root(),
+                        Err(ChildOpenError::NotDirectory) => {
+                            ApplyError::DestinationBlocked(current_path)
+                        }
+                        Ok(_) => ApplyError::Io(folder_appeared_error()),
+                        Err(ChildOpenError::Io(e)) => ApplyError::Io(e),
+                        Err(ChildOpenError::NotFound) => {
+                            ApplyError::DestinationDirectoryChanged(current_path)
+                        }
+                    });
+                }
+                Err(error) => return Err(ApplyError::Io(error)),
+            },
         }
     }
     Ok(())
@@ -1568,6 +2474,36 @@ fn directory_identity(path: &Path) -> Option<(u64, u64)> {
     {
         let _ = metadata;
         None
+    }
+}
+
+fn unknown_lock_error(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("cannot verify lock flags for {}", path.display()),
+    )
+}
+
+fn check_folder_unlocked(dir: &Path) -> Result<(), ApplyError> {
+    match crate::scan::check_lock_at(dir).map_err(ApplyError::Io)? {
+        crate::scan::LockState::Locked(kind) => Err(ApplyError::DestinationLocked(Box::new((
+            dir.to_path_buf(),
+            kind,
+        )))),
+        crate::scan::LockState::Unknown => Err(ApplyError::Io(unknown_lock_error(dir))),
+        crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn check_folder_fd_unlocked(fd: RawFd, display_path: &Path) -> Result<(), ApplyError> {
+    match crate::scan::check_lock_fd(fd).map_err(ApplyError::Io)? {
+        crate::scan::LockState::Locked(kind) => Err(ApplyError::DestinationLocked(Box::new((
+            display_path.to_path_buf(),
+            kind,
+        )))),
+        crate::scan::LockState::Unknown => Err(ApplyError::Io(unknown_lock_error(display_path))),
+        crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable => Ok(()),
     }
 }
 
@@ -1693,6 +2629,111 @@ fn folder_changed() -> io::Error {
     io::Error::other(FolderChanged)
 }
 
+/// Whether a failed move may have taken effect without saying so: the rename
+/// or link that makes the move (or publishes its copy) failed with an error
+/// that can stand for a reply lost on the way back (EIO, a timeout, a dropped
+/// or stale network connection). Those calls mark such an error with
+/// [`reply_may_be_lost`]; nothing else does. Any other error from a move is a
+/// refusal before it changed anything: the system's, or one of ours, or a
+/// failed look at the source or a folder before the rename was asked for (an
+/// EIO there is not a lost reply to a move). A step that fails after the item
+/// reached the destination takes it back or reports the copy it left, so it
+/// never comes here as a bare error.
+pub(crate) fn move_outcome_may_be_hidden(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ReplyMayBeLost>())
+}
+
+/// A rename or link that makes a move failed in a way that can hide whether it
+/// took effect. Wraps the system's error, which it displays as is.
+#[derive(Debug)]
+struct ReplyMayBeLost(io::Error);
+
+impl std::fmt::Display for ReplyMayBeLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for ReplyMayBeLost {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `error` without the lost-reply mark: for a rollback that found its own
+/// copy or stage still under the name it made and removed it, which shows the
+/// rename or link never took that name.
+pub(crate) fn rolled_back(error: io::Error) -> io::Error {
+    if !move_outcome_may_be_hidden(&error) {
+        return error;
+    }
+    match error
+        .into_inner()
+        .map(|inner| inner.downcast::<ReplyMayBeLost>())
+    {
+        Some(Ok(marked)) => marked.0,
+        _ => unreachable!("checked to be a ReplyMayBeLost just above"),
+    }
+}
+
+/// Mark an error from the rename or link that makes a move when it can stand
+/// for a lost reply, so the run leaves that move open for recovery. Only those
+/// calls use this.
+pub(crate) fn reply_may_be_lost(error: io::Error) -> io::Error {
+    if move_outcome_may_be_hidden(&error) || !lost_reply(&error) {
+        return error;
+    }
+    io::Error::new(error.kind(), ReplyMayBeLost(error))
+}
+
+fn lost_reply(error: &io::Error) -> bool {
+    use io::ErrorKind as K;
+    if matches!(
+        error.kind(),
+        K::NotFound | K::AlreadyExists | K::PermissionDenied | K::ReadOnlyFilesystem
+    ) {
+        return false;
+    }
+    matches!(
+        error.kind(),
+        K::TimedOut
+            | K::Interrupted
+            | K::WouldBlock
+            | K::NotConnected
+            | K::ConnectionReset
+            | K::ConnectionAborted
+            | K::BrokenPipe
+            | K::HostUnreachable
+            | K::NetworkUnreachable
+            | K::NetworkDown
+            | K::StaleNetworkFileHandle
+    ) || error
+        .raw_os_error()
+        .is_some_and(|code| code == libc_eio() || LOST_REPLY_ERRNOS.contains(&code))
+}
+
+/// Network errors with no `io::ErrorKind` of their own, which a network
+/// filesystem can return for a request whose reply never came: ENETRESET,
+/// ESHUTDOWN and EHOSTDOWN, and on Linux EREMOTEIO. The Linux SMB client,
+/// for one, fails a request still pending at shutdown with EHOSTDOWN
+/// (`cifs_sync_mid_result`, fs/smb/client/transport.c).
+/// <https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno.h>
+#[cfg(target_os = "linux")]
+const LOST_REPLY_ERRNOS: [i32; 4] = [102, 108, 112, 121];
+/// `.../MacOSX.sdk/usr/include/sys/errno.h`: ENETRESET 52, ESHUTDOWN 58,
+/// EHOSTDOWN 64.
+#[cfg(not(target_os = "linux"))]
+const LOST_REPLY_ERRNOS: [i32; 3] = [52, 58, 64];
+
+/// EIO, the same number on Linux and macOS
+/// (<https://github.com/torvalds/linux/blob/v6.14/include/uapi/asm-generic/errno-base.h>,
+/// `.../MacOSX.sdk/usr/include/sys/errno.h`).
+const fn libc_eio() -> i32 {
+    5
+}
+
 fn is_folder_changed(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1738,16 +2779,24 @@ fn source_change(error: &io::Error) -> Option<SourceChanged> {
 /// it was last checked by path. `None` holds nothing.
 #[derive(Debug, Clone, Copy)]
 struct SourceCheck<'a> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    operation: &'a str,
+    #[cfg(target_os = "linux")]
+    permissions: linux::CopyPermissions,
     path: &'a Path,
     folder: Option<(u64, u64)>,
     item: Option<(u64, u64)>,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 impl<'a> SourceCheck<'a> {
     /// Hold nothing: the folder is opened by path, as `move_one` always has.
     fn unchecked(path: &'a Path) -> Self {
         Self {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            operation: "standalone",
+            #[cfg(target_os = "linux")]
+            permissions: linux::CopyPermissions::Forward(None),
             path,
             folder: None,
             item: None,
@@ -1765,7 +2814,7 @@ fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
     expected: Option<(u64, u64)>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     move_into_validated_with(source, to, expected, rename_excl_at)
 }
 
@@ -1775,18 +2824,11 @@ fn move_into_validated_with(
     to: &Path,
     expected: Option<(u64, u64)>,
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     let (source_folder, source_leaf) = open_source(source)?;
     let (parent, leaf) = split_path(to)?;
     let folder = open_checked_folder(parent, expected)?;
-    move_into_folder(
-        source.path,
-        &source_folder,
-        source_leaf,
-        &folder,
-        leaf,
-        rename,
-    )
+    move_into_folder(source, &source_folder, source_leaf, &folder, leaf, rename)
 }
 
 /// Open the folder a move's source is in, held to its recorded identity the
@@ -1797,7 +2839,7 @@ fn move_into_validated_with(
 /// `getxattr` by path and `fgetxattr` on an open file), and the lock check is
 /// the scan's own `lstat` helper. A lock that arrives after that check still
 /// makes the system refuse the rename, so it cannot move a locked item.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn open_source(source: SourceCheck<'_>) -> io::Result<(fs::File, &std::ffi::OsStr)> {
     let (parent, leaf) = split_path(source.path)?;
     let folder = open_checked_folder(parent, source.folder).map_err(|error| {
@@ -1815,15 +2857,15 @@ fn open_source(source: SourceCheck<'_>) -> io::Result<(fs::File, &std::ffi::OsSt
     Ok((folder, leaf))
 }
 
-/// Off macOS there is no `renameatx_np`, and the move is made by path. The
+/// On remaining platforms, the move is made by path. The
 /// source folder and the item are checked by path just before the move, which
 /// leaves the gap between that check and the move.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_into_validated(
     source: SourceCheck<'_>,
     to: &Path,
     expected: Option<(u64, u64)>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     if let (Some(identity), Some(parent)) = (source.folder, source.path.parent())
         && !directory_matches(parent, identity)
     {
@@ -1838,6 +2880,7 @@ fn move_into_validated(
         Some(identity) => move_into_checked(source.path, to, identity),
         None => move_one(source.path, to),
     }
+    .map(Into::into)
 }
 
 /// Bit values and declarations from the real SDK headers, not from memory:
@@ -1876,6 +2919,7 @@ mod at {
     pub const O_RDONLY: core::ffi::c_int = 0x0000;
     pub const S_IFMT: u16 = 0o170000;
     pub const S_IFREG: u16 = 0o100000;
+    pub const EEXIST: i32 = 17;
     pub const ENOENT: i32 = 2;
     pub const EXDEV: i32 = 18;
     pub const ENOTDIR: i32 = 20;
@@ -1941,7 +2985,7 @@ fn c_path(path: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
 }
 
 /// The folder and final name of a move's source or destination path.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn split_path(path: &Path) -> io::Result<(&Path, &std::ffi::OsStr)> {
     match (path.parent(), path.file_name()) {
         (Some(parent), Some(leaf)) if parent.as_os_str().is_empty() => Ok((Path::new("."), leaf)),
@@ -1999,9 +3043,9 @@ fn open_checked_folder(folder: &Path, expected: Option<(u64, u64)>) -> io::Resul
     Ok(opened)
 }
 
-/// Off macOS there is no `renameatx_np`. The identity is checked by path just
+/// On remaining platforms the identity is checked by path just
 /// before the move, which leaves the gap between that check and the move.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_into_checked(from: &Path, to: &Path, expected: (u64, u64)) -> io::Result<Method> {
     if let Some(parent) = to.parent()
         && !directory_matches(parent, expected)
@@ -2053,7 +3097,7 @@ fn rename_excl_at(
     if rc == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(reply_may_be_lost(io::Error::last_os_error()))
     }
 }
 
@@ -2082,13 +3126,27 @@ fn undo_copy(
     source_exists: bool,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
-    made: (u64, u64),
+    made: Option<(u64, u64)>,
 ) -> io::Error {
-    let still_ours = identity_at(folder, leaf).is_ok_and(|now| now == made);
-    if source_exists && still_ours && unlink_at(folder, leaf).is_ok() {
-        error
+    let now = identity_at(folder, leaf);
+    let still_ours = made.is_some_and(|id| matches!(&now, Ok(found) if *found == id));
+    if still_ours && source_exists && unlink_at(folder, leaf).is_ok() {
+        return rolled_back(error);
+    }
+    // A name that cannot be looked at may still be the copy: say so rather
+    // than report the item as never moved with nothing left behind.
+    let unknown = match &now {
+        Err(e) => !is_absent(e),
+        Ok(_) => made.is_none(),
+    };
+    if still_ours {
+        // Still under the name this move made: whatever was asked of that
+        // name never took it, so no lost reply hides a move.
+        copy_left_behind(rolled_back(error), leaf)
+    } else if unknown {
+        copy_left_uncertain(error, leaf)
     } else {
-        copy_left_behind(error)
+        error
     }
 }
 
@@ -2165,8 +3223,11 @@ pub fn move_one_for_tests(from: &Path, to: &Path) -> io::Result<Method> {
 /// `fcopyfile`/`fclonefileat` is an implementation detail that "may change
 /// in the future" (doc.rust-lang.org/std/fs/fn.copy.html) -- not a
 /// contract. In practice it requests `COPYFILE_ALL`, which also copies the
-/// SOURCE's own pre-existing extended attributes (Finder tags, comments,
-/// any prior quarantine flag). sweep has no reason to propagate those.
+/// source's extended attributes such as Finder tags and comments. The flags
+/// here omit XATTR and ACL. Darwin handles quarantine separately and may
+/// apply it even with those flags omitted.
+/// https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man3/copyfile.3.html
+/// https://github.com/apple-oss-distributions/copyfile/blob/main/copyfile.c
 ///
 /// This does not, and per issue #20 cannot, avoid every side effect on a
 /// destination that cannot store extended attributes (exFAT, FAT32):
@@ -2187,9 +3248,8 @@ pub fn move_one_for_tests(from: &Path, to: &Path) -> io::Result<Method> {
 /// (1<<17)`, which fails if the destination already exists. That last flag is
 /// essential on APFS when two different Unicode spellings resolve to one
 /// directory entry. The copy is made with `fcopyfile` into a file this move
-/// creates itself with `openat(folder, name, O_CREAT | O_EXCL | ...)`, so the
-/// exclusive create, not the flag, is what refuses an existing destination
-/// now; the flag stays in the request so the two cannot disagree.
+/// creates with exclusive openat at a temporary name. renameatx_np(RENAME_EXCL)
+/// then publishes the synced file and refuses any existing destination.
 // Module-level, not local to copy_data_and_stat, so a unit test can bind to
 // the actual production value instead of redeclaring its own copy that
 // could silently drift from what the real call site requests. A review
@@ -2222,6 +3282,7 @@ const COPY_DATA_AND_STAT_FLAGS: u32 = COPYFILE_STAT | COPYFILE_DATA | COPYFILE_E
 /// a link. A failed copy removes the file it created.
 #[cfg(target_os = "macos")]
 fn copy_data_and_stat(
+    operation: &str,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
@@ -2242,47 +3303,109 @@ fn copy_data_and_stat(
     }
     // SAFETY: openat returned a new descriptor that nothing else owns.
     let source = unsafe { fs::File::from_raw_fd(source_fd) };
-    let name = c_path(leaf)?;
-    // SAFETY: a valid NUL-terminated string and an open descriptor. The mode
-    // is passed as the variadic argument, promoted to an unsigned int as C
-    // does; COPYFILE_STAT then sets the source's own mode.
-    let fd = unsafe {
-        at::openat(
-            folder.as_raw_fd(),
-            name.as_ptr(),
-            at::O_CREAT | at::O_EXCL | at::O_WRONLY | at::O_NOFOLLOW | at::O_CLOEXEC,
-            0o600 as core::ffi::c_uint,
-        )
-    };
-    if fd < 0 {
-        return crate::scan::observe_read("cross_device_bytes", Err(io::Error::last_os_error()));
-    }
-    // SAFETY: openat returned a new descriptor that nothing else owns.
-    let copy = unsafe { fs::File::from_raw_fd(fd) };
-    // SAFETY: two open descriptors, and a null state pointer is documented
-    // as valid -- "less control... but [it] will work normally".
-    let rc = unsafe {
-        at::fcopyfile(
-            source.as_raw_fd(),
-            copy.as_raw_fd(),
-            std::ptr::null_mut(),
-            COPY_DATA_AND_STAT_FLAGS,
-        )
-    };
-    let outcome = if rc == 0 {
-        Ok((source, copy))
-    } else {
-        let error = io::Error::last_os_error();
-        drop(copy);
-        let _ = unlink_at(folder, leaf);
-        Err(error)
+    let (stage, copy) = reserve_copy_stage(folder, leaf, operation)?;
+    use std::os::unix::fs::MetadataExt;
+    // Empty files on Apple FAT filesystems can acquire a different file ID
+    // on their first write. Sample the open file at publication or rollback.
+    // https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdos_appex/FATVolume.m#L94-L119
+    // https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L6455-L6460
+    let made = || copy.metadata().map(|m| (m.dev(), m.ino()));
+    let outcome = (|| {
+        // Short-name aliases and filesystem collation can identify two
+        // spellings as one entry. Check before writing any source bytes.
+        match identity_at(folder, leaf) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Err(io::Error::from_raw_os_error(at::EEXIST)),
+        }
+        #[cfg(test)]
+        let state = MAC_COPY_STATE.get();
+        #[cfg(not(test))]
+        let state = std::ptr::null_mut();
+        // Apple's copyfile(3) copies between the two open descriptors.
+        // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.3
+        let rc = unsafe {
+            at::fcopyfile(
+                source.as_raw_fd(),
+                copy.as_raw_fd(),
+                state,
+                COPY_DATA_AND_STAT_FLAGS,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if source.metadata()?.len() != copy.metadata()?.len() {
+            return Err(io::Error::other(COPY_MISMATCH));
+        }
+        sync_file(&copy)?;
+        if identity_at(folder, &stage)? != made()? {
+            return Err(io::Error::other("the staging name changed during the move"));
+        }
+        // renameatx_np(RENAME_EXCL) atomically publishes the complete copy.
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/rename.2
+        match rename_excl_at(folder, &stage, folder, leaf) {
+            Err(e) if e.raw_os_error() == Some(at::ENOTSUP) => {
+                rename_if_absent(folder, &stage, folder, leaf)
+            }
+            result => result,
+        }
+    })();
+    let outcome = match outcome {
+        Ok(()) => Ok((source, copy)),
+        Err(e) => Err(undo_copy(
+            e,
+            source.metadata().is_ok_and(|m| m.nlink() > 0),
+            folder,
+            &stage,
+            made().ok(),
+        )),
     };
     crate::scan::observe_read("cross_device_bytes", outcome)
 }
 
 #[cfg(target_os = "macos")]
+fn reserve_copy_stage(
+    folder: &fs::File,
+    final_name: &std::ffi::OsStr,
+    operation: &str,
+) -> io::Result<(std::ffi::OsString, fs::File)> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    for _ in 0..128 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let stage = std::ffi::OsString::from(format!(".etude-stage-{operation}-{n}"));
+        if stage.as_bytes().eq_ignore_ascii_case(final_name.as_bytes()) {
+            continue;
+        }
+        let name = c_path(&stage)?;
+        // openat(O_EXCL) reserves a fresh private inode inside the pinned folder.
+        let fd = unsafe {
+            at::openat(
+                folder.as_raw_fd(),
+                name.as_ptr(),
+                at::O_CREAT | at::O_EXCL | at::O_WRONLY | at::O_NOFOLLOW | at::O_CLOEXEC,
+                0o600 as core::ffi::c_uint,
+            )
+        };
+        if fd >= 0 {
+            return Ok((stage, unsafe { fs::File::from_raw_fd(fd) }));
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    Err(io::Error::other(
+        "could not reserve a copy staging name after 128 attempts",
+    ))
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
-    move_into_validated(SourceCheck::unchecked(from), to, None)
+    move_into_validated(SourceCheck::unchecked(from), to, None).map(|outcome| outcome.method)
 }
 
 /// The rename operation is injected only in unit tests, allowing the EXDEV
@@ -2296,31 +3419,32 @@ fn move_one_macos_with(
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
 ) -> io::Result<Method> {
     move_into_validated_with(SourceCheck::unchecked(from), to, None, rename)
+        .map(|outcome| outcome.method)
 }
 
 /// Move between two opened folders. `from` is the source's path, used only
 /// for the Finder tag check, which macOS can make only by path.
 #[cfg(target_os = "macos")]
 fn move_into_folder(
-    from: &Path,
+    source: SourceCheck<'_>,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
     rename: impl FnOnce(&fs::File, &std::ffi::OsStr, &fs::File, &std::ffi::OsStr) -> io::Result<()>,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     match rename(from_folder, from_leaf, folder, leaf) {
         // One syscall, no crash window, refuses to clobber. See rename_excl_at.
-        Ok(()) => Ok(Method::Rename),
+        Ok(()) => Ok(Method::Rename.into()),
         // EXDEV: cross-device, copy exclusively, verify, then unlink source.
         Err(e) if e.raw_os_error() == Some(at::EXDEV) => {
-            copy_unlink(from, from_folder, from_leaf, folder, leaf)
+            copy_unlink(source, from_folder, from_leaf, folder, leaf)
         }
         // ENOTSUP: a filesystem without renameatx_np. Fall back to
         // link+unlink, which keeps the old crash window on that volume only;
         // undo's successor-entry recovery covers it.
         Err(e) if e.raw_os_error() == Some(at::ENOTSUP) => {
-            link_unlink_at(from_folder, from_leaf, folder, leaf)
+            link_unlink_at(from_folder, from_leaf, folder, leaf).map(Into::into)
         }
         Err(e) => Err(e),
     }
@@ -2349,24 +3473,59 @@ fn link_unlink_at(
                 0,
             )
         };
-        if rc == 0 {
+        let failed = (rc != 0).then(io::Error::last_os_error);
+        // A link whose reply was lost can be sent again by a network client
+        // and then find its own name; another process may have made that
+        // name too. Either way the destination is a second name for the
+        // source: keep both names, and say the second one was left.
+        // https://man7.org/linux/man-pages/man2/link.2.html (BUGS: NFS)
+        if failed.is_none() {
             if let Err(error) = unlink_at(from_folder, from_leaf) {
                 // The new name is a second name for the source. Remove it
                 // only while the source still has its own.
                 let linked = metadata.identity();
                 let source_exists =
                     identity_at(from_folder, from_leaf).is_ok_and(|now| now == linked);
-                return Err(undo_copy(error, source_exists, folder, leaf, linked));
+                return Err(undo_copy(error, source_exists, folder, leaf, Some(linked)));
             }
             return Ok(Method::Rename);
         }
-        let error = io::Error::last_os_error();
+        let error = failed.unwrap_or_else(io::Error::last_os_error);
+        if error.kind() == io::ErrorKind::AlreadyExists {
+            return Err(hard_link_collision(
+                error,
+                leaf,
+                metadata.identity(),
+                identity_at(folder, leaf),
+            ));
+        }
         // EXDEV, or ENOTSUP from a filesystem with no hard links at all
         // (exFAT, issue #21): fall through to a plain rename.
         if !matches!(error.raw_os_error(), Some(at::EXDEV | at::ENOTSUP)) {
-            return Err(error);
+            return Err(reply_may_be_lost(error));
         }
     }
+    rename_if_absent(from_folder, from_leaf, folder, leaf).map(|()| Method::Rename)
+}
+
+/// Used only on filesystems without exclusive rename. Destination writers
+/// are outside the move threat model. lstat through the pinned directory
+/// rejects even a dangling symlink before the atomic rename.
+#[cfg(target_os = "macos")]
+fn rename_if_absent(
+    from_folder: &fs::File,
+    from_leaf: &std::ffi::OsStr,
+    folder: &fs::File,
+    leaf: &std::ffi::OsStr,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    match identity_at(folder, leaf) {
+        Ok(_) => return Err(io::Error::from_raw_os_error(at::EEXIST)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let f = c_path(from_leaf)?;
+    let t = c_path(leaf)?;
     // SAFETY: valid NUL-terminated strings and open descriptors.
     let rc = unsafe {
         at::renameat(
@@ -2377,15 +3536,14 @@ fn link_unlink_at(
         )
     };
     if rc == 0 {
-        Ok(Method::Rename)
+        Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(reply_may_be_lost(io::Error::last_os_error()))
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
-    #[cfg(not(target_os = "macos"))]
     if crate::scan::observe_read("metadata", fs::symlink_metadata(from))?
         .file_type()
         .is_file()
@@ -2421,7 +3579,10 @@ fn move_one(from: &Path, to: &Path) -> io::Result<Method> {
                 {
                     Err(error)
                 }
-                Err(error) => Err(copy_left_behind(error)),
+                Err(error) => Err(copy_left_behind(
+                    error,
+                    to.file_name().unwrap_or(to.as_os_str()),
+                )),
             }
         }
         Err(e) => Err(e),
@@ -2449,16 +3610,17 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
 /// Finder tag check uses the path `from`: macOS reads that attribute by path.
 #[cfg(target_os = "macos")]
 fn copy_unlink(
-    from: &Path,
+    checked_source: SourceCheck<'_>,
     from_folder: &fs::File,
     from_leaf: &std::ffi::OsStr,
     folder: &fs::File,
     leaf: &std::ffi::OsStr,
-) -> io::Result<Method> {
+) -> io::Result<MoveOutcome> {
     // The copy below requests data and POSIX stat only, so a Finder tag would
     // not reach the destination. A tagged item is refused before anything is
     // copied, and asked again before the source is unlinked in case a tag
     // arrived during the copy.
+    let from = checked_source.path;
     if crate::scan::has_finder_tag(from)? {
         return Err(tagged_across_volumes());
     }
@@ -2469,7 +3631,13 @@ fn copy_unlink(
         return Err(io::Error::from_raw_os_error(at::EXDEV));
     }
     let original = original.identity();
-    let (source, copy) = copy_data_and_stat(from_folder, from_leaf, folder, leaf)?;
+    let (source, copy) = copy_data_and_stat(
+        checked_source.operation,
+        from_folder,
+        from_leaf,
+        folder,
+        leaf,
+    )?;
     let made = {
         use std::os::unix::fs::MetadataExt;
         copy.metadata().map(|m| (m.dev(), m.ino()))
@@ -2478,6 +3646,8 @@ fn copy_unlink(
     // failure removes the copy, so a failed move leaves nothing behind.
     let checked = (|| {
         use std::os::unix::fs::MetadataExt;
+        // Persist the published name before removing the source.
+        supported_directory_sync(sync_file(folder))?;
         #[cfg(test)]
         COPY_MADE.with(|hook| {
             if let Some(hook) = hook.borrow_mut().take() {
@@ -2510,22 +3680,29 @@ fn copy_unlink(
         if identity_at(from_folder, from_leaf)? != original {
             return Err(source_changed(SourceChanged::Item));
         }
+        let made_id = match &made {
+            Ok(id) => *id,
+            Err(err) => return Err(io::Error::new(err.kind(), err.to_string())),
+        };
+        if identity_at(folder, leaf)? != made_id {
+            return Err(io::Error::other("the destination changed during the move"));
+        }
         unlink_at(from_folder, from_leaf)
     })();
-    drop(copy);
     match checked {
-        Ok(()) => Ok(Method::CopyUnlink),
+        // Source removal succeeded. Record the move and any durability notice.
+        // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fsync.2
+        Ok(()) => Ok(finish_copy(
+            sync_file(from_folder),
+            Method::CopyUnlink.into(),
+        )),
         Err(error) => {
             // The source still exists while its file has a name anywhere,
             // even if it was moved aside. A source deleted outright leaves
             // the copy as the only one, so the copy stays.
             use std::os::unix::fs::MetadataExt;
             let source_exists = source.metadata().is_ok_and(|now| now.nlink() > 0);
-            match made {
-                Ok(made) => Err(undo_copy(error, source_exists, folder, leaf, made)),
-                // Which file the copy is cannot be told, so it stays.
-                Err(_) => Err(copy_left_behind(error)),
-            }
+            Err(undo_copy(error, source_exists, folder, leaf, made.ok()))
         }
     }
 }
@@ -2534,6 +3711,7 @@ fn copy_unlink(
 type CopyHook = Box<dyn FnOnce(&Path)>;
 #[cfg(all(test, target_os = "macos"))]
 thread_local! {
+    static MAC_COPY_STATE: std::cell::Cell<*mut core::ffi::c_void> = const { std::cell::Cell::new(std::ptr::null_mut()) };
     static AFTER_COPY: std::cell::RefCell<Option<CopyHook>> =
         const { std::cell::RefCell::new(None) };
     /// Runs once the copy exists, before the source is read again.
@@ -2541,11 +3719,11 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// The pre-#5 strategy, kept for non-macOS builds; on macOS the fallback for
+/// The pre-#5 strategy for targets other than macOS and Linux; on macOS the fallback for
 /// filesystems without `renameatx_np` is `link_unlink_at`. Two syscalls, so a
 /// crash between them leaves one file under two names; undo's
 /// successor-entry recovery is what makes that survivable.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 fn move_one_link_unlink(from: &Path, to: &Path) -> io::Result<Method> {
     move_one_link_unlink_with(from, to, || {})
 }
@@ -2553,6 +3731,7 @@ fn move_one_link_unlink(from: &Path, to: &Path) -> io::Result<Method> {
 /// A link-then-unlink move made the name `to` and could not remove `from`.
 /// Remove `to` only while `from` is still the same file, so the item always
 /// keeps one name. If `to` stays, say so in the error.
+#[cfg(not(target_os = "linux"))]
 fn remove_second_name(error: io::Error, from: &Path, to: &Path) -> io::Error {
     #[cfg(unix)]
     {
@@ -2565,9 +3744,10 @@ fn remove_second_name(error: io::Error, from: &Path, to: &Path) -> io::Error {
             return error;
         }
     }
-    copy_left_behind(error)
+    copy_left_behind(error, to.file_name().unwrap_or(to.as_os_str()))
 }
 
+#[cfg(not(target_os = "linux"))]
 fn move_one_link_unlink_with(
     from: &Path,
     to: &Path,
@@ -2607,6 +3787,12 @@ fn move_one_link_unlink_with(
 #[must_use = "check `error`: undo() no longer returns a Result, so a failed \
               partial restore is silent unless this field is inspected"]
 pub struct UndoReport {
+    /// The record this undo rewrote, still locked. The caller's own hold is on
+    /// the file the rewrite replaced, so it keeps this until its last write
+    /// to the record, which it makes with [`Journal::save_sealed_keeping`].
+    pub record_hold: Option<fs::File>,
+    /// Per-item notices from moves completed before this report.
+    pub move_notices: Vec<MoveNotice>,
     pub restored: usize,
     /// Entries a previous, killed undo had already put back. Counted rather
     /// than re-walked: issue #7 was that these looked identical to entries
@@ -2626,6 +3812,9 @@ pub struct UndoReport {
     pub skipped_occupied_origins: Vec<PathBuf>,
     /// Entries whose destination no longer exists.
     pub skipped_missing: Vec<PathBuf>,
+    /// Open entries past the first that still sit at their destinations with
+    /// unrecorded moves, left untouched without blaming them as changed.
+    pub skipped_unrecorded: Vec<PathBuf>,
     /// Half-moves collapsed: a crash between the link and the unlink left one
     /// file reachable by two names, and undo removed the extra name. Reported
     /// separately from `restored` because nothing was moved, something was
@@ -2696,6 +3885,53 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
     false
 }
 
+fn recovery_mtime_matches(path: &Path, recorded: i64, actual: i64) -> bool {
+    if crate::journal::mtime_matches(recorded, actual) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        linux::copy_mtime_matches(path, recorded, actual)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        // Apple's FAT mtime uses a two-second field. Check the volume type
+        // only on a mismatch that rounding could explain.
+        // https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdosfs.kextproj/msdosfs.kmodproj/msdosfs_conv.c#L141-L145
+        actual == (recorded & !1) && is_macos_msdos(path)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn is_macos_msdos(path: &Path) -> bool {
+    // Darwin's 64-bit statfs has 72 bytes before f_fstypename[16] and
+    // 2080 after it (two MAXPATHLEN names, flags and seven reserved words).
+    // https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/sys/mount.h
+    #[repr(C)]
+    struct StatFs {
+        prefix: [u64; 9],
+        name: [u8; 16],
+        tail: [u8; 2080],
+    }
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "statfs$INODE64")]
+        fn statfs(path: *const core::ffi::c_char, buf: *mut StatFs) -> i32;
+    }
+    let Ok(name) = c_path(path.as_os_str()) else {
+        return false;
+    };
+    let mut buf = std::mem::MaybeUninit::<StatFs>::zeroed();
+    // SAFETY: name is terminated and statfs initializes the buffer on success.
+    unsafe {
+        statfs(name.as_ptr(), buf.as_mut_ptr()) == 0 && (*buf.as_ptr()).name.starts_with(b"msdos\0")
+    }
+}
+
 /// Reverse a journal, verifying each file before touching it.
 ///
 /// A file that changed since apply is **reported and skipped**, never
@@ -2730,25 +3966,274 @@ fn same_file(_a: &Path, _b: &Path) -> bool {
 /// restored" while every file is still at its destination -- which is not a
 /// half-restore but a plain untruth, and it exits 1 as though all were well.
 pub fn unrecorded_moves(j: &Journal) -> usize {
+    unrecorded_entries(j).count()
+}
+
+/// Whether a planned entry's destination is taken while its origin is gone,
+/// past a recorded stop too. For choosing which record to undo first only:
+/// another apply's move into a place this one planned is what puts that
+/// other record ahead (see [`next_undo_journal`]), even where this record
+/// says it never started that entry.
+pub fn has_contended_destinations(j: &Journal) -> bool {
+    j.entries.iter().any(|e| {
+        e.state == EntryState::Planned
+            && e.tag.is_none()
+            && e.to.symlink_metadata().is_ok()
+            && e.from.symlink_metadata().is_err()
+    })
+}
+
+/// Whether an entry's destination is gone, not merely unreadable, and the
+/// recorded item is at its origin: the move never took effect.
+fn stayed_at_origin(e: &Entry) -> bool {
+    e.tag.is_none()
+        && e.to.symlink_metadata().is_err_and(|err| is_absent(&err))
+        && recorded_at_origin(e)
+}
+
+fn recorded_at_origin(e: &Entry) -> bool {
+    fingerprint(&e.from).is_ok_and(|(size, mtime, ino, hash)| {
+        ino == e.inode
+            && size == e.size
+            && recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+            && hash == e.edge_hash
+    })
+}
+
+enum UnrecordedDestination {
+    Mismatch,
+    Matches { recorded_inode: Option<u64> },
+}
+
+fn unrecorded_move_crossed_volume(j: &Journal, e: &Entry, dst_md: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Some(from_parent) = e.from.parent() else {
+            return false;
+        };
+        let lookup_parent = if from_parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            from_parent
+        };
+        let from_dev = j
+            .validated_directories
+            .iter()
+            .find(|guard| guard.path == from_parent)
+            .map(|guard| guard.device)
+            .or_else(|| fs::symlink_metadata(lookup_parent).ok().map(|md| md.dev()));
+        let Some(from_dev) = from_dev else {
+            return false;
+        };
+        #[cfg(not(target_os = "linux"))]
+        {
+            dst_md.dev() != from_dev
+        }
+        #[cfg(target_os = "linux")]
+        {
+            dst_md.dev() != from_dev
+                || linux::path_mount_id(lookup_parent)
+                    .zip(linux::path_mount_id(&e.to))
+                    .is_some_and(|(src_mnt, dst_mnt)| src_mnt != dst_mnt)
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (j, e, dst_md);
+        true
+    }
+}
+
+fn match_unrecorded_destination(j: &Journal, e: &Entry) -> io::Result<UnrecordedDestination> {
+    if e.tag.is_some() {
+        return Ok(UnrecordedDestination::Mismatch);
+    }
+    let md = crate::scan::observe_read("metadata", fs::symlink_metadata(&e.to))?;
+    let (size, mtime, ino, hash) = crate::journal::fingerprint_metadata(&e.to, &md)?;
+    // Only regular files copied across volumes can legitimately acquire a new
+    // inode. Same-volume moves, symlinks, and directories must keep `e.inode`.
+    let allow_new_inode = md.is_file() && unrecorded_move_crossed_volume(j, e, &md);
+    if (allow_new_inode || ino == e.inode)
+        && size == e.size
+        && recovery_mtime_matches(&e.to, e.mtime_secs, mtime)
+        && hash == e.edge_hash
+    {
+        Ok(UnrecordedDestination::Matches {
+            recorded_inode: (!allow_new_inode).then_some(e.inode),
+        })
+    } else {
+        Ok(UnrecordedDestination::Mismatch)
+    }
+}
+
+fn first_open_entry(j: &Journal) -> Option<usize> {
     j.entries
         .iter()
-        .filter(|e| {
-            // A tag entry writes in place. Equal bytes cannot prove ownership
-            // of a write, so a missing done record is never a recoverable move.
-            if e.tag.is_some() {
-                return false;
-            }
-            // symlink_metadata, not exists(): exists() follows the last
-            // component, so a symlink at the destination reports on whatever
-            // it points at. A dangling one would read as absent and a live one
-            // as present, and neither says anything about whether sweep's file
-            // is there. What is being asked is "is something at this path",
-            // and the link itself is something.
-            e.state == EntryState::Planned
-                && e.to.symlink_metadata().is_ok()
-                && e.from.symlink_metadata().is_err()
+        .position(|e| e.state == EntryState::Planned)
+        .filter(|&i| j.metadata.stopped_before.is_none_or(|stopped| i < stopped))
+}
+
+fn is_open_move(j: &Journal, i: usize, e: &Entry) -> bool {
+    e.state == EntryState::Planned
+        && e.tag.is_none()
+        && j.metadata.stopped_before.is_none_or(|stopped| i < stopped)
+}
+
+/// Any planned entry before `stopped_before`, including interrupted tag writes.
+fn is_open_entry(j: &Journal, i: usize, e: &Entry) -> bool {
+    e.state == EntryState::Planned && j.metadata.stopped_before.is_none_or(|stopped| i < stopped)
+}
+
+/// Whether undo can settle the first open entry in place and retire the
+/// entries after it.
+pub fn open_entry_to_settle(j: &Journal) -> bool {
+    first_open_entry(j).is_some_and(|i| {
+        !has_later_unrecorded_move(j, i) && {
+            let e = &j.entries[i];
+            stayed_at_origin(e) || keep_both_names(e)
+        }
+    })
+}
+
+/// Whether an open entry the run may have started (before any recorded stop)
+/// has a destination that cannot be looked at (a folder that lost search
+/// permission, an I/O error). Its file may be there, so the record is not
+/// finished, and undo stops on it rather than pass it over.
+pub fn has_unreadable_destination(j: &Journal) -> bool {
+    let first_open = first_open_entry(j);
+    j.entries
+        .iter()
+        .enumerate()
+        .any(|(i, e)| unreadable_open_destination(j, first_open, i, e).is_some())
+}
+
+/// The first open move may have been interrupted. A later one whose recorded
+/// origin is no longer intact might also have moved if the journal lost its
+/// records.
+fn unreadable_open_destination(
+    j: &Journal,
+    first_open: Option<usize>,
+    i: usize,
+    e: &Entry,
+) -> Option<io::Error> {
+    let first = first_open?;
+    if !is_open_move(j, i, e) || i < first {
+        return None;
+    }
+    e.to.symlink_metadata()
+        .err()
+        .filter(|err| !is_absent(err) && (i == first || !recorded_at_origin(e)))
+        .map(|err| {
+            io::Error::new(
+                err.kind(),
+                format!(
+                    "cannot look at {}, where a move may have left a file: {err}",
+                    crate::quoted_path(&e.to)
+                ),
+            )
         })
-        .count()
+}
+
+/// A lookup that proves nothing is at the path: no such entry, or a parent
+/// on the way that is not a folder.
+pub(crate) fn is_absent(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    )
+}
+
+/// Whether the entry's origin and destination are two names for one file:
+/// the same file, with more than one link, under two different entries (a
+/// different folder or a different name). The same entry reached by both
+/// paths, through a folder swapped since, is one name, and removing it would
+/// remove the file.
+fn two_names(e: &Entry) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let folder = |path: &Path| {
+            path.parent()
+                .and_then(|parent| fs::metadata(parent).ok())
+                .map(|md| (md.dev(), md.ino()))
+        };
+        if !same_file(&e.to, &e.from) {
+            return false;
+        }
+        let (to_folder, from_folder) = (folder(&e.to), folder(&e.from));
+        e.to.symlink_metadata().is_ok_and(|to| to.nlink() >= 2)
+            && to_folder.is_some()
+            && from_folder.is_some()
+            && (to_folder != from_folder || e.to.file_name() != e.from.file_name())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = e;
+        false
+    }
+}
+
+fn same_directory_entry(e: &Entry) -> bool {
+    same_file(&e.to, &e.from) && !two_names(e)
+}
+
+/// The same inode has two names, or a Linux copy may have been interrupted
+/// with the original still at its recorded path.
+fn keep_both_names(e: &Entry) -> bool {
+    e.tag.is_none()
+        && recorded_at_origin(e)
+        && (two_names(e)
+            || (cfg!(target_os = "linux")
+                && e.to.symlink_metadata().is_ok_and(|md| md.is_file())
+                && e.from.symlink_metadata().is_ok_and(|md| md.is_file())
+                && !same_file(&e.to, &e.from)))
+}
+
+/// Both paths exist and do not refer to the same directory entry, and the
+/// recorded item is no longer intact at its origin.
+fn occupied_unrecorded_origin(e: &Entry) -> bool {
+    !same_directory_entry(e) && !recorded_at_origin(e)
+}
+
+fn is_unrecorded_entry(j: &Journal, i: usize, e: &Entry) -> bool {
+    is_open_move(j, i, e)
+        && e.to.symlink_metadata().is_ok()
+        && (e.from.symlink_metadata().is_err() || occupied_unrecorded_origin(e))
+}
+
+fn is_missing_open_move(j: &Journal, i: usize, e: &Entry) -> bool {
+    is_open_move(j, i, e)
+        && e.to.symlink_metadata().is_err_and(|err| is_absent(&err))
+        && !recorded_at_origin(e)
+}
+
+/// Whether any open move the apply may have started is missing from both its
+/// destination and its origin (for instance when the holding folder itself was
+/// moved aside). Such a record is not finished and must not be marked settled.
+pub fn has_missing_open_move(j: &Journal) -> bool {
+    first_open_entry(j).is_some_and(|first| {
+        j.entries
+            .iter()
+            .enumerate()
+            .skip(first)
+            .any(|(i, e)| is_missing_open_move(j, i, e))
+    })
+}
+
+fn has_later_unrecorded_move(j: &Journal, first_open: usize) -> bool {
+    j.entries
+        .iter()
+        .enumerate()
+        .skip(first_open + 1)
+        .any(|(i, e)| is_unrecorded_entry(j, i, e))
+}
+
+fn unrecorded_entries(j: &Journal) -> impl Iterator<Item = &Entry> {
+    j.entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| is_unrecorded_entry(j, i, e).then_some(e))
 }
 
 /// How many moved items are not as apply left them: the file is gone from its
@@ -2764,11 +4249,11 @@ pub fn items_not_as_left(j: &Journal) -> usize {
             Ok(metadata) => {
                 e.from.symlink_metadata().is_ok()
                     || metadata.len() != e.size
-                    || metadata
-                        .modified()
-                        .ok()
-                        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                        .is_none_or(|time| time.as_secs() as i64 != e.mtime_secs)
+                    || !recovery_mtime_matches(
+                        &e.to,
+                        e.mtime_secs,
+                        crate::journal::mtime_seconds(&metadata),
+                    )
             }
         })
         .count()
@@ -2777,16 +4262,71 @@ pub fn items_not_as_left(j: &Journal) -> usize {
 /// The folders holding files a damaged record no longer lists as moved, so the
 /// person can find them. Each is a folder apply made or chose.
 pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
-    let mut folders: Vec<PathBuf> = j
-        .entries
-        .iter()
-        .filter(|e| e.tag.is_none() && e.state == EntryState::Planned)
-        .filter(|e| e.to.symlink_metadata().is_ok() && e.from.symlink_metadata().is_err())
+    let mut folders: Vec<PathBuf> = unrecorded_entries(j)
         .filter_map(|e| e.to.parent().map(Path::to_path_buf))
         .collect();
     folders.sort();
     folders.dedup();
     folders
+}
+
+/// The origin folders corresponding to unrecorded moves in `j`.
+pub fn unrecorded_move_origin_folders(j: &Journal) -> Vec<PathBuf> {
+    let mut folders: Vec<PathBuf> = unrecorded_entries(j)
+        .filter_map(|e| e.from.parent().map(Path::to_path_buf))
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+
+/// Recorded `(from, to)` path pairs for entries that appear moved on disk
+/// without a completed move frame in `j`.
+pub fn unrecorded_move_pairs(j: &Journal) -> Vec<(PathBuf, PathBuf)> {
+    unrecorded_entries(j)
+        .map(|e| (e.from.clone(), e.to.clone()))
+        .collect()
+}
+
+/// Whether every unrecorded move still has an absent origin, an intact
+/// recorded origin folder, and matches what apply recorded at its destination,
+/// making plain manual move-back safe.
+pub fn unrecorded_moves_match_for_manual_restore(j: &Journal) -> bool {
+    unrecorded_entries(j).all(|e| {
+        e.from.symlink_metadata().is_err_and(|err| is_absent(&err))
+            && e.from
+                .parent()
+                .is_some_and(|parent| validated_directory_matches(j, parent))
+            && matches!(
+                match_unrecorded_destination(j, e),
+                Ok(UnrecordedDestination::Matches { .. })
+            )
+    })
+}
+
+/// Check the held item before either restoring or purging it. Inodes survive
+/// renames and non-regular moves; only a cross-volume regular-file copy gets
+/// its own inode and may round the mtime.
+pub fn held_item_matches(entry: &Entry) -> io::Result<bool> {
+    let md = crate::scan::observe_read("metadata", fs::symlink_metadata(&entry.to))?;
+    let (size, mtime, inode, hash) = crate::journal::fingerprint_metadata(&entry.to, &md)?;
+    Ok(size == entry.size
+        && recovery_mtime_matches(&entry.to, entry.mtime_secs, mtime)
+        && hash == entry.edge_hash
+        && ((md.is_file() && entry.method != Method::Rename) || inode == entry.inode))
+}
+
+/// An unpublished stage is identified only for reporting. Its name cannot authorize deletion.
+pub fn has_interrupted_stage(j: &Journal) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        !stage_notice::for_journal(j).is_empty()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = j;
+        false
+    }
 }
 
 /// Whether a journal still needs undo, including unrecorded crash recovery.
@@ -2799,15 +4339,36 @@ pub fn unrecorded_move_folders(j: &Journal) -> Vec<PathBuf> {
 /// not work: undo leaves it, so counting it would make undo unfinishable.
 pub fn has_undo_work(j: &Journal, sealer: &dyn Sealer) -> bool {
     j.progress_tail_damaged
-        || j.entries.iter().any(Entry::is_moved)
+        || j.entries
+            .iter()
+            .any(|entry| entry.is_moved() || entry.state == EntryState::PartlyPurged)
+        || open_entry_to_settle(j)
+        || has_unreadable_destination(j)
         || unrecorded_moves(j) > 0
+        || has_missing_open_move(j)
+        || has_interrupted_stage(j)
         || j.entries
             .iter()
             .any(|entry| entry.method == Method::Tag && entry.state == EntryState::Planned)
-        || j.created_directories.iter().any(|directory| {
-            created_directory_is_removable(j, directory)
-                && !created_directory_is_needed(j, directory, sealer)
-        })
+        || has_folder_to_remove(j, sealer)
+}
+
+/// Whether the current journal still has moved or open entries referencing a
+/// directory it created, so retry can still verify its identity.
+fn created_directory_needed_by_self(j: &Journal, directory: &CreatedDirectory) -> bool {
+    j.entries.iter().enumerate().any(|(i, entry)| {
+        (entry.is_moved() || entry.state == EntryState::PartlyPurged || is_open_move(j, i, entry))
+            && (entry.to.starts_with(&directory.path) || entry.from.starts_with(&directory.path))
+    })
+}
+
+/// Whether undo would remove an empty folder this record's apply made.
+pub fn has_folder_to_remove(j: &Journal, sealer: &dyn Sealer) -> bool {
+    j.created_directories.iter().any(|directory| {
+        created_directory_is_removable(j, directory)
+            && !created_directory_needed_by_self(j, directory)
+            && !created_directory_is_needed(j, directory, sealer)
+    })
 }
 
 /// Whether undo may remove this folder: the journal records that apply
@@ -2836,6 +4397,290 @@ fn created_directory_is_removable(j: &Journal, directory: &CreatedDirectory) -> 
         && fs::read_dir(&directory.path).is_ok_and(|mut entries| entries.next().is_none())
 }
 
+/// Resolve `path` to its canonical target, or canonicalize its deepest existing
+/// ancestor and re-attach missing trailing components (e.g. across macOS `/var`
+/// vs `/private/var` after a file or parent directory has been moved away).
+fn canonicalize_or_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let mut current = path;
+    let mut tail = Vec::new();
+    while let Some(name) = current.file_name() {
+        tail.push(name.to_os_string());
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        current = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(mut canon) = fs::canonicalize(current) {
+            for part in tail.into_iter().rev() {
+                canon.push(part);
+            }
+            return Some(canon);
+        }
+        if current == Path::new(".") {
+            break;
+        }
+    }
+    None
+}
+
+struct PathMatcher<'a> {
+    path: &'a Path,
+    canonical: Option<PathBuf>,
+}
+
+impl<'a> PathMatcher<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self {
+            path,
+            canonical: canonicalize_or_ancestor(path),
+        }
+    }
+
+    fn target_under_self(&self, target: &Path) -> bool {
+        if target.starts_with(self.path)
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| target.starts_with(canon))
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(target).is_some_and(|canon_target| {
+            canon_target.starts_with(self.path)
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon_target.starts_with(canon))
+        })
+    }
+
+    fn self_under(&self, ancestor: &Path) -> bool {
+        if self.path.starts_with(ancestor)
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| canon.starts_with(ancestor))
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(ancestor).is_some_and(|canon_anc| {
+            self.path.starts_with(&canon_anc)
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon.starts_with(&canon_anc))
+        })
+    }
+
+    fn same_path(&self, target: &Path) -> bool {
+        if target == self.path
+            || self
+                .canonical
+                .as_deref()
+                .is_some_and(|canon| target == canon)
+        {
+            return true;
+        }
+        canonicalize_or_ancestor(target).is_some_and(|canon_target| {
+            canon_target == self.path
+                || self
+                    .canonical
+                    .as_deref()
+                    .is_some_and(|canon| canon_target == canon)
+        })
+    }
+}
+
+/// Other live undo records that may still depend on directories remaining intact.
+#[derive(Debug, Default)]
+pub struct OtherLiveJournals {
+    journals: Vec<Journal>,
+    unreadable: bool,
+}
+
+impl OtherLiveJournals {
+    /// Load every other live journal in the state store using the default
+    /// `"directory_enumeration"` read-receipt category.
+    pub fn load_excluding(tool: &str, id: &str, sealer: &dyn Sealer) -> Self {
+        Self::load_excluding_as(tool, id, sealer, "directory_enumeration")
+    }
+
+    /// Load every other live journal in the state store, recording directory
+    /// listings under `category`.
+    pub fn load_excluding_as(
+        tool: &str,
+        id: &str,
+        sealer: &dyn Sealer,
+        category: &'static str,
+    ) -> Self {
+        let histories = match crate::journal::all_candidates_unordered_as(category) {
+            Ok(histories) => histories,
+            Err(crate::journal::JournalError::NotFound) => return Self::default(),
+            Err(_) => {
+                return Self {
+                    journals: Vec::new(),
+                    unreadable: true,
+                };
+            }
+        };
+        let mut loaded = Self::default();
+        for (other_tool, candidate) in histories {
+            if other_tool == tool && candidate.id == id {
+                continue;
+            }
+            match candidate.load(&other_tool, sealer) {
+                Ok(other) => {
+                    if other.entries.iter().enumerate().any(|(i, entry)| {
+                        entry.is_moved()
+                            || entry.state == EntryState::PartlyPurged
+                            || is_open_entry(&other, i, entry)
+                    }) {
+                        loaded.journals.push(other);
+                    }
+                }
+                Err(_) => {
+                    loaded.unreadable = true;
+                }
+            }
+        }
+        loaded
+    }
+
+    /// Whether the state store or any other candidate journal could not be read.
+    pub fn has_unreadable(&self) -> bool {
+        self.unreadable
+    }
+
+    /// Whether any loaded live journal (or an unreadable record) still depends on directory `path`.
+    pub fn needs(&self, path: &Path, device: u64, inode: u64) -> bool {
+        if self.unreadable {
+            return true;
+        }
+        let matcher = PathMatcher::new(path);
+        let path_absent = std::fs::symlink_metadata(path).is_err();
+        let matches_recorded_dir = |target_path: &Path, target_id: (u64, u64)| {
+            target_id == (device, inode)
+                || (!matcher.same_path(target_path) && matcher.target_under_self(target_path))
+                || (matcher.same_path(target_path) && path_absent)
+        };
+        self.journals.iter().any(|other| {
+            other
+                .validated_directories
+                .iter()
+                .any(|guard| matches_recorded_dir(&guard.path, (guard.device, guard.inode)))
+                || other.created_directories.iter().any(|created| {
+                    matches_recorded_dir(&created.path, (created.device, created.inode))
+                })
+                || other.entries.iter().enumerate().any(|(i, entry)| {
+                    let inode_compatible = entry.inode == 0 || inode == 0 || entry.inode == inode;
+                    (entry.is_moved()
+                        || entry.state == EntryState::PartlyPurged
+                        || is_open_entry(other, i, entry))
+                        && ((entry.method != Method::Create
+                            && ((!matcher.same_path(&entry.from)
+                                && matcher.target_under_self(&entry.from))
+                                || (matcher.same_path(&entry.from)
+                                    && (inode_compatible || path_absent))
+                                || (entry.tag.is_none()
+                                    && !matcher.same_path(&entry.from)
+                                    && matcher.self_under(&entry.from)
+                                    && (path_absent
+                                        || entry.state == crate::journal::EntryState::Planned))))
+                            || matcher.target_under_self(&entry.to))
+                })
+                || (!crate::output::is_output_record(other)
+                    && if matcher.same_path(&other.root) {
+                        other
+                            .validated_directories
+                            .iter()
+                            .find(|d| matcher.same_path(&d.path))
+                            .is_none_or(|d| (d.device, d.inode) == (device, inode) || path_absent)
+                    } else {
+                        matcher.target_under_self(&other.root)
+                    })
+        })
+    }
+
+    /// Whether any loaded live journal (or an unreadable record) still depends on file `path`.
+    pub fn needs_file(&self, path: &Path, device: Option<u64>, inode: Option<u64>) -> bool {
+        if self.unreadable {
+            return true;
+        }
+        let matcher = PathMatcher::new(path);
+        let inode_compatible = |entry: &Entry| match inode.filter(|&ino| ino != 0) {
+            Some(ino) if entry.inode != 0 => entry.inode == ino,
+            _ => true,
+        };
+        let target_matches_identity = |target: &Path| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let (Some(dev), Some(ino)) = (device, inode.filter(|&ino| ino != 0)) else {
+                    return false;
+                };
+                fs::symlink_metadata(target)
+                    .is_ok_and(|meta| meta.dev() == dev && meta.ino() == ino)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = (target, device, inode);
+                false
+            }
+        };
+        self.journals.iter().any(|other| {
+            other.entries.iter().enumerate().any(|(i, entry)| {
+                entry.method != Method::Create
+                    && (entry.is_moved()
+                        || entry.state == EntryState::PartlyPurged
+                        || is_open_entry(other, i, entry))
+                    && ((matcher.same_path(&entry.from) && inode_compatible(entry))
+                        || (matcher.same_path(&entry.to)
+                            && (entry.method == Method::CopyUnlink || inode_compatible(entry)))
+                        || (entry.tag.is_none()
+                            && !matcher.same_path(&entry.from)
+                            && matcher.self_under(&entry.from)
+                            && (fs::symlink_metadata(path).is_err()
+                                || entry.state == EntryState::Planned))
+                        || target_matches_identity(&entry.to))
+            })
+        })
+    }
+}
+
+/// Retain directories needed by another live or unreadable operation.
+pub fn directory_needed_by_other_journals(
+    exclude_tool: &str,
+    exclude_id: &str,
+    path: &Path,
+    device: u64,
+    inode: u64,
+    sealer: &dyn Sealer,
+    category: &'static str,
+) -> bool {
+    OtherLiveJournals::load_excluding_as(exclude_tool, exclude_id, sealer, category)
+        .needs(path, device, inode)
+}
+
+/// Retain created files needed by another live or unreadable operation.
+pub fn file_needed_by_other_journals(
+    exclude_tool: &str,
+    exclude_id: &str,
+    path: &Path,
+    device: Option<u64>,
+    inode: Option<u64>,
+    sealer: &dyn Sealer,
+    category: &'static str,
+) -> bool {
+    OtherLiveJournals::load_excluding_as(exclude_tool, exclude_id, sealer, category)
+        .needs_file(path, device, inode)
+}
+
 /// Retain directories needed by another live operation. Unreadable history
 /// cannot establish that removing a directory is safe.
 fn created_directory_is_needed(
@@ -2843,37 +4688,15 @@ fn created_directory_is_needed(
     directory: &CreatedDirectory,
     sealer: &dyn Sealer,
 ) -> bool {
-    let histories = match crate::journal::all_candidates_unordered() {
-        Ok(histories) => histories,
-        Err(crate::journal::JournalError::NotFound) => return false,
-        Err(_) => return true,
-    };
-    for (tool, candidate) in histories {
-        if tool == j.tool && candidate.id == j.id {
-            continue;
-        }
-        let other = match candidate.load(&tool, sealer) {
-            Ok(other) => other,
-            Err(_) => return true,
-        };
-        if other
-            .entries
-            .iter()
-            .any(|entry| entry.is_moved() || entry.state == EntryState::Planned)
-            && (other.validated_directories.iter().any(|guard| {
-                (guard.device == directory.device && guard.inode == directory.inode)
-                    || guard.path.starts_with(&directory.path)
-                    || fs::canonicalize(&guard.path)
-                        .is_ok_and(|path| path.starts_with(&directory.path))
-            }) || other.entries.iter().any(|entry| {
-                entry.from.starts_with(&directory.path)
-                    && (entry.is_moved() || entry.state == EntryState::Planned)
-            }))
-        {
-            return true;
-        }
-    }
-    false
+    directory_needed_by_other_journals(
+        &j.tool,
+        &j.id,
+        &directory.path,
+        directory.device,
+        directory.inode,
+        sealer,
+        "directory_enumeration",
+    )
 }
 
 /// Select from newest-first journals, restoring a recorded owner before a
@@ -2909,13 +4732,7 @@ pub fn next_undo_journal(journals: &[Journal], sealer: &dyn Sealer) -> Option<us
                             && recorded.mtime_secs == planned.mtime_secs
                             && recorded.edge_hash == planned.edge_hash
                             && recorded.inode == planned.inode
-                            && fingerprint(&recorded.to).is_ok_and(|(size, mtime, inode, hash)| {
-                                size == recorded.size
-                                    && mtime == recorded.mtime_secs
-                                    && hash == recorded.edge_hash
-                                    && (recorded.method != Method::Rename
-                                        || inode == recorded.inode)
-                            })
+                            && held_item_matches(recorded).unwrap_or(false)
                     })
                     .then_some(index)
             });
@@ -3016,19 +4833,13 @@ fn undo_selected_with_progress(
     mut progress: impl FnMut(StructuredProgress),
 ) -> UndoReport {
     let mut r = UndoReport::default();
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    let stages = stage_notice::for_journal(j);
 
-    // Apply moves entries in order and seals a done record after each, so
-    // after a crash exactly one entry can be mid-flight: the successor of the
-    // last recorded done. That position is the authorship proof the first
-    // version of this recovery lacked. Sweep wrote down that it was about to
-    // create precisely this link at precisely this path, and the plan-time
-    // collision check had verified the destination was empty. Inference from
-    // inode equality alone could not distinguish sweep's interrupted link
-    // from a hard link the user made; position can.
-    let first_planned = j
-        .entries
-        .iter()
-        .position(|e| e.state == EntryState::Planned);
+    // Apply can be interrupted between moving the first open item and
+    // appending its done frame.
+    let first_open = first_open_entry(j);
+    let has_later_unrecorded = first_open.is_some_and(|first| has_later_unrecorded_move(j, first));
 
     // How many entries say "not moved" while the file is sitting at the
     // destination anyway? Exactly one is the signature of a crash between a
@@ -3040,7 +4851,7 @@ fn undo_selected_with_progress(
     // Refuse before touching anything. Restoring the reachable ones and
     // leaving the rest is the half-restore this check exists to prevent; it
     // was measured at 3 restored and 17 stranded with exit 0.
-    let unrecorded = unrecorded_moves(j);
+    let unrecorded = unrecorded_entries(j).count();
     if unrecorded > 1 {
         r.unrecorded_moves = unrecorded;
         progress(StructuredProgress {
@@ -3068,7 +4879,25 @@ fn undo_selected_with_progress(
             progress(event);
         }};
     }
+    // Open entries past the first, with a file at the destination, that this
+    // pass left alone, and open entries missing from both origin and destination.
+    let mut passed_over = Vec::new();
+    let mut missing_open = Vec::new();
     for i in (0..j.entries.len()).rev() {
+        // Settling the first open entry also retires the suffix, even
+        // when this undo targets only that first entry.
+        if (selected.is_none_or(|selected| selected == i) || selected == first_open)
+            && let Some(err) = unreadable_open_destination(j, first_open, i, &j.entries[i])
+        {
+            r.error = Some(ApplyError::Io(err));
+            break;
+        }
+        if selected == first_open
+            && first_open.is_some_and(|first| i > first)
+            && is_unrecorded_entry(j, i, &j.entries[i])
+        {
+            passed_over.push(i);
+        }
         if selected.is_some_and(|selected| selected != i) {
             continue;
         }
@@ -3085,9 +4914,17 @@ fn undo_selected_with_progress(
             continue;
         }
         if !e.is_moved() {
-            // Held and returned entries are at their origins: apply left them
-            // there. There is nothing to put back and no recovery to infer.
-            if matches!(e.state, EntryState::Held | EntryState::Returned) {
+            if e.state == EntryState::PartlyPurged {
+                r.skipped_changed.push(e.to.clone());
+                advance!();
+                continue;
+            }
+            // Held, returned, and GC-purged entries have nothing at the
+            // destination to put back and no recovery to infer.
+            if matches!(
+                e.state,
+                EntryState::Held | EntryState::Returned | EntryState::Purged
+            ) {
                 advance!();
                 continue;
             }
@@ -3103,93 +4940,218 @@ fn undo_selected_with_progress(
                 advance!();
                 continue;
             }
+            if Some(i) == first_open && !has_later_unrecorded && keep_both_names(&e) {
+                // Even identical files or two links to one inode can be an
+                // EEXIST collision, or a link another process made. The
+                // journal authorizes neither removal.
+                let from = crate::quoted_path(&e.from);
+                let to = crate::quoted_path(&e.to);
+                eprintln!(
+                    "A copy may have been left at {to}. The original is still at {from}. If they match and you want to remove the copy, run rm -- {to}"
+                );
+                r.move_notices.push(MoveNotice {
+                    index: i,
+                    path: e.to.clone(),
+                    message: "Possible interrupted copy. Both files were kept.".to_owned(),
+                });
+                // Retire only later entries still proven intact at their origins.
+                j.entries[i].state = EntryState::Held;
+                for later in &mut j.entries[i + 1..] {
+                    if later.state == EntryState::Planned && stayed_at_origin(later) {
+                        later.state = EntryState::Held;
+                    }
+                }
+                if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
+                    r.error = Some(ApplyError::Journal(err));
+                    break;
+                }
+                event.journalled += 1;
+                advance!();
+                continue;
+            }
+            // The run is on record as never starting this entry: nothing of
+            // it to check or restore, wherever its folders have gone since.
+            if j.metadata
+                .stopped_before
+                .is_some_and(|stopped| i >= stopped)
+            {
+                advance!();
+                continue;
+            }
             if let Some(parent) = e.from.parent()
                 && !validated_directory_matches(j, parent)
-                && (e.to.exists() || !e.from.exists())
+                && (e.to.symlink_metadata().is_ok() || e.from.symlink_metadata().is_err())
             {
                 r.error = Some(ApplyError::DestinationDirectoryChanged(
                     parent.to_path_buf(),
                 ));
                 break;
             }
-            if Some(i) != first_planned {
+            if Some(i) != first_open {
+                // A file at this destination with its origin gone or replaced
+                // reads as an unrecorded move, but only the first open entry
+                // can be one. Leave it, and say so after this pass (unless
+                // settling the first open entry retires it), so the undo does
+                // not report success and leave the record to be chosen again.
+                if is_unrecorded_entry(j, i, &e) {
+                    passed_over.push(i);
+                } else if is_missing_open_move(j, i, &e) {
+                    missing_open.push(i);
+                }
                 advance!();
                 continue;
             }
-            if e.to.exists() && e.from.exists() && same_file(&e.to, &e.from) {
-                // The interrupted link+unlink of the fallback path: one file,
-                // two names, and the journal says sweep made the second.
-                match fs::remove_file(&e.to) {
-                    Ok(()) => r.healed.push(e.to.clone()),
-                    // Do not swallow it. Undo reporting a tidy it did not
-                    // manage is the shape this whole fix exists to remove.
-                    Err(err) => {
-                        r.error = Some(ApplyError::Io(err));
-                        break;
-                    }
-                }
-            } else if e.to.exists() && !e.from.exists() {
+            // Set once undo knows where this entry's file is: `Some(true)`
+            // when it moved the file back, `Some(false)` when the move never
+            // took effect. The entry is then retired, below.
+            let mut settled = None;
+            let destination_present = e.to.symlink_metadata().is_ok();
+            let origin_present = destination_present && e.from.symlink_metadata().is_ok();
+            if destination_present && !origin_present {
                 // Issue #14's shape: the move landed and the crash beat the
                 // done record. The fingerprint must still match what apply
                 // recorded, or this is not the file sweep moved.
-                if let Ok((size, mtime, _ino, hash)) = fingerprint(&e.to)
-                    && size == e.size
-                    && mtime == e.mtime_secs
-                    && hash == e.edge_hash
-                {
-                    // No done record: the move may have been a cross-disk
-                    // copy, so the recorded inode is not evidence here.
-                    let source = match moved_source(j, &e.to, None) {
-                        Ok(source) => source,
-                        Err(err) => {
-                            r.error = Some(err);
-                            break;
+                match match_unrecorded_destination(j, &e) {
+                    Ok(UnrecordedDestination::Matches { recorded_inode }) => {
+                        let source = match moved_source(j, &e.to, recorded_inode) {
+                            Ok(source) => source,
+                            Err(err) => {
+                                r.error = Some(err);
+                                break;
+                            }
+                        };
+                        if let Some(parent) = e.from.parent() {
+                            if !validated_directory_matches(j, parent) {
+                                r.error = Some(ApplyError::DestinationDirectoryChanged(
+                                    parent.to_path_buf(),
+                                ));
+                                break;
+                            }
+                            if let Err(err) = fs::create_dir_all(parent) {
+                                r.error = Some(ApplyError::Io(err));
+                                break;
+                            }
+                            if !validated_directory_matches(j, parent) {
+                                r.error = Some(ApplyError::DestinationDirectoryChanged(
+                                    parent.to_path_buf(),
+                                ));
+                                break;
+                            }
                         }
-                    };
-                    if let Some(parent) = e.from.parent() {
-                        if !validated_directory_matches(j, parent) {
-                            r.error = Some(ApplyError::DestinationDirectoryChanged(
-                                parent.to_path_buf(),
-                            ));
-                            break;
+                        if let Some(hook) = before_move.as_mut() {
+                            hook(i, &e.from);
                         }
-                        if let Err(err) = fs::create_dir_all(parent) {
-                            r.error = Some(ApplyError::Io(err));
-                            break;
-                        }
-                        if !validated_directory_matches(j, parent) {
-                            r.error = Some(ApplyError::DestinationDirectoryChanged(
-                                parent.to_path_buf(),
-                            ));
-                            break;
+                        match move_back(j, i, &e, source) {
+                            Ok(outcome) => {
+                                outcome.report_notices(&mut r.move_notices, i, &e.from);
+                                r.restored += 1;
+                                settled = Some(true);
+                            }
+                            Err(err) => {
+                                r.error = Some(err);
+                                break;
+                            }
                         }
                     }
-                    if let Some(hook) = before_move.as_mut() {
-                        hook(i, &e.from);
+                    Ok(UnrecordedDestination::Mismatch) => {
+                        // Something is at the destination, but not the file
+                        // apply recorded: leave it, and say so.
+                        r.skipped_changed.push(e.to.clone());
                     }
-                    match move_back(j, &e, source) {
-                        Ok(_) => r.restored += 1,
+                    Err(err) if is_absent(&err) => {
+                        r.skipped_missing.push(e.to.clone());
+                    }
+                    Err(err) => {
+                        r.error = Some(ApplyError::Io(io::Error::new(
+                            err.kind(),
+                            format!(
+                                "cannot read {}, where a move may have left a file: {err}",
+                                crate::quoted_path(&e.to)
+                            ),
+                        )));
+                        break;
+                    }
+                }
+            } else if destination_present {
+                if !same_directory_entry(&e) && occupied_unrecorded_origin(&e) {
+                    match match_unrecorded_destination(j, &e) {
+                        Ok(UnrecordedDestination::Matches { .. }) => {
+                            r.skipped_occupied.push(e.to.clone());
+                            r.skipped_occupied_origins.push(e.from.clone());
+                        }
+                        Ok(UnrecordedDestination::Mismatch) => {
+                            r.skipped_changed.push(e.to.clone());
+                        }
+                        Err(err) if is_absent(&err) => {}
                         Err(err) => {
-                            r.error = Some(err);
+                            r.error = Some(ApplyError::Io(io::Error::new(
+                                err.kind(),
+                                format!(
+                                    "cannot read {}, where a move may have left a file: {err}",
+                                    crate::quoted_path(&e.to)
+                                ),
+                            )));
                             break;
                         }
                     }
                 }
+            } else if !has_later_unrecorded && stayed_at_origin(&e) {
+                // The move never took effect.
+                settled = Some(false);
             }
-            // Only `from` exists: the move never started. Nothing to do.
+            // Nothing settled because the destination could not be looked
+            // at, though it could a moment ago: stop on it, not pass it by.
+            if settled.is_none()
+                && let Some(err) = unreadable_open_destination(j, first_open, i, &e)
+            {
+                r.error = Some(ApplyError::Io(err));
+                break;
+            }
+            if settled.is_none() && is_missing_open_move(j, i, &e) {
+                r.skipped_missing.push(e.to.clone());
+            }
+            // The file is home. Record that, and retire only later entries
+            // still proven intact at their origins.
+            if let Some(put_back) = settled {
+                j.entries[i].state = if put_back {
+                    EntryState::Reversed
+                } else {
+                    EntryState::Held
+                };
+                for later in &mut j.entries[i + 1..] {
+                    if later.state == EntryState::Planned && stayed_at_origin(later) {
+                        later.state = EntryState::Held;
+                    }
+                }
+                if let Err(err) = j.save_sealed_keeping(sealer, &mut r.record_hold) {
+                    r.error = Some(ApplyError::Journal(err));
+                    break;
+                }
+                event.journalled += 1;
+            }
             advance!();
             continue;
         }
         if let Some(parent) = e.from.parent()
             && !validated_directory_matches(j, parent)
-            && (e.to.exists() || !e.from.exists())
+            && (e.to.symlink_metadata().is_ok() || e.from.symlink_metadata().is_err())
         {
             r.error = Some(ApplyError::DestinationDirectoryChanged(
                 parent.to_path_buf(),
             ));
             break;
         }
-        if !e.to.exists() {
+        // A destination that cannot be looked at is not one that is gone: the
+        // moved file may still be there. Stop rather than write it off.
+        let gone = match e.to.symlink_metadata() {
+            Ok(_) => false,
+            Err(err) if is_absent(&err) => true,
+            Err(err) => {
+                r.error = Some(ApplyError::Io(err));
+                break;
+            }
+        };
+        if gone {
             // The destination is gone and the entry still says Moved. That is
             // consistent with a killed undo having moved the file home in the
             // gap between the move and its record — but consistent is not
@@ -3202,16 +5164,28 @@ fn undo_selected_with_progress(
             // at its destination. So the origin has to BE the file the journal
             // describes, checked the way the restore path checks a destination.
             //
-            // Inode is deliberately not compared. A cross-device undo copies
-            // rather than renames, so it legitimately changes; size, mtime and
-            // the edge hash survive either path.
-            let is_the_file = e.from.exists()
-                && match fingerprint(&e.from) {
-                    Ok((size, mtime, _inode, hash)) => {
-                        size == e.size && mtime == e.mtime_secs && hash == e.edge_hash
-                    }
-                    Err(_) => false,
-                };
+            // Cross-device undo copies rather than renames and legitimately
+            // acquires a new inode; same-volume renames still require the
+            // recorded inode. Size, mtime and the edge hash survive either path.
+            let is_the_file = e
+                .from
+                .symlink_metadata()
+                .ok()
+                .and_then(|md| {
+                    crate::journal::fingerprint_metadata(&e.from, &md)
+                        .ok()
+                        .map(|fp| (md, fp))
+                })
+                .is_some_and(|(md, (size, mtime, inode, hash))| {
+                    ((md.is_file() && e.method != Method::Rename) || inode == e.inode)
+                        && size == e.size
+                        && (recovery_mtime_matches(&e.from, e.mtime_secs, mtime)
+                            || (e.method == Method::CopyUnlink
+                                && e.to.parent().is_some_and(|dir| {
+                                    recovery_mtime_matches(dir, e.mtime_secs, mtime)
+                                })))
+                        && hash == e.edge_hash
+                });
             if is_the_file {
                 j.entries[i].state = EntryState::Reversed;
                 if let Err(err) = j.record_undone(i, sealer) {
@@ -3227,23 +5201,30 @@ fn undo_selected_with_progress(
             advance!();
             continue;
         }
-        let (size, mtime, inode, hash) = match fingerprint(&e.to) {
-            Ok(f) => f,
-            Err(_) => {
+        match held_item_matches(&e) {
+            Ok(true) => {}
+            Ok(false) => {
+                r.skipped_changed.push(e.to.clone());
+                advance!();
+                continue;
+            }
+            Err(err) if is_absent(&err) => {
                 r.skipped_missing.push(e.to.clone());
                 advance!();
                 continue;
             }
-        };
-        // Inode survives rename(2) but not a cross-device copy, so it is only
-        // evidence for the Rename case.
-        let inode_ok = e.method != Method::Rename || inode == e.inode;
-        if size != e.size || mtime != e.mtime_secs || hash != e.edge_hash || !inode_ok {
-            r.skipped_changed.push(e.to.clone());
-            advance!();
-            continue;
+            Err(err) => {
+                r.error = Some(ApplyError::Io(io::Error::new(
+                    err.kind(),
+                    format!(
+                        "cannot read {}, where a move left a file: {err}",
+                        crate::quoted_path(&e.to)
+                    ),
+                )));
+                break;
+            }
         }
-        if e.from.exists() {
+        if e.from.symlink_metadata().is_ok() {
             // Something is at the origin. A review talked me out of treating a
             // same-inode pair here as a half-move to collapse: at this point
             // the entry says the move COMPLETED, so both names existing is far
@@ -3286,8 +5267,9 @@ fn undo_selected_with_progress(
         if let Some(hook) = before_move.as_mut() {
             hook(i, &e.from);
         }
-        match move_back(j, &e, source) {
-            Ok(_) => {
+        match move_back(j, i, &e, source) {
+            Ok(outcome) => {
+                outcome.report_notices(&mut r.move_notices, i, &e.from);
                 j.entries[i].state = EntryState::Reversed;
                 r.restored += 1;
                 // Persist it now, not at the end. Issue #7: a kill here used
@@ -3307,7 +5289,32 @@ fn undo_selected_with_progress(
         }
         advance!();
     }
+    for i in passed_over {
+        if j.entries[i].state == EntryState::Planned {
+            r.skipped_unrecorded.push(j.entries[i].to.clone());
+        }
+    }
+    for i in missing_open {
+        if j.entries[i].state == EntryState::Planned {
+            r.skipped_missing.push(j.entries[i].to.clone());
+        }
+    }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if !stages.is_empty() {
+        let message = stages
+            .iter()
+            .map(|p| stage_notice::notice(p))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if r.error.is_none() {
+            r.error = Some(ApplyError::Io(io::Error::other(format!(
+                "{message}\nManual verification is required"
+            ))));
+        } else {
+            eprintln!("{message}");
+        }
+    }
     event.phase = if r.error.is_some() {
         ProgressPhase::Error
     } else {
@@ -3323,7 +5330,7 @@ fn undo_selected_with_progress(
         if created_directory_is_removable(j, &directory) {
             if created_directory_is_needed(j, &directory, sealer) {
                 r.directories_left_for_journals += 1;
-            } else {
+            } else if !created_directory_needed_by_self(j, &directory) {
                 let _ = fs::remove_dir(&directory.path);
             }
         }
@@ -3344,11 +5351,7 @@ fn tag_file_identity(path: &Path) -> io::Result<(u64, i64, u64)> {
     if !metadata.is_file() {
         return Err(io::Error::other("tag target is not a regular file"));
     }
-    let mtime = metadata
-        .modified()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io::Error::other)?
-        .as_secs() as i64;
+    let mtime = crate::journal::mtime_seconds(&metadata);
     #[cfg(unix)]
     let inode = {
         use std::os::unix::fs::MetadataExt;
@@ -3377,7 +5380,9 @@ fn undo_tag_entry(
         .as_ref()
         .expect("only tag entries are handled here");
     match entry.state {
-        EntryState::Held | EntryState::Returned => return,
+        EntryState::Held | EntryState::Returned | EntryState::Purged | EntryState::PartlyPurged => {
+            return;
+        }
         EntryState::Reversed => {
             report.already_reversed += 1;
             return;
@@ -3484,7 +5489,7 @@ fn source_error(error: &io::Error, from: &Path) -> ApplyError {
 /// (a rename); a cross-disk copy has a new inode that the journal does not
 /// hold, so that item is held to its identity now.
 fn moved_source<'a>(
-    journal: &Journal,
+    journal: &'a Journal,
     moved: &'a Path,
     recorded_inode: Option<u64>,
 ) -> Result<SourceCheck<'a>, ApplyError> {
@@ -3505,6 +5510,10 @@ fn moved_source<'a>(
         None => now,
     };
     Ok(SourceCheck {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        operation: &journal.id,
+        #[cfg(target_os = "linux")]
+        permissions: linux::CopyPermissions::Restore(None),
         path: moved,
         folder: Some(folder),
         item,
@@ -3518,13 +5527,21 @@ fn moved_source<'a>(
 /// side, is the named folder-changed refusal.
 fn move_back(
     journal: &Journal,
+    _index: usize,
     entry: &Entry,
     source: SourceCheck<'_>,
-) -> Result<Method, ApplyError> {
+) -> Result<MoveOutcome, ApplyError> {
     let origin = entry
         .from
         .parent()
         .and_then(|parent| validated_identity(journal, parent));
+    #[cfg(target_os = "linux")]
+    let source = SourceCheck {
+        permissions: linux::CopyPermissions::Restore(
+            journal.metadata.original_modes.get(&_index).copied(),
+        ),
+        ..source
+    };
     move_into_validated(source, &entry.from, origin).map_err(|error| {
         if is_folder_changed(&error) {
             ApplyError::DestinationDirectoryChanged(
@@ -3698,6 +5715,38 @@ mod macos_unicode {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn an_unreadable_link_collision_is_uncertain() {
+        use std::{ffi::OsStr, io};
+        let leaf = OsStr::new("occupied");
+        let error = super::hard_link_collision(
+            io::Error::from_raw_os_error(17),
+            leaf,
+            (1, 2),
+            Err(io::Error::from_raw_os_error(13)),
+        );
+        let detail = super::copy_left_details(&error).expect("the occupied path is reported");
+        assert!(!detail.confirmed);
+        assert_eq!(detail.leaf, leaf);
+        assert_eq!(detail.cause.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!super::move_outcome_may_be_hidden(&detail.cause));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn a_same_inode_link_collision_is_uncertain() {
+        use std::{ffi::OsStr, io};
+        let leaf = OsStr::new("occupied");
+        let error =
+            super::hard_link_collision(io::Error::from_raw_os_error(17), leaf, (1, 2), Ok((1, 2)));
+        let detail = super::copy_left_details(&error).expect("the occupied path is reported");
+        assert!(!detail.confirmed);
+        assert_eq!(detail.leaf, leaf);
+        assert_eq!(detail.cause.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!super::move_outcome_may_be_hidden(&detail.cause));
+    }
+
     #[test]
     fn a_copy_mismatch_is_told_apart_from_other_failures() {
         assert!(super::is_copy_mismatch(&std::io::Error::other(
@@ -3712,7 +5761,7 @@ mod tests {
     /// A folder you may write into but not list (mode 0300) took a rename by
     /// path. The move into the opened folder must still accept it, so the
     /// folder is opened for search only, not for reading.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn a_move_into_a_write_only_folder_still_succeeds() {
         use std::os::unix::fs::PermissionsExt;
@@ -3739,8 +5788,140 @@ mod tests {
         assert_eq!(fs::read(dropbox.join("a.txt")).expect("moved"), b"payload");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unsupported_full_sync_falls_back_and_preserves_the_fsync_error() {
+        for errno in [22, 25, at::ENOTSUP] {
+            let fallback = || Err(io::Error::from_raw_os_error(5));
+            assert_eq!(
+                full_sync_or_fsync(Err(io::Error::from_raw_os_error(errno)), fallback)
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(5)
+            );
+        }
+        assert!(
+            full_sync_or_fsync(Err(io::Error::from_raw_os_error(5)), || panic!(
+                "unexpected fallback"
+            ))
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn an_unsupported_directory_sync_finishes_the_move() {
+        for kind in [io::ErrorKind::InvalidInput, io::ErrorKind::Unsupported] {
+            let outcome = finish_copy(Err(kind.into()), Method::CopyUnlink.into());
+            assert_eq!(outcome.method, Method::CopyUnlink);
+            assert!(outcome.notices.is_empty());
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn killed_cross_volume_copy_leaves_only_a_partial_stage() {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(root) = std::env::var_os("ETUDE_PARTIAL_MAC_COPY") {
+            use core::ffi::{c_char, c_int, c_void};
+            unsafe extern "C" {
+                fn copyfile_state_alloc() -> *mut c_void;
+                fn copyfile_state_set(state: *mut c_void, flag: u32, value: *const c_void)
+                -> c_int;
+                fn raise(signal: c_int) -> c_int;
+            }
+            // Apple's copyfile(3) invokes COPYFILE_COPY_DATA / COPYFILE_PROGRESS
+            // after a successful write. The parent checks the real partial bytes.
+            // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.3
+            extern "C" fn on_write(
+                what: c_int,
+                stage: c_int,
+                _: *mut c_void,
+                _: *const c_char,
+                _: *const c_char,
+                _: *mut c_void,
+            ) -> c_int {
+                if (what, stage) == (4, 4) {
+                    unsafe { raise(9) };
+                }
+                0
+            }
+            let state = unsafe { copyfile_state_alloc() };
+            assert!(!state.is_null());
+            let block_size = 4096_u32;
+            // COPYFILE_STATE_STATUS_CB takes the callback itself. COPYFILE_STATE_BSIZE
+            // takes a uint32_t pointer. Both outlive fcopyfile in this child.
+            // https://github.com/apple-oss-distributions/copyfile/blob/copyfile-224/copyfile.c#L4029-L4049
+            assert_eq!(
+                unsafe { copyfile_state_set(state, 6, on_write as *const c_void) },
+                0
+            );
+            assert_eq!(
+                unsafe { copyfile_state_set(state, 13, (&raw const block_size).cast()) },
+                0
+            );
+            MAC_COPY_STATE.set(state);
+            let root = PathBuf::from(root);
+            move_into_validated_with(
+                SourceCheck {
+                    operation: "test-killed-move",
+                    ..SourceCheck::unchecked(&root.join("from/item.dat"))
+                },
+                &root.join("to/item.dat"),
+                None,
+                exdev,
+            )
+            .unwrap();
+            panic!("copy was not interrupted");
+        }
+        let m = FailedMove::new("killed-copy");
+        let data = vec![0x5a; 1024 * 1024];
+        fs::write(&m.source, &data).unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "apply::tests::killed_cross_volume_copy_leaves_only_a_partial_stage",
+            ])
+            .env("ETUDE_JOURNAL_KEY", "34".repeat(32))
+            .env("ETUDE_PARTIAL_MAC_COPY", &m.dir)
+            .status()
+            .unwrap();
+        assert_eq!(status.signal(), Some(9));
+        assert_eq!(fs::read(&m.source).unwrap(), data);
+        assert_eq!(
+            m.destination.symlink_metadata().unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        let stages: Vec<_> = fs::read_dir(m.dir.join("to"))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(stages.len(), 1);
+        assert!(
+            stages[0]
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".etude-stage-")
+        );
+        let (device, inode) = file_identity(&m.dir.join("to")).unwrap();
+        let journal = Journal {
+            id: "test-killed-move".into(),
+            created_directories: vec![CreatedDirectory {
+                path: m.dir.join("to"),
+                device,
+                inode,
+            }],
+            ..Journal::default()
+        };
+        assert!(has_interrupted_stage(&journal));
+        assert_eq!(stage_notice::for_journal(&journal), [stages[0].path()]);
+        let partial = fs::read(stages[0].path()).unwrap();
+        assert!(partial.starts_with(&data[..4096]));
+        assert_ne!(partial, data);
+    }
+
     /// A real process dies at the fallback seam, leaving the successor of a
-    /// durable move under two names. Recovery must collapse only that entry.
+    /// durable move under two names. Undo must still restore the durable move,
+    /// and keeps both names of the cut-off one.
     #[cfg(unix)]
     #[test]
     fn killed_link_unlink_successor_recovers_one_copy() {
@@ -3789,7 +5970,7 @@ mod tests {
                 };
                 let _ = apply_with_faults_for_tests(
                     &plan,
-                    "seam-test",
+                    "seamtest",
                     Some(&TestSeal),
                     ApplyFaults {
                         force_link_unlink: true,
@@ -3799,10 +5980,10 @@ mod tests {
                 );
                 panic!("the link/unlink seam was not reached");
             }
-            let mut journal = crate::journal::candidates_by_recency("seam-test")
+            let mut journal = crate::journal::candidates_by_recency("seamtest")
                 .unwrap()
                 .remove(0)
-                .load("seam-test", &TestSeal)
+                .load("seamtest", &TestSeal)
                 .unwrap();
             assert_eq!(journal.entries[0].state, EntryState::Moved);
             assert_eq!(journal.entries[1].state, EntryState::Planned);
@@ -3816,14 +5997,21 @@ mod tests {
             let report = undo(&mut journal, &TestSeal);
             assert!(report.error.is_none(), "{:?}", report.error);
             assert_eq!(report.restored, 1);
-            assert_eq!(report.healed, vec![root.join("Collected/file-1.txt")]);
+            // Two names for one file, but the journal cannot say this run
+            // made the second (another process may have): both are kept and
+            // the second is named.
+            assert!(report.healed.is_empty());
+            assert_eq!(report.move_notices[0].index, 1);
+            assert!(root.join("Collected/file-1.txt").is_file());
             for i in 0..3 {
                 assert_eq!(
                     fs::read(root.join(format!("file-{i}.txt"))).unwrap(),
                     format!("bytes-{i}").as_bytes()
                 );
             }
-            assert_eq!(fs::read_dir(&root).unwrap().count(), 3);
+            assert_eq!(fs::read_dir(&root).unwrap().count(), 4);
+            // Undo settled the cut-off move: home again, so held.
+            assert_eq!(journal.entries[1].state, EntryState::Held);
             let again = undo(&mut journal, &TestSeal);
             assert!(again.error.is_none());
             assert_eq!(again.restored, 0);
@@ -4039,7 +6227,7 @@ mod tests {
         );
 
         // The device error is injected at the rename boundary. Everything
-        // after it, including copyfile's exclusive create, is production code.
+        // after it, including exclusive publication, is production code.
         let error = move_one_macos_with(&source, &destination, |_, _, _, _| {
             Err(io::Error::from_raw_os_error(18))
         })
@@ -4197,6 +6385,7 @@ mod tests {
         let folder_md = fs::symlink_metadata(&from_folder).expect("lstat folder");
         let item_md = fs::symlink_metadata(&source).expect("lstat item");
         let check = SourceCheck {
+            operation: "standalone",
             path: &source,
             folder: Some((folder_md.dev(), folder_md.ino())),
             item: Some((item_md.dev(), item_md.ino())),
@@ -4210,7 +6399,7 @@ mod tests {
             })
             .expect("the fallback proceeds");
 
-        assert_eq!(method, expected);
+        assert_eq!(method.method, expected);
         assert_eq!(
             fs::read(to_folder.join("item.dat")).expect("item landed"),
             b"payload",
@@ -4247,6 +6436,7 @@ mod tests {
             created_directories: Vec::new(),
             validated_directories: Vec::new(),
             progress_tail_damaged: false,
+            metadata: Default::default(),
         };
         let held = moved_source(&journal, &moved, Some(now.ino())).expect("the recorded item");
         assert_eq!(held.item, Some((now.dev(), now.ino())));
@@ -4398,6 +6588,57 @@ mod tests {
         Err(io::Error::from_raw_os_error(45))
     }
 
+    /// A link that finds the source's own file at the destination (its
+    /// earlier reply lost, or another process's link) keeps both names and
+    /// says the second one was left; it does not take that name for a move.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_link_that_finds_its_own_file_keeps_both_names() {
+        let m = FailedMove::new("link_replayed");
+        fs::hard_link(&m.source, &m.destination).expect("the earlier link");
+        let error = move_one_macos_with(&m.source, &m.destination, enotsup)
+            .expect_err("a second name is not a move");
+        assert_eq!(
+            left_copy_path(&error, &m.destination),
+            Some(m.destination.clone())
+        );
+        assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
+        assert_eq!(
+            fs::read(&m.destination).expect("second name kept"),
+            b"payload"
+        );
+        // Another file at the destination is still a collision.
+        let other = FailedMove::new("link_collides");
+        fs::write(&other.destination, b"other").expect("another file");
+        let error = move_one_macos_with(&other.source, &other.destination, enotsup)
+            .expect_err("a taken name is refused");
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&other.source).expect("kept"), b"payload");
+    }
+
+    /// Only the rename or link that makes a move marks an error as a reply
+    /// that may have been lost. The same errno from a look before the move,
+    /// unmarked, is a refusal; a refusal errno is never marked.
+    #[test]
+    fn only_a_marked_lost_reply_leaves_a_move_open() {
+        let eio = || io::Error::from_raw_os_error(5);
+        assert!(!move_outcome_may_be_hidden(&eio()));
+        assert!(!move_outcome_may_be_hidden(&io::Error::from(
+            io::ErrorKind::TimedOut
+        )));
+        let marked = reply_may_be_lost(eio());
+        assert!(move_outcome_may_be_hidden(&marked));
+        assert_eq!(marked.to_string(), eio().to_string());
+        let twice = reply_may_be_lost(marked);
+        assert!(move_outcome_may_be_hidden(&twice));
+        assert_eq!(twice.to_string(), eio().to_string(), "marked once");
+        for refused in [2, 13, 17, 22, 30] {
+            let error = reply_may_be_lost(io::Error::from_raw_os_error(refused));
+            assert!(!move_outcome_may_be_hidden(&error), "{refused}");
+            assert_eq!(error.raw_os_error(), Some(refused));
+        }
+    }
+
     /// The source is read again after the cross-volume copy lands. When that
     /// read fails, the copy is removed: the source still exists (here it was
     /// moved aside), so the copy was only a second copy.
@@ -4490,6 +6731,68 @@ mod tests {
         assert_eq!(fs::read(&m.destination).expect("copy left"), b"payload");
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn unpublished_copy_reports_the_existing_stage_name() {
+        let m = FailedMove::new("left-stage");
+        let parent = m.destination.parent().unwrap();
+        let folder = fs::File::open(parent).unwrap();
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            io::Error::other("copy interrupted"),
+            false,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert_eq!(left_copy_path(&error, &m.destination), Some(stage.clone()));
+        assert!(stage.is_file());
+        assert!(!m.destination.exists());
+    }
+
+    /// The rename publishing a stage lost its reply, and rollback found its
+    /// own stage still there and removed it: the rename never took the
+    /// stage, so the move is a refusal, not one left open.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_stage_rolled_back_clears_the_lost_reply() {
+        let m = FailedMove::new("stage-rolled-back");
+        let parent = m.destination.parent().unwrap();
+        let folder = fs::File::open(parent).unwrap();
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            true,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert!(!is_copy_left_behind(&error), "{error}");
+        assert!(!move_outcome_may_be_hidden(&error), "{error}");
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert!(!stage.exists());
+
+        // Still ours but kept (the source is gone, so the copy stays): the
+        // copy is reported, and its cause is no longer a lost reply.
+        let (name, _copy) =
+            reserve_copy_stage(&folder, m.destination.file_name().unwrap(), "test").unwrap();
+        let stage = parent.join(&name);
+        let error = undo_copy(
+            reply_may_be_lost(io::Error::from_raw_os_error(5)),
+            false,
+            &folder,
+            &name,
+            file_identity(&stage),
+        );
+        assert_eq!(left_copy_path(&error, &m.destination), Some(stage.clone()));
+        assert!(!copy_left_cause(&error).is_some_and(move_outcome_may_be_hidden));
+        assert!(stage.is_file());
+    }
+
     /// A source deleted by someone else after the copy landed leaves the copy
     /// as the only one. It is kept, never removed, and reported.
     #[cfg(target_os = "macos")]
@@ -4530,7 +6833,7 @@ mod tests {
     }
 
     /// The copy was replaced by someone else's file before the cleanup. That
-    /// file is never removed; the failure reports the name as left.
+    /// file is never removed or suggested for manual removal.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_replaced_copy_is_not_removed() {
@@ -4545,8 +6848,25 @@ mod tests {
         });
         let error = move_one_macos_with(&m.source, &m.destination, exdev)
             .expect_err("the source removal must fail");
-        assert!(is_copy_left_behind(&error), "{error}");
+        assert!(!is_copy_left_behind(&error), "{error}");
         assert_eq!(fs::read(&m.destination).unwrap(), b"someone else's");
+        assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_cross_volume_copy_refuses_source_unlink_if_destination_vanished() {
+        let m = FailedMove::new("copy_dst_vanished");
+        let destination = m.destination.clone();
+        AFTER_COPY.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move |_| {
+                fs::remove_file(&destination).expect("remove published copy");
+            }));
+        });
+        let error = move_one_macos_with(&m.source, &m.destination, exdev)
+            .expect_err("a vanished published copy must stop source unlink");
+        assert!(!is_copy_left_behind(&error), "{error}");
+        assert_eq!(m.destination_names(), 0);
         assert_eq!(fs::read(&m.source).expect("source kept"), b"payload");
     }
 
@@ -4554,10 +6874,13 @@ mod tests {
     /// described as "left in place": the reason names only the original.
     #[test]
     fn a_left_copy_after_a_late_tag_does_not_say_left_in_place() {
-        let reason = left_copy_reason(copy_left_behind(tagged_across_volumes()));
+        let reason = left_copy_reason(copy_left_behind(tagged_across_volumes(), "item".as_ref()));
         assert!(!reason.to_string().contains("left in place"), "{reason}");
         assert!(reason.to_string().contains("original was kept"), "{reason}");
-        let plain = left_copy_reason(copy_left_behind(io::Error::from_raw_os_error(13)));
+        let plain = left_copy_reason(copy_left_behind(
+            io::Error::from_raw_os_error(13),
+            "item".as_ref(),
+        ));
         assert_eq!(plain.raw_os_error(), Some(13));
     }
 
@@ -4590,6 +6913,7 @@ mod tests {
         let folder = fs::File::open(&dir).expect("open folder");
         drop(
             copy_data_and_stat(
+                "test",
                 &folder,
                 from.file_name().unwrap(),
                 &folder,
@@ -4678,5 +7002,73 @@ mod tests {
             assert!(ids.insert(journal_id(&plan)));
         }
         assert_eq!(ids.len(), N);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_destination_dirs_under_root_never_follows_intermediate_symlink() {
+        let base = std::env::temp_dir().join(format!(
+            "etude-mkdirat-nosym-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        let inside = root.join("real");
+        fs::create_dir_all(&inside).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link_out")).unwrap();
+        std::os::unix::fs::symlink(&inside, root.join("link_in")).unwrap();
+
+        let resolved_root = fs::canonicalize(&root).unwrap();
+        let root_fd = pin_root_dir(&resolved_root).unwrap();
+        let mut journal = Journal {
+            id: "unit".into(),
+            tool: "test".into(),
+            root: resolved_root.clone(),
+            entries: Vec::new(),
+            created_directories: Vec::new(),
+            validated_directories: Vec::new(),
+            progress_tail_damaged: false,
+            metadata: Default::default(),
+        };
+        let mut created = HashMap::new();
+
+        for rel in ["link_out/escaped", "link_in/nested"] {
+            let err = create_destination_dirs_under_root(
+                root_fd.as_raw_fd(),
+                &resolved_root,
+                rel,
+                &mut journal,
+                None,
+                &mut created,
+            )
+            .expect_err("intermediate symlink must be refused by descriptor walk");
+            assert!(
+                matches!(err, ApplyError::StalePlan(ref e) if e.to_string().contains("destination must stay inside the plan root")),
+                "{rel}: {err:?}"
+            );
+        }
+        assert!(!outside.join("escaped").exists());
+        assert!(!inside.join("nested").exists());
+
+        // Direct path beneath real directory succeeds via pinned fd + mkdirat.
+        create_destination_dirs_under_root(
+            root_fd.as_raw_fd(),
+            &resolved_root,
+            "real/child/leaf",
+            &mut journal,
+            None,
+            &mut created,
+        )
+        .expect("direct descriptor walk must create nested dirs");
+        assert!(inside.join("child/leaf").is_dir());
+        assert!(created.contains_key(&resolved_root.join("real/child")));
+        assert!(created.contains_key(&resolved_root.join("real/child/leaf")));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

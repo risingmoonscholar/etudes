@@ -1,0 +1,107 @@
+{
+  "tool": "stash",
+  "version": "0.6.0",
+  "fixture": "stash-0.6.0.fixture",
+  "runs_sha256": "f3bf9055496c5495e0358a311188716e428d2cedc89055c1da1832da4c23a028",
+  "env": [
+    "PATH=<scratch>/bin:/usr/bin:/bin:/usr/sbin:/sbin (bin holds a security that only refuses)",
+    "HOME=<scratch>/home",
+    "ETUDE_STATE_DIR=<scratch>/state",
+    "ETUDE_JOURNAL_KEY=<64 random hex, not recorded>",
+    "TMPDIR=<scratch>/tmp/",
+    "LANG=en_US.UTF-8",
+    "stdin closed",
+    "sandbox-exec: no file writes outside the scratch folder, no exec of /usr/bin/security"
+  ],
+  "logs": "each log is the command's output with the scratch folder's path written as <scratch>",
+  "builds": {
+    "before": {
+      "ref": "stash-v0.5.5",
+      "rev": "2d03e576cbeb2af99f2687cf5d27e2d6533b662a",
+      "commit": "2d03e57",
+      "tag": "stash-v0.5.5",
+      "build": "cargo build --release --locked -p stash-cli",
+      "version_output": "stash 0.5.5",
+      "sha256": "6b5254d7e1bac49b90218d57365aed78000bf2f5e0b0877b5da65b0f0065ee98"
+    },
+    "after": {
+      "ref": "HEAD",
+      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
+      "commit": "c482622",
+      "tag": null,
+      "build": "cargo build --release --locked -p stash-cli",
+      "version_output": "stash 0.6.0",
+      "sha256": "4a7b33112ae8e604d09dd37844fd970cf530c5cfdd51fa5adaabceb7738720c5"
+    }
+  },
+  "sides": {
+    "before": {
+      "listing_before": [
+        "desk/",
+        "desk/doc1.txt",
+        "desk/doc2.txt",
+        "desk/doc3.txt"
+      ],
+      "runs": [
+        {
+          "command": "stash desk --ttl 7d --reason 'clearing the desk'",
+          "exit": 2,
+          "log": "before-1.txt",
+          "sha256": "821f0266c73cab8040f1899217e1023ad8d3b0b4984c6e516a695cb0f07a998a"
+        },
+        {
+          "command": "stash status desk",
+          "exit": 1,
+          "log": "before-2.txt",
+          "sha256": "2415e1d79297ae6074e1e9e2cce69400c08015336b1b26280206d5f8bb7232d1"
+        }
+      ],
+      "result_files": [],
+      "listing_after": [
+        "desk/",
+        "desk/doc1.txt",
+        "desk/doc2.txt",
+        "desk/doc3.txt"
+      ]
+    },
+    "after": {
+      "listing_before": [
+        "desk/",
+        "desk/doc1.txt",
+        "desk/doc2.txt",
+        "desk/doc3.txt"
+      ],
+      "runs": [
+        {
+          "command": "stash desk --ttl 7d --reason 'clearing the desk'",
+          "exit": 0,
+          "log": "after-1.txt",
+          "sha256": "fcc317d0e94b7215a63ceaf424c226af9010f3e09d90f705092d8eb35bcef10d"
+        },
+        {
+          "command": "stash status desk",
+          "exit": 0,
+          "log": "after-2.txt",
+          "sha256": "edcd425d4b9c86508f4b48999c4650b938b00012eb97983beb030a50162b2380"
+        }
+      ],
+      "result_files": [
+        "doc1.txt",
+        "doc2.txt",
+        "doc3.txt"
+      ],
+      "listing_after": [
+        "desk/",
+        "desk/doc1.txt",
+        "desk/doc2.txt",
+        "desk/doc3.txt"
+      ]
+    }
+  },
+  "next": {
+    "command": "stash pop desk",
+    "exit": 0,
+    "log": "next.txt",
+    "sha256": "18e310a2459a679e0e8ed1336601937cff8b912f2bbe45fe7ab24da93ffbbf31"
+  }
+}

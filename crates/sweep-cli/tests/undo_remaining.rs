@@ -547,3 +547,92 @@ fn more_than_one_unopenable_record_is_counted() {
         "the folder undo stops at those records: {json}"
     );
 }
+
+#[test]
+fn undo_requires_a_writable_journal_lock_before_moving_any_item() {
+    use std::os::unix::fs::PermissionsExt;
+    let case = Case::new("lock");
+    case.add("photo", "png");
+    let id = case.apply();
+    let record = case.state.0.join(format!("sweep-{id}.journal"));
+    std::fs::set_permissions(record, std::fs::Permissions::from_mode(0o400)).unwrap();
+    let out = case.run(&["undo", "--id", &id]);
+    assert_eq!(out.status.code(), Some(3));
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        said.contains("could not open the undo record in "),
+        "{said}"
+    );
+    assert!(
+        said.contains(": permission denied. Nothing was restored."),
+        "{said}"
+    );
+    assert!(said.contains("run the same command again."), "{said}");
+    assert!(case.root.0.join("photo_1.png").symlink_metadata().is_err());
+}
+
+#[test]
+fn undo_refusing_damaged_depth2_apply_names_actual_origin_folders() {
+    let case = Case::new("depth2-origins");
+    let inbox = case.root.0.join("inbox");
+    std::fs::create_dir_all(&inbox).unwrap();
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3 * 24 * 60 * 60);
+    for i in 1..=3 {
+        let path = inbox.join(format!("paper_{i}.pdf"));
+        std::fs::write(&path, format!("paper-{i}")).unwrap();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(old))
+            .unwrap();
+    }
+    let apply_out = case.run(&["apply", case.root(), "--depth", "2", "--yes", "--json"]);
+    assert_eq!(
+        apply_out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&apply_out.stderr)
+    );
+    let id = field_in(&String::from_utf8_lossy(&apply_out.stdout), "operation_id")
+        .trim_matches('"')
+        .to_owned();
+    cut_record(&case.state.0, &id);
+
+    let out = case.run(&["undo", case.root()]);
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let shown_inbox = inbox.to_string_lossy();
+    assert!(
+        stderr.contains("move them back by hand into") && stderr.contains(shown_inbox.as_ref()),
+        "stderr did not name actual origin inbox folder: {stderr}"
+    );
+}
+
+#[test]
+fn next_apply_with_missing_open_moves_reports_moves_not_empty_folder() {
+    let case = Case::new("missing-open-next");
+    case.add("document", "pdf");
+    let first = case.apply();
+    cut_record(&case.state.0, &first);
+    std::fs::remove_dir_all(case.root.0.join("Documents")).unwrap();
+
+    case.add("photo", "jpg");
+    case.apply();
+
+    let (code, out) = case.undo(false);
+    assert_eq!(code, Some(0), "{out}");
+    assert!(
+        out.contains("Another apply of this folder can still be undone."),
+        "expected Moves next_kind, got: {out}"
+    );
+    assert!(
+        !out.contains("left an empty folder"),
+        "falsely claimed only empty folder remained: {out}"
+    );
+
+    let (next_code, next_out) = case.step(&case.folder_step());
+    assert_eq!(next_code, Some(3), "{next_out}");
+    assert!(
+        next_out.contains("3 files are not where apply left them"),
+        "{next_out}"
+    );
+}

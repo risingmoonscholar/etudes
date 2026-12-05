@@ -18,8 +18,82 @@
 #   scripts/check-coverage.py fails when a surface has neither
 
 [surface.binaries]
-what = "what sweep, stash and unpack do to a user's files"
+what = "what sweep, stash, unpack and pack do to a user's files, whether run standalone, as `etudes <tool>`, or through a sweep/stash/unpack/pack symlink to the etudes multi-call binary"
 watched_by = ["cargo test --all", "stress-ratchet.sh"]
+
+[surface.multi-call-dispatch]
+what = "how the etudes binary picks a tool (sweep, stash, unpack or pack): by argv[0] name, by subcommand, help, version, and exit 2 for an unknown command"
+watched_by = ["cargo test --all"]
+
+[surface.etudes-history-undo]
+what = "etudes history and etudes undo: one newest-first log of sweep, stash, unpack and pack undo records (ids, tools, states, counts, reversibility, times; never a file name), read without creating a key; undo of a sweep or stash record handed to the tool that wrote it, and undo of the newest reversible record refused past a newer record it cannot read or a timestamp tie"
+watched_by = ["cargo test --all"]
+
+[surface.output-undo-records]
+what = "the undo record unpack and pack write after publishing (device, inode, size, modified second, edge hash and whole-file SHA-256 of every item made, sealed as unpack-ID.journal or pack-ID.journal), --no-journal, the journal key taken and the state folder checked before anything is written so an unusable key or an unwritable store refuses with nothing made, a record that cannot be written after publication leaving the work in place and ending incomplete with exit 3; and etudes undo of such a record: the one path outside stash gc that deletes files, removing what was made only while every recorded item still there matches and nothing was added, removing nothing and exiting 3 otherwise, never touching the source"
+watched_by = ["cargo test --all", "check-tool-contracts.py"]
+
+[surface.etudes-agent-surface]
+what = "etudes --tool-schema and etudes mcp: the typed tool definitions, and the stdio JSON-RPC 2.0 server that checks a tools/call against them and runs this binary with an argument vector and --json, never a shell; only JSON-RPC on its stdout; the protocol error codes"
+watched_by = ["cargo test --all"]
+
+[surface.sweep-plan-cache]
+what = "sweep PATH --plan and sweep apply --plan-id ID (or sweep --apply ID): the private plan cache under the state folder (0700 folder, 0600 files, 24-hour and 64-plan bounds), digest and identity checks before any move, plan_stale on a changed tree, removal after a clean apply; propose --plan-id and allow_create folders that undo removes when empty"
+watched_by = ["cargo test --all"]
+
+[surface.sweep-builtin-proposer]
+what = "the built-in proposer behind sweep --plan --intent (or --proposer builtin) and etudes proposer: given only the plan's eligible items, reading at most the first 4 KiB of eligible text files without following a link, deterministic keyword counting with no model, network or saved state, folder names only from the intent, existing folders or saved preferences and never from file contents, its proposal checked by proposal::propose, --proposer none running nothing, and the plan summary no longer saying no contents were read when any were"
+watched_by = ["cargo test --all", "check-tool-contracts.py"]
+
+[surface.sweep-proposer-hook]
+what = "sweep --intent and --proposer EXECUTABLE: an opt-in program run without a shell, its bounded JSON request (never file contents), and its answer checked like sweep propose, so a failing, malformed or hostile proposer moves and saves nothing and never reaches a held file"
+watched_by = ["cargo test --all"]
+
+[surface.sweep-preferences]
+what = "sweep-preferences.toml: plain deterministic rules saved by apply --remember only after a complete apply of a proposed plan, applied after every safety hold and before built-in grouping, bypassed by --no-memory, kept by undo, written 0600 through a locked temporary file and rename"
+watched_by = ["cargo test --all"]
+
+[surface.stash-ttl-gc]
+what = "stash --ttl, stash gc and the purge that ends a stash or stash select: the one function that deletes what a stash holds; only batches stashed with --ttl whose time has passed, never through a link or outside the batch's own holding folder; --dry-run deletes nothing; --for stays a reminder; the purge at the end of a stash never takes the batch that run made, never creates a key, is skipped by --no-gc, --no-journal, an export and any refusal, and reports details.purged_expired"
+watched_by = ["cargo test --all", "check-gc-mutation.sh"]
+
+[surface.stash-status-usage]
+what = "stash status and stash list: bytes held, age, --reason and expiry for each batch, read-only, roots redacted unless --paths (a terminal only) or --show-origins (any caller that asks; the stash's folder and the folders its items came from, never an item's name); and stash restore ID FILE choosing one held item by name or relative path, refusing an ambiguous name"
+watched_by = ["cargo test --all"]
+
+[surface.unpack-selection]
+what = "unpack --list --glob and unpack --only: unpack's own glob matcher, a listing narrowed without extracting, and extraction of a selection that still judges the whole archive, stages, audits, propagates quarantine and publishes with one rename; no match creates nothing"
+watched_by = ["cargo test --all"]
+
+[surface.pack-archive]
+what = "pack SOURCE: the deterministic ustar/PAX stream (sorted paths, mtime/uid/gid 0, empty names, modes 0755/0644, no xattrs or AppleDouble), /usr/bin/gzip -n with an empty environment for .tar.gz and .tgz, and the archive and per-file SHA-256 it reports; refusal of any other output suffix"
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
+
+[surface.pack-walk-and-secrets]
+what = "what pack leaves out and what it refuses: .git, .DS_Store, ._* and symlinks always out; root and nested .gitignore unless --no-gitignore; --exclude; a folder those rules leave empty left out, a folder empty in SOURCE kept; FIFOs, sockets, devices and non-UTF-8 names refused; files that look like secrets by name (kubeconfig and .kube/config included) or a PEM private-key prefix refused with secrets_found before anything is written, dry run included"
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
+
+[surface.pack-publication]
+what = "how pack publishes: a 0600 O_EXCL temporary file beside the destination, fsync, renamex_np(RENAME_EXCL) or link+unlink, never replacing a file; an explicit output inside SOURCE refused and the default output moved beside SOURCE when the working folder is inside it; --dry-run writing nothing; --manifest written by the same rule; the --json manifest fields"
+watched_by = ["cargo test --all", "check-tool-contracts.py", "check-pack-mutation.sh"]
+
+[surface.journal-key]
+what = "where the journal key comes from: ETUDE_JOURNAL_KEY, then $STATE_DIR/journal.key (regular, 0600, 64 hex digits), then the login keychain; a local key minted only when no undo record could be stranded"
+watched_by = ["cargo test --all", "check-keep-mutation.sh"]
+
+[surface.homebrew-formula]
+what = "the tap formula scripts/homebrew-formula.py writes from an etudes release's SHA256SUMS: the prebuilt tarball and sha256 for the machine, etudes installed with sweep, stash, unpack and pack symlinks to it"
+watched_by = []
+unwatched = "release.yml generates it, and the tap commit is a manual step; brew style, brew audit --strict, brew install and brew test were run by hand against local tarballs, and no CI job runs brew on it"
+
+[surface.install-script]
+what = "scripts/install.sh, served as /install.sh on the site and attached to each etudes release: machine detection, refusal without curl, SHA-256 refusal, gh attestation verification when gh 2.51 or later is signed in, install without sudo"
+watched_by = []
+unwatched = "check-site.py holds the published copy byte-identical to scripts/install.sh, but no check runs it; it was run by hand against a local copy of a release on macOS, on Debian and Alpine with curl, and on Debian and Alpine without curl (refused), with real gh 2.46.0, 2.50.0 and 2.51.0, and earlier with a tampered tarball"
+
+[surface.release-artifacts]
+what = "the four etudes tarballs, their SHA256SUMS, the macOS Developer ID signature and notarization, and the build-provenance attestations that .github/workflows/release.yml makes"
+watched_by = ["release.yml"]
 
 [surface.output-truthfulness]
 what = "whether what the tools print is true of what they did"
@@ -88,6 +162,10 @@ watched_by = ["check-test-keys.py", "keychain-fenced-test.sh"]
 guards = "the library and CLI behave as their tests describe"
 failable = "tests fail when the code they cover is reverted"
 
+[check."check-tool-contracts.py"]
+guards = "each tool's capability declaration matches its pin under docs/contracts, and real invocations on synthetic trees stay inside the declared effects; for pack, archives read back by Python's tarfile with normalized metadata, reproducible bytes across mtimes, no replaced destination, no effects from a refusal, and each listed refusal code returned with its contract's retry class"
+failable = "--negative-controls wraps the binary in mutants that drop a contract field, change a field's type, drop a result field, change a receipt's type and mutate a file outside the declared effects, and each must fail for its own reason"
+
 [check."stress-ratchet.sh"]
 guards = "the adversarial scenarios, gated on the SET of failing names"
 failable = "a scenario not on the baseline turns the run red"
@@ -99,6 +177,18 @@ failable = "a claim the pattern cannot find is a FAILURE, never a skip"
 [check."check-progress-mutation.sh"]
 guards = "the progress tests reject a count of the whole tree, a partly written member, a failed walk on a vanished name, a schema change, unbounded records, done on a bad outcome, records on stdout and overstated durability"
 failable = "it is the failability check: a fault that survives or fails for an unrelated reason stops it, and so does a pattern that no longer matches"
+
+[check."check-keep-mutation.sh"]
+guards = "the etude-keep tests reject a journal.key others can read, a symlinked journal.key, a second key minted beside existing undo records, a stored key winning over ETUDE_JOURNAL_KEY, an invalid ETUDE_JOURNAL_KEY falling back, a read-only lookup that consults the stores first, and a read-only lookup that mints a key file"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
+
+[check."check-pack-mutation.sh"]
+guards = "the pack-cli tests reject an unrefused .env by name or at the call, an unrecognized PEM private-key prefix, a PEM test past its first 64 bytes, a content test never consulted, a non-zero header mtime, an executable mode other than 0755, file modes passed through unnormalized, a publish without RENAME_EXCL that replaces the destination, and a walk that takes in .git"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
+
+[check."check-gc-mutation.sh"]
+guards = "the stash gc tests reject an untagged batch counted as expired, a holding folder followed through a symlink to a stash-shaped folder, and a gc --dry-run that deletes"
+failable = "it is the failability check: each fault must turn its named test red; a fault that survives or fails for an unrelated reason (a build error, another test) stops it, and so does a pattern that no longer matches exactly once"
 
 [check."check-transcripts-reproduce.sh"]
 guards = "the site's captured output still comes out of these binaries"
@@ -119,6 +209,10 @@ failable = "verified by tampering with each asserted count and the exit code"
 [check."check-release.py"]
 guards = "candidate installation in CI; public tag existence and tagged installation when --published is run; release prose still requires review"
 failable = "test_check_release.py rejects a missing tag, similarly named tags, an incorrect installed version and success without filesystem effects"
+
+[check."release.yml"]
+guards = "each target's test suite on its own CPU; a tag push without every signing secret fails; codesign --verify --strict, the hardened runtime, a secure timestamp and the team id; notarization Accepted with no error in its log and the ticket found online; the no-network symbol witness on every binary that ships; the tarball layout; SHA256SUMS"
+failable = "before judging a binary, the no-network witness must refuse a control program that opens a TCP connection; a stripped static binary is refused as unjudgeable; the workflow is linted by actionlint and zizmor. It has not yet run on GitHub"
 
 [check."check-test-keys.py"]
 guards = "every test that runs a tool gives it a journal key through the shared helper, or runs it fenced"

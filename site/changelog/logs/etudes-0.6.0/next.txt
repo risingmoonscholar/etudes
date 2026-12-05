@@ -1,0 +1,3 @@
+1796269327319900000-17322-0-9ee0c3093f740860  pack    reversed         planned=0 moved=0 reversed=1  not reversible  2026-12-03T03:42:07Z (0s ago)
+1796269327278739000-17321-0-8a66d896d2753da0  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)
+1796269327249157000-17314-0-c002daca20f784d8  unpack  reversed         planned=0 moved=0 reversed=4  not reversible  2026-12-03T03:42:07Z (0s ago)

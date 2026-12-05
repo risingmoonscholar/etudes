@@ -60,7 +60,7 @@ else
   stub_survived=0
   [ -f "$SYNCED/.deck_notes_5.pdf.icloud" ] && stub_survived=1
   assert_eq 1 "$stub_survived" "the eviction stub is still exactly where it was, untouched"
-  stub_size=$(stat -f%z "$SYNCED/.deck_notes_5.pdf.icloud" 2>/dev/null)
+  stub_size=$(file_size "$SYNCED/.deck_notes_5.pdf.icloud" 2>/dev/null)
   assert_eq 0 "$stub_size" "the stub is still zero bytes. nothing wrote fake content into it"
 fi
 

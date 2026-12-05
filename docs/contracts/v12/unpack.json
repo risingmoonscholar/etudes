@@ -1,0 +1,463 @@
+{
+  "schema_version": 4,
+  "tool_version": "<manifest-version>",
+  "operation_id": "<per-invocation>",
+  "status": "done",
+  "scope": {
+    "tool": "unpack",
+    "operation": "contract",
+    "domains": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "startup": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "evidence": "conditional declared domains; observations report actual instrumented reads"
+  },
+  "observations": {
+    "categories": [],
+    "scope": "instrumented operations on the command thread",
+    "unproven": [
+      "subprocess reads",
+      "environment access",
+      "operations outside instrumentation",
+      "absence of access when a counter is zero or missing"
+    ]
+  },
+  "effects": {
+    "outcome": "done",
+    "counters": [],
+    "unproven": [
+      "effects outside reported operation accounting; zero counters do not prove no effects"
+    ]
+  },
+  "verification": [
+    {
+      "claim": "command_completed",
+      "status": "pass"
+    },
+    {
+      "claim": "complete_read_coverage",
+      "status": "unproven"
+    },
+    {
+      "claim": "subprocess_network_absence",
+      "status": "unproven"
+    }
+  ],
+  "recovery": {
+    "mode": "no_operation_undo_needed",
+    "conditions": [],
+    "verification": "unproven; consult operation details and filesystem before retrying",
+    "operation": ""
+  },
+  "disclosure": {
+    "receipt_contains": "read categories and outcomes only; no contents, keys or environment values",
+    "zero_counters": "not evidence of no access",
+    "details": "may contain operation paths; treat as sensitive"
+  },
+  "details": {
+    "schema_version": 12,
+    "tool_version": "<manifest-version>",
+    "operation_id": "<per-invocation>",
+    "status": "done",
+    "tool": "unpack",
+    "kind": "capability_contract",
+    "refusal_codes": [
+      {
+        "code": "invalid_arguments",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The arguments do not form a supported request."
+      },
+      {
+        "code": "unknown_option",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "An option is not recognized by this command."
+      },
+      {
+        "code": "missing_input",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The requested input is absent or no longer available; choose an existing input."
+      },
+      {
+        "code": "unsupported_format",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "extract"
+        ],
+        "why": "This format is outside the tool's supported set."
+      },
+      {
+        "code": "insufficient_space",
+        "retry": "after_change",
+        "subject_kind": "destination",
+        "operations": [
+          "extract"
+        ],
+        "why": "The destination volume lacks the working space this request needs; choose a suitable destination or reduce the input."
+      },
+      {
+        "code": "internal_error",
+        "retry": "never",
+        "subject_kind": null,
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The tool stopped on an internal failure; inspect its result and local state before choosing another action."
+      },
+      {
+        "code": "destination_exists",
+        "retry": "after_change",
+        "subject_kind": "destination",
+        "operations": [
+          "extract"
+        ],
+        "why": "The destination is occupied; choose or make a vacant destination before retrying."
+      },
+      {
+        "code": "download_in_flight",
+        "retry": "later",
+        "subject_kind": "download_in_flight",
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The input appears to still be downloading and may be checked later."
+      },
+      {
+        "code": "journal_key_unavailable",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "extract"
+        ],
+        "why": "The journal key is unusable or cannot be reached; fix ETUDE_JOURNAL_KEY or unlock the login keychain."
+      },
+      {
+        "code": "journal_write_failed",
+        "retry": "after_change",
+        "subject_kind": "journal",
+        "operations": [
+          "extract"
+        ],
+        "why": "The journal could not be written; free space or fix the state directory before retrying."
+      },
+      {
+        "code": "unsafe_input",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "extract"
+        ],
+        "why": "The input violates a safety rule; change the input before retrying."
+      },
+      {
+        "code": "permission_denied",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The request lacks required access; change the relevant permissions before retrying."
+      },
+      {
+        "code": "archive_unreadable",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The archive is damaged, incomplete or not the format its name says; obtain a good copy before retrying."
+      },
+      {
+        "code": "size_limit_exceeded",
+        "retry": "after_change",
+        "subject_kind": "input",
+        "operations": [
+          "extract"
+        ],
+        "why": "Extraction passed its size limit; raise the limit with --max-size if the archive is trusted."
+      },
+      {
+        "code": "extraction_stopped",
+        "retry": "later",
+        "subject_kind": "input",
+        "operations": [
+          "extract"
+        ],
+        "why": "A stop signal ended the extraction before anything reached the destination; run it again when ready, after removing any leftover folder the message names."
+      },
+      {
+        "code": "private_copy_unopened",
+        "retry": "later",
+        "subject_kind": "input",
+        "operations": [
+          "extract",
+          "list"
+        ],
+        "why": "The system extractor could not open unpack's private copy of the archive on any attempt, which can happen while other programs run; the archive was not found to be damaged, and the same request may work when run again."
+      }
+    ],
+    "contract_query": {
+      "operation": "contract",
+      "reads": [],
+      "writes": []
+    },
+    "observation_scope": {
+      "default_user_content": "archive_bytes",
+      "content_exceptions": [
+        "system_extractor_reads_private_archive_copy",
+        "published_files_read_in_full_for_the_undo_record_unless_--no-journal"
+      ],
+      "symlinks": "refuse_or_skip",
+      "environment": [
+        "HOME",
+        "TMPDIR",
+        "ETUDE_STATE_DIR",
+        "ETUDE_JOURNAL_KEY"
+      ],
+      "subprocess_environment": "inherited"
+    },
+    "mutation_scope": {
+      "operations": [
+        {
+          "operation": "list",
+          "reads": [
+            "archive_bytes",
+            "archive_metadata",
+            "archive_quarantine_metadata",
+            "private_archive_copy",
+            "os_random_bytes"
+          ],
+          "writes": [
+            "private_archive_copy"
+          ]
+        },
+        {
+          "operation": "extract",
+          "reads": [
+            "archive_bytes",
+            "archive_metadata",
+            "archive_quarantine_metadata",
+            "private_archive_copy",
+            "destination_parent_metadata",
+            "staging_recovery_metadata_and_lock_marker",
+            "volume_free_space",
+            "staging_tree_metadata",
+            "staging_quarantine_metadata",
+            "os_random_bytes",
+            "journal_key",
+            "new_destination_tree_bytes"
+          ],
+          "writes": [
+            "private_archive_copy",
+            "private_staging_tree",
+            "verified_abandoned_staging_for_same_destination",
+            "staging_quarantine_attributes",
+            "new_destination_tree",
+            "journal_store",
+            "keychain_if_no_supplied_key"
+          ]
+        }
+      ],
+      "startup": {
+        "operation": "startup_except_contract",
+        "reads": [],
+        "writes": []
+      }
+    },
+    "network": {
+      "policy": "none",
+      "runtime_enforcement": "none",
+      "subprocesses": [
+        "/usr/bin/unzip",
+        "/usr/bin/tar",
+        "/usr/bin/gunzip",
+        "/usr/bin/security_for_the_journal_key_unless_--no-journal"
+      ],
+      "subprocess_network_verified": false
+    },
+    "overwrite": {
+      "user_destinations": "refused",
+      "owned_state": "private_staging_and_a_new_undo_record"
+    },
+    "deletion": {
+      "source_entries": "never",
+      "user_payloads": "never_by_unpack;_etudes_undo_removes_the_extracted_folder_only_while_unchanged",
+      "owned_artifacts": [
+        "private_archive_copy",
+        "failed_staging_tree",
+        "verified_abandoned_staging_for_same_destination",
+        "junk_members_in_staging"
+      ]
+    },
+    "reversibility": {
+      "mode": "etudes_undo_removes_the_extracted_folder_while_unchanged",
+      "conditions": [
+        "source_archive_retained",
+        "readable_journal",
+        "same_key",
+        "every_extracted_file_folder_and_link_unchanged",
+        "nothing_added_to_the_extracted_folder",
+        "journal_not_expired"
+      ],
+      "disabled_by": [
+        "--no-journal",
+        "journal_or_key_loss",
+        "undo_record_not_saved"
+      ]
+    },
+    "persistent_state": {
+      "journal_store": "ETUDE_STATE_DIR_or_HOME/Library/Application Support/etudes",
+      "journal_namespace": "unpack",
+      "journal_ttl_days": 30,
+      "key": "supplied_environment,_else_journal.key_in_the_journal_store,_else_shared_login_keychain;_with_no_usable_keychain_and_no_undo_records_the_first_journalled_run_makes_journal.key_mode_0600_and_its_result_has_the_effects_counter_journal_key_files_created_1,_absent_otherwise",
+      "result_artifacts": [
+        "destination_tree"
+      ]
+    },
+    "formats": {
+      "filesystem_handling": "archive_suffix_allowlist",
+      "content_inspection": {
+        "supported": [],
+        "unsupported": [
+          "all"
+        ],
+        "unlisted": "unsupported",
+        "matching": "case_insensitive_suffix"
+      },
+      "archive_extraction": {
+        "supported": [
+          ".tar.gz",
+          ".tgz",
+          ".tar.bz2",
+          ".tbz",
+          ".tar.xz",
+          ".txz",
+          ".tar",
+          ".zip",
+          ".jar",
+          ".gz"
+        ],
+        "unsupported": [
+          ".dmg",
+          ".rar",
+          ".7z",
+          ".bz2",
+          ".xz",
+          ".tbz2",
+          ".zst",
+          ".tar.zst"
+        ],
+        "unlisted": "unsupported",
+        "matching": "case_insensitive_suffix"
+      }
+    },
+    "limits": {
+      "platform": "macos",
+      "inspection_max_bytes": null,
+      "extraction_budget": "monitored_soft_limit_not_hard_cap"
+    },
+    "evidence": {
+      "kind": "declaration_not_receipt",
+      "access_verified": false,
+      "witness": "scripts/check-tool-contracts.py"
+    },
+    "structured_progress": {
+      "flag": "--progress-json",
+      "stream": "stderr_ndjson_alongside_diagnostics",
+      "schema_version": 1,
+      "fields": [
+        "schema_version",
+        "event",
+        "tool_version",
+        "operation_id",
+        "operation",
+        "phase",
+        "planned",
+        "completed",
+        "journalled"
+      ],
+      "maximum_events": 12,
+      "counts": [
+        {
+          "operation": "extract",
+          "planned": "distinct_judged_listing_members_without_dropped_metadata",
+          "completed": "planned_members_observed_in_private_staging_by_the_engine;_the_newest_is_not_counted_until_the_extractor_exits_successfully",
+          "journalled": "zero;_no_journal"
+        },
+        {
+          "operation": "list",
+          "planned": "members_in_the_plain_listing",
+          "completed": "members_in_the_plain_listing_once_it_returned",
+          "journalled": "zero;_no_journal"
+        }
+      ],
+      "indeterminate": "phase_planning_with_planned_zero;_the_count_is_not_known_yet",
+      "terminal": "done_only_when_the_result_status_is_done_or_nothing_to_do;_otherwise_error;_absent_when_the_process_was_killed",
+      "ordering": "every_record_is_written_after_the_counted_step_and_any_required_durable_record",
+      "disclosure": "counts_and_invocation_identity_only;_no_paths_contents_keys_or_environment_values"
+    },
+    "status_lookup": {
+      "support": "etudes_history",
+      "why": "unpack has no status command; etudes history --tool unpack lists its undo records without names"
+    },
+    "undo": {
+      "record": "written_after_the_one_rename_that_publishes;_encrypted_in_the_journal_store_as_unpack-ID.journal;_one_entry_for_the_extracted_folder_and_each_folder_file_and_link_in_it",
+      "identity": "device_inode_size_modified_second_first_and_last_4096_bytes_hash_and_sha256_of_each_file's_whole_content;_sha256_of_a_link's_target;_device_and_inode_of_each_folder",
+      "key": "acquired_before_anything_is_written_unless_--no-journal;_an_unusable_key_refuses_exit_2_reason_journal_key_unavailable_and_nothing_is_extracted",
+      "unreadable_file": "an_extracted_file_whose_mode_denies_its_owner_read_is_still_recorded:_owner_read_is_added_while_it_is_hashed_and_the_mode_is_put_back_exactly;_etudes_undo_does_the_same_to_check_it",
+      "store": "checked_before_anything_is_written_unless_--no-journal:_the_state_folder_is_made_and_one_empty_file_is_created_in_it_and_removed;_a_store_that_cannot_be_written_refuses_status_refused_exit_3_reason_journal_write_failed_and_nothing_is_extracted",
+      "not_saved": "--no-journal:_exit_0_details.undo.recorded_false_reason_no_journal;_a_record_that_still_cannot_be_written_after_publication,_as_when_the_disk_fills:_the_extraction_stays,_status_incomplete_exit_3_reason_journal_write_failed,_stderr_says_so,_details.undo.recorded_false_reason_record_not_saved",
+      "result": "details.undo:_recorded,_id,_command;_recovery.operation_is_the_same_id",
+      "command": "etudes_undo_ID_or_etudes_undo;_unpack_has_no_undo_verb",
+      "removes": "the_extracted_folder_and_everything_recorded_in_it,_contents_before_folders;_never_the_archive",
+      "refuses": "exit_3_reason_output_changed_removing_nothing_when_any_recorded_item_still_there_differs_in_identity_or_sha256_or_anything_not_recorded_is_inside_a_recorded_folder;_an_item_already_gone_does_not_refuse",
+      "disabled_by": "--no-journal;_--list_records_nothing"
+    },
+    "selection": {
+      "list_filter": "--list_--glob_PATTERN_repeatable;_shows_members_matching_any;_no_match_is_nothing_to_do_exit_1;_refused_without_--list",
+      "extract_filter": "--only_PATTERN_repeatable;_a_member_is_selected_when_it_or_a_folder_it_is_inside_matches_any;_refused_with_--list",
+      "syntax": "slash_separated;_*_and_?_within_one_segment;_a_whole_**_segment_spans_zero_or_more_segments;_[abc]_[a-z]_[!a-z]_[^a-z];_backslash_escapes;_at_most_1024_bytes",
+      "judgement": "every_member_of_the_whole_archive_is_judged_before_any_write;_one_unsafe_member_refuses_all_of_it",
+      "staging": "the_judged_archive_is_extracted_into_private_staging_and_audited;_unselected_paths_are_removed_from_staging_without_following_links;_then_junk_removal_quarantine_audit_and_one_rename_publish_as_without_a_filter",
+      "no_match": "nothing_to_do_exit_1_before_any_destination_or_staging_is_created"
+    },
+    "quarantine": {
+      "source": "captured_from_same_nofollow_descriptor_as_archive_bytes",
+      "changed_during_copy": "refused_before_extraction",
+      "output": "captured_attribute_applied_to_every_final_file_and_directory_and_readback_verified_before_publication",
+      "unsupported_storage": "refuse_publication_and_remove_staging_if_attribute_cannot_be_stored_or_exactly_read_back",
+      "appledouble": "filesystem_generated_companions_retained_when_they_store_quarantine;_not_a_promise_of_native_xattr_storage",
+      "absent_source": "no_quarantine_attribute_added_by_unpack",
+      "disclosure": "attribute_value_never_reported"
+    }
+  },
+  "reason": {
+    "code": "done",
+    "retry": "not_needed"
+  }
+}

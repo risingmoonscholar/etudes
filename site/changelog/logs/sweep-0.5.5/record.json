@@ -17,8 +17,8 @@
   "builds": {
     "before": {
       "ref": "sweep-v0.5.4",
-      "rev": "de8f307358a1304d4de1599fe0b1be3088731459",
-      "commit": "de8f307",
+      "rev": "b2e3e508697f08e0186db5daedb719521256232c",
+      "commit": "b2e3e50",
       "tag": "sweep-v0.5.4",
       "build": "cargo build --release --locked -p sweep-cli",
       "version_output": "sweep 0.5.4",
@@ -26,8 +26,8 @@
     },
     "after": {
       "ref": "HEAD",
-      "rev": "469f0d9221420a9664c63cf634ff4cfc2ef24af9",
-      "commit": "469f0d9",
+      "rev": "208ca5257cb844d51e760ac04031bb9bb10cd74c",
+      "commit": "208ca52",
       "tag": null,
       "build": "cargo build --release --locked -p sweep-cli",
       "version_output": "sweep 0.5.5",

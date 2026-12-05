@@ -89,7 +89,7 @@ fn main() -> ExitCode {
     let key = match etude_keep::key() {
         Ok(k) => k,
         Err(e) => {
-            eprintln!("journal-dump: no key in the keychain: {e:?}");
+            eprintln!("journal-dump: no journal key available: {e:?}");
             eprintln!("  A journal can only be opened on the machine that wrote it.");
             return ExitCode::from(1);
         }

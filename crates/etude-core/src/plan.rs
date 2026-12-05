@@ -98,6 +98,13 @@ pub enum Signal {
     Proposed {
         count: usize,
     },
+    /// Files placed by the person's saved sweep preferences
+    /// (`sweep-preferences.toml`): a plain rule they taught by overriding a
+    /// plan, matched after every safety hold and before built-in grouping.
+    /// `count` is how many files a rule placed.
+    Remembered {
+        count: usize,
+    },
     /// Files that get a Finder tag (`--scheme tags`): the group's name is the
     /// tag. `new` records whether the tag was absent from the scanned folder
     /// when the plan was made; `entry` is the exact string stored in the
@@ -137,6 +144,8 @@ impl Signal {
             Signal::Collected { count } => format!("{count} items"),
             Signal::Proposed { count: 1 } => "1 item placed by a proposal".to_string(),
             Signal::Proposed { count } => format!("{count} items placed by a proposal"),
+            Signal::Remembered { count: 1 } => "1 item placed by a saved preference".to_string(),
+            Signal::Remembered { count } => format!("{count} items placed by saved preferences"),
             Signal::Tagged { ext, new, .. } => {
                 if *new {
                     format!(".{ext} (new tag)")
@@ -173,6 +182,10 @@ pub struct TagSummary {
 #[derive(Debug, Clone)]
 pub struct Plan {
     observations: Option<crate::scan::TreeSnapshot>,
+    /// Recorded in the sealed journal of the apply that runs this plan.
+    /// Not part of the plan digest and never exported: a replayed plan file
+    /// carries none.
+    pub journal_metadata: crate::journal::Metadata,
     pub root: PathBuf,
     pub groups: Vec<Group>,
     /// Files sweep declined to act on, with the reason.
@@ -191,6 +204,8 @@ pub struct Plan {
     pub locked_skipped: usize,
     /// How many of those carry the system flag, or wait on a folder that does.
     pub locked_system: usize,
+    /// How many of those are Linux FAT `ATTR_SYS` + `sys_immutable` locks.
+    pub locked_fat: usize,
     /// The recent files would form a group if the window were ignored, so
     /// waiting can change the answer. Decided while planning; never stored.
     pub recent_would_group: bool,
@@ -264,6 +279,7 @@ impl Plan {
     pub fn display_only(root: PathBuf, groups: Vec<Group>) -> Self {
         Self {
             observations: None,
+            journal_metadata: Default::default(),
             root,
             groups,
             untouched: Vec::new(),
@@ -274,6 +290,7 @@ impl Plan {
             aliases_skipped: 0,
             locked_skipped: 0,
             locked_system: 0,
+            locked_fat: 0,
             recent_would_group: false,
             skipped_system: 0,
             skipped_project: 0,
@@ -300,6 +317,7 @@ impl Plan {
         }
         Self {
             observations: scan.snapshot.clone(),
+            journal_metadata: Default::default(),
             root: scan.root.clone(),
             groups,
             untouched: scan.project_holds.clone(),
@@ -310,6 +328,7 @@ impl Plan {
             aliases_skipped: scan.aliases_skipped,
             locked_skipped: scan.locked_skipped,
             locked_system: scan.locked_system,
+            locked_fat: scan.locked_fat,
             recent_would_group: false,
             skipped_system: scan.skipped_system,
             skipped_project: scan.skipped_project,
@@ -396,6 +415,15 @@ impl Plan {
             }
         }
         marker.map(|m| (n, m))
+    }
+
+    /// Files held because they sit directly beside a locked folder whose
+    /// contents were not entered and may hold a project document referencing them.
+    pub fn near_locked_folder(&self) -> usize {
+        self.untouched
+            .iter()
+            .filter(|(_, u)| *u == Untouched::NearLockedFolder)
+            .count()
     }
 
     pub fn no_clear_group(&self) -> usize {
@@ -620,6 +648,7 @@ impl Plan {
                         "held_near_document",
                         j::num(self.near_document().map(|(n, _)| n).unwrap_or(0)),
                     ),
+                    ("held_near_locked_folder", j::num(self.near_locked_folder())),
                     ("projects_skipped", j::num(self.skipped_project)),
                     ("downloads_skipped", j::num(self.skipped_in_flight)),
                     ("packages_skipped", j::num(self.skipped_package)),
@@ -956,7 +985,7 @@ pub fn build(scan: &ScanOutcome) -> Plan {
 }
 
 pub fn build_mapped(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
-    build_with_policy(scan, None, maps, false)
+    build_with_policy(scan, None, maps, false, &[])
 }
 
 /// Build using the user's persistent existing-folder profile. These routes
@@ -964,7 +993,7 @@ pub fn build_mapped(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
 /// grouping rules, so the profile can express the user's taxonomy without
 /// taking a file a safety rule has already held.
 pub fn build_existing(scan: &ScanOutcome, maps: &[MapSpec]) -> Plan {
-    build_with_policy(scan, None, maps, true)
+    build_with_policy(scan, None, maps, true, &[])
 }
 
 /// Existing-folder profile variant with caller-supplied content inspection.
@@ -974,7 +1003,7 @@ pub fn build_existing_with(
     inspector: &mut dyn Inspector,
     maps: &[MapSpec],
 ) -> Plan {
-    build_with_policy(scan, Some(inspector), maps, true)
+    build_with_policy(scan, Some(inspector), maps, true, &[])
 }
 
 /// Build a plan, optionally inspecting contents to refuse more files.
@@ -990,7 +1019,24 @@ pub fn build_with_maps(
     inspector: Option<&mut dyn Inspector>,
     maps: &[MapSpec],
 ) -> Plan {
-    build_with_policy(scan, inspector, maps, false)
+    build_with_policy(scan, inspector, maps, false, &[])
+}
+
+/// The folders scheme with the person's saved preferences. Each rule is
+/// matched only against files every safety hold has already let through, and
+/// before any built-in grouping: a `skip` rule leaves the file where it is
+/// (reported with no group, and still eligible for a proposal), and a `move`
+/// rule places it in the rule's folder with no three-file floor. The first
+/// matching rule wins. A rule can never reach a personal record, a project
+/// file, a download in progress, a recent file, a symlink or a hidden item,
+/// because none of them is a candidate by the time rules run.
+pub fn build_remembered(
+    scan: &ScanOutcome,
+    inspector: Option<&mut dyn Inspector>,
+    maps: &[MapSpec],
+    memory: &[MemoryRule],
+) -> Plan {
+    build_with_policy(scan, inspector, maps, false, memory)
 }
 
 fn build_with_policy(
@@ -998,13 +1044,52 @@ fn build_with_policy(
     inspector: Option<&mut dyn Inspector>,
     maps: &[MapSpec],
     profile_routes: bool,
+    memory: &[MemoryRule],
 ) -> Plan {
-    let mut plan = group_entries(scan, inspector, maps, profile_routes, false);
+    let mut plan = group_entries(scan, inspector, maps, profile_routes, false, memory);
     if plan.groups.is_empty() && plan.too_recent() > 0 {
-        let unwindowed = group_entries(scan, None, maps, profile_routes, true);
+        let unwindowed = group_entries(scan, None, maps, profile_routes, true, memory);
         plan.recent_would_group = would_group(&unwindowed);
     }
     plan
+}
+
+/// One saved preference: which files it matches and what it does with them.
+/// Plain data, read from `sweep-preferences.toml` by the CLI. Matching is
+/// deterministic and case-insensitive; nothing is learned or weighted.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct MemoryRule {
+    /// The file's extension, without the dot, lowercase.
+    pub extension: Option<String>,
+    /// A substring of the file's name, lowercase.
+    pub name_contains: Option<String>,
+    /// `Some(folder)` moves the file into that direct folder of the root;
+    /// `None` leaves it where it is.
+    pub folder: Option<String>,
+}
+
+impl MemoryRule {
+    /// Whether this rule names the file `name` with extension `ext`. A rule
+    /// with neither field matches nothing.
+    pub fn matches(&self, name: &str, ext: &str) -> bool {
+        if self.extension.is_none() && self.name_contains.is_none() {
+            return false;
+        }
+        let ext_ok = self
+            .extension
+            .as_deref()
+            .is_none_or(|want| !ext.is_empty() && ext.eq_ignore_ascii_case(want));
+        let name_ok = self
+            .name_contains
+            .as_deref()
+            .is_none_or(|want| name.to_lowercase().contains(&want.to_lowercase()));
+        ext_ok && name_ok
+    }
+
+    /// The first rule that matches, if any.
+    pub fn first<'a>(rules: &'a [MemoryRule], name: &str, ext: &str) -> Option<&'a MemoryRule> {
+        rules.iter().find(|rule| rule.matches(name, ext))
+    }
 }
 
 /// The same plan with the window ignored. Files still held as too recent have
@@ -1019,6 +1104,7 @@ fn group_entries(
     maps: &[MapSpec],
     profile_routes: bool,
     ignore_window: bool,
+    memory: &[MemoryRule],
 ) -> Plan {
     let mut untouched: Vec<(PathBuf, Untouched)> = scan.project_holds.clone();
     let mut remaining: Vec<&Entry> = Vec::new();
@@ -1177,6 +1263,45 @@ fn group_entries(
         }
     }
 
+    // Saved preferences: after every refusal above, before any built-in
+    // group. Regular files only; a package or folder is never matched.
+    let mut remembered: Vec<Group> = Vec::new();
+    if !memory.is_empty() {
+        for e in remaining.iter().filter(|e| !e.is_dir) {
+            if claimed.contains(&e.path) {
+                continue;
+            }
+            let Some(rule) = MemoryRule::first(memory, &e.name, &e.ext) else {
+                continue;
+            };
+            claimed.push(e.path.clone());
+            let Some(folder) = &rule.folder else {
+                untouched.push((e.path.clone(), Untouched::NoClearGroup));
+                continue;
+            };
+            if folder_observed(scan, folder)
+                && e.path.parent() == Some(scan.root.join(folder).as_path())
+            {
+                untouched.push((e.path.clone(), Untouched::AlreadyInDestination));
+                continue;
+            }
+            match remembered.iter_mut().find(|group| &group.name == folder) {
+                Some(group) => group.members.push(e.path.clone()),
+                None => remembered.push(Group {
+                    name: folder.clone(),
+                    signal: Signal::Remembered { count: 0 },
+                    members: vec![e.path.clone()],
+                    accepted: false,
+                }),
+            }
+        }
+        for group in &mut remembered {
+            group.signal = Signal::Remembered {
+                count: group.members.len(),
+            };
+        }
+    }
+
     // Pass 2: structural detectors, highest precision first.
     let shots: Vec<&Entry> = remaining
         .iter()
@@ -1330,23 +1455,54 @@ fn group_entries(
         untouched.push((e.path.clone(), Untouched::NoClearGroup));
     }
 
+    // Saved-preference groups come first. A built-in group bound for the
+    // same folder joins it, so one folder is one group; the signal still
+    // counts only the files a preference placed.
+    if !remembered.is_empty() {
+        let mut rest = Vec::with_capacity(groups.len());
+        for group in groups {
+            match remembered.iter_mut().find(|r| r.name == group.name) {
+                Some(target) => target.members.extend(group.members),
+                None => rest.push(group),
+            }
+        }
+        remembered.extend(rest);
+        groups = remembered;
+    }
+
     // A destination folder that already exists and carries the immutable
     // flag cannot receive anything. Its group is held here, by name, and its
     // members are counted as locked, so apply never has to refuse it.
+    // An existing destination whose lock state cannot be verified is held as
+    // unreadable rather than assumed unlocked.
     let mut locked_skipped = scan.locked_skipped;
     let mut locked_system = scan.locked_system;
+    let mut locked_fat = scan.locked_fat;
+    let mut skipped_unreadable = scan.skipped_unreadable;
     groups.retain(|group| {
-        let locked = matches!(
-            crate::scan::is_locked_at(&scan.root.join(&group.name)),
-            Ok(true)
-        );
-        if locked {
-            locked_skipped += group.members.len();
-            if crate::scan::has_system_lock_flag(&scan.root.join(&group.name)) {
-                locked_system += group.members.len();
+        let dest = scan.root.join(&group.name);
+        match crate::scan::check_lock_at(&dest) {
+            Ok(crate::scan::LockState::Locked(kind)) => {
+                locked_skipped += group.members.len();
+                if crate::scan::has_system_lock_flag(&dest) {
+                    locked_system += group.members.len();
+                }
+                if kind == crate::scan::LockKind::FatSysImmutable {
+                    locked_fat += group.members.len();
+                }
+                false
+            }
+            Ok(crate::scan::LockState::Unknown) => {
+                skipped_unreadable += group.members.len();
+                false
+            }
+            Ok(crate::scan::LockState::Unlocked | crate::scan::LockState::NotInspectable) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => {
+                skipped_unreadable += group.members.len();
+                false
             }
         }
-        !locked
     });
 
     untouched.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1358,6 +1514,7 @@ fn group_entries(
 
     let mut plan = Plan {
         observations: scan.snapshot.clone(),
+        journal_metadata: Default::default(),
         root: scan.root.clone(),
         groups,
         untouched,
@@ -1368,12 +1525,13 @@ fn group_entries(
         aliases_skipped: scan.aliases_skipped,
         locked_skipped,
         locked_system,
+        locked_fat,
         recent_would_group: false,
         skipped_system: scan.skipped_system,
         skipped_project: scan.skipped_project,
         skipped_in_flight: scan.skipped_in_flight,
         skipped_package: scan.skipped_package,
-        skipped_unreadable: scan.skipped_unreadable,
+        skipped_unreadable,
         skipped_tagged: scan.skipped_tagged,
         include_tagged: scan.include_tagged,
         adds_tags: false,
@@ -1484,7 +1642,7 @@ fn tag_entries(
     ignore_window: bool,
 ) -> Plan {
     use std::collections::{BTreeMap, HashSet};
-    let mut plan = group_entries(scan, inspector, &[], false, ignore_window);
+    let mut plan = group_entries(scan, inspector, &[], false, ignore_window, &[]);
     let refused: HashSet<PathBuf> = plan
         .untouched
         .iter()
@@ -1737,6 +1895,7 @@ mod tests {
             aliases_skipped: 0,
             locked_skipped: 0,
             locked_system: 0,
+            locked_fat: 0,
             skipped_system: 0,
             skipped_project: 0,
             skipped_in_flight: 0,
@@ -2558,15 +2717,10 @@ impl BoundPlan {
         }
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(0x100 | 0x4);
-        }
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(0x20000 | 0x800);
+            options.custom_flags(crate::open_flags::NOFOLLOW_NONBLOCK);
         }
         let file = crate::scan::observe_read("plan_file_open", options.open(path))?;
         if !file.metadata()?.is_file() {

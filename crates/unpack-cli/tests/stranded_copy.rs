@@ -41,7 +41,19 @@ impl Drop for TestDir {
 }
 
 fn run(command: &mut Command) {
-    let status = command.status().unwrap();
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && command.get_program() == std::ffi::OsStr::new("zip") =>
+        {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("fixture command failed to start: {command:?}: {err}"),
+    };
     assert!(status.success(), "fixture command failed: {command:?}");
 }
 
@@ -59,7 +71,7 @@ fn make_archive(dir: &Path, name: &str) -> PathBuf {
     let archive = dir.join(name);
     if name.ends_with(".gz") && !name.ends_with(".tar.gz") {
         let out = std::fs::File::create(&archive).unwrap();
-        let mut gzip = Command::new("/usr/bin/gzip")
+        let mut gzip = Command::new("gzip")
             .arg("-c")
             .stdin(Stdio::piped())
             .stdout(out)
@@ -76,7 +88,7 @@ fn make_archive(dir: &Path, name: &str) -> PathBuf {
     }
     let tree = make_tree(dir);
     if name.ends_with(".zip") || name.ends_with(".jar") {
-        run(Command::new("/usr/bin/zip")
+        run(Command::new("zip")
             .args(["-q", "-r", "-0"])
             .arg(&archive)
             .arg("payload")
@@ -91,7 +103,7 @@ fn make_archive(dir: &Path, name: &str) -> PathBuf {
         } else {
             "-cJf"
         };
-        run(Command::new("/usr/bin/tar")
+        run(Command::new("tar")
             .arg(flag)
             .arg(&archive)
             .arg("payload")
@@ -235,7 +247,7 @@ fn every_format_extracts_after_two_listings_share_one_descriptor() {
         std::fs::create_dir(&work).unwrap();
         let archive = if name == "a.txt.gz" {
             std::fs::write(work.join("a.txt"), b"member\n").unwrap();
-            run(Command::new("/usr/bin/gzip").arg(work.join("a.txt")));
+            run(Command::new("gzip").arg(work.join("a.txt")));
             work.join(name)
         } else {
             std::fs::create_dir(work.join("tree")).unwrap();
@@ -243,13 +255,13 @@ fn every_format_extracts_after_two_listings_share_one_descriptor() {
             std::fs::write(work.join("two.txt"), b"member\n").unwrap();
             let archive = work.join(name);
             if name.ends_with(".zip") || name.ends_with(".jar") {
-                run(Command::new("/usr/bin/zip")
+                run(Command::new("zip")
                     .args(["-q", "-r"])
                     .arg(&archive)
                     .args(["tree", "two.txt"])
                     .current_dir(&work));
             } else {
-                run(Command::new("/usr/bin/tar")
+                run(Command::new("tar")
                     .arg("-caf")
                     .arg(&archive)
                     .args(["tree", "two.txt"])

@@ -1,6 +1,6 @@
 {
   "checked_date": "2026-09-24",
-  "revision": "cc29019e2c44d0f6afb3737df404de9ee4251fd1",
+  "revision": "0958f488afc7b6d3568a84144a45a8f839420d05",
   "working_tree_changes": "Pages gate, tests, and evidence edits are uncommitted; no Rust product source changed after this revision.",
   "environment": {
     "cargo_net_offline": true,
@@ -16,7 +16,7 @@
       "exit_code": 0,
       "result": "PASS",
       "stdout": [
-        "mode=candidate checkout=cc29019e2c44d0f6afb3737df404de9ee4251fd1",
+        "mode=candidate checkout=0958f488afc7b6d3568a84144a45a8f839420d05",
         "installing sweep 0.5.3",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.3",
@@ -84,6 +84,6 @@
     }
   },
   "scope": "Candidate binaries built and installed from the local checkout, then exercised using synthetic files. Claims and all 7 transcripts reproduced. The APFS NFC/NFD EXDEV fallback witness passed. Public tags were not installed or tested. The Pages tag gate's selection logic passed local tests, but remote tag state could not be observed.",
-  "independent_review": "Cursor CLI read-only review of the Pages release gate completed with no remaining actionable findings. Product-code review evidence remains documented separately.",
+  "independent_review": "A read-only review of the Pages release gate completed with no remaining actionable findings. Product-code review evidence remains documented separately.",
   "publication": "not performed"
 }

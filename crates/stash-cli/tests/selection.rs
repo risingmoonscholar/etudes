@@ -58,15 +58,22 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::in_dir(&std::env::temp_dir())
+    }
+    fn in_dir(parent: &Path) -> Self {
+        Self::try_in_dir(parent).unwrap()
+    }
+    fn try_in_dir(parent: &Path) -> std::io::Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir().join(format!(
+        let root = parent.join(format!(
             "etudes-exact-selection-{}-{}",
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&root).unwrap();
-        std::fs::create_dir(root.join("holding")).unwrap();
-        Self { root }
+        std::fs::create_dir(&root)?;
+        let fixture = Self { root };
+        std::fs::create_dir(fixture.root.join("holding"))?;
+        Ok(fixture)
     }
     fn file(&self, relative: &str, bytes: &[u8]) -> PathBuf {
         let path = self.root.join(relative);
@@ -540,4 +547,113 @@ fn known_sync_sources_and_holding_parents_refuse_before_any_moves() {
     assert_eq!(std::fs::read(local).unwrap(), b"synthetic local");
     assert_eq!(std::fs::read_dir(synced_parent).unwrap().count(), 1);
     f.holding_empty();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn cross_device_selection_preserves_the_file_and_pop_restores_it() {
+    use std::fs::{self, FileTimes};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let local = Fixture::new();
+    let device = fs::metadata(&local.root).unwrap().dev();
+    let configured = std::env::var_os("ETUDE_TEST_SECOND_FS");
+    let parent = configured
+        .as_deref()
+        .map(Path::new)
+        .unwrap_or(Path::new("/mnt/other"));
+    let remote = (|| -> std::io::Result<Fixture> {
+        let path = parent.canonicalize()?;
+        if etude_core::scan::refused_location(&path).is_some() {
+            return Err(std::io::Error::other(
+                "the mount is under a refused system root",
+            ));
+        }
+        if fs::metadata(&path)?.dev() == device {
+            return Err(std::io::Error::other(
+                "the mount is on the fixture's filesystem",
+            ));
+        }
+        Fixture::try_in_dir(&path)
+    })();
+    let remote = match remote {
+        Ok(fixture) => fixture,
+        Err(err) => {
+            let message = format!(
+                "cross-device selection needs a writable second filesystem outside system roots. Set ETUDE_TEST_SECOND_FS to its directory (tried {}: {err})",
+                parent.display()
+            );
+            assert!(
+                configured.is_none()
+                    && std::env::var_os("ETUDE_REQUIRE_LINUX_CROSS_DEVICE_TESTS").as_deref()
+                        != Some(std::ffi::OsStr::new("1")),
+                "{message}"
+            );
+            // Write directly so libtest's normal output capture cannot hide a skip.
+            writeln!(std::io::stderr().lock(), "SKIP: {message}").unwrap();
+            return;
+        }
+    };
+    let source = remote.file("original.txt", b"bytes on another disk");
+    let mtime = UNIX_EPOCH + Duration::new(1_000_000_001, 123_456_789);
+    let atime = mtime - Duration::from_secs(300);
+    let file = fs::File::open(&source).unwrap();
+    if file.metadata().unwrap().uid() == 0
+        && std::env::var("ETUDE_ALLOW_ROOT").as_deref() == Ok("1")
+    {
+        std::os::unix::fs::fchown(&file, Some(12345), Some(23456)).unwrap();
+    }
+    let owner = file.metadata().unwrap();
+    file.set_permissions(fs::Permissions::from_mode(0o641))
+        .unwrap();
+    file.set_times(FileTimes::new().set_accessed(atime).set_modified(mtime))
+        .unwrap();
+    drop(file);
+    let moved = local.select(&[&source]);
+    let root = local.root_after(&moved);
+    let holding = fs::read_dir(&root).unwrap().next().unwrap().unwrap().path();
+    let copy = holding.join("00000000/original.txt");
+    let md = fs::metadata(&copy).unwrap();
+    assert_eq!(md.dev(), device);
+    assert_eq!(md.accessed().unwrap(), atime);
+    assert_eq!(md.modified().unwrap(), mtime);
+    assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!((md.uid(), md.gid()), (owner.uid(), owner.gid()));
+    assert_eq!(md.len(), b"bytes on another disk".len() as u64);
+    assert!(!source.exists());
+
+    let popped = local.pop(&root);
+    assert!(
+        popped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&popped.stderr)
+    );
+    let md = fs::metadata(&source).unwrap();
+    assert_eq!(md.accessed().unwrap(), atime);
+    assert_eq!(md.modified().unwrap(), mtime);
+    assert_eq!(md.mode() & 0o7777, 0o641);
+    assert_eq!((md.uid(), md.gid()), (owner.uid(), owner.gid()));
+    assert_eq!(fs::read(source).unwrap(), b"bytes on another disk");
+    local.holding_empty();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn apply_and_pop_leave_unrelated_stage_names_outside_the_destinations_alone() {
+    let f = Fixture::new();
+    let source = f.file("a'b/original", b"original");
+    let root = source.parent().unwrap();
+    let stage = f.file("a'b/.etude-stage-123-45-0-abc-0", b"user file");
+    let opaque = f.file("a'b/selected-dir/.etude-stage-123-45-0-abc-1", b"user file");
+    let applied = f.command().arg(root).arg("--json").output().unwrap();
+    let undone = f.pop(root);
+    for output in [applied, undone] {
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(output.status.success(), "{message}");
+        assert!(!message.contains("rm --"), "{message}");
+    }
+    assert_eq!(std::fs::read(stage).unwrap(), b"user file");
+    assert!(opaque.exists());
+    assert_eq!(std::fs::read(source).unwrap(), b"original");
 }

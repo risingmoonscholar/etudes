@@ -20,7 +20,9 @@ Fails when:
     panels check-transcripts-reproduce.sh proves are the panels published;
   - the home page's install block names a version other than the one in that
     tool's Cargo.toml (the source check-release.py holds the README pins to),
-    or leaves a tool out;
+    or leaves a tool or the combined etudes binary out;
+  - the published install.sh differs from scripts/install.sh, or the home
+    page does not name its URL;
   - captured output on the home page differs from site/transcripts.json, or a
     command it explains is not a usage line of that tool's captured help;
   - the home page is not what the build renders from its data, or its What's
@@ -167,6 +169,9 @@ def check_home(out):
     # Install versions: every install line names the version in that tool's
     # Cargo.toml, the same source check-release.py holds the README pins to.
     expected = manifest_versions(tools)
+    # The combined binary is not a tool in site/tools.json; it has its own line.
+    expected.update(manifest_versions([{"name": "etudes", "crate": "crates/etudes-cli"}]))
+    tools = tools + [{"name": "etudes", "crate": "crates/etudes-cli"}]
     lines = INSTALL.findall(html.unescape(text))
     named = set()
     for repo, tool, version, package in lines:
@@ -212,6 +217,8 @@ def check_home(out):
         build = load_build()
         entries = [json.loads(p.read_text(encoding="utf-8"))
                    for p in sorted((ROOT / "site/changelog").glob("*.json"))]
+        # A part of a release is shown under that release, never on its own.
+        entries = [e for e in entries if not e.get("release")]
 
         def order(e):
             state = build.release_state(e)
@@ -246,7 +253,8 @@ def check_home(out):
 def check_builds(entry):
     """Problems with the commits an entry names, as git sees them here.
 
-    The before build's tag must name its commit. The release's own tag state
+    The before build's tag must name its commit, or one with the same tool
+    source. An introduction has no before build. The release's own tag state
     is not stored in the entry; scripts/build-site.py reads it from git. Here:
     with no tag, the after build is a candidate and must be an ancestor of
     HEAD; with a tag, the tag must name that commit or one with the same tool
@@ -259,9 +267,17 @@ def check_builds(entry):
     if before.get("tag"):
         before_tag = before["tag"]
         rev = tag_rev(before_tag)
-        if rev and rev != before.get("rev"):
+        same = bool(rev) and rev == before.get("rev")
+        if rev and not same:
+            # The tag may sit on another commit with the same tool source, as
+            # the release's own tag may (build-site.py's release_state).
+            try:
+                same = load_build().same_tool_source(entry["tool"], before["rev"], rev)
+            except Exception:
+                same = False
+        if rev and not same:
             problems.append(f"{name}: the before build is {before_tag}, which names {rev[:7]}, "
-                            f"not {before.get('commit')}")
+                            f"not {before.get('commit')} or a commit with the same {entry['tool']} source")
         elif not rev and not shallow():
             problems.append(f"{name}: the before build is {before_tag}, and this repository has no such tag")
     try:
@@ -329,7 +345,7 @@ def check_entries(folder=None):
             problems.append(f"{name}: {error}")
             continue
         bad_logs = []
-        for run in [r for s in runs.SIDES for r in record["sides"][s]["runs"]] + [record["next"]]:
+        for run in [r for s in record["sides"] for r in record["sides"][s]["runs"]] + [record["next"]]:
             log = logs / run["log"]
             if not log.is_file() or runs.sha256_file(log) != run["sha256"]:
                 bad_logs.append(run["log"])
@@ -601,6 +617,14 @@ def check(out):
         if not built.is_file() or built.read_bytes() != (ROOT / "site" / name).read_bytes():
             problems.append(f"the published {name} is not byte-identical to site/{name}")
     notes.append("the published demo page and transcripts.json are byte-identical to site/")
+
+    # `curl -fsSL .../install.sh | sh` runs this file; it is the reviewed one.
+    built = out / "install.sh"
+    if not built.is_file() or built.read_bytes() != (ROOT / "scripts/install.sh").read_bytes():
+        problems.append("the published install.sh is not byte-identical to scripts/install.sh")
+    elif "https://risingmoonscholar.github.io/etudes/install.sh" not in (out / "index.html").read_text(encoding="utf-8"):
+        problems.append("the home page does not give the published install.sh URL")
+    notes.append("the published install.sh is byte-identical to scripts/install.sh, and the home page names it")
 
     home_problems, home_notes = check_home(out)
     problems += home_problems

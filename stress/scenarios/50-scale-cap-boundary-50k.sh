@@ -23,16 +23,16 @@ build_flat() {  # build_flat DIR N
 
 # --- the exact boundary: 20,000 must pass, 20,001 must refuse ----------
 AT="$W/at_cap"
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 build_flat "$AT" 20000
-t1=$(date +%s.%N)
-printf '    built 20,000 files in %ss\n' "$(echo "$t1-$t0"|bc)" >&2
+t1=$(monotonic_ns)
+printf '    built 20,000 files in %ss\n' "$(elapsed_seconds "$t0" "$t1")" >&2
 
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 OUT_AT=$("$SWEEP" "$AT" --json 2>&1)
 EC_AT=$?
-t1=$(date +%s.%N)
-printf '    scan at exactly 20,000: exit=%s  %ss\n' "$EC_AT" "$(echo "$t1-$t0"|bc)" >&2
+t1=$(monotonic_ns)
+printf '    scan at exactly 20,000: exit=%s  %ss\n' "$EC_AT" "$(elapsed_seconds "$t0" "$t1")" >&2
 # exit 0 (something to organise) or 1 (scanned fine, nothing needed organising)
 # are both "the scan succeeded"; only 2 (refusal) or 3 (error) mean it didn't.
 if [ "$EC_AT" = "0" ] || [ "$EC_AT" = "1" ]; then
@@ -45,11 +45,11 @@ OVER="$W/over_cap"
 build_flat "$OVER" 20001
 OVER_BEFORE="$W/over-before.json"
 snapshot_tree "$OVER" "$OVER_BEFORE"
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 OUT_OVER=$("$SWEEP" "$OVER" 2>&1)
 EC_OVER=$?
-t1=$(date +%s.%N)
-OVER_S=$(echo "$t1-$t0"|bc)
+t1=$(monotonic_ns)
+OVER_S=$(elapsed_seconds "$t0" "$t1")
 printf '    scan at 20,001 (one over): exit=%s  %ss\n' "$EC_OVER" "$OVER_S" >&2
 assert_eq 2 "$EC_OVER" "one item over the cap is refused, not silently truncated"
 if grep -q "has 20001 items, and sweep handles 20000 at a time" <<<"$OUT_OVER"; then
@@ -64,11 +64,11 @@ assert_snapshot_eq "$OVER_BEFORE" "$OVER_AFTER_SWEEP" "the refused sweep changed
 # Stash shares the same ScanConfig default (whole_units=true, but a flat
 # directory of loose files still counts one entry per file). Reuse the same
 # cap-plus-one tree instead of allocating another 50,000 empty files.
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 OUT_STASH=$("$STASH" "$OVER" 2>&1)
 EC_STASH=$?
-t1=$(date +%s.%N)
-S_STASH=$(echo "$t1-$t0"|bc)
+t1=$(monotonic_ns)
+S_STASH=$(elapsed_seconds "$t0" "$t1")
 printf '    stash at 20,001: exit=%s  %ss\n' "$EC_STASH" "$S_STASH" >&2
 assert_eq 2 "$EC_STASH" "stash also refuses the cap-plus-one fixture outright"
 OVER_AFTER="$W/over-after.json"

@@ -1,0 +1,6 @@
+
+  Extracted to photos/
+  5 entries
+  Removed a duplicate wrapper folder
+  Checked 5 paths before writing anything
+  Audited 4 extracted paths before moving anything into place

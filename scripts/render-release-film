@@ -1,0 +1,56 @@
+#!/bin/bash
+# Render a release's film: an MP4 and a poster JPEG, from its changelog entries.
+#
+#   scripts/render-release-film RELEASE
+#   scripts/render-release-film etudes-0.6.0
+#
+# scripts/release-film.py writes the film page from site/changelog/RELEASE.json,
+# the entries that name it under "release", and site/brand.json. This script
+# compiles scripts/render-release-film.swift, which draws every frame offscreen
+# with WebKit, and ffmpeg encodes them. Writes site/films/RELEASE.mp4 and
+# site/films/RELEASE.jpg (the closing card) and nothing else; the
+# temp folder is removed on exit. FPS=30 by default.
+#
+# The sound track comes from the same render: the page records when every
+# scene, key, output line and run happens, and scripts/release-film-sound.py
+# plays those moments with etudes-audio (kit and room, from ETUDES_AUDIO or
+# PATH). The MP4's comment names the etudes-audio commit that made it.
+# SILENT=1 renders the picture alone.
+#
+# Local only, macOS with the Xcode command line tools (swiftc) and ffmpeg;
+# not run in CI. It opens no window and drives no app.
+set -euo pipefail
+if [ $# -ne 1 ]; then
+  sed -n '4,5p' "$0" | sed 's/^# *//' >&2
+  exit 2
+fi
+slug=$1
+root=$(cd "$(dirname "$0")/.." && pwd)
+command -v ffmpeg >/dev/null || { echo "FAIL ffmpeg is required" >&2; exit 2; }
+command -v swiftc >/dev/null || { echo "FAIL swiftc is required (Xcode command line tools)" >&2; exit 2; }
+fps=${FPS:-30}
+tmp=${TMPDIR:-/tmp}
+work=$(mktemp -d "${tmp%/}/etudes-release-film.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+
+python3 "$root/scripts/release-film.py" "$slug" "$work/page"
+swiftc -O -module-cache-path "$work/module-cache" -o "$work/render" "$root/scripts/render-release-film.swift"
+"$work/render" "$work/page/film.html" "$work/page" "$fps" "$work/frames"
+
+mkdir -p "$root/site/films"
+if [ "${SILENT:-}" = 1 ]; then
+  ffmpeg -loglevel error -y -framerate "$fps" -i "$work/frames/%05d.png" \
+    -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p -movflags +faststart \
+    "$root/site/films/$slug.mp4"
+else
+  python3 "$root/scripts/release-film-sound.py" "$work/frames/cues.json" "$work/sound.wav"
+  ffmpeg -loglevel error -y -framerate "$fps" -i "$work/frames/%05d.png" -i "$work/sound.wav" \
+    -map 0:v -map 1:a -c:v libx264 -preset slow -crf 20 -pix_fmt yuv420p \
+    -c:a aac -b:a 160k -shortest -metadata comment="sound: $(cat "$work/sound.wav.source")" \
+    -movflags +faststart "$root/site/films/$slug.mp4"
+fi
+# The poster: the closing card, at the time the page gives as window.filmPoster.
+poster=$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1])); print("%05d.png" % round(c["poster"] * int(sys.argv[2])))' "$work/frames/cues.json" "$fps")
+[ -f "$work/frames/$poster" ] || { echo "FAIL the poster frame $poster was not drawn" >&2; exit 1; }
+ffmpeg -loglevel error -y -i "$work/frames/$poster" -q:v 3 "$root/site/films/$slug.jpg"
+echo "ok   wrote site/films/$slug.mp4 ($(du -h "$root/site/films/$slug.mp4" | cut -f1)) and site/films/$slug.jpg"

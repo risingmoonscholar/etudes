@@ -29,8 +29,8 @@
     },
     {
       "name": "stash",
-      "description": "Moves files into a hidden holding folder in the same folder, without deleting them. Nothing happens on its own; `stash pop` moves them back.",
-      "what": "stash is a command that moves files out of the way, into a hidden holding folder in the same folder. It deletes nothing, and nothing happens on its own. The files come back when you run `stash pop`.",
+      "description": "Moves files into a hidden holding folder. Use `stash pop` to bring them back.",
+      "what": "stash is a command that moves files out of the way, into a hidden holding folder in the same folder. Run `stash pop` to bring them back. If you set `--ttl`, a later stash or `stash gc` can delete the expired items.",
       "docs": "docs/stash.md",
       "crate": "crates/stash-cli",
       "demo": "demo/#stash",
@@ -75,6 +75,31 @@
           "command": "unpack photos.zip --into ~/Desktop/photos",
           "usage": "unpack ARCHIVE [--into DIR]",
           "says": "Extracts into the folder you name."
+        }
+      ]
+    },
+    {
+      "name": "pack",
+      "description": "Copies a folder into a reproducible tar archive. Stops if an included file matches a secret name or private-key header.",
+      "what": "pack is a command that copies a folder into one archive. Preview the files first, then write a compressed or plain tar. The source stays in place.",
+      "docs": "docs/pack.md",
+      "crate": "crates/pack-cli",
+      "demo": "demo/#pack",
+      "commands": [
+        {
+          "command": "pack project --dry-run",
+          "usage": "--dry-run",
+          "says": "Lists the files that would go in. Writes nothing."
+        },
+        {
+          "command": "pack project",
+          "usage": "pack SOURCE [-o FILE]",
+          "says": "Writes project.tar.gz in the current folder. An existing archive stays in place."
+        },
+        {
+          "command": "pack project -o release.tar",
+          "usage": "-o, --output FILE",
+          "says": "Writes a plain tar archive with the name you choose."
         }
       ]
     }

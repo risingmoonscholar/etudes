@@ -164,7 +164,7 @@ hasnt "crc.zip: no private path" "$LAST" "$A/."
 say clash.zip 3 error archive_unreadable "$A/clash.zip could not be fully extracted" -- "$A/clash.zip"
 hasnt "clash.zip: no private path" "$LAST" "$A/."
 say garbage.gz 3 error archive_unreadable "$A/garbage.gz could not be fully extracted. It may be damaged, incomplete, or not a gzip file. Nothing was left behind." -- "$A/garbage.gz"
-has "garbage.gz: labelled detail" "$LAST" "Detail from the system tool: gunzip: garbage.gz: not in gzip format"
+has "garbage.gz: labelled detail" "$LAST" "Detail from the system tool: gzip: garbage.gz: not in gzip format"
 hasnt "garbage.gz: no descriptor path" "$LAST" "/dev/fd"
 say cut.gz 3 error archive_unreadable "$A/cut.gz could not be fully extracted" -- "$A/cut.gz"
 for d in crc clash garbage cut; do
@@ -181,9 +181,19 @@ has "good.gz --list: the expected name" "$OUT" "good.gz would extract to one fil
 has "good.gz --list: not verified" "$OUT" "not verified"
 "$UNPACK" "$A/good.gz" --list --json >"$W/out.json" 2>/dev/null
 assert_eq false "$(field details.contents_verified "$W/out.json")" "good.gz --list: json says not verified"
-# gunzip reads more than gzip, so a header it reads is not called unreadable.
+# Listing a bare .gz reads only its name, so bzip2 data named .gz lists on
+# every platform. Extracting depends on the system gzip: the macOS one also
+# decompresses bzip2 data, while GNU gzip refuses it as "not in gzip format",
+# and unpack then says the file may not be a gzip file and leaves nothing.
 assert_exit 0 "bzip2 data named .gz: --list" -- "$UNPACK" "$A/bzipped.gz" --list
-assert_exit 0 "bzip2 data named .gz: still extracts, as it did" -- "$UNPACK" "$A/bzipped.gz"
+if [ "$(uname -s)" = Darwin ]; then
+  assert_exit 0 "bzip2 data named .gz: still extracts, as it did" -- "$UNPACK" "$A/bzipped.gz"
+else
+  OUT=$("$UNPACK" "$A/bzipped.gz" 2>&1); rc=$?
+  assert_eq 3 "$rc" "bzip2 data named .gz: GNU gzip refuses it, exit"
+  has "bzip2 data named .gz: says it may not be gzip" "$OUT" "not a gzip file. Nothing was left behind."
+  [ ! -e "$A/bzipped" ]; assert_eq 0 "$?" "bzip2 data named .gz: nothing left on refusal"
+fi
 rm -rf "$A/bzipped"
 
 # --- unsafe members stay refused and are said plainly (rows 92, 93) -------------
@@ -245,7 +255,7 @@ if [ -f "$ESCDIR/p.txt" ]; then pass "--into with ESC: extracted there"; else fa
 rm -rf "$ESCDIR"
 
 # --- options and their values (rows 98, 99, 100) --------------------------------
-OPTIONS='unknown option --frob. It handles --list, --json, --progress-json, --into DIR and --max-size SIZE. Run `unpack help`.'
+OPTIONS='unknown option --frob. It handles --list, --json, --no-journal, --progress-json, --into DIR, --max-size SIZE, --glob PATTERN and --only PATTERN. Run `unpack help`.'
 say "--frob after" 2 refused unknown_option "$OPTIONS" -- "$A/good.zip" --frob
 say "--frob first" 2 refused unknown_option "$OPTIONS" -- --frob
 say "--frob before the archive" 2 refused unknown_option "$OPTIONS" -- --frob "$A/good.zip"

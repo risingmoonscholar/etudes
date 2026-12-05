@@ -8,7 +8,7 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 files=(
   crates/etude-cli-support/src/progress.rs
-  crates/unpack-cli/src/main.rs
+  crates/unpack-cli/src/lib.rs
   crates/etude-core/src/apply.rs
 )
 work=$(mktemp -d "${TMPDIR:-/tmp}/etudes-progress-mutation.XXXXXX")
@@ -50,17 +50,17 @@ reject() {
   echo "$name was rejected: $(grep -E -m1 "$expected" <<<"$output" | cut -c1-120)"
 }
 
-reject "counting the whole tree instead of the plan" crates/unpack-cli/src/main.rs \
+reject "counting the whole tree instead of the plan" crates/unpack-cli/src/lib.rs \
   '&& planned\.0\.contains\(name\)' '&& !name.is_empty()' 'completed exceeds planned' \
   -- -p unpack-cli --test structured_progress every_format
 
-reject "counting a member that is still being written" crates/unpack-cli/src/main.rs \
+reject "counting a member that is still being written" crates/unpack-cli/src/lib.rs \
   'planned_present\.saturating_sub\(1\)' 'planned_present' 'partly written member' \
   -- -p unpack-cli --test structured_progress a_bare_gzip
 
-reject "a vanished name failing the walk again" crates/unpack-cli/src/main.rs \
+reject "a vanished name failing the walk again" crates/unpack-cli/src/lib.rs \
   'Err\(error\) if writer_running && error\.kind\(\) == std::io::ErrorKind::NotFound => \{\n\s*continue;\n\s*\}' '' 'must not fail the walk' \
-  -- -p unpack-cli --bin unpack a_name_that_vanishes
+  -- -p unpack-cli --lib a_name_that_vanishes
 
 reject "an extra field in schema 1" crates/etude-cli-support/src/progress.rs \
   '\("journalled", j::num\(journalled\)\),' '("journalled", j::num(journalled)), ("extra", j::num(1)),' 'fields differ from schema 1' \

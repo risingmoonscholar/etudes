@@ -1,0 +1,128 @@
+{
+  "_about": "One release entry in the release format, written by scripts/release-runs.py from real runs of two builds. The commands, output lines, exit codes, result files and builds come from the raw record in site/changelog/logs/; whole lines are cut to fit by the fixture, no line is edited. Only label, headline, lead, next.note and film are written by hand. Whether the release is tagged, and its date, come from git when the site is built.",
+  "tool": "sweep",
+  "version": "0.6.0",
+  "release": "etudes-0.6.0",
+  "label": "New feature",
+  "headline": "sweep can now apply exactly the plan it showed you",
+  "lead": [
+    {
+      "code": "sweep inbox --plan"
+    },
+    {
+      "text": " in 0.6.0 saves the plan it prints and gives the command that applies it by id. "
+    },
+    {
+      "code": "sweep apply --plan-id"
+    },
+    {
+      "text": " moves what that plan lists, and moves nothing if the folder has changed since. Version 0.5.5 had no saved plans: it refused "
+    },
+    {
+      "code": "--plan"
+    },
+    {
+      "text": " on a scan and did not know "
+    },
+    {
+      "code": "--plan-id"
+    },
+    {
+      "text": ", both with exit code 2."
+    }
+  ],
+  "folder": "inbox",
+  "before": {
+    "build": "sweep 0.5.5",
+    "runs": [
+      {
+        "command": "sweep inbox --plan",
+        "output": [
+          "sweep: --plan applies to `sweep apply` and `sweep propose`, not to a scan."
+        ],
+        "exit": 2
+      },
+      {
+        "command": "sweep apply --plan-id <plan-id> --yes",
+        "output": [
+          "sweep: unknown option --plan-id. Run `sweep help`."
+        ],
+        "exit": 2
+      }
+    ],
+    "result": {
+      "label": "Still loose in inbox",
+      "files": [
+        "Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ]
+    },
+    "exit": 2
+  },
+  "after": {
+    "build": "sweep 0.6.0",
+    "runs": [
+      {
+        "command": "sweep inbox --plan",
+        "output": [
+          "  Screenshots     4 files   named \"Screenshot ...\"",
+          "Nothing has been moved.  Nothing left this machine.",
+          "Apply: sweep apply --plan-id p-e2ac046229fd2f00 --yes"
+        ],
+        "exit": 0
+      },
+      {
+        "command": "sweep apply --plan-id p-e2ac046229fd2f00 --yes",
+        "output": [
+          "Moved 4 files."
+        ],
+        "exit": 0
+      }
+    ],
+    "result": {
+      "label": "Now in Screenshots",
+      "files": [
+        "Screenshot 2026-01-01 at 10.00.00 AM.png",
+        "Screenshot 2026-01-02 at 10.00.00 AM.png",
+        "Screenshot 2026-01-03 at 10.00.00 AM.png",
+        "Screenshot 2026-01-04 at 10.00.00 AM.png"
+      ]
+    },
+    "exit": 0
+  },
+  "next": {
+    "note": [
+      {
+        "text": "Every plan has its own id, and a saved plan lasts 24 hours. To put the 4 files back, run "
+      },
+      {
+        "code": "sweep undo inbox"
+      },
+      {
+        "text": "."
+      }
+    ],
+    "command": "sweep undo inbox",
+    "output": [
+      "Restored 4 files."
+    ],
+    "exit": 0
+  },
+  "builds": {
+    "before": {
+      "name": "tag sweep-v0.5.5",
+      "tag": "sweep-v0.5.5",
+      "commit": "2d03e57",
+      "rev": "2d03e576cbeb2af99f2687cf5d27e2d6533b662a",
+      "sha256": "006ca4bca79891d3d14ecdb8b8e72f21429aab5b3762ba11a876489a4bf6d6d8"
+    },
+    "after": {
+      "commit": "c482622",
+      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
+      "sha256": "93e59aba5aff264e6195a998d7873fd05b41e0fa6a57a839efd3f44af878254c"
+    }
+  },
+  "runs_note": "Each ran the same commands on a fresh copy of one synthetic folder, inbox: 4 screenshots, loose. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
+}

@@ -66,11 +66,13 @@ assert_eq 0 "$APPLY_EC" "apply succeeds over the pathological-name tree"
 
 assert_eq 0 "$(nul_count "$D")" "every pathological file left its origin"
 python3 - "$W/original.json" "$W/expected-applied.json" <<'PY_EXPECTED'
-import json, sys
+import json, os, sys
 manifest = json.load(open(sys.argv[1]))
 for item in manifest['entries']:
     if item['path'] != '.': item['path'] = 'Documents/' + item['path']
-manifest['entries'].append({'path': 'Documents', 'kind': 'directory', 'mode': 0o755})
+# Linux mkdirat requests 0777 subject to the inherited creation mask.
+mode = 0o777 & ~os.umask(0) if sys.platform == 'linux' else 0o755
+manifest['entries'].append({'path': 'Documents', 'kind': 'directory', 'mode': mode})
 manifest['entries'].sort(key=lambda item: item['path'].encode('utf-8', 'surrogateescape'))
 json.dump(manifest, open(sys.argv[2], 'w'), ensure_ascii=False, sort_keys=True, separators=(',', ':'))
 with open(sys.argv[2], 'a') as out: out.write('\n')

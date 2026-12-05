@@ -42,12 +42,24 @@ impl Sealer for TestSeal {
 
 const N: usize = 2000;
 
+/// `0 -> "aaaa"`, `1 -> "aaab"`, ... so no name carries a digit run.
+fn letters(mut i: usize) -> String {
+    let mut out = [b'a'; 4];
+    for slot in out.iter_mut().rev() {
+        *slot = b'a' + (i % 26) as u8;
+        i /= 26;
+    }
+    String::from_utf8(out.to_vec()).expect("ascii")
+}
+
 /// Build and bind a synthetic proposal before timing apply and journal cost.
 fn build_bench_plan(root: &std::path::Path, n: usize) -> BoundPlan {
     fs::create_dir_all(root).expect("mkdir root");
     let members: Vec<_> = (0..n)
         .map(|i| {
-            let p = root.join(format!("file_{i:05}.bin"));
+            // Letters, not digits: a numeric name like `file_01040` contains a tax
+            // form number, and the classifier rightly holds that file back.
+            let p = root.join(format!("file_{}.bin", letters(i)));
             fs::write(&p, format!("payload {i}\n")).expect("write member");
             p
         })

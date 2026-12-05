@@ -55,11 +55,11 @@ assert_eq "$TOTAL" "$BEFORE" "fixture has $TOTAL files: 7 families x $PER_FAMILY
 BEFORE_MANIFEST="$W/before.json"
 snapshot_tree "$D" "$BEFORE_MANIFEST"
 
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 PLAN_JSON=$("$SWEEP" "$D" --json 2>&1)
 PLAN_EC=$?
-t1=$(date +%s.%N)
-printf '    plan over %d files: %ss\n' "$TOTAL" "$(echo "$t1-$t0"|bc)" >&2
+t1=$(monotonic_ns)
+printf '    plan over %d files: %ss\n' "$TOTAL" "$(elapsed_seconds "$t0" "$t1")" >&2
 assert_eq 0 "$PLAN_EC" "plan succeeds over a folder holding every kind of file at once"
 
 GROUP_NAMES_FILE="$W/group_names.txt"
@@ -94,11 +94,11 @@ else
 fi
 
 # --- apply moves everything into distinctly-named directories -----------
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 APPLY_OUT=$("$SWEEP" apply "$D" --yes 2>&1)
 APPLY_EC=$?
-t1=$(date +%s.%N)
-printf '    apply over %d files: %ss\n' "$TOTAL" "$(echo "$t1-$t0"|bc)" >&2
+t1=$(monotonic_ns)
+printf '    apply over %d files: %ss\n' "$TOTAL" "$(elapsed_seconds "$t0" "$t1")" >&2
 assert_eq 0 "$APPLY_EC" "apply succeeds across every group"
 
 AFTER=$(find "$D" -type f | wc -l | tr -d ' ')
@@ -111,11 +111,11 @@ STILL_FLAT=$(find "$D" -maxdepth 1 -type f -name '*.dat' | wc -l | tr -d ' ')
 assert_eq "$UNMAPPED" "$STILL_FLAT" "the $UNMAPPED unidentifiable files were left exactly where they were"
 
 # --- undo reverses everything -------------------------------------------
-t0=$(date +%s.%N)
+t0=$(monotonic_ns)
 "$SWEEP" undo >/dev/null 2>&1
 UNDO_EC=$?
-t1=$(date +%s.%N)
-printf '    undo across %d files: %ss\n' "$TOTAL" "$(echo "$t1-$t0"|bc)" >&2
+t1=$(monotonic_ns)
+printf '    undo across %d files: %ss\n' "$TOTAL" "$(elapsed_seconds "$t0" "$t1")" >&2
 assert_eq 0 "$UNDO_EC" "undo succeeds across every group"
 
 RESTORED=$(find "$D" -maxdepth 1 -type f | wc -l | tr -d ' ')

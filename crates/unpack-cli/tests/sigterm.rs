@@ -202,12 +202,21 @@ fn make_active_extractor_zip(dir: &std::path::Path) -> PathBuf {
         std::fs::write(source.join(format!("entry-{index:04}.bin")), &bytes).unwrap();
     }
     let archive = dir.join("input.zip");
-    let result = Command::new("/usr/bin/zip")
+    let result = match Command::new("zip")
         .args(["-q", "-r", "-0"])
         .arg(&archive)
         .arg(&source)
         .status()
-        .unwrap();
+    {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("zip fixture failed to start: {err}"),
+    };
     assert!(result.success(), "zip fixture failed");
     std::fs::remove_dir_all(source).unwrap();
     archive
@@ -321,9 +330,23 @@ fn sigterm_stops_extractor_cleans_staging_and_reports_final_result() {
         .status()
         .unwrap();
     assert!(pause.success(), "could not SIGSTOP the live extractor");
+    // kill(2) returns once the signal is queued. The target stops itself in
+    // its own context (do_signal_stop, called from get_signal in Linux
+    // kernel/signal.c), so its state can still read running just after.
+    let stop_deadline = Instant::now() + Duration::from_secs(10);
+    let mut state = process_state(extractor);
+    while !state.as_deref().is_some_and(|state| state.starts_with('T'))
+        && state
+            .as_deref()
+            .is_some_and(|state| !state.starts_with('Z'))
+        && Instant::now() < stop_deadline
+    {
+        thread::sleep(Duration::from_millis(5));
+        state = process_state(extractor);
+    }
     assert!(
-        process_state(extractor).is_some_and(|state| state.starts_with('T')),
-        "extractor did not remain alive in the stopped state"
+        state.as_deref().is_some_and(|state| state.starts_with('T')),
+        "extractor did not remain alive in the stopped state (last state {state:?})"
     );
 
     let signal = Command::new("/bin/kill")

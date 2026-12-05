@@ -1,0 +1,10 @@
+
+Scanned 4 items  ·  filesystem and Finder organization metadata  ·  no contents read to decide  ·  sweep 0.6.0
+
+  Screenshots     4 files   named "Screenshot ..."
+
+Nothing has been moved.  Nothing left this machine.
+Note: this listing is in your terminal scrollback.
+sweep cannot tell if a file is still in use by a program. Check the plan before you apply it.
+Apply: sweep apply --plan-id p-e2ac046229fd2f00 --yes
+Applying reads the first and last 4 KiB of each file it moves, so undo can tell if one changed.

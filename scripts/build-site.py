@@ -20,7 +20,9 @@ the newest entry in site/changelog/, and captured output from
 site/transcripts.json. check-site.py renders it again and compares.
 
 Which docs are public is data: site/tools.json (one entry per tool) and
-site/docs.json (the shared pages). Nothing else from the repo goes on the site.
+site/docs.json (the shared pages). One more file goes on the site:
+scripts/install.sh, as /install.sh, for the install command on the home page.
+Nothing else from the repo does.
 
 The Markdown converter below renders: ATX headings, paragraphs, flat bullet
 and ordered lists (any start number), fenced code at the left margin, tables,
@@ -67,6 +69,9 @@ BUILD_ONLY = ("tools.json", "docs.json", "reference.json", "brand.json", ".DS_St
 # Folders under site/ the build reads and does not publish as they are.
 BUILD_ONLY_DIRS = ("changelog",)
 SCHEMES = ("http", "https", "mailto")
+# Served at the site root; the install lines name SITE_URL + INSTALL_SCRIPT.
+INSTALL_SCRIPT = "install.sh"
+SITE_URL = "https://risingmoonscholar.github.io/etudes/"
 
 
 class BuildError(Exception):
@@ -844,9 +849,7 @@ def release_state(entry):
 
 def footer(entry):
     state = release_state(entry)
-    before, after = entry["builds"]["before"], entry["builds"]["after"]
-    before_label = (f"tag {before['tag']} (commit {before['commit']})" if before.get("tag")
-                    else f"commit {before['commit']}")
+    after = entry["builds"]["after"]
     if not state["tagged"]:
         after_label = f"the {entry['version']} release candidate at commit {after['commit']}, not tagged yet"
     elif state["same_rev"]:
@@ -854,6 +857,11 @@ def footer(entry):
     else:
         after_label = (f"tag {state['tag']} (commit {state['tag_commit']}), built and run at commit "
                        f"{after['commit']}, which has the same {entry['tool']} source")
+    if entry.get("intro"):
+        return f"The output comes from real runs of one build: {after_label}. {entry['runs_note']}"
+    before = entry["builds"]["before"]
+    before_label = (f"tag {before['tag']} (commit {before['commit']})" if before.get("tag")
+                    else f"commit {before['commit']}")
     return f"Both outputs come from real runs of two builds: {before_label} and {after_label}. {entry['runs_note']}"
 
 
@@ -882,10 +890,18 @@ def changelog_entries():
             entry = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as error:
             raise BuildError(f"site/changelog/{path.name} cannot be read: {error}") from error
+        # A tool's first release has no build before it: "intro": true, one side.
+        if entry.get("intro") not in (None, True):
+            raise BuildError(f"site/changelog/{path.name}: intro is true or left out")
+        sides = ("after",) if entry.get("intro") else ("before", "after")
         for key in ("tool", "version", "label", "headline", "lead",
-                    "before", "after", "next", "builds", "runs_note"):
+                    *sides, "next", "builds", "runs_note"):
             if key not in entry:
                 raise BuildError(f"site/changelog/{path.name} has no {key}")
+        if entry.get("intro") and ("before" in entry or "before" in entry["builds"]):
+            raise BuildError(f"site/changelog/{path.name} is an introduction and names a build before it")
+        if "release" in entry and not re.fullmatch(r"[a-z]+-\d+\.\d+\.\d+", str(entry["release"])):
+            raise BuildError(f"site/changelog/{path.name}: release names an entry as TOOL-VERSION")
         # Written by hand after scripts/release-runs.py made the entry.
         for key in ("label", "headline", "lead"):
             if not entry[key]:
@@ -898,11 +914,53 @@ def changelog_entries():
         entries.append(entry)
     if not entries:
         raise BuildError("site/changelog/ holds no release entry for What's new")
-    return sorted(entries, key=entry_order, reverse=True)
+    # A release can have parts: each tool's entry names the combined release
+    # it belongs to under "release". The parts follow their release, by tool.
+    by_slug = {entry_slug(e): e for e in entries}
+    for entry in entries:
+        name = entry.get("release")
+        if name is None:
+            continue
+        parent = by_slug.get(name)
+        if parent is None:
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"and site/changelog/ has no {name}.json")
+        if parent.get("release"):
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"which is itself part of {parent['release']}; a release has one level of parts")
+        if parent["version"] != entry["version"]:
+            raise BuildError(f"site/changelog/{entry_slug(entry)}.json is part of {name}, "
+                             f"a different version")
+    ordered = []
+    for entry in sorted((e for e in entries if not e.get("release")), key=entry_order, reverse=True):
+        ordered.append(entry)
+        ordered += parts(entry, entries)
+    return ordered
+
+
+def parts(entry, entries):
+    """The entries that are part of ENTRY's release, by tool name."""
+    return sorted((e for e in entries if e.get("release") == entry_slug(entry)),
+                  key=lambda e: e["tool"])
+
+
+def parts_block(entry, entries, root, level=3):
+    """The parts of a release, each as its headline and lead with a link."""
+    found = parts(entry, entries)
+    if not found:
+        return ""
+    items = "".join(
+        f'<li class="part"><p class="entry-meta"><span class="entry-ver">{esc(p["tool"])} {esc(p["version"])}</span>'
+        f'<span class="pill">{esc(p["label"])}</span></p>'
+        f'<h{level + 1}><a href="{root}changelog/{entry_slug(p)}/">{esc(p["headline"])}</a></h{level + 1}>'
+        f'<p class="entry-lead">{rich(p["lead"])}</p></li>'
+        for p in found)
+    return (f'<section class="parts" aria-label="In this release">'
+            f'<h{level} class="parts-title">In this release</h{level}><ul>{items}</ul></section>')
 
 
 def latest_entry():
-    """The newest release entry: the one What's new shows."""
+    """The newest release entry that is not part of another: the one What's new shows."""
     return changelog_entries()[0]
 
 
@@ -926,12 +984,13 @@ def rich(parts):
     return "".join(out)
 
 
-def json_field(field):
-    """One key of a --json run, as a shell comment so it never reads as output."""
+def json_field(field, command=""):
+    """One key of a run's JSON, as a shell comment so it never reads as output."""
+    label = "--json" if "--json" in command.split() else "JSON reply"
     if not field["present"]:
-        text = f'# --json has no {field["path"]} key'
+        text = f'# {label} has no {field["path"]} key'
     else:
-        text = f'# --json {field["path"]}: {json.dumps(field["value"])}'
+        text = f'# {label} {field["path"]}: {json.dumps(field["value"])}'
     return f'<span class="jsonfield">{html.escape(text, quote=False)}</span>'
 
 
@@ -941,14 +1000,14 @@ def terminal(runs):
     for run in runs:
         lines = [f'<span class="prompt">$ </span>{html.escape(run["command"], quote=False)}']
         lines += [html.escape(line, quote=False) for line in run["output"]]
-        lines += [json_field(field) for field in run.get("fields", [])]
+        lines += [json_field(field, run["command"]) for field in run.get("fields", [])]
         lines.append(f'<span class="exitline">exit {int(run["exit"])}</span>')
         blocks.append("\n".join(lines))
     return '<pre class="term"><code>' + "\n\n".join(blocks) + "</code></pre>"
 
 
-def entry_side(side, data):
-    title = "Before" if side == "before" else "After"
+def entry_side(side, data, title=None):
+    title = title or ("Before" if side == "before" else "After")
     files = "".join(f"<li><code>{esc(name)}</code></li>" for name in data["result"]["files"])
     files = f"<ul>{files}</ul>" if files else ""
     return (f'<div class="side {side}">'
@@ -963,12 +1022,17 @@ def entry_side(side, data):
 
 def render_entry(entry, level=3):
     nxt = entry["next"]
+    if entry.get("intro"):
+        compare = f'<div class="compare">{entry_side("after", entry["after"], "First release")}</div>'
+    else:
+        compare = (f'<div class="compare">{entry_side("before", entry["before"])}'
+                   f'{entry_side("after", entry["after"])}</div>')
     return (f'<article class="entry" aria-labelledby="entry-title">'
             f'<p class="entry-meta"><span class="entry-ver">{esc(entry["tool"])} {esc(entry["version"])}</span>'
             f'<span class="pill">{esc(entry["label"])}</span>{release_meta(entry)}</p>'
             f'<h{level} id="entry-title" class="entry-title">{esc(entry["headline"])}</h{level}>'
             f'<p class="entry-lead">{rich(entry["lead"])}</p>'
-            f'<div class="compare">{entry_side("before", entry["before"])}{entry_side("after", entry["after"])}</div>'
+            f'{compare}'
             f'<p class="entry-note">{rich(nxt["note"])}</p>'
             f'{terminal([nxt])}'
             f'<p class="entry-foot">{esc(footer(entry))}</p>'
@@ -1001,6 +1065,97 @@ def install_block(tools, versions):
 
 
 NUMBER_WORDS = {2: "two", 3: "three", 4: "four", 5: "five", 6: "six"}
+
+# The combined binary. It is not one of the tools in site/tools.json, so its
+# crate is named here; check-site.py reads the same manifest.
+ETUDES_CRATE = "crates/etudes-cli"
+RELEASE_TARGETS = ("aarch64-apple-darwin", "x86_64-apple-darwin",
+                   "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl")
+
+
+def etudes_version():
+    """(package name, version) of the combined binary, from its Cargo.toml."""
+    manifest = ROOT / ETUDES_CRATE / "Cargo.toml"
+    try:
+        package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
+    except (OSError, KeyError, tomllib.TOMLDecodeError) as error:
+        raise BuildError(f"cannot read the etudes version from {ETUDES_CRATE}/Cargo.toml: {error}") from error
+    return package["name"], package["version"]
+
+
+def install_section(tools, versions, count):
+    """Install: Homebrew, the script, a checked download and MCP, then Cargo last.
+
+    Until the etudes-v<version> tag exists the release is a candidate, and the
+    section says so, as README.md does.
+    """
+    package, version = etudes_version()
+    tag = f"etudes-v{version}"
+    candidate = not git_out("rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
+    notice = (f'<p class="needs"><strong>{esc(version)} is a release candidate.</strong> These commands '
+              f'work once the <code>{esc(tag)}</code> release is published. Until then, build it from '
+              f'a clone with Cargo, as the last part of this section shows.</p>') if candidate else ""
+    release_page = f"{REPO_URL}/releases/tag/{tag}"
+    from_clone = (f'<p>Until the tags are published, run this from the root of a clone of the candidate.</p>'
+                  f'{copyable(f"cargo install --locked --path {ETUDES_CRATE}", "the clone install command")}'
+                  ) if candidate else ""
+    manual = "\n".join([
+        f"v={version} t={RELEASE_TARGETS[0]}",
+        f"base={REPO_URL}/releases/download/etudes-v$v",
+        'curl -fsSLO "$base/etudes-$v-$t.tar.gz"',
+        'curl -fsSLO "$base/etudes-$v-SHA256SUMS"',
+        'shasum -a 256 --check --ignore-missing "etudes-$v-SHA256SUMS"',
+        'gh attestation verify "etudes-$v-$t.tar.gz" --repo risingmoonscholar/etudes \\',
+        '  --signer-workflow risingmoonscholar/etudes/.github/workflows/release.yml',
+        'tar -xzf "etudes-$v-$t.tar.gz"',
+        'mkdir -p ~/.local/bin && cp "etudes-$v-$t/etudes" ~/.local/bin/',
+    ])
+    targets = ", ".join(f"<code>{t}</code>" for t in RELEASE_TARGETS[:-1]) + f" or <code>{RELEASE_TARGETS[-1]}</code>"
+    return f"""<section class="band" id="install" aria-labelledby="install-title">
+<h2 id="install-title">Install</h2>
+<p class="intro">One binary, <code>etudes</code>, runs all {count} tools. Install it with Homebrew, on macOS or Linux.</p>
+{notice}
+{copyable("brew install risingmoonscholar/etudes/etudes", "the Homebrew command")}
+<p class="visually-hidden" id="copy-status" role="status" aria-live="polite"></p>
+<div class="after-install">
+<div>
+<h3 id="install-script">Or run the install script</h3>
+<p>It needs curl. It downloads the build for your machine from the GitHub release and checks its SHA-256 against the release's checksum file. If GitHub CLI 2.51 or later is installed and signed in, it also verifies the build's attestation, and says whether it did. It puts <code>etudes</code> in <code>~/.local/bin</code>, with <code>sweep</code>, <code>stash</code>, <code>unpack</code> and <code>pack</code> linked to it as Homebrew does, and never uses sudo.</p>
+{copyable(f"curl -fsSL {SITE_URL}{INSTALL_SCRIPT} | sh", "the install script command")}
+<p>There are builds for macOS on Apple silicon and Intel, signed with a Developer ID and notarized by Apple, and for Linux on x86_64 and aarch64, as static binaries. On Windows, use the Linux build inside WSL.</p>
+</div>
+<div>
+<h3 id="download">Or download and check it by hand</h3>
+<p>Set <code>t</code> to {targets}. On Linux, use <code>sha256sum</code> in place of <code>shasum -a 256</code>. Without curl, download the two files from the release page in a browser. The <code>gh</code> line, which needs GitHub CLI 2.51 or later, checks that the tarball has a build-provenance attestation from this repository, signed by its release workflow, <code>.github/workflows/release.yml</code>. The files are in the <a href="{esc_attr(release_page)}">{esc(tag)}</a> release.</p>
+{copyable(manual, "the download and check commands")}
+</div>
+<div>
+<h3 id="check-it-worked">Check it worked</h3>
+<p>It prints its name and version.</p>
+{copyable("etudes --version", "the version check")}
+</div>
+<div>
+<h3 id="mcp">Use it from an agent</h3>
+<p>In Claude Code or Codex, add it with one command.</p>
+{copyable("claude mcp add etudes -- etudes mcp", "the Claude Code command")}
+{copyable("codex mcp add etudes -- etudes mcp", "the Codex command")}
+<p>For another MCP client, register a local stdio server in its settings. The command is the installed <code>etudes</code> binary, and its one argument is <code>mcp</code>. <code>command -v etudes</code> prints the binary's absolute path, for a client with a different search path. <code>etudes --tool-schema</code> prints the tool definitions the client receives.</p>
+{copyable("etudes mcp", "the MCP server command")}
+</div>
+<div>
+<h3 id="update">Update</h3>
+<p>Run <code>brew upgrade etudes</code>, or the install script again.</p>
+</div>
+<div>
+<h3 id="from-source">Standalone tools and building from source</h3>
+<p>Each tool also builds on its own with Rust and Cargo. Get Rust from <a href="https://rustup.rs">rustup.rs</a>.</p>
+{install_block(tools, versions)}
+<p>The combined binary, from source:</p>
+{copyable(install_line("etudes", package, version), "the etudes source install command")}
+{from_clone}
+</div>
+</div>
+</section>"""
 
 
 def tool_block(tool, transcripts, root):
@@ -1112,7 +1267,8 @@ def build_home(pages):
     tools = load_json("tools.json")["tools"]
     versions = tool_versions(tools)
     captured = {t["label"]: t for t in load_json("transcripts.json").get("transcripts", [])}
-    entry = latest_entry()
+    all_entries = changelog_entries()
+    entry = all_entries[0]
     root = "./"
     count = NUMBER_WORDS.get(len(tools), str(len(tools)))
     cards = "".join(
@@ -1121,9 +1277,6 @@ def build_home(pages):
         f'<span class="desc">{code_text(t["what"])}</span>'
         f'<span class="more">{esc(t["name"])} docs</span></a></li>'
         for t in tools)
-    checks = "\n".join(f"{t['name']} --version" for t in tools)
-    first = tools[0]["name"]
-    update = install_line(first, versions[first][0], "X.Y.Z")
     tagline = "<br>".join(
         " ".join(f'<span class="w">{esc(word)}</span>' for word in line.split()) for line in TAGLINE)
     blocks = "".join(tool_block(t, captured, root) for t in tools)
@@ -1135,14 +1288,14 @@ def build_home(pages):
                     f'{esc(entry["tool"])} {esc(entry["version"])}</a>')
     release_link = f'<p class="entry-more">{" · ".join(more)}</p>'
     names = ", ".join(t["name"] for t in tools[:-1]) + f" and {tools[-1]['name']}"
-    description = (f"Études is a set of file tools for macOS: {names}. "
+    description = (f"Études is a set of file tools for macOS and Linux: {names}. "
                    "Each tool installs and runs on its own.")
     return f"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Études: careful file tools for macOS</title>
+<title>Études: careful file tools for macOS and Linux</title>
 <meta name="description" content="{esc_attr(description)}">
 <meta property="og:title" content="Études">
 <meta property="og:description" content="{esc_attr(description)}">
@@ -1156,34 +1309,18 @@ def build_home(pages):
 {topbar(root, "home")}
 <main id="main">
 <section class="hero" aria-labelledby="title">
-<h1 id="title">Études is a set of file tools for macOS.</h1>
+<h1 id="title">Études is a set of file tools for macOS and Linux.</h1>
 <p class="sub">Each tool installs and runs on its own.</p>
 <ul class="toolrow" aria-label="The tools">{cards}</ul>
 </section>
 
-<section class="band" id="install" aria-labelledby="install-title">
-<h2 id="install-title">Install</h2>
-<p class="intro">Each tool installs on its own with Cargo. Pick one, or all {count}.</p>
-{install_block(tools, versions)}
-<p class="needs">Needs Rust. Get it from <a href="https://rustup.rs">rustup.rs</a>.</p>
-<p class="visually-hidden" id="copy-status" role="status" aria-live="polite"></p>
-<div class="after-install">
-<div>
-<h3 id="check-it-worked">Check it worked</h3>
-<p>Each tool prints its name and version.</p>
-{copyable(checks, "the version checks")}
-</div>
-<div>
-<h3 id="update">Update</h3>
-<p>Run the same line with the new tag. Replace <code>X.Y.Z</code> with the version from the <a href="changelog/">changelog</a>.</p>
-<div class="cmd"><pre><code>{html.escape(update, quote=False)}</code></pre></div>
-</div>
-</div>
-</section>
+{install_section(tools, versions, count)}
 
 <section class="band" id="whats-new" aria-labelledby="whats-new-title">
 <h2 id="whats-new-title">What's new</h2>
+{film(entry, root)}
 {render_entry(entry)}
+{parts_block(entry, all_entries, root)}
 {release_link}
 </section>
 
@@ -1266,7 +1403,7 @@ def build_index(pages):
     )
     content = (
         '<h1 id="docs">Docs</h1>\n'
-        '<p class="lead">Études is a set of careful file tools for macOS. Each tool installs '
+        '<p class="lead">Études is a set of careful file tools for macOS and Linux. Each tool installs '
         "and runs on its own. Every move is checked first, and every failure says why.</p>\n"
         f'<h2 id="{tools_id}"><a class="anchor" href="#{tools_id}">Tools</a></h2>\n'
         f'<div class="cards">{cards}</div>\n{shared}'
@@ -1336,6 +1473,17 @@ def split_entry(claim, body):
         usage, says = claim, first[len(claim):]
     lines = [says.strip()] + [line.strip() for line in rest.splitlines()]
     return usage.strip(), [line for line in lines if line]
+
+
+GLOB_WORD = re.compile(r"(?<![^\s(])(\*{1,2}|\?|\[[^\]\s]+\])(?=[\s);,.]|$)")
+
+
+def help_says(line):
+    """One escaped line of a help entry, with glob words (* ? ** [abc]) as code.
+
+    A help line is plain text, so a pattern such as ** would read as stray
+    Markdown on the page; it is code, and is shown as code."""
+    return GLOB_WORD.sub(lambda m: f"<code>{m.group(1)}</code>", esc(line))
 
 
 def claim_matches(claim, first_line):
@@ -1484,7 +1632,7 @@ def build_reference(tool_name, pages):
     def help_block(claim_list):
         order = [e[2] for e in entries]
         rows = sorted(((c, b) for c in claim_list for b in won[c]), key=lambda cb: order.index(cb[1]))
-        cells = "".join(f'<tr><td><code>{" ".join(f"<span>{esc(w)}</span>" for w in usage.split())}</code></td><td>{"<br>".join(esc(line) for line in says)}</td></tr>'
+        cells = "".join(f'<tr><td><code>{" ".join(f"<span>{esc(w)}</span>" for w in usage.split())}</code></td><td>{"<br>".join(help_says(line) for line in says)}</td></tr>'
                         for usage, says in (split_entry(c, b) for c, b in rows))
         return ('<div class="table-wrap"><table class="ref-usage"><thead><tr><th>Usage</th>'
                 f'<th>What the help says</th></tr></thead><tbody>{cells}</tbody></table></div>')
@@ -1611,7 +1759,8 @@ def plain_parts(parts):
 
 def changelog_nav(entries):
     return [("Changelog", [("changelog", "All releases")]
-             + [(f"changelog/{entry_slug(e)}", f"{e['tool']} {e['version']}") for e in entries])]
+             + [(f"changelog/{entry_slug(e)}",
+                 ("\u2003" if e.get("release") else "") + f"{e['tool']} {e['version']}") for e in entries])]
 
 
 def film(entry, root):
@@ -1630,11 +1779,15 @@ def build_entry_page(entry, pages, entries):
     page_dir = f"changelog/{slug}"
     root = rel_dir(page_dir, "")
     links = [f'<a href="../">All releases</a>']
+    if entry.get("release"):
+        links.insert(0, f'<a href="../{esc_attr(entry["release"])}/">Part of '
+                        f'{esc(entry["release"].replace("-", " "))}</a>')
     tag = f'{entry["tool"]}-v{entry["version"]}'
     if (SITE / "releases" / f"{tag}.html").is_file():
         links.append(f'<a href="{root}releases/{tag}.html">Release notes for '
                      f'{esc(entry["tool"])} {esc(entry["version"])}</a>')
     content = (f'{film(entry, root)}\n{render_entry(entry, level=1)}\n'
+               f'{parts_block(entry, entries, root, level=2)}\n'
                f'<p class="entry-more">{" · ".join(links)}</p>')
     return layout(title=f'{entry["tool"]} {entry["version"]}', description=summary(plain_parts(entry["lead"])),
                   page_dir=page_dir, pages=pages, content=content, headings=[], current="changelog",
@@ -1646,6 +1799,9 @@ def build_changelog_index(pages, entries):
     ids.make("changelog")
     items, headings = [], []
     for entry in entries:
+        if entry.get("release"):
+            # Listed under its release, by parts_block.
+            continue
         slug = entry_slug(entry)
         hid = ids.make(slug)
         name = f'{entry["tool"]} {entry["version"]}'
@@ -1654,7 +1810,8 @@ def build_changelog_index(pages, entries):
             f'<p class="entry-meta"><span class="entry-ver">{esc(name)}</span>'
             f'<span class="pill">{esc(entry["label"])}</span>{release_meta(entry)}</p>'
             f'<h2 id="{hid}"><a href="{slug}/">{esc(entry["headline"])}</a></h2>'
-            f'<p class="entry-lead">{rich(entry["lead"])}</p></section>')
+            f'<p class="entry-lead">{rich(entry["lead"])}</p>'
+            f'{parts_block(entry, entries, "../", level=3)}</section>')
         headings.append((2, hid, esc(name)))
     with_entry = {entry_slug(e) for e in entries}
     others = [(tool, version, name) for tool, version, name in release_pages()
@@ -1670,7 +1827,7 @@ def build_changelog_index(pages, entries):
         headings.append((2, rid, "Release notes"))
     content = ('<h1 id="changelog">Changelog</h1>\n'
                '<p class="lead">What changed in each release, shown with real runs of the build before '
-               f'and the build after. Every change is also in <a href="{CHANGELOG_FILE_URL}">CHANGELOG.md</a>.</p>\n'
+               f'and the build after. A tool\'s first release is shown with runs of that build alone. Every change is also in <a href="{CHANGELOG_FILE_URL}">CHANGELOG.md</a>.</p>\n'
                + "\n".join(items) + "\n" + rest)
     return layout(title="Changelog", description="What changed in each Études release, with real before and after runs.",
                   page_dir="changelog", pages=pages, content=content, headings=headings,
@@ -1717,6 +1874,12 @@ def build(out):
             raise BuildError(f"{page_dir}/index.html is both a file in site/ and a built page")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(page_html, encoding="utf-8")
+    # The install script is served from the site, so `curl -fsSL
+    # .../install.sh | sh` reads the copy from the tagged tree Pages built.
+    # check-site.py holds it byte-identical to scripts/install.sh.
+    if (out / INSTALL_SCRIPT).exists():
+        raise BuildError(f"{INSTALL_SCRIPT} is both a file in site/ and scripts/install.sh")
+    shutil.copyfile(ROOT / "scripts" / INSTALL_SCRIPT, out / INSTALL_SCRIPT)
     return pages
 
 

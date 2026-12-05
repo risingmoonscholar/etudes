@@ -6,3 +6,6 @@ license.workspace = true
 
 [dependencies]
 chacha20poly1305 = { version = "0.10", default-features = false, features = ["alloc", "getrandom"] }
+# Workspace-internal and itself dependency-free: only for state_dir(), so the
+# key file and the journals it seals are always looked for in one place.
+etude-core = { path = "../etude-core", version = "0.6.0" }

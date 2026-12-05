@@ -1,0 +1,5 @@
+
+3 of 5 entries in photos match "photos/*.jpg"
+  photos/img3.jpg
+  photos/img2.jpg
+  photos/img1.jpg

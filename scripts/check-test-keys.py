@@ -28,7 +28,12 @@ For every Rust file under crates/*/tests, crates/*/src and crates/*/test-support
      binary, where the helper is not available) may instead set
      ETUDE_JOURNAL_KEY itself in the same statement.
   4. env_remove("ETUDE_JOURNAL_KEY") and env_clear() fail outside a function
-     marked fenced.
+     marked fenced. Exceptions: `apply_fixed_env` in
+     `crates/etude-cli-support/src/system_tool.rs` and `mdls_command` in
+     `crates/etude-core/src/scan.rs` call `env_clear()` to give external
+     system tools (`unzip`, `tar`, `gzip`, `df`, `/usr/bin/mdls`) a fixed
+     environment and prevent caller secrets such as `ETUDE_JOURNAL_KEY` from
+     leaking to them; neither ever spawns a workspace binary.
   5. A function marked with a `// keychain-fenced:` comment directly above it
      is accepted, but it must actually fence: call fenced_tool, or spawn
      sandbox-exec.
@@ -46,6 +51,10 @@ import re
 import sys
 
 HELPER = "crates/etude-cli-support/test-support/test_tool.rs"
+SYSTEM_TOOL_ENV_CLEAR = {
+    ("crates/etude-cli-support/src/system_tool.rs", "apply_fixed_env"),
+    ("crates/etude-core/src/scan.rs", "mdls_command"),
+}
 HELPER_CALL = re.compile(r"\b(?:keyed_tool|with_test_key|fenced_tool)\s*\(")
 FENCE_SPAWN = re.compile(r'\bfenced_tool\s*\(|Command::new\(\s*"(?:/usr/bin/)?sandbox-exec"')
 MARKER = "keychain-fenced:"
@@ -105,8 +114,8 @@ def blank_strings(code, in_string):
 
 
 def functions(bare):
-    """Yield (fn_start, body_start, body_end) for every fn, from string-free code."""
-    for m in re.finditer(r"\bfn\s+\w+", bare):
+    """Yield (name, fn_start, body_start, body_end) for every fn, from string-free code."""
+    for m in re.finditer(r"\bfn\s+(\w+)", bare):
         depth, j = 0, m.end()
         while j < len(bare):
             ch = bare[j]
@@ -130,7 +139,7 @@ def functions(bare):
                 if depth == 0:
                     break
             j += 1
-        yield m.start(), start, j
+        yield m.group(1), m.start(), start, j
 
 
 def marked(text, fn_start):
@@ -206,8 +215,8 @@ def line_of(text, pos):
 
 
 class Function:
-    def __init__(self, bare, start, body_start, body_end):
-        self.bare, self.start, self.lo, self.hi = bare, start, body_start + 1, body_end
+    def __init__(self, bare, name, start, body_start, body_end):
+        self.bare, self.name, self.start, self.lo, self.hi = bare, name, start, body_start + 1, body_end
         self.keyed_vars = set()
         body = bare[self.lo:self.hi]
         for m in re.finditer(r"\bwith_test_key\s*\(\s*&mut\s+(\w+)\s*\)", body):
@@ -327,6 +336,12 @@ def check(root):
             if in_string[m.start()]:
                 continue
             fn = enclosing(m.start())
+            if (
+                m.group(0).startswith("env_clear")
+                and fn is not None
+                and (rel.as_posix(), fn.name) in SYSTEM_TOOL_ENV_CLEAR
+            ):
+                continue
             if fn is None or not marked(text, fn.start):
                 problems.append(f"{rel}:{line_of(text, m.start())}: {m.group(0)} outside a function marked "
                                 f"{MARKER}; a run with no key must be fenced")

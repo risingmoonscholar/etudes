@@ -22,19 +22,21 @@ json_get() {
 W=$(workdir) || exit 1
 W=$(cd "$W" && pwd -P) || exit 1
 cleanup() {
-  chflags -R nouchg "$W" 2>/dev/null || true
+  clear_immutable_tree "$W" 2>/dev/null || true
   rm -rf "$W"
 }
 trap cleanup EXIT
 export ETUDE_STATE_DIR="$W/state"
 export ETUDE_JOURNAL_KEY="$(python3 -c 'import secrets;print(secrets.token_hex(32))')"
 
+require_immutable "$W" "locked items" || exit 0
+
 # --- sweep: a locked file is held, counted, never moved ------------------
 D="$W/Downloads"
 mkdir -p "$D"
 for i in 1 2 3 4; do printf 'doc %s' "$i" >"$D/report-$i.pdf"; done
 printf 'locked' >"$D/locked-report.pdf"
-chflags uchg "$D/locked-report.pdf"
+set_immutable "$D/locked-report.pdf"
 snapshot_tree "$D" "$W/sweep-before.json"
 "$SWEEP" "$D" --since 0 --json >"$W/sweep.json"
 assert_eq 1 "$(json_get "$W/sweep.json" 'd["details"]["skipped"]["locked_skipped"]')" "locked file has its own skip count"
@@ -51,18 +53,22 @@ else
   fail "human summary omitted the locked count"
 fi
 assert_exit 0 "apply organises the unlocked files beside the locked one" -- "$SWEEP" apply "$D" --since 0 --yes
+if [ "$(uname -s)" = Linux ]; then
+  unproven "Finder tags on the locked file after apply" "Finder tags require macOS"
+else
 [ -z "$(xattr -p com.apple.metadata:_kMDItemUserTags "$D/locked-report.pdf" 2>/dev/null)" ] \
   && pass "apply leaves the locked file's tags untouched" || fail "apply changed the locked file's tags"
+fi
 [ -e "$D/locked-report.pdf" ] && pass "the locked file stayed in place" || fail "the locked file moved"
 assert_exit 0 "undo restores the moved files" -- "$SWEEP" undo "$D"
 snapshot_tree "$D" "$W/sweep-after.json"
 assert_snapshot_eq "$W/sweep-before.json" "$W/sweep-after.json" "apply and undo leave the folder as found"
 
 # --- sweep: locked after planning is held at move time -------------------
-chflags nouchg "$D/locked-report.pdf"
+clear_immutable "$D/locked-report.pdf"
 "$SWEEP" "$D" --since 0 --export-plan "$W/plan.bin" --json >"$W/export.json"
 DIGEST=$(json_get "$W/export.json" 'd["details"]["binding"]["plan_digest"]')
-chflags uchg "$D/report-2.pdf"
+set_immutable "$D/report-2.pdf"
 snapshot_tree "$D" "$W/late-before.json"
 "$SWEEP" apply --plan "$W/plan.bin" --plan-digest "$DIGEST" --yes --json >"$W/late.json"
 rc=$?
@@ -70,13 +76,13 @@ assert_eq 2 "$rc" "a plan whose item was locked after export is refused"
 assert_eq plan_stale "$(json_get "$W/late.json" 'd["reason"]["code"]')" "refused as plan_stale"
 snapshot_tree "$D" "$W/late-after.json"
 assert_snapshot_eq "$W/late-before.json" "$W/late-after.json" "nothing moved"
-chflags nouchg "$D/report-2.pdf"
+clear_immutable "$D/report-2.pdf"
 
 # --- sweep: a destination folder locked after planning refuses -----------
 mkdir -p "$D/Documents"
 "$SWEEP" "$D" --since 0 --export-plan "$W/plan2.bin" --json >"$W/export2.json"
 DIGEST2=$(json_get "$W/export2.json" 'd["details"]["binding"]["plan_digest"]')
-chflags uchg "$D/Documents"
+set_immutable "$D/Documents"
 snapshot_tree "$D" "$W/dest-before.json"
 "$SWEEP" apply --plan "$W/plan2.bin" --plan-digest "$DIGEST2" --yes --json >"$W/dest.json"
 rc=$?
@@ -84,13 +90,13 @@ assert_eq 2 "$rc" "a locked destination folder is a refusal"
 assert_eq plan_stale "$(json_get "$W/dest.json" 'd["reason"]["code"]')" "refused as plan_stale"
 snapshot_tree "$D" "$W/dest-after.json"
 assert_snapshot_eq "$W/dest-before.json" "$W/dest-after.json" "nothing moved before the refusal"
-chflags nouchg "$D/Documents"
+clear_immutable "$D/Documents"
 
 # --- stash: the locked item stays and the folder is NOT clear ------------
 S="$W/Desk"
 mkdir -p "$S"
 printf 'a' >"$S/a.txt"; printf 'b' >"$S/b.txt"; printf 'c' >"$S/locked.txt"
-chflags uchg "$S/locked.txt"
+set_immutable "$S/locked.txt"
 "$STASH" "$S" --json >"$W/stash.json"
 rc=$?
 assert_eq 3 "$rc" "stash ends incomplete when it had to leave a locked item"
@@ -105,7 +111,7 @@ assert_exit 0 "stash pop restores the moved items" -- "$STASH" pop "$S"
 O="$W/OnlyLocked"
 mkdir -p "$O"
 printf 'o' >"$O/only.txt"
-chflags uchg "$O/only.txt"
+set_immutable "$O/only.txt"
 "$STASH" "$O" >"$W/only.txt" 2>&1
 rc=$?
 assert_eq 3 "$rc" "stash exits 3 when the only item is locked"
@@ -120,8 +126,14 @@ assert_eq refused "$(json_get "$W/only.json" 'd["status"]')" "nothing moved, so 
 assert_eq 1 "$(json_get "$W/only.json" 'd["details"]["locked_skipped"]')" "the locked item is counted"
 # The printed step finds the item, and clearing the flag lets stash finish.
 STEP=$(sed -n 's/.*See which with: //p' "$W/only.txt" | head -1)
-[ -n "$STEP" ] && assert_eq "$O/only.txt" "$(eval "$STEP")" "the printed find step names the locked item" || fail "locked refusal omitted the find step"
-chflags nouchg "$O/only.txt"
+if [ "$(uname -s)" = Linux ]; then
+  assert_eq "lsattr -R '$O'" "$STEP" "the printed step inspects the locked folder"
+  found=$(eval "$STEP")
+  assert_eq "$O/only.txt" "$(awk '$1 ~ /i/ {print $2}' <<< "$found")" "the printed step identifies the immutable item"
+else
+  [ -n "$STEP" ] && assert_eq "$O/only.txt" "$(eval "$STEP")" "the printed find step names the locked item" || fail "locked refusal omitted the find step"
+fi
+clear_immutable "$O/only.txt"
 assert_exit 0 "stash finishes once the flag is cleared" -- "$STASH" "$O"
 assert_exit 0 "stash pop restores it" -- "$STASH" pop "$O"
 
@@ -129,7 +141,7 @@ assert_exit 0 "stash pop restores it" -- "$STASH" pop "$O"
 R="$W/LockedRoot"
 mkdir -p "$R"
 for i in 1 2 3 4; do printf 'doc %s' "$i" >"$R/report-$i.pdf"; done
-chflags uchg "$R"
+set_immutable "$R"
 "$SWEEP" "$R" --since 0 >"$W/root.txt" 2>&1
 if grep -q 'Not ready to apply' "$W/root.txt" && ! grep -q '^Apply:' "$W/root.txt"; then
   pass "a scan does not offer an apply it knows will refuse"
@@ -143,8 +155,10 @@ snapshot_tree "$R" "$W/root-before.json"
 assert_eq 2 "$?" "sweep apply refuses a locked root"
 "$STASH" "$R" >"$W/root-stash.txt" 2>&1
 assert_eq 2 "$?" "stash refuses a locked root"
+folder_unlock="chflags nouchg on the folder"
+[ "$(uname -s)" != Linux ] || folder_unlock="sudo chattr -i on the folder"
 for f in root-apply root-stash; do
-  if grep -q 'is locked, so nothing can move into or out of it' "$W/$f.txt" && grep -q 'chflags nouchg on the folder' "$W/$f.txt" && [ "$(grep -c 'Nothing was moved' "$W/$f.txt")" = 1 ]; then
+  if grep -q 'is locked, so nothing can move into or out of it' "$W/$f.txt" && grep -q "$folder_unlock" "$W/$f.txt" && [ "$(grep -c 'Nothing was moved' "$W/$f.txt")" = 1 ]; then
     pass "$f names the locked folder and the step"
   else
     fail "$f did not explain the locked folder"
@@ -152,7 +166,7 @@ for f in root-apply root-stash; do
 done
 snapshot_tree "$R" "$W/root-after.json"
 assert_snapshot_eq "$W/root-before.json" "$W/root-after.json" "a locked root moves nothing"
-chflags nouchg "$R"
+clear_immutable "$R"
 # The printed step makes a new plan once the lock is cleared.
 STEP=$(sed -n 's/.*Then plan again with: sweep //p' "$W/root-apply.txt")
 eval "\"\$SWEEP\" $STEP --since 0" >"$W/root-step.txt" 2>&1
@@ -166,7 +180,7 @@ assert_exit 0 "apply works once the flag is cleared" -- "$SWEEP" apply "$R" --si
 
 # --- sweep undo: an item locked after apply gets the move denial's step ---
 G=$(find "$R" -name report-1.pdf)
-chflags uchg "$G"
+set_immutable "$G"
 "$SWEEP" undo "$R" >"$W/undo.txt" 2>&1
 assert_eq 3 "$?" "undo stops at the item locked after apply"
 if grep -q '1 item is locked, and a locked item cannot be moved' "$W/undo.txt"; then
@@ -174,7 +188,7 @@ if grep -q '1 item is locked, and a locked item cannot be moved' "$W/undo.txt"; 
 else
   fail "undo did not explain the lock"
 fi
-chflags nouchg "$G"
+clear_immutable "$G"
 assert_exit 0 "undo finishes once the flag is cleared" -- "$SWEEP" undo "$R"
 [ -e "$R/report-1.pdf" ] && pass "the item is back" || fail "the item did not come back"
 
@@ -182,7 +196,7 @@ assert_exit 0 "undo finishes once the flag is cleared" -- "$SWEEP" undo "$R"
 H="$W/LockedDest"
 mkdir -p "$H/Documents"
 for i in 1 2 3 4; do printf 'doc %s' "$i" >"$H/report-$i.pdf"; done
-chflags uchg "$H/Documents"
+set_immutable "$H/Documents"
 "$SWEEP" "$H" --since 0 >"$W/hold.txt" 2>&1
 assert_eq 1 "$?" "a scan with only a held group has nothing to apply"
 if grep -Eq '4 items are locked or headed for a locked folder, and stay in place|5 items are locked or headed for a locked folder, and stay in place' "$W/hold.txt"; then
@@ -190,7 +204,7 @@ if grep -Eq '4 items are locked or headed for a locked folder, and stay in place
 else
   fail "the held group was not explained"
 fi
-chflags nouchg "$H/Documents"
+clear_immutable "$H/Documents"
 
 for f in "$W"/*.txt "$W"/*.json; do
   if grep -q panicked "$f"; then
@@ -202,20 +216,48 @@ for f in "$W"/*.txt "$W"/*.json; do
 done
 pass "no panic and no internal word in any output"
 
+# --- sweep: a locked project folder still holds sibling assets -----------
+P="$W/LockedProject"
+mkdir -p "$P/scenes"
+printf 'blend' >"$P/scenes/drawing.blend"
+for i in 1 2 3 4 5; do printf 'png %s' "$i" >"$P/photo-$i.png"; done
+"$SWEEP" "$P" --since 0 --json >"$W/proj-unlocked.json"
+assert_eq 1 "$?" "unlocked project folder holds sibling PNGs"
+set_immutable "$P/scenes"
+snapshot_tree "$P" "$W/proj-before.json"
+"$SWEEP" apply "$P" --since 0 --yes --json >"$W/proj-locked.json"
+assert_eq 1 "$?" "locking the project folder still holds sibling PNGs"
+[ ! -e "$P/Images" ] && pass "no Images folder created beside locked project folder" || fail "Images folder created beside locked project folder"
+snapshot_tree "$P" "$W/proj-after.json"
+assert_snapshot_eq "$W/proj-before.json" "$W/proj-after.json" "sibling PNGs stayed in place"
+clear_immutable "$P/scenes"
+
 # --- unpack: extracts beside a locked file without touching it -----------
 python3 -c 'import stat,sys,zipfile; info=zipfile.ZipInfo("note.txt"); info.create_system=3; info.external_attr=(stat.S_IFREG | 0o600) << 16; z=zipfile.ZipFile(sys.argv[1], "w"); z.writestr(info, b"note"); z.close()' "$W/notes.zip"
 U="$W/Unpack"
 mkdir -p "$U"
 printf 'keep' >"$U/locked.txt"
-chflags uchg "$U/locked.txt"
+set_immutable "$U/locked.txt"
 assert_exit 0 "unpack extracts next to a locked file" -- "$UNPACK" "$W/notes.zip" --into "$U/out"
 [ "$(cat "$U/out/note.txt")" = "note" ] && pass "extracted bytes are exact" || fail "extracted bytes differ"
 [ "$(cat "$U/locked.txt")" = "keep" ] && pass "the locked neighbour is untouched" || fail "the locked neighbour changed"
+
+# --- pack and etudes: pack reads beside a locked file; etudes dispatches -
+assert_exit 0 "pack archives a folder holding a locked file" -- "$PACK" "$U" --output "$W/locked-dir.tar.gz"
+[ "$(cat "$U/locked.txt")" = "keep" ] && pass "pack leaves the locked file untouched" || fail "pack changed the locked file"
+set_immutable "$D/locked-report.pdf"
+"$ETUDES" sweep "$D" --since 0 --json >"$W/etudes-sweep.json"
+assert_eq 0 "$?" "etudes sweep scans beside a locked file"
+assert_eq 1 "$(json_get "$W/etudes-sweep.json" 'd["details"]["skipped"]["locked_skipped"]')" "etudes sweep counts the locked file"
+clear_immutable "$D/locked-report.pdf"
 
 # A tags apply must hold locked items as well as a move apply.
 # Tags are read through libc getxattr (macOS Python has no os.getxattr), as
 # 91 does. A missing tag is "none"; any other read error stops the helper,
 # and that is a FAIL, never an empty string compared with an empty string.
+if [ "$(uname -s)" = Linux ]; then
+  unproven "Finder tag apply preserves locked files" "Finder tags require macOS"
+else
 cat > "$W/tagtool.py" <<'PYTAG'
 import ctypes, ctypes.util, errno, json, os, pathlib, plistlib, stat, sys
 
@@ -260,12 +302,12 @@ else:
 PYTAG
 T="$W/tag-locked"; mkdir -p "$T"
 for i in 1 2 3 4; do printf 'tag document %s' "$i" > "$T/report-$i.pdf"; done
-printf 'locked tag document' > "$T/locked.pdf"; chflags uchg "$T/locked.pdf"
+printf 'locked tag document' > "$T/locked.pdf"; set_immutable "$T/locked.pdf"
 # A locked file that already has a tag, so the before/after compare holds a
 # real value: a tag run that rewrites a locked file's tags changes it.
 printf 'locked tagged document' > "$T/locked-tagged.pdf"
 python3 "$W/tagtool.py" set "$T/locked-tagged.pdf" $'Blue\n4' || fail "could not tag the locked-tagged fixture"
-chflags uchg "$T/locked-tagged.pdf"
+set_immutable "$T/locked-tagged.pdf"
 "$SWEEP" "$T" --scheme tags --map pdf=Filed --since 0 --export-plan "$W/tags2.plan" --json > "$W/tag-export.json"
 assert_eq 0 "$?" "export a tags plan"
 TAG_DIGEST=$(json_get "$W/tag-export.json" 'd["details"]["binding"]["plan_digest"]')
@@ -283,6 +325,8 @@ else
   fail "could not read the locked files' tags after the tag apply: $(cat "$W/tagtool.err")"
 fi
 assert_eq '{}' "$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]); print(json.dumps({k: v for k, v in d.items() if k.endswith("/tag-locked/locked.pdf") and v is not None}))' "${LOCKED_TAGS_AFTER:-null}" 2>&1)" "tag apply leaves the locked file untagged"
+
+fi
 
 # Lock a pending item after planning, while the apply is held by its watcher.
 # The watcher stops apply after the first journalled move it sees, and apply
@@ -322,7 +366,7 @@ print(members[-1])
       read -r WATCH_MOVED WATCH_TOTAL WATCH_INDEX <<< "$WITNESS"
       if [ "$WATCH_TOTAL" = "$LATE_N" ] && [ "$WATCH_INDEX" = "$VICTIM_INDEX" ] \
           && ps -o state= -p "$PID" | grep -q T && [ -f "$VICTIM" ]; then
-        chflags uchg "$VICTIM"
+        set_immutable "$VICTIM"
         LOCKED=1
         break
       fi
@@ -339,7 +383,7 @@ print(members[-1])
       fail "trial $trial apply that ran past the watcher exited $RC and left $LEFT of $LATE_N files: $(cat "$W/late-lock.out")"
       break
     fi
-    chflags -R nouchg "$L" 2>/dev/null; rm -rf "$L"
+    clear_immutable_tree "$L" 2>/dev/null; rm -rf "$L"
   done
   if [ "$LOCKED" = 1 ]; then
     pass "pending item locked while apply was confirmed stopped ($WATCH_MOVED/$WATCH_TOTAL moved, victim at $WATCH_INDEX, trial $trial)"
@@ -355,7 +399,7 @@ print(members[-1])
       && pass "apply counts and reports the late-locked item" || fail "apply did not report the late-locked item: $(cat "$W/late-lock.out")"
     VICTIM_NAME=$(basename "$VICTIM" .pdf)
     assert_eq "late payload ${VICTIM_NAME#report-}" "$(cat "$VICTIM" 2>/dev/null)" "late-locked item stays with its bytes"
-    chflags nouchg "$VICTIM"
+    clear_immutable "$VICTIM"
     STEP=$(sed -n 's/^Undo with: sweep //p' "$W/late-lock.out" | head -1)
     if [ -n "$STEP" ]; then
       eval "\"\$SWEEP\" $STEP" >"$W/late-recovery.out" 2>&1

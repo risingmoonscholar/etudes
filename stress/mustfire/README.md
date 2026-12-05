@@ -26,7 +26,7 @@ All 3 checks fail on the suite as it was audited for 0.5.5. The work is done whe
 
 ## How a planted bug works
 
-`run.py` makes a scratch BIN folder. In that folder, `sweep`, `stash` and `unpack` are shims that run `mutant.py`. A call that the planted bug does not target runs the real binary unchanged. A targeted call runs the real binary, then does one wrong thing: it loses a file, changes bytes, hides a line, ignores a signal, or reports the wrong exit or reason code.
+`run.py` makes a scratch BIN folder. In that folder, `sweep`, `stash`, `unpack`, `pack` and `etudes` are shims that run `mutant.py`. The `etudes` shim passes on the name it was started by, so a symlink named `sweep` that points at it still runs sweep through the multi-call binary. A call that the planted bug does not target runs the real binary unchanged. A targeted call runs the real binary, then does one wrong thing: it loses a file, changes bytes, hides a line, ignores a signal, or reports the wrong exit or reason code.
 
 Each case is caught only when its scenario reports FAIL. A pass, an unproven result or a timeout is a miss.
 

@@ -1,0 +1,1 @@
+sweep: --plan applies to `sweep apply` and `sweep propose`, not to a scan.

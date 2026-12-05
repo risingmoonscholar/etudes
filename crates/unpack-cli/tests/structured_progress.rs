@@ -13,11 +13,19 @@ use test_tool::keyed_tool;
 const UNPACK: &str = env!("CARGO_BIN_EXE_unpack");
 
 fn tool(program: &str, args: &[&str], cwd: &Path) {
-    let status = Command::new(program)
-        .args(args)
-        .current_dir(cwd)
-        .status()
-        .unwrap();
+    let status = match Command::new(program).args(args).current_dir(cwd).status() {
+        Ok(status) => status,
+        Err(err)
+            if err.kind() == std::io::ErrorKind::NotFound
+                && (program == "zip" || program == "/usr/bin/zip") =>
+        {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("fixture tool {program} failed to start: {err}"),
+    };
     assert!(status.success(), "{program} {args:?}");
 }
 
@@ -62,7 +70,7 @@ fn every_format_reports_exactly_the_members_it_listed_and_implicit_parents_add_n
         let mut args = vec![flags.to_string(), archive.display().to_string()];
         args.append(&mut names);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
-        tool("/usr/bin/tar", &args, &dir.join("source"));
+        tool("tar", &args, &dir.join("source"));
         let output = dir.join("out");
         let run = unpack(&[
             archive.to_str().unwrap(),
@@ -91,11 +99,7 @@ fn every_format_reports_exactly_the_members_it_listed_and_implicit_parents_add_n
 fn a_zip_counts_its_listed_directories_and_files() {
     let dir = ProbeDir::new("zip");
     tree(&dir, 5);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     let archive = dir.join("a.zip");
     let listed = unpack(&[archive.to_str().unwrap(), "--list", "--progress-json"]);
     // 5 files, plus deep/, deep/er/ and three numbered folders.
@@ -364,16 +368,15 @@ fn a_bare_gzip_is_one_member_and_not_complete_while_it_is_still_being_written() 
 fn stdout_and_the_result_keep_their_shape_with_the_flag() {
     let dir = ProbeDir::new("clean");
     tree(&dir, 3);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     let archive = dir.join("a.zip");
     let plain = |flag: &[&str], out: &str| {
         let mut args = vec![archive.to_str().unwrap().to_string()];
         args.push("--into".into());
         args.push(dir.join(out).display().to_string());
+        // An undo record has a new id in every run, and that id is printed.
+        // These runs keep none, so only the flag differs between them.
+        args.push("--no-journal".into());
         args.extend(flag.iter().map(|s| s.to_string()));
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         unpack(&args)
@@ -469,11 +472,7 @@ fn an_unknown_option_names_the_progress_flag_among_the_ones_that_work() {
 fn a_destination_that_exists_is_found_after_work_began_so_it_ends_in_error() {
     let dir = ProbeDir::new("destination-exists");
     tree(&dir, 1);
-    tool(
-        "/usr/bin/zip",
-        &["-qr", "../a.zip", "deep"],
-        &dir.join("source"),
-    );
+    tool("zip", &["-qr", "../a.zip", "deep"], &dir.join("source"));
     std::fs::create_dir(dir.join("out")).unwrap();
     let run = unpack(&[
         dir.join("a.zip").to_str().unwrap(),
@@ -549,19 +548,31 @@ fn slow_zip(dir: &ProbeDir, members: usize) -> std::path::PathBuf {
         std::fs::write(source.join(&name), &chunk).unwrap();
         names.push(name);
     }
-    let mut command = Command::new("/usr/bin/zip");
+    let mut command = Command::new("zip");
     command
         .args(["-0", "-q", "../a.zip"])
         .args(&names)
         .current_dir(&source);
-    assert!(command.status().unwrap().success());
+    let status = match command.status() {
+        Ok(status) => status,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            panic!(
+                "zip test fixture requires `zip` — install zip \
+                 (for example: apt install zip, apk add zip, or dnf install zip)"
+            );
+        }
+        Err(err) => panic!("zip fixture failed to start: {err}"),
+    };
+    assert!(status.success());
     dir.join("a.zip")
 }
 
 /// Run until a record shows extraction under way, then signal, and return every
-/// line unpack wrote plus how many complete members staging held at that moment.
-fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usize, Option<i32>) {
+/// line unpack wrote and its exit code.
+fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, Option<i32>) {
+    use std::os::unix::process::CommandExt;
     let mut child = keyed_tool(UNPACK)
+        .process_group(0)
         .args([
             archive.to_str().unwrap(),
             "--into",
@@ -575,16 +586,28 @@ fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usiz
     let mut reader = BufReader::new(child.stderr.take().unwrap());
     let mut lines = Vec::new();
     let mut line = String::new();
-    let mut complete = None;
     while reader.read_line(&mut line).unwrap() > 0 {
         let seen = line.trim_end().to_string();
         line.clear();
-        let under_way = seen.contains("\"phase\":\"planning\"") && !seen.contains("\"planned\":0");
+        let under_way =
+            seen.contains("\"phase\":\"advancing\"") && !seen.contains("\"completed\":0,");
         lines.push(seen);
         if under_way {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            complete = Some(whole_members(dir));
-            tool("/bin/kill", &[signal, &child.id().to_string()], &dir.0);
+            // For SIGKILL, stop the extractor with the reporter so the
+            // staging tree witnesses the last record and no writer survives.
+            // SIGTERM goes to unpack alone to exercise its graceful cleanup.
+            // https://man7.org/linux/man-pages/man2/kill.2.html
+            if signal == "-KILL" {
+                unsafe extern "C" {
+                    fn kill(pid: i32, signal: i32) -> i32;
+                }
+                // SAFETY: process_group(0) gave this child its own group.
+                // SIGKILL is 9 in Darwin sys/signal.h and Linux signal(7).
+                // https://man7.org/linux/man-pages/man7/signal.7.html
+                assert_eq!(unsafe { kill(-(child.id() as i32), 9) }, 0);
+            } else {
+                tool("/bin/kill", &[signal, &child.id().to_string()], &dir.0);
+            }
             break;
         }
     }
@@ -592,32 +615,27 @@ fn interrupt(dir: &ProbeDir, archive: &Path, signal: &str) -> (Vec<String>, usiz
     std::io::Read::read_to_string(&mut reader, &mut rest).unwrap();
     lines.extend(rest.lines().map(str::to_string));
     let status = child.wait().unwrap();
-    (lines, complete.expect("extraction started"), status.code())
+    (lines, status.code())
 }
 
 fn whole_members(dir: &ProbeDir) -> usize {
-    let Some(staging) = std::fs::read_dir(&dir.0)
+    let staging = std::fs::read_dir(&dir.0)
         .unwrap()
-        .filter_map(Result::ok)
-        .find(|entry| entry.file_name().to_string_lossy().contains(".partial"))
-    else {
-        return usize::MAX;
-    };
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name().to_string_lossy().ends_with(".partial"))
+        .expect("killed during extraction");
     std::fs::read_dir(staging.path())
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter(|entry| entry.metadata().is_ok_and(|m| m.len() == 1024 * 1024))
-                .count()
-        })
-        .unwrap_or(0)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.metadata().unwrap().len() == 1024 * 1024)
+        .count()
 }
 
 #[test]
 fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
     let dir = ProbeDir::new("kill");
     let archive = slow_zip(&dir, 300);
-    let (lines, whole, code) = interrupt(&dir, &archive, "-KILL");
+    let (lines, code) = interrupt(&dir, &archive, "-KILL");
     assert_eq!(code, None, "killed by signal");
     witness(
         "extract",
@@ -629,7 +647,9 @@ fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
             ..Default::default()
         },
     );
-    // Any record already written describes members complete by then.
+    // Count after the reporter has exited. It could emit another valid
+    // record between a pre-signal count and delivery of the signal.
+    let whole = whole_members(&dir);
     for row in &lines {
         if let Some(found) = row.split("\"completed\":").nth(1) {
             let completed: usize = found.split(',').next().unwrap().parse().unwrap();
@@ -643,7 +663,7 @@ fn a_sigkill_leaves_whole_records_no_terminal_and_no_overstatement() {
 fn a_sigterm_ends_in_an_error_with_the_last_observed_count() {
     let dir = ProbeDir::new("term");
     let archive = slow_zip(&dir, 300);
-    let (lines, _, code) = interrupt(&dir, &archive, "-TERM");
+    let (lines, code) = interrupt(&dir, &archive, "-TERM");
     assert_eq!(code, Some(2));
     witness(
         "extract",

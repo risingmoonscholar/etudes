@@ -305,7 +305,7 @@ class EntryTest(unittest.TestCase):
         # that publishes must have them, or a "not tagged yet" footer would go
         # out on the release.
         text = (ROOT / ".github/workflows/pages.yml").read_text()
-        checkout = text.index("uses: actions/checkout@v4")
+        checkout = text.index("uses: actions/checkout@")
         check = text.index("python3 scripts/check-site.py --dir _site")
         self.assertLess(checkout, check)
         step = text[checkout:text.index("- name:", checkout)]
@@ -315,9 +315,11 @@ class EntryTest(unittest.TestCase):
         build = load_build()
         entry = build.latest_entry()
         page = build.render_entry(entry)
-        for side in ("before", "after"):
+        # An introduction, a tool's first release, has only the after side.
+        sides = ("after",) if entry.get("intro") else ("before", "after")
+        for side in sides:
             for run in entry[side]["runs"]:
-                self.assertIn(run["command"], page)
+                self.assertIn(build.html.escape(run["command"], quote=False), page)
                 for line in run["output"]:
                     self.assertIn(build.html.escape(line, quote=False), page)
                 self.assertIn(f"exit {run['exit']}", page)
@@ -504,6 +506,12 @@ class ReleaseStateTest(unittest.TestCase):
     def commit_on(self, base, path, text):
         """A commit on BASE that changes PATH; HEAD goes back where it was."""
         head = self.git("rev-parse", "HEAD")
+        # setUpClass left the manifest edited and uncommitted. When this
+        # checkout's version differs from the entry's, that edit would stop the
+        # checkout below, so it is taken off here and put back at the end.
+        manifest = self.clone / "crates/sweep-cli/Cargo.toml"
+        pinned = manifest.read_text()
+        self.git("checkout", "--", "crates/sweep-cli/Cargo.toml")
         self.git("checkout", "--quiet", "--detach", base)
         (self.clone / path).parent.mkdir(parents=True, exist_ok=True)
         with open(self.clone / path, "a") as f:
@@ -512,6 +520,7 @@ class ReleaseStateTest(unittest.TestCase):
         self.git("commit", "--quiet", "-m", "change")
         rev = self.git("rev-parse", "HEAD")
         self.git("checkout", "--quiet", "--detach", head)
+        manifest.write_text(pinned)
         return rev
 
     def test_lightweight_tag_shows_tagged_without_a_date(self):
@@ -765,6 +774,44 @@ class ReleaseRunsTest(unittest.TestCase):
         self.assertEqual(fields, [{"path": "clear", "present": False, "value": None},
                                   {"path": "details.clear", "present": True, "value": False}])
 
+    def test_json_fields_read_a_key_from_each_item_of_a_list(self):
+        text = '{"result": {"tools": [{"name": "a"}, {"name": "b"}], "one": {"name": "c"}}}\n'
+        fields = self.runs.json_fields(text, ["result.tools[].name", "result.one[].name",
+                                              "result.tools[].size"], "x")
+        self.assertEqual([(f["present"], f["value"]) for f in fields],
+                         [(True, ["a", "b"]), (False, None), (False, None)])
+
+    def test_json_field_comment_names_a_reply_that_is_not_json_flag_output(self):
+        build = load_build()
+        field = {"path": "result.tools[].name", "present": True, "value": ["a"]}
+        self.assertIn("# JSON reply result.tools[].name: [&quot;a&quot;]".replace("&quot;", '"'),
+                      build.json_field(field, "etudes mcp < tools-list.jsonl"))
+        self.assertIn("# --json clear", build.json_field({"path": "clear", "present": True, "value": 1},
+                                                         "stash notes --json"))
+
+    def test_stdin_redirect_takes_only_a_file_the_setup_made(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = self.runs.Scratch(Path(tmp), "after", "0" * 64)
+            (scratch.work / "req.jsonl").write_text("{}\n")
+            (Path(tmp) / "outside.jsonl").write_text("{}\n")
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            for command in ("etudes mcp < missing.jsonl", "etudes mcp < ../../outside.jsonl",
+                            "etudes mcp < /etc/hosts", "etudes mcp < req.jsonl --flag"):
+                with self.assertRaises(self.runs.RunError, msg=command):
+                    scratch.run("etudes", "/bin/false", command, logs, "x.txt")
+
+    @unittest.skipUnless(Path("/usr/bin/sandbox-exec").exists(), "needs sandbox-exec (macOS)")
+    def test_stdin_redirect_feeds_the_file_and_the_log_keeps_the_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            scratch = self.runs.Scratch(Path(tmp), "after", "0" * 64)
+            (scratch.work / "req.jsonl").write_text('{"id": 1}\n')
+            logs = Path(tmp) / "logs"
+            logs.mkdir()
+            run = scratch.run("cat", "/bin/cat", "cat < req.jsonl", logs, "x.txt")
+            self.assertEqual((run["command"], run["exit"]), ("cat < req.jsonl", 0))
+            self.assertEqual((logs / "x.txt").read_text(), '{"id": 1}\n')
+
     def test_runs_note_says_shortened_only_when_a_line_was_cut(self):
         record = json.loads((ROOT / "site/changelog/logs/sweep-0.5.5/record.json").read_text())
         fixture = json.loads((ROOT / "site/changelog/sweep-0.5.5.fixture").read_text())
@@ -778,6 +825,98 @@ class ReleaseRunsTest(unittest.TestCase):
         fixture["next"]["show"] = every_line("next.txt")
         entry = self.runs.entry_from_record(record, fixture, {}, lambda n: (logs / n).read_text())
         self.assertNotIn("shortened", entry["runs_note"])
+
+
+    def test_an_introduction_has_one_side_and_says_so(self):
+        fixture = self.runs.load_fixture(ROOT / "site/changelog/pack-0.6.0.fixture")
+        self.assertEqual(self.runs.sides_of(fixture), ("after",))
+        logs = ROOT / "site/changelog/logs/pack-0.6.0"
+        record = json.loads((logs / "record.json").read_text())
+        entry = self.runs.entry_from_record(record, fixture, {}, lambda n: (logs / n).read_text())
+        self.assertIs(entry["intro"], True)
+        self.assertNotIn("before", entry)
+        self.assertEqual(list(entry["builds"]), ["after"])
+        self.assertTrue(entry["runs_note"].startswith("The commands ran on a fresh copy"))
+        build = load_build()
+        committed = json.loads((ROOT / "site/changelog/pack-0.6.0.json").read_text())
+        page = build.render_entry(committed)
+        self.assertIn("First release", page)
+        self.assertNotIn(">Before<", page)
+        self.assertIn("real runs of one build", build.footer(committed))
+
+    def test_a_fixture_must_name_exactly_its_sides(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.fixture"
+            fixture = json.loads((ROOT / "site/changelog/pack-0.6.0.fixture").read_text())
+            fixture["runs"][0]["show"]["before"] = ["."]
+            path.write_text(json.dumps(fixture))
+            with self.assertRaises(self.runs.RunError):
+                self.runs.load_fixture(path)
+            fixture = json.loads((ROOT / "site/changelog/sweep-0.5.5.fixture").read_text())
+            del fixture["result"]["before"]
+            path.write_text(json.dumps(fixture))
+            with self.assertRaises(self.runs.RunError):
+                self.runs.load_fixture(path)
+
+    def test_a_captured_value_changes_the_runs_digest_only_where_used(self):
+        fixture = json.loads((ROOT / "site/changelog/sweep-0.6.0.fixture").read_text())
+        digest = self.runs.runs_digest(fixture)
+        fixture["runs"][0]["capture"]["plan-id"] = "(x)"
+        self.assertNotEqual(self.runs.runs_digest(fixture), digest)
+
+
+class ReleasePartsTest(unittest.TestCase):
+    """A release's parts are listed under it and never lead What's new."""
+
+    def test_parts_follow_their_release_and_never_lead(self):
+        build = load_build()
+        entries = build.changelog_entries()
+        first = entries[0]
+        self.assertNotIn("release", first)
+        parts = build.parts(first, entries)
+        if not parts:
+            self.skipTest("the newest release has no parts")
+        n = len(parts)
+        self.assertEqual(entries[1:1 + n], parts)
+        self.assertEqual([p["tool"] for p in parts], sorted(p["tool"] for p in parts))
+        block = build.parts_block(first, entries, "./")
+        for part in parts:
+            self.assertIn(build.html.escape(part["headline"], quote=False), block)
+            self.assertIn(f'changelog/{build.entry_slug(part)}/', block)
+
+    def test_a_part_of_a_missing_release_stops_the_build(self):
+        build = load_build()
+        entry = json.loads((ROOT / "site/changelog/sweep-0.6.0.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "changelog"
+            folder.mkdir()
+            entry["release"] = "etudes-9.9.9"
+            (folder / "sweep-0.6.0.json").write_text(json.dumps(entry))
+            old = build.SITE
+            build.SITE = Path(tmp)
+            try:
+                with self.assertRaises(build.BuildError) as caught:
+                    build.changelog_entries()
+            finally:
+                build.SITE = old
+        self.assertIn("etudes-9.9.9", str(caught.exception))
+
+    def test_the_film_page_takes_every_line_from_the_entries(self):
+        spec = importlib.util.spec_from_file_location("release_film", ROOT / "scripts/release-film.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        release = json.loads((ROOT / "site/changelog/etudes-0.6.0.json").read_text())
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(mod.main(["release-film.py", "etudes-0.6.0", tmp]), 0)
+            page = (Path(tmp) / "film.html").read_text()
+        data = json.loads(page.split("const D = ", 1)[1].split(";\nconst esc", 1)[0])
+        runs = release["after"]["runs"] + [release["next"]]
+        self.assertEqual([r["output"] for r in data["runs"]], [r["output"] for r in runs])
+        self.assertEqual([r["caption"] for r in data["runs"]], release["film"]["captions"])
+        for part in data["parts"]:
+            entry = json.loads((ROOT / f"site/changelog/{part['tool']}-{part['version']}.json").read_text())
+            self.assertEqual([r["output"] for r in part["after"]["runs"]],
+                             [r["output"] for r in entry["after"]["runs"]])
 
 
 class ConverterTest(unittest.TestCase):

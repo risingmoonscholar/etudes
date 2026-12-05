@@ -1,6 +1,6 @@
 [package]
 name = "sweep-cli"
-version = "0.5.5"
+version = "0.6.0"
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -8,6 +8,13 @@ description = "Groups a folder's obvious files by name signal, and refuses to mo
 readme = "../../README.md"
 keywords = ["cli", "files", "organise", "privacy", "macos"]
 categories = ["command-line-utilities", "filesystem"]
+
+# The code lives in the library so the standalone `sweep` binary and the
+# `etudes` multi-call binary run the same thing. Doc comments here are prose
+# written for a binary crate, never compiled as examples.
+[lib]
+path = "src/lib.rs"
+doctest = false
 
 [[bin]]
 name = "sweep"
@@ -17,10 +24,10 @@ path = "src/main.rs"
 # a tool whose selling point is a readable dependency tree, and sweep's grammar
 # is four verbs.
 [dependencies]
-etude-core = { path = "../etude-core", version = "0.5.2" }
-etude-cli-support = { path = "../etude-cli-support", version = "0.5.1" }
-etude-keep = { path = "../etude-keep", version = "0.5.1" }
-etude-read = { path = "../etude-read", version = "0.5.1" }
+etude-core = { path = "../etude-core", version = "0.6.0" }
+etude-cli-support = { path = "../etude-cli-support", version = "0.6.0" }
+etude-keep = { path = "../etude-keep", version = "0.6.0" }
+etude-read = { path = "../etude-read", version = "0.6.0" }
 
 [dev-dependencies]
-fixtures = { path = "../fixtures", version = "0.5.1" }
+fixtures = { path = "../fixtures", version = "0.6.0" }

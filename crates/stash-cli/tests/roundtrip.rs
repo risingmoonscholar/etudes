@@ -129,6 +129,13 @@ fn the_folder_is_actually_empty_afterwards() {
 fn everything_comes_back_including_directories_and_symlinks() {
     let _g = lock();
     let root = setup("roundtrip");
+    std::os::unix::fs::symlink("absent", root.join("dangling-link")).unwrap();
+    let relative_target = Path::new("..")
+        .join(root.file_name().unwrap())
+        .join("link-target.txt");
+    fs::write(root.join("link-target.txt"), b"target").unwrap();
+    std::os::unix::fs::symlink(&relative_target, root.join("relative-link")).unwrap();
+    assert_eq!(fs::read(root.join("relative-link")).unwrap(), b"target");
     let (plan, count) = stash_plan(&root);
     let before: Vec<PathBuf> = plan.groups[0].members.clone();
 
@@ -150,6 +157,14 @@ fn everything_comes_back_including_directories_and_symlinks() {
             p.display()
         );
     }
+    assert_eq!(
+        fs::read_link(root.join("dangling-link")).unwrap(),
+        Path::new("absent")
+    );
+    assert_eq!(
+        fs::read_link(root.join("relative-link")).unwrap(),
+        relative_target
+    );
     cleanup(&root);
 }
 

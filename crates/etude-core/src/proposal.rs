@@ -9,12 +9,19 @@
 //! too-recent file, a download in flight, a file in a project folder, a
 //! symlink or a hidden entry is not in it, so there is no id to name.
 //!
+//! A decision names a folder in one of two modes. `require_existing` needs the
+//! folder to be there now, as the plan observed it. `allow_create` also
+//! accepts a folder that is not there yet: apply then creates it, the journal
+//! records it, and undo removes it again when it is empty. Either way the
+//! folder is one plain visible name directly under the plan root, and a file
+//! or link holding that name refuses the proposal.
+//!
 //! Nothing here reads file contents. Nothing here moves a file: the output is
 //! a plan, applied by the ordinary `sweep apply --plan`.
 
 use crate::Untouched;
 use crate::json as j;
-use crate::plan::{BoundPlan, Group, Signal};
+use crate::plan::{BoundPlan, Group, MemoryRule, Signal};
 use crate::scan::TreeSnapshot;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -39,6 +46,12 @@ pub struct EligibleItem {
 }
 
 impl EligibleItem {
+    /// Where the file is. Never part of [`Self::json`]: a proposer outside
+    /// this process is told a name, not a location.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     pub fn json(&self) -> String {
         j::obj(&[
             ("id", j::str(&self.id)),
@@ -128,11 +141,93 @@ pub struct Proposed {
     pub plan: BoundPlan,
     pub moves: usize,
     pub skipped: usize,
+    /// Folders the proposal names that are not there yet (`allow_create`).
+    /// Apply creates each one for the first file that moves into it.
+    pub created_folders: Vec<String>,
+    /// Every explicit decision, as (file name, the plan's own group, where
+    /// the decision puts it). `None` as the last value is a skip.
+    decided: Vec<(String, Option<String>, Option<String>)>,
+}
+
+impl Proposed {
+    /// The saved preferences this proposal teaches: one rule for each
+    /// explicit decision that differs from what the plan itself would have
+    /// done, and nothing for a decision that agrees with it or for an item
+    /// the proposal left to `rest`.
+    ///
+    /// Deterministic. When every decided file with an extension was decided
+    /// the same way, one rule covers the extension. When decisions for an
+    /// extension disagree, each overriding file gets its own rule, matched by
+    /// extension and its whole name before the extension. A file with no
+    /// extension is matched by its whole name.
+    pub fn preference_rules(&self) -> Vec<MemoryRule> {
+        preference_rules(&self.decided)
+    }
+}
+
+fn split_name(name: &str) -> (String, Option<String>) {
+    let lower = name.to_lowercase();
+    match lower.rfind('.') {
+        Some(at) if at > 0 && at + 1 < lower.len() => {
+            (lower[..at].to_owned(), Some(lower[at + 1..].to_owned()))
+        }
+        _ => (lower, None),
+    }
+}
+
+fn preference_rules(decided: &[(String, Option<String>, Option<String>)]) -> Vec<MemoryRule> {
+    use std::collections::BTreeMap;
+    // Every decided outcome per extension, overrides or not.
+    let mut outcomes: BTreeMap<String, HashSet<Option<String>>> = BTreeMap::new();
+    for (name, _, outcome) in decided {
+        if let (_, Some(ext)) = split_name(name) {
+            outcomes.entry(ext).or_default().insert(outcome.clone());
+        }
+    }
+    let mut rules: Vec<MemoryRule> = Vec::new();
+    for (name, default, outcome) in decided {
+        let overrides = match outcome {
+            Some(folder) => default.as_deref() != Some(folder.as_str()),
+            None => default.is_some(),
+        };
+        if !overrides {
+            continue;
+        }
+        let (stem, ext) = split_name(name);
+        let rule = match &ext {
+            Some(ext) if outcomes.get(ext).is_some_and(|set| set.len() == 1) => MemoryRule {
+                extension: Some(ext.clone()),
+                name_contains: None,
+                folder: outcome.clone(),
+            },
+            Some(ext) => MemoryRule {
+                extension: Some(ext.clone()),
+                name_contains: Some(stem),
+                folder: outcome.clone(),
+            },
+            None => MemoryRule {
+                extension: None,
+                name_contains: Some(stem),
+                folder: outcome.clone(),
+            },
+        };
+        if !rules.contains(&rule) {
+            rules.push(rule);
+        }
+    }
+    rules.sort();
+    rules
 }
 
 enum Decision {
-    Skip { item: String },
-    Move { item: String, folder: String },
+    Skip {
+        item: String,
+    },
+    Move {
+        item: String,
+        folder: String,
+        create: bool,
+    },
 }
 
 struct Parsed {
@@ -170,6 +265,8 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
     let mut taken: HashSet<(String, String)> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
     let mut by_folder: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut created_folders: Vec<String> = Vec::new();
+    let mut decided: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut skipped = 0usize;
     for decision in &parsed.decisions {
         let item = match decision {
@@ -189,15 +286,38 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
                 crate::shown_text(item)
             )));
         }
-        let Decision::Move { folder, .. } = decision else {
+        let Decision::Move { folder, create, .. } = decision else {
             skipped += 1;
+            decided.push((items[index].name.clone(), items[index].group.clone(), None));
             continue;
         };
         check_folder_name(folder)?;
         if checked_folders.insert(folder.clone()) {
-            check_folder_exists(plan, &root, folder)?;
+            match check_folder_exists(plan, &root, folder) {
+                Ok(()) => {}
+                Err(Refusal::FolderMissing(_))
+                    if *create
+                        && plan
+                            .observed_directory_identity(&root.join(folder))
+                            .is_none() =>
+                {
+                    created_folders.push(folder.clone());
+                }
+                Err(Refusal::FolderMissing(_)) if *create => {
+                    return Err(Refusal::PlanStale(format!(
+                        "folder {} was in the plan's observation and is gone; export a fresh plan",
+                        crate::shown_text(folder)
+                    )));
+                }
+                Err(other) => return Err(other),
+            }
         }
         let entry = &items[index];
+        decided.push((
+            entry.name.clone(),
+            entry.group.clone(),
+            Some(folder.clone()),
+        ));
         let target = root.join(folder).join(&entry.name);
         if std::fs::symlink_metadata(&target).is_ok() {
             return Err(Refusal::DestinationExists(format!(
@@ -278,6 +398,8 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
         plan: bound,
         moves,
         skipped,
+        created_folders,
+        decided,
     })
 }
 
@@ -318,7 +440,7 @@ fn check_folder_exists(plan: &BoundPlan, root: &Path, folder: &str) -> Result<()
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(Refusal::FolderMissing(format!(
-                "folder {} does not exist; this proposal never creates one",
+                "folder {} does not exist; mode \"require_existing\" never creates one (use \"allow_create\")",
                 crate::shown_text(folder)
             )));
         }
@@ -446,12 +568,16 @@ fn decision(value: Json, number: usize) -> Result<Decision, Refusal> {
     match (folder, mode, skip) {
         (None, None, Some(Json::Bool(true))) => Ok(Decision::Skip { item }),
         (Some(Json::String(folder)), Some(Json::String(mode)), None)
-            if mode == "require_existing" =>
+            if mode == "require_existing" || mode == "allow_create" =>
         {
-            Ok(Decision::Move { item, folder })
+            Ok(Decision::Move {
+                item,
+                folder,
+                create: mode == "allow_create",
+            })
         }
         _ => Err(invalid(format!(
-            "decision {number} (item {item}): a decision is either {{item, skip: true}} or {{item, folder, mode: \"require_existing\"}}"
+            "decision {number} (item {item}): a decision is either {{item, skip: true}} or {{item, folder, mode: \"require_existing\" or \"allow_create\"}}"
         ))),
     }
 }

@@ -106,22 +106,32 @@ assert_exit 0 "unpack publishes the synthetic alias target" -- "$UNPACK" "$W/ima
 A="$W/Aliases"
 mkdir -p "$A"
 python3 - "$W/extracted/picture.jpg" "$A" <<'PY'
-import pathlib, subprocess, sys
+import os, pathlib, subprocess, sys
 target, tree = map(pathlib.Path, sys.argv[1:])
 alias = tree / "image-alias.jpg"
 alias.write_bytes(b"synthetic opaque alias")
 flags = bytearray(32)
 flags[8:10] = (0x8000).to_bytes(2, "big")
-subprocess.run(["xattr", "-wx", "com.apple.FinderInfo", flags.hex(), str(alias)],
-               stdin=subprocess.DEVNULL, check=True)
+if sys.platform == "linux":
+    os.setxattr(alias, "user.com.apple.FinderInfo", flags)
+else:
+    subprocess.run(["xattr", "-wx", "com.apple.FinderInfo", flags.hex(), str(alias)],
+                   stdin=subprocess.DEVNULL, check=True)
 for i in range(3):
     (tree / f"ordinary-{i}.jpg").write_bytes(b"ordinary fixture")
 (tree / "image-link.jpg").symlink_to(target)
 PY
+[ "$?" = 0 ] || { fail "could not build the alias fixture"; exit 1; }
 echo "    note     " "a real Finder-created alias is skipped" "fixture writes FinderInfo directly; desktop automation is not run"
 snapshot_tree "$A" "$W/aliases-before.json"
 snapshot_tree "$W/extracted" "$W/target-before.json"
 "$SWEEP" "$A" --json >"$W/aliases.json"
+if [ "$(uname -s)" = Linux ]; then
+  unproven "Finder alias flag and its human skip count" "FinderInfo is macOS metadata"
+  assert_eq 0 "$(json_get "$W/aliases.json" 'd["details"]["skipped"]["aliases_skipped"]')" "a Linux user xattr does not mark a Finder alias"
+  assert_eq 1 "$(json_get "$W/aliases.json" 'd["details"]["skipped"]["symlinks"]')" "the symlink is counted separately"
+  assert_eq 4 "$(json_get "$W/aliases.json" 'd["details"]["scanned"]')" "all four regular images are candidates"
+else
 assert_eq 1 "$(json_get "$W/aliases.json" 'd["details"]["skipped"]["aliases_skipped"]')" "Finder alias has its own skip count"
 assert_eq 1 "$(json_get "$W/aliases.json" 'd["details"]["skipped"]["symlinks"]')" "symlink count stays separate"
 assert_eq 3 "$(json_get "$W/aliases.json" 'd["details"]["scanned"]')" "only ordinary images become candidates"
@@ -131,7 +141,11 @@ if grep -q '1 Finder alias skipped by flag' "$W/aliases-human.txt"; then
 else
   fail "human summary omitted the Finder alias count"
 fi
+fi
 assert_exit 0 "apply organises ordinary images beside the alias" -- "$SWEEP" apply "$A" --yes
+if [ "$(uname -s)" = Linux ]; then
+  assert_eq "synthetic opaque alias" "$(cat "$A/Images/image-alias.jpg")" "apply moved the regular image carrying the user xattr"
+fi
 assert_exit 0 "undo restores those images" -- "$SWEEP" undo "$A"
 snapshot_tree "$A" "$W/aliases-after.json"
 snapshot_tree "$W/extracted" "$W/target-after.json"

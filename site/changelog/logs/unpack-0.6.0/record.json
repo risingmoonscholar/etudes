@@ -1,0 +1,113 @@
+{
+  "tool": "unpack",
+  "version": "0.6.0",
+  "fixture": "unpack-0.6.0.fixture",
+  "runs_sha256": "d164b092e3f50763ab418d62faa68b947355e2d7dbb9bf6e03f52c9bc70659f7",
+  "env": [
+    "PATH=<scratch>/bin:/usr/bin:/bin:/usr/sbin:/sbin (bin holds a security that only refuses)",
+    "HOME=<scratch>/home",
+    "ETUDE_STATE_DIR=<scratch>/state",
+    "ETUDE_JOURNAL_KEY=<64 random hex, not recorded>",
+    "TMPDIR=<scratch>/tmp/",
+    "LANG=en_US.UTF-8",
+    "stdin closed",
+    "sandbox-exec: no file writes outside the scratch folder, no exec of /usr/bin/security"
+  ],
+  "logs": "each log is the command's output with the scratch folder's path written as <scratch>",
+  "builds": {
+    "before": {
+      "ref": "unpack-v0.5.5",
+      "rev": "2d03e576cbeb2af99f2687cf5d27e2d6533b662a",
+      "commit": "2d03e57",
+      "tag": "unpack-v0.5.5",
+      "build": "cargo build --release --locked -p unpack-cli",
+      "version_output": "unpack 0.5.5",
+      "sha256": "f3e8f24e3c975f3279678809c6ea0aad35138007fc15da17fc81d4387fcde150"
+    },
+    "after": {
+      "ref": "HEAD",
+      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
+      "commit": "c482622",
+      "tag": null,
+      "build": "cargo build --release --locked -p unpack-cli",
+      "version_output": "unpack 0.6.0",
+      "sha256": "c8b5ff7e6bef6acc9c5039539c0b52fa583fde29a864e6711d1b7192054632d7"
+    }
+  },
+  "sides": {
+    "before": {
+      "listing_before": [
+        "photos.zip"
+      ],
+      "runs": [
+        {
+          "command": "unpack photos.zip",
+          "exit": 0,
+          "log": "before-1.txt",
+          "sha256": "23d13d1815c7a84b9ca2f547fc67f89c474e5e6ffb55f051351631b61c98cb5e"
+        },
+        {
+          "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
+          "exit": 2,
+          "log": "before-2.txt",
+          "sha256": "3a8fe2166bfdf098aafac8fc66b1aab527dea84e542a36822a5f37d135820681"
+        }
+      ],
+      "result_files": [
+        "img1.jpg",
+        "img2.jpg",
+        "img3.jpg",
+        "notes.txt"
+      ],
+      "listing_after": [
+        "photos.zip",
+        "photos/",
+        "photos/img1.jpg",
+        "photos/img2.jpg",
+        "photos/img3.jpg",
+        "photos/notes.txt"
+      ]
+    },
+    "after": {
+      "listing_before": [
+        "photos.zip"
+      ],
+      "runs": [
+        {
+          "command": "unpack photos.zip",
+          "exit": 0,
+          "log": "after-1.txt",
+          "sha256": "d40da0063c627e5170bd527657faa916af7052a12d8e757cc6f8d3aa31b38e44"
+        },
+        {
+          "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
+          "exit": 0,
+          "log": "after-2.txt",
+          "sha256": "cc5438667a9f43d134736f5a6bff394f502daea74169ff9b4712e69fce2eafb5"
+        }
+      ],
+      "result_files": [
+        "img1.jpg",
+        "img2.jpg",
+        "img3.jpg",
+        "notes.txt"
+      ],
+      "listing_after": [
+        "notes-only/",
+        "notes-only/notes.txt",
+        "photos.zip",
+        "photos/",
+        "photos/img1.jpg",
+        "photos/img2.jpg",
+        "photos/img3.jpg",
+        "photos/notes.txt"
+      ]
+    }
+  },
+  "next": {
+    "command": "unpack photos.zip --list --glob 'photos/*.jpg'",
+    "exit": 0,
+    "log": "next.txt",
+    "sha256": "28dbb7786233a1a5cd58eac312bd8a5f1943d1d8d0b8eaaf439147f83963b04e"
+  }
+}

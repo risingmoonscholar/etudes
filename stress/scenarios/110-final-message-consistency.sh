@@ -9,7 +9,7 @@ W=$(workdir) || exit 1
 MOUNTS=()
 cleanup() {
   for m in ${MOUNTS[@]+"${MOUNTS[@]}"}; do hdiutil detach "$m" -force >/dev/null 2>&1; done
-  chflags -R nouchg "${W:?}" 2>/dev/null
+  clear_immutable_tree "${W:?}" 2>/dev/null
   chmod -R u+rwx "${W:?}" 2>/dev/null; rm -rf "${W:?}"
 }
 trap cleanup EXIT
@@ -261,21 +261,27 @@ PRIVACY="Privacy & Security"
 locked_words() {  # locked_words LABEL OUT FOLDER: the cause, then a step that finds it
   clean "$1" "$2"
   has "$1: says it is locked" "$2" "1 item is locked"
+  if [ "$(uname -s)" = Linux ]; then
+    has "$1: how to unlock" "$2" "Run sudo chattr -i on the item (or sudo chattr -a if it is append-only)."
+    has "$1: how to find it" "$2" "See which with: lsattr -R '$3'"
+  else
   has "$1: how to unlock" "$2" "choose Get Info and clear Locked, or run chflags nouchg on the item."
   has "$1: how to find it" "$2" "See which with: find '$3' -flags +uchg"
+  fi
   hasnt "$1: does not blame privacy settings" "$2" "$PRIVACY"
   hasnt "$1: keeps the file's name out" "$2" "Screenshot 2026"
   local found
   found=$(eval "$(step_after 'See which with: ' "$2")" 2>/dev/null)
   has "$1: the find step finds it" "$found" "$LOCKED"
 }
-fresh_lock() { rm -f "$ETUDE_STATE_DIR"/*.journal; shots "$1"; chflags uchg "$1/$LOCKED"; }
+fresh_lock() { rm -f "$ETUDE_STATE_DIR"/*.journal; shots "$1"; set_immutable "$1/$LOCKED"; }
 
+if require_immutable "$W" "locked item and folder messages"; then
 D="$W/lock-stash"; fresh_lock "$D"
 OUT=$("$STASH" "$D" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked, stash: exit"
 locked_words "locked, stash" "$OUT" "$D"
-chflags nouchg "$D/$LOCKED"
+clear_immutable "$D/$LOCKED"
 assert_exit 0 "locked, stash: run again after unlocking" -- "$STASH" "$D"
 [ -z "$(ls "$D")" ] && pass "locked, stash: the folder is clear" || fail "locked, stash: still has files"
 
@@ -284,7 +290,7 @@ OUT=$("$SWEEP" apply "$D" --yes 2>&1 </dev/null); RC=$?
 # Two files left do not group by themselves, so nothing moves and nothing needs undoing.
 assert_eq 1 "$RC" "locked, apply: exit"
 locked_words "locked, apply" "$OUT" "$D"
-chflags nouchg "$D/$LOCKED"
+clear_immutable "$D/$LOCKED"
 hasnt "locked, apply: no undo step, because nothing moved" "$OUT" "To put it back"
 assert_exit 0 "locked, apply: apply works after unlocking" -- "$SWEEP" apply "$D" --yes
 assert_eq 3 "$(ls "$D/Screenshots" | wc -l | tr -d ' ')" "locked, apply: every file moved"
@@ -293,7 +299,7 @@ D="$W/lock-select"; fresh_lock "$D"
 OUT=$("$STASH" select "$D/Screenshot 2026-01-01 at 10.00.00.png" "$D/$LOCKED" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked, select: exit"
 locked_words "locked, select" "$OUT" "$D"
-chflags nouchg "$D/$LOCKED"
+clear_immutable "$D/$LOCKED"
 STEP=$(step_after 'Restore with: ' "$OUT")
 OUT2=$(run_step "$STEP" 2>&1 </dev/null); RC=$?
 assert_eq 0 "$RC" "locked, select: the printed step works"
@@ -302,11 +308,11 @@ assert_exit 0 "locked, select: select works after unlocking" -- "$STASH" select 
 # A file locked after it moved stops the way back in the same words.
 D="$W/lock-undo"; rm -f "$ETUDE_STATE_DIR"/*.journal; shots "$D"
 "$SWEEP" apply "$D" --yes >/dev/null 2>&1 </dev/null
-chflags uchg "$D/Screenshots/$LOCKED"
+set_immutable "$D/Screenshots/$LOCKED"
 OUT=$("$SWEEP" undo "$D" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked, undo: exit"
 locked_words "locked, undo" "$OUT" "$D"
-chflags nouchg "$D/Screenshots/$LOCKED"
+clear_immutable "$D/Screenshots/$LOCKED"
 STEP=$(step_after 'stopped, run: ' "$OUT")
 OUT2=$(run_step "$STEP" 2>&1 </dev/null); RC=$?
 assert_eq 0 "$RC" "locked, undo: the printed step works after unlocking"
@@ -315,11 +321,11 @@ assert_eq 3 "$(ls "$D" | grep -c '^Screenshot 2026')" "locked, undo: files are h
 D="$W/lock-pop"; rm -f "$ETUDE_STATE_DIR"/*.journal; shots "$D"
 "$STASH" "$D" >/dev/null 2>&1 </dev/null
 HOLD=$(ls -A "$D" | head -1)
-chflags uchg "$D/$HOLD/$LOCKED"
+set_immutable "$D/$HOLD/$LOCKED"
 OUT=$("$STASH" pop "$D" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked, pop: exit"
 locked_words "locked, pop" "$OUT" "$D/$HOLD"
-chflags nouchg "$D/$HOLD/$LOCKED"
+clear_immutable "$D/$HOLD/$LOCKED"
 STEP=$(step_after 'Fix that, then run: ' "$OUT")
 OUT2=$(run_step "$STEP" 2>&1 </dev/null); RC=$?
 assert_eq 0 "$RC" "locked, pop: the printed step works after unlocking"
@@ -328,13 +334,18 @@ assert_eq 3 "$(ls "$D" | grep -c '^Screenshot 2026')" "locked, pop: items are ho
 # A locked folder the items are going back to is found the same way.
 D="$W/lock-home"; rm -f "$ETUDE_STATE_DIR"/*.journal; shots "$D"
 "$STASH" "$D" >/dev/null 2>&1 </dev/null
-chflags uchg "$D"
+set_immutable "$D"
 OUT=$("$STASH" pop "$D" 2>&1 </dev/null); RC=$?
 assert_eq 3 "$RC" "locked folder, pop: exit"
 has "locked folder, pop: says it is locked" "$OUT" "1 item is locked"
-has "locked folder, pop: looks in that folder" "$OUT" "See which with: find '$D' -flags +uchg"
-chflags nouchg "$D"
+if [ "$(uname -s)" = Linux ]; then
+  has "locked folder, pop: looks in that folder" "$OUT" "See which with: lsattr -d '$D'"
+else
+  has "locked folder, pop: looks in that folder" "$OUT" "See which with: find '$D' -maxdepth 0 -flags +uchg"
+fi
+clear_immutable "$D"
 rm -f "$ETUDE_STATE_DIR"/*.journal
+fi
 
 # --- an empty value is a missing value, in all three tools --------------------
 mkdir -p "$W/empty-values"; printf x > "$W/empty-values/one"

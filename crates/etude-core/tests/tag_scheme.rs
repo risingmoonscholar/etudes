@@ -719,16 +719,25 @@ fn adding_tags_without_a_journal_is_refused() {
 fn planned_tag_never_removes_an_identical_manual_tag() {
     let _g = lock();
     let s = scene("manual_planned", &["a.pdf"]);
-    let failure = apply::apply_with_structured_progress_outcome(
-        &plan_tags(&s, &[spec("pdf", "Work")]),
-        "test",
-        Some(&TestSeal),
-        Some(0),
-        |_| {},
-    )
-    .expect_err("stopped before writing tags");
-    let mut journal =
-        Journal::load_sealed("test", &failure.durable_journal_id.unwrap(), &TestSeal).unwrap();
+    // A crash between the record's publication and the first tag write leaves
+    // it planned: a returned failure would rewrite it as refused. A panic in
+    // the hook unwinds past that rewrite, as a crash would.
+    let plan = plan_tags(&s, &[spec("pdf", "Work")]);
+    let mut crash = |_: usize, _: &Path| panic!("crash before the first tag write");
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        apply::apply_with_faults_for_tests(
+            &plan,
+            "test",
+            Some(&TestSeal),
+            ApplyFaults {
+                before_rename: Some(&mut crash),
+                ..Default::default()
+            },
+        )
+    }));
+    assert!(crashed.is_err(), "the hook stopped the apply");
+    let mut journal = Journal::latest_sealed("test", &TestSeal).unwrap();
+    assert_eq!(journal.entries[0].state, EntryState::Planned);
     let written = journal.entries[0].tag.as_ref().unwrap().written.clone();
     set_raw(&s.file("a.pdf"), &written);
     let undone = apply::undo(&mut journal, &TestSeal);

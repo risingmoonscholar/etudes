@@ -1,6 +1,228 @@
 # Undo, status and journals
 
-How sweep and stash record what they did, report it, and reverse it. Back to the [README](../README.md).
+How the tools record what they did, report it, and reverse it. Back to the [README](../README.md).
+
+## One history and one undo
+
+`etudes history` lists the undo records of sweep, stash, unpack and pack in one
+list, newest first. Each row gives an id, the tool, a state, counts, whether
+the operation can still be reversed, and when it was made. It never prints a
+file name, it changes nothing, and it never creates a key.
+`etudes history --tool unpack` shows one tool, and `--json` gives the same
+rows to a program.
+
+`etudes undo ID` reverses the operation with that id. `etudes undo` with no id
+reverses the newest operation of any tool that can still be reversed. If a
+newer record cannot be read, it stops and asks you to name an id.
+
+Sweep and stash moved files that were already there, so their undo moves the
+files back. Unpack and pack made something new, so their undo deletes it: the
+folder that unpack extracted, or the archive (and the `--manifest` file) that
+pack wrote. The archive you unpacked and the folder you packed are never
+touched.
+
+### macOS moves between volumes
+
+Sweep and stash copy into an exclusively created stage named for the operation.
+Before publication and during rollback they compare the stage name with the
+current identity of the open file. Apple's FAT driver uses the first cluster
+as the file ID and assigns a temporary ID to empty files. SQLite handles
+this transition on both msdos and exFAT. [Apple FATVolume](https://github.com/apple-oss-distributions/msdosfs/blob/msdosfs-788.100.31/msdos_appex/FATVolume.m#L94-L119),
+[SQLite file IDs](https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L1438-L1455)
+and [filesystem selection](https://github.com/sqlite/sqlite/blob/version-3.49.1/src/os_unix.c#L6455-L6460).
+
+The synced copy is published with exclusive rename. On a volume that returns
+`ENOTSUP`, the tool first checks that the final name is absent, including
+dangling symlinks, then calls `renameat` inside the same open directory.
+This fallback relies on the selected destination's writers being trusted.
+An interrupted stage can be found by its operation ID during undo or pop.
+Rust requests `F_FULLFSYNC` on macOS. Where the volume declines that request,
+the copy retries with `fsync`. [Rust file sync implementation](https://github.com/rust-lang/rust/blob/0ef1bc386059596dada8fb65b50425aab2ea637a/library/std/src/sys/fs/unix.rs#L1266-L1275),
+[Apple rename(2)](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/rename.2)
+and [fcntl(2)](https://github.com/apple-oss-distributions/xnu/blob/xnu-11215.81.4/bsd/man/man2/fcntl.2).
+
+### Linux moves between filesystems
+
+Sweep and stash protect files from loss or exposure caused by their own moves.
+The move trusts processes running under the same user ID, administrators,
+members of groups granted directory write access, and writers authorized by
+a selected volume's mount policy. This includes people who already have write
+access to the destination file. A writer with that permission can change the file as soon as the move
+finishes.
+
+New destination folders are made one level at a time from folders already
+opened beneath the root, never by following a path or a symbolic link. If
+another process renames one of those open folders out of the root mid-move,
+the next new subfolder is made at its new location. That subfolder stays
+empty: each file move checks the destination folder's identity first and
+refuses. Renaming the folder needs write permission on the folders involved,
+so such a process is outside the threat model above.
+
+A cross-filesystem move copies the file's logical bytes. A sparse file may
+need space for its full length. The tools stage the copy, check its ownership
+and permissions, sync its contents, and publish it under the final name in one
+operation. A sync client or indexer opening the final name sees a complete
+file. The destination directory is synced before the source is removed. The tools then sync the source directory where supported. An unsupported directory sync (`EINVAL` or `ENOTSUP`) is skipped. Any other source sync failure after unlink adds a durability notice to the completed move. [fsync(2)](https://man7.org/linux/man-pages/man2/fsync.2.html).
+Cross-filesystem moves require readable mount information under `/proc/self`
+to identify the mounted drivers and their `nosuid` flags.
+
+The first choice is an unnamed file opened with `O_TMPFILE`. Closing the
+last descriptor discards an unpublished copy, including after a process kill.
+The tools can adjust the ownership while it is unnamed. They publish from
+the pinned descriptor with `linkat(AT_EMPTY_PATH)`. Linux 6.10 allows this
+for matching credentials. An `ENOENT` triggers a second attempt through
+`/proc/self/fd`, which also supports older kernels. [Linux v6.14 file creation](https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3859-L3897)
+and [v6.10 descriptor lookup](https://github.com/torvalds/linux/blob/v6.10/fs/namei.c#L2425-L2431).
+
+Only an `EOPNOTSUPP` from the unnamed open allows a named stage. In the
+destination directory the tools reserve `.etude-stage-<operation-id>-<number>`
+using exclusive creation. An occupied staging name belongs to whoever put it
+there. The tools try up to 128 names. The msdos driver can truncate different suffixes to one 8.3 name. [Linux v6.14 msdos name formatting](https://github.com/torvalds/linux/blob/v6.14/fs/fat/namei_msdos.c). They check the actual empty stage's
+owner, group and initial permissions before writing any source data. Setgid
+directories, `grpid` mounts and synthetic ownership can assign a group that
+differs from the caller's. Checking this same inode also works when a filesystem
+omits its on-disk default from the mount options. A named stage with mismatched
+ownership is refused. After the copy is ready, `renameat2(RENAME_NOREPLACE)`
+publishes it only if the final name is free. [ext4 group inheritance](https://man7.org/linux/man-pages/man5/ext4.5.html),
+[XFS group inheritance](https://man7.org/linux/man-pages/man5/xfs.5.html)
+and [exclusive rename](https://man7.org/linux/man-pages/man2/rename.2.html).
+
+**After an interruption.** Throughout named staging the source stays in place.
+A kill before publication can leave an empty, partial or complete hidden file.
+A kill after publication and before source removal can leave two complete files
+at their normal names. Once source removal succeeds, the move has landed and
+ordinary journal recovery applies. On an ordinary error the running tool
+checks the open inode against the name and rolls back while another copy
+remains and the directory permits safe removal.
+
+Apply looks for possible stages in its planned destination directories. Undo
+and pop inspect the immediate contents of the recorded destination folders
+and folders the operation created. Even a kill during the first item leaves
+a discoverable stage. The notice identifies the operation's stage by name
+and prints a shell-quoted `rm --` command. Verify that the original is intact
+and the previous operation has stopped before removing it. A matching name
+alone cannot authorize automatic deletion.
+
+If publication finished before the kill, the original and destination can
+both exist as regular files. Even identical files or two links to one inode
+could be an `EEXIST` collision, so the journal authorizes neither removal:
+undo and pop never delete either copy and do not compare their bytes. For
+that first unrecorded move, they keep both files, record a move notice
+(`Possible interrupted copy. Both files were kept.`), print both paths with
+a shell-quoted `rm --` command to run after manual verification, mark the
+unstarted suffix of planned entries as held, save the journal, and continue
+restoring earlier recorded moves. On macOS undo does the same for one file
+under both names (a link-then-unlink move cut off between the two): another
+process may have made the second link, so undo no longer removes it.
+
+**Access checks.** The copy must preserve the Linux owner and group. Linux
+vfat, msdos and exFAT supply permissions from the mount. Moving to one of
+these volumes accepts that policy, including directory write access on mounts
+with mask 0000. Whenever the effective mode grants new group or other read,
+write or execute bits, the CLI and JSON (`details.move_notices`) report the
+newly granted access (`readable`, `writable`, `executable`, or combinations
+of them) and who gained it (`everyone on this computer`, `the file's group`
+or `other users` at the destination). After copying, syncing and publishing,
+the tools check the completed inode's ownership, effective mode, link count,
+size and timestamps (without rereading source or copy bytes) before removing
+the original. The sealed base records the original mode. Undo and pop restore the recorded mode, subject to the set-ID rule below, and check it after applying permissions. Without a recorded mode they use the held mode, capped at owner read/write when the holding volume masks permissions. They report the effective mode when it differs from the held copy. The sealed `done` journal frame stays at its released three
+fields. The legacy move line stores zero for pre-1970 times. A separate line stores the signed timestamp for readers that support it. Recovery accounts for FAT and exFAT timestamp rounding, range limits
+and mount timezone offsets against the original recorded modification time.
+[Linux v6.14 magic numbers](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/magic.h),
+[FAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/fat/file.c#L421-L455),
+[exFAT modes](https://github.com/torvalds/linux/blob/v6.14/fs/exfat/file.c#L107-L142),
+[FAT timestamps](https://github.com/torvalds/linux/blob/v6.14/fs/fat/misc.c#L259-L286)
+and [exFAT timestamps](https://github.com/torvalds/linux/blob/v6.14/fs/exfat/misc.c#L61-L101).
+
+On SELinux systems, the copy requests the source creation context before it
+writes any data. When policy prevents preservation, the tool reports the
+difference and accepts the context the destination enforces. It checks the
+source and destination contexts again before unlinking. This follows the
+default cross-filesystem policy in GNU mv. [GNU coreutils 9.7 move defaults](https://github.com/coreutils/coreutils/blob/v9.7/src/mv.c#L121-L148)
+and [creation context handling](https://github.com/coreutils/coreutils/blob/v9.7/src/copy.c#L1012-L1075).
+
+On filesystems with per-file permissions, the copy must preserve mode.
+If either mount has `nosuid`, the tools clear the set-ID bits on the copy. An extended POSIX access ACL on either inode, a Smack label,
+an NFSv4 ACL or another unhandled access attribute stops the move. The same
+applies if attribute listing is unsupported. Direct probes can detect known
+labels and ACLs, but cannot inventory filesystem-specific access attributes.
+User extended attributes and source file capabilities are omitted.
+
+On ntfs3 the kernel uses Linux mode and optional POSIX ACLs for regular-file
+access. Its Windows security descriptor is available separately and is
+omitted. The driver's `$LXUID`, `$LXGID` and `$LXMOD` attributes represent
+the ownership and mode the tools already check. CIFS and SMB3 shares enforce
+server-side access rules. `cifsacl` projects an ACL into mode bits and
+`modefromsid` can obtain mode from a special SID. Neither reproduces the
+server's complete ACL on another filesystem. Cross-filesystem moves involving
+these shares are refused, including when the client cannot read the descriptor.
+[ntfs3 documentation](https://github.com/torvalds/linux/blob/v6.14/Documentation/filesystems/ntfs3.rst),
+[ntfs3 inode operations](https://github.com/torvalds/linux/blob/v6.14/fs/ntfs3/file.c#L1385-L1394),
+[CIFS permissions](https://man7.org/linux/man-pages/man8/mount.cifs.8.html)
+and [SMB mode mapping](https://github.com/torvalds/linux/blob/v6.14/fs/smb/client/inode.c#L1372-L1394).
+
+**Name and timestamp checks.** The same-filesystem fallback links the pinned
+source and syncs the destination directory. Both link-and-unlink and
+copy-and-unlink require a readable destination directory. They recheck device
+and inode immediately before removing a name. Linux `unlinkat` resolves the
+name again, leaving a short interval in which a same-UID process can swap it.
+On filesystems with per-file permissions, the tools refuse these fallbacks
+when an access ACL has a named user entry with write permission, or when the
+directory grants write to others without sticky protection. A group-writable
+directory such as 0775 is usable. The tools trust the owner of a chosen
+sticky directory, who can remove entries there under the sticky rule. Rollback
+repeats the protection check. Ordinary exclusive rename remains available in shared and search-only directories.
+[Linux v6.14 deletion checks](https://github.com/torvalds/linux/blob/v6.14/fs/namei.c#L3079-L3140),
+[sticky directories](https://man7.org/linux/man-pages/man7/inode.7.html)
+and [Linux v6.14 ACL entries](https://github.com/torvalds/linux/blob/v6.14/include/uapi/linux/posix_acl.h).
+
+Before source removal, the copy must still have one link, the expected
+metadata and the same nanosecond ctime sampled just after publication.
+Linux v6.10, v6.11 and v6.12 obtained that timestamp from a coarse clock, so
+two changes during one tick can have the same ctime. Linux v6.13 supports
+multigrain timestamps on participating filesystems. This check detects
+changes at the available resolution, within the writer threat model above.
+[Linux v6.10](https://github.com/torvalds/linux/blob/v6.10/fs/inode.c#L2495-L2516),
+[v6.11](https://github.com/torvalds/linux/blob/v6.11/fs/inode.c#L2606-L2628),
+[v6.12](https://github.com/torvalds/linux/blob/v6.12/fs/inode.c#L2644-L2666)
+and [v6.13](https://github.com/torvalds/linux/blob/v6.13/fs/inode.c#L2755-L2805).
+
+### Undo of published archives and folders
+
+Undo deletes only what it can show is unchanged. When unpack or pack
+publishes, it records each file it made: the device, the inode, the size, the
+modified time and the SHA-256 of the whole file. Undo then checks every
+recorded item that is still there:
+
+- If a file was edited or replaced, or if a file that the tool did not make is
+  in the extracted folder, undo removes nothing. It exits 3 with the reason
+  `output_changed`, and it names up to five such paths.
+- If every item matches, undo deletes the files and then the folders.
+- An item that is already gone holds nothing to lose, so it does not stop the
+  undo.
+- An archive can hold a file whose mode lets nobody read it, even its owner.
+  To hash such a file, unpack adds the owner-read bit, reads the file and
+  puts the mode back exactly. Undo does the same when it checks the file.
+
+When `unpack` or `pack` exits 0, `etudes undo` can take the work back, unless
+you gave `--no-journal`, which keeps no record.
+
+- The journal key is taken before anything is written. If it cannot be used,
+  the tool refuses with exit 2 and the reason `journal_key_unavailable`, and
+  nothing is extracted or packed. Fix the key, or pass `--no-journal` to work
+  without undo.
+- The state folder is checked next, also before anything is written. If a
+  record could not be saved there, the tool refuses with exit 3 and the reason
+  `journal_write_failed`, and nothing is extracted or packed.
+- The record is written after the folder or archive is in place, because it
+  holds the identity of what was published. That write can still fail, as
+  when the disk fills. The extraction or the archive then stays, and the
+  tool exits 3 with status `incomplete` and the reason
+  `journal_write_failed`. It says that no undo record was saved, and
+  `details.undo.recorded` is `false`. Remove the output by hand if you do not
+  want it.
+ A record of
+unpack or pack expires after 30 days, like a record of sweep.
 
 ## Ask about an operation
 
@@ -48,7 +270,29 @@ in one of two ways, and timing decides which:
   record as `refused`. Scan and apply again.
 - **Stopped part-way** (exit 3, `operation_incomplete`): it had moved at least
   one file and then collided. `recovery.operation` is an id that `sweep status --id` reports
-  as `interrupted`. Run `sweep undo` on the folder before planning again.
+  as `interrupted`. Its record notes where it stopped, so its undo moves back
+  only the files it moved, never a file the other apply put in a place it had
+  planned. The one exception is the move it was making when it stopped, if
+  the rename or link that makes it failed in a way that could hide whether it
+  took effect (a network volume that timed out, say): undo still checks that
+  one place, as after a crash. If a different file is there now, undo leaves
+  it and lists it as changed. It
+  counts that move as never made only when nothing is at the destination and
+  the file at the original path is the one recorded; otherwise it leaves the
+  entry open. A copy left only under a hidden staging name never reached the
+  destination, so that move counts as never made. A 0.5 release refuses to
+  read that record rather than undo past where it stopped. Run `sweep undo`
+  on the folder before planning again.
+
+If the refused apply cannot record that it was refused, because the state
+folder cannot be written, it tries three times, then removes its record. If
+the record cannot be removed either, it marks every item in it as left in
+place, through the record it still has open. Either way an undo of that
+record moves nothing, so it cannot move back a file the other apply moved.
+It exits 3 with `journal_write_failed`. If the record can be neither
+rewritten, removed nor appended to, it stays as it was: do not undo that id.
+A stash whose items were all marked left in place has nothing to restore, and
+`stash pop --id ID` removes the empty folder it made.
 
 The refused one says "FOLDER changed just now, perhaps by another run. Nothing
 was moved. Scan and apply again." A `stash FOLDER` that loses the same race
@@ -123,7 +367,7 @@ apply created, and only if the folder is still the same one and has nothing
 in it. A folder needed as an origin or guard by another live journal is kept;
 unreadable history also keeps the folder. Undo reports how many empty folders
 it retained for journals. A folder with anything inside it, or one that was
-replaced, is left alone. Undo never deletes or overwrites a file.
+replaced, is left alone. Sweep's undo never deletes or overwrites a file.
 
 If you moved files back by hand before running `sweep undo`, undo finds them
 in place and says "N files were already back in place; the undo record now says
@@ -151,9 +395,21 @@ after this pop started, so nothing was restored."
 
 ## Where journals live
 
-Journals are namespaced per tool and share `~/Library/Application
-Support/etudes`, so `sweep undo` and `stash pop` cannot reverse each other's
-work.
+Journals are namespaced per tool and share one state directory, so `sweep undo`
+and `stash pop` cannot reverse each other's work. The files are named
+`sweep-ID.journal`, `stash-ID.journal`, `unpack-ID.journal` and
+`pack-ID.journal`.
+
+- **Override (`ETUDE_STATE_DIR`)**: takes precedence on every platform.
+- **macOS**: `~/Library/Application Support/etudes` (`XDG_STATE_HOME` is ignored).
+- **Linux**: `$XDG_STATE_HOME/etudes`, defaulting to `$HOME/.local/state/etudes`
+  when `XDG_STATE_HOME` is unset, empty, or relative, per the
+  [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir/0.8/)
+  (which places persistent actions history and undo history in `$XDG_STATE_HOME`).
+  If an earlier Linux build from source already created
+  `~/Library/Application Support/etudes` and the XDG folder does not exist yet,
+  the tools keep using the existing folder so undo history is never silently
+  orphaned, and print the `mv` command once on standard error.
 
 ## Encrypted undo without a login keychain
 
@@ -182,6 +438,37 @@ of a supplied secret. Do not paste a literal key into command arguments or
 shell history, print it in logs, or enable shell tracing while supplying it.
 Child processes inherit environment variables, and code running as you may
 be able to read them. Unset the variable when the session is finished.
+
+### When no keychain can be used
+
+On Linux there is no login keychain integration (Secret Service / D-Bus is not
+used), and on macOS over SSH or in CI the login keychain is often out of reach.
+If `ETUDE_JOURNAL_KEY` is not set and the state folder holds no undo records,
+the first run that keeps a record makes a random 256-bit key file there,
+`journal.key`, readable only by you (mode `0600`), written via a private
+temporary file, hard-linked atomically, and read back before use. Later runs
+read that file directly (never invoking `/usr/bin/security` on Linux, and
+before consulting the keychain on macOS). Read-only commands (`sweep status`,
+`stash status`, `etudes history`) never create `journal.key` when absent.
+
+- On Linux, the run that makes the file prints
+  `etudes: created journal key at PATH (mode 0600, readable only by you)` on
+  standard error (on macOS, `etudes: created local journal key at PATH (0600)`).
+  With `--json`, its result has the counter `journal_key_files_created` with
+  count 1 in `effects.counters`. A run that made no key file has no such
+  counter.
+- On Linux, `journal.key` is refused if it is a symlink, not a regular file,
+  malformed, or readable by group or others (any `0077` mode bit set).
+- The key file sits in the same folder as the records it protects. Anyone who
+  can read that folder, or a backup of it, can read the records: the names and
+  paths of the files a tool handled and hashes of their contents, not the
+  contents themselves. Set `ETUDE_JOURNAL_KEY` (for example from a secret
+  manager) to keep the key outside the state folder.
+- If the state folder already holds undo records and no key can be had, the
+  tool refuses with exit 2 and the reason `journal_key_unavailable`. Making a
+  second key would leave those records unreadable.
+- `sweep forget` removes `journal.key` when destroying the shared key (after
+  asking or requiring `--yes` if stash records exist).
 
 The encrypted journal format and cipher are unchanged. `sweep forget` cannot
 destroy a supplied key and refuses key destruction while the variable is set;

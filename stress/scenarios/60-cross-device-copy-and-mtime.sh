@@ -189,3 +189,39 @@ fi
 
 hdiutil detach "$INNER" -force >/dev/null 2>&1
 INNER=""
+
+# Exercise the other direction at publication: start with the files on APFS,
+# and mount each freshly formatted image at the destination of an explicit map.
+for format in FAT32 exFAT; do
+  tree="$W/$format-tree"
+  dest="$tree/Sorted"
+  mkdir -p "$dest"
+  image="$W/$format.img"
+  mkfile -n 96m "$image" || exit 1
+  dev=$(hdiutil attach -nomount -imagekey diskimage-class=CRawDiskImage "$image" | awk 'NR==1 {print $1}')
+  [[ "$dev" =~ ^/dev/disk[0-9]+$ ]] || { fail "attach the new $format image"; exit 1; }
+  # Only format the fresh, partitionless scratch image attached above.
+  if [ "$format" = FAT32 ]; then
+    newfs_msdos -F 32 -v ETUDETEST "$dev" >/dev/null || { hdiutil detach "$dev"; exit 1; }
+  else
+    newfs_exfat -v ETUDETEST "$dev" >/dev/null || { hdiutil detach "$dev"; exit 1; }
+  fi
+  diskutil mount -mountPoint "$dest" "$dev" >/dev/null || { hdiutil detach "$dev"; exit 1; }
+  register_mount "$dest"
+  [ "$(stat -f %d "$tree")" != "$(stat -f %d "$dest")" ] || { fail "$format is a distinct device"; exit 1; }
+  printf 'held bytes' > "$tree/selected.txt"
+  touch -t 202001011200.51 "$tree/selected.txt"
+  assert_exit 0 "stash select publishes onto $format" -- "$STASH" select "$tree/selected.txt" --into "$dest"
+  held=$(find "$dest" -type f -name selected.txt)
+  assert_eq "held bytes" "$(cat "$held")" "$format held payload"
+  assert_exit 0 "stash pop restores from $format" -- "$STASH" pop --latest
+  assert_eq "held bytes" "$(cat "$tree/selected.txt")" "$format restored payload"
+  printf 'mapped bytes' > "$tree/picture.qoi"
+  touch -t 202001011200.51 "$tree/picture.qoi"
+  assert_exit 0 "sweep apply publishes onto $format" -- "$SWEEP" apply "$tree" --map qoi=Sorted --yes
+  assert_eq "mapped bytes" "$(cat "$dest/picture.qoi")" "$format mapped payload"
+  assert_exit 0 "sweep undo restores from $format" -- "$SWEEP" undo "$tree"
+  assert_eq "mapped bytes" "$(cat "$tree/picture.qoi")" "$format undo payload"
+  assert_eq "" "$(find "$dest" -name '.etude-stage-*')" "$format has no leaked stage"
+  hdiutil detach "$dev" >/dev/null || exit 1
+done

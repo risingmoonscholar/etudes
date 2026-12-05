@@ -42,8 +42,12 @@ PY
 # --- the contract ------------------------------------------------------------
 "$UNPACK" contract --json >"$W/unpack-contract.json" 2>"$W/err"
 assert_eq 0 "$?" "unpack contract exits 0"
-assert_eq 9 "$(field "$W/unpack-contract.json" 'r["details"]["schema_version"]')" \
-  "unpack declares version 9"
+# The released contract mirror in docs/contracts/v1 names the version unpack
+# must declare, so an in-place amendment updates this check with the mirror.
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+PINNED=$(field "$REPO/docs/contracts/v1/unpack.json" 'r["details"]["schema_version"]')
+assert_eq "$PINNED" "$(field "$W/unpack-contract.json" 'r["details"]["schema_version"]')" \
+  "unpack declares the pinned contract version ($PINNED)"
 ROW='[c for c in r["details"]["refusal_codes"] if c["code"] == "private_copy_unopened"]'
 assert_eq 1 "$(field "$W/unpack-contract.json" "len($ROW)")" \
   "unpack lists private_copy_unopened once"

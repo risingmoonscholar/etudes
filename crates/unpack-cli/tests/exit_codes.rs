@@ -163,7 +163,7 @@ fn a_real_flag_without_an_archive_says_what_is_missing() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let _root = TestDir(root.clone());
-    for flag in ["--list", "--json", "--into"] {
+    for flag in ["--list", "--json", "--no-journal"] {
         let out = unpack_bin()
             .args([flag, "--json"])
             .env("ETUDE_STATE_DIR", root.join("state"))

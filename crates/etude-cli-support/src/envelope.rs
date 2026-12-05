@@ -20,15 +20,195 @@ pub const FIELDS: &[&str] = &[
     "reason",
 ];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Operation {
+    Contract,
+    Help,
+    Version,
+    #[default]
+    Scan,
+    ScanWithInspectContent,
+    SavePlan,
+    ExportPlan,
+    Propose,
+    Apply,
+    ApplyExportedPlan,
+    ApplySavedPlan,
+    Review,
+    Undo,
+    Forget,
+    Verify,
+    Lesson,
+    Status,
+    StatusAll,
+    Stash,
+    Pop,
+    Inspect,
+    Gc,
+    List,
+    Extract,
+    Pack,
+    DryRun,
+}
+
+/// Parsed command-line metadata supplied by the tool's single argument parser.
+///
+/// The result envelope never re-scans `argv`; every tool parses its arguments
+/// once and passes the resulting flags and operation here so parser and
+/// envelope can never disagree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Invocation {
+    pub operation: Operation,
+    pub json: bool,
+    pub no_journal: bool,
+    pub progress_json: bool,
+}
+
+impl Invocation {
+    pub const fn new(operation: Operation) -> Self {
+        Self {
+            operation,
+            json: false,
+            no_journal: false,
+            progress_json: false,
+        }
+    }
+}
+
+impl Operation {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Contract => "contract",
+            Self::Help => "help",
+            Self::Version => "version",
+            Self::Scan => "scan",
+            Self::ScanWithInspectContent => "scan_with_inspect_content",
+            Self::SavePlan => "save_plan",
+            Self::ExportPlan => "export_plan",
+            Self::Propose => "propose",
+            Self::Apply => "apply",
+            Self::ApplyExportedPlan => "apply_exported_plan",
+            Self::ApplySavedPlan => "apply_saved_plan",
+            Self::Review => "review",
+            Self::Undo => "undo",
+            Self::Forget => "forget",
+            Self::Verify => "verify",
+            Self::Lesson => "lesson",
+            Self::Status => "status",
+            Self::StatusAll => "status_all",
+            Self::Stash => "stash",
+            Self::Pop => "pop",
+            Self::Inspect => "inspect",
+            Self::Gc => "gc",
+            Self::List => "list",
+            Self::Extract => "extract",
+            Self::Pack => "pack",
+            Self::DryRun => "dry_run",
+        }
+    }
+}
+
+/// Exhaustive recovery classification for every operation. Adding a new
+/// [`Operation`] variant fails compilation here until its recovery mode and
+/// conditions are stated explicitly.
+fn recovery_classification(
+    operation: Operation,
+    tool: &str,
+    journal_enabled: bool,
+    no_undo_needed: bool,
+    has_recovery_operation: bool,
+) -> (&'static str, Vec<&'static str>) {
+    if no_undo_needed {
+        return ("no_operation_undo_needed", Vec::new());
+    }
+    let journal_conditions = || {
+        vec![
+            "readable_journal_and_same_key",
+            "unchanged_items_and_vacant_original_paths",
+            if tool == "stash" {
+                "progress_writable"
+            } else {
+                "journal_not_expired_and_progress_writable"
+            },
+        ]
+    };
+    let output_undo_conditions = || {
+        vec![
+            "readable_journal_and_same_key",
+            "every_created_item_unchanged_and_nothing_added",
+            "journal_not_expired",
+        ]
+    };
+    match operation {
+        Operation::Apply
+        | Operation::ApplyExportedPlan
+        | Operation::ApplySavedPlan
+        | Operation::Stash
+        | Operation::Review => {
+            if journal_enabled {
+                ("conditional_journal_restore", journal_conditions())
+            } else {
+                ("manual_restore_required", Vec::new())
+            }
+        }
+        Operation::Undo | Operation::Pop => (
+            "retry_remaining_journal_entries_after_resolving_refusals",
+            if journal_enabled {
+                journal_conditions()
+            } else {
+                Vec::new()
+            },
+        ),
+        Operation::Gc => ("none_purged_items_are_deleted", Vec::new()),
+        Operation::ExportPlan => ("explicit_plan_artifact_owner_managed", Vec::new()),
+        Operation::Extract => {
+            if has_recovery_operation {
+                (
+                    "etudes_undo_removes_the_output_while_unchanged",
+                    output_undo_conditions(),
+                )
+            } else {
+                ("source_archive_retained_no_undo", Vec::new())
+            }
+        }
+        Operation::Pack => {
+            if has_recovery_operation {
+                (
+                    "etudes_undo_removes_the_output_while_unchanged",
+                    output_undo_conditions(),
+                )
+            } else {
+                ("source_retained_remove_the_new_archive_to_undo", Vec::new())
+            }
+        }
+        Operation::Contract
+        | Operation::Help
+        | Operation::Version
+        | Operation::Scan
+        | Operation::ScanWithInspectContent
+        | Operation::SavePlan
+        | Operation::Propose
+        | Operation::Forget
+        | Operation::Verify
+        | Operation::Lesson
+        | Operation::Status
+        | Operation::StatusAll
+        | Operation::Inspect
+        | Operation::List
+        | Operation::DryRun => ("no_operation_undo_needed", Vec::new()),
+    }
+}
+
 #[derive(Default)]
 struct ResultState {
     enabled: bool,
     tool: String,
     version: String,
-    operation: String,
+    operation: Operation,
     operation_id: String,
     recovery_operation: Option<String>,
     payloads: Vec<String>,
+    move_notices: Vec<String>,
     status: Option<&'static str>,
     scope: String,
     journal_enabled: bool,
@@ -39,50 +219,19 @@ struct ResultState {
 }
 thread_local! { static RESULT: RefCell<ResultState> = RefCell::new(ResultState::default()); }
 
-pub fn begin(tool: &str, version: &str, args: &[String]) {
+pub fn begin(tool: &str, version: &str, invocation: Invocation) {
     etude_core::scan::reset_receipt();
-    let first = args.first().map(String::as_str);
-    let operation = match first {
-        Some("contract") => "contract",
-        Some("help" | "--help" | "-h") => "help",
-        Some("version" | "--version" | "-V") => "version",
-        Some(
-            "apply" | "undo" | "forget" | "verify" | "lesson" | "review" | "status" | "propose",
-        ) if tool == "sweep" => first.unwrap(),
-        Some("pop" | "status") if tool == "stash" => first.unwrap(),
-        _ if tool == "unpack" && args.iter().any(|arg| arg == "--list") => "list",
-        _ => match tool {
-            "sweep" => "scan",
-            "stash" => "stash",
-            _ => "extract",
-        },
-    }
-    .to_string();
-    let operation = if operation == "scan" && args.iter().any(|arg| arg == "--inspect-content") {
-        "scan_with_inspect_content".into()
-    } else if operation == "status" && args.iter().any(|arg| arg == "--all") {
-        "status_all".into()
-    } else {
-        operation
-    };
-    let operation = if operation == "propose" {
-        operation
-    } else if tool != "unpack" && args.iter().any(|arg| arg == "--export-plan") {
-        "export_plan".to_string()
-    } else if tool != "unpack" && args.iter().any(|arg| arg == "--plan") {
-        "apply_exported_plan".to_string()
-    } else {
-        operation
-    };
+    let operation = invocation.operation;
     let tool_kind = match tool {
         "sweep" => crate::contract::Tool::Sweep,
         "stash" => crate::contract::Tool::Stash,
+        "pack" => crate::contract::Tool::Pack,
         _ => crate::contract::Tool::Unpack,
     };
-    let scope = crate::contract::invocation_scope(tool_kind, &operation);
+    let scope = crate::contract::invocation_scope(tool_kind, operation.as_str());
     RESULT.with(|state| {
         *state.borrow_mut() = ResultState {
-            enabled: args.iter().any(|arg| arg == "--json") || operation == "contract",
+            enabled: invocation.json || operation == Operation::Contract,
             tool: tool.into(),
             version: version.into(),
             operation,
@@ -97,14 +246,12 @@ pub fn begin(tool: &str, version: &str, args: &[String]) {
             ),
             recovery_operation: None,
             payloads: Vec::new(),
+            move_notices: Vec::new(),
             status: None,
             scope,
-            journal_enabled: !args.iter().any(|arg| arg == "--no-journal"),
+            journal_enabled: !invocation.no_journal,
             no_undo_needed: false,
-            progress_json: args
-                .iter()
-                .take_while(|arg| *arg != "--")
-                .any(|arg| arg == crate::progress::FLAG),
+            progress_json: invocation.progress_json,
             effects: std::collections::BTreeMap::new(),
             reason: None,
         }
@@ -231,6 +378,20 @@ pub fn recovery_operation(id: &str) {
     RESULT.with(|state| state.borrow_mut().recovery_operation = Some(id.to_owned()));
 }
 
+/// Record that this run made the local journal key file.
+///
+/// The result counts it in `effects.counters` as `journal_key_files_created`,
+/// so a caller that reads only standard output learns that the key now sits
+/// in the state folder beside the records. Its path is on standard error.
+pub fn key_file_created(_path: &std::path::Path) {
+    effect("journal_key_files_created", 1);
+}
+
+/// The durable id attached by [`recovery_operation`], if any.
+pub fn recovery_id() -> Option<String> {
+    RESULT.with(|state| state.borrow().recovery_operation.clone())
+}
+
 /// Nothing moved, so there is nothing to restore, whatever the command was.
 pub fn no_undo_needed() {
     RESULT.with(|state| state.borrow_mut().no_undo_needed = true);
@@ -252,22 +413,55 @@ fn resolved_reason(
     Err("a refusal or error result has no classified reason")
 }
 
+pub fn move_notices(notices: &[etude_core::apply::MoveNotice]) {
+    for notice in notices {
+        let path = etude_core::redact::path(&notice.path);
+        eprintln!(
+            "Item {} ({}): {}",
+            notice.index + 1,
+            crate::shown_text(&path),
+            notice.message
+        );
+        RESULT.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.enabled {
+                state.move_notices.push(j::obj(&[
+                    ("entry_index", j::num(notice.index)),
+                    ("path", j::str(&path)),
+                    ("message", j::str(&notice.message)),
+                ]));
+            }
+        });
+    }
+}
+
+pub fn apply_notices(
+    result: &Result<etude_core::apply::ApplyReport, etude_core::apply::ApplyFailure>,
+) {
+    move_notices(match result {
+        Ok(report) => &report.move_notices,
+        Err(failure) => &failure.move_notices,
+    });
+}
+
 pub fn finish(code: ExitCode) {
+    let notices = RESULT.with(|state| std::mem::take(&mut state.borrow_mut().move_notices));
+    if !notices.is_empty() {
+        detail_field("move_notices", j::arr(notices));
+    }
     RESULT.with(|state| {
         let state = state.borrow();
         if !state.enabled { return; }
         let details = match state.payloads.as_slice() { [] => "{}".into(), [value] => value.clone(), values => j::arr(values.iter().cloned()) };
         let status = outcome(state.status, code);
         let id = &state.operation_id;
-        let recovery = match state.operation.as_str() {
-            _ if state.no_undo_needed => "no_operation_undo_needed",
-            "apply" | "stash" | "review" | "apply_exported_plan" if !state.journal_enabled => "manual_restore_required",
-            "apply" | "stash" | "review" | "apply_exported_plan" => "conditional_journal_restore",
-            "undo" | "pop" => "retry_remaining_journal_entries_after_resolving_refusals",
-            "export_plan" => "explicit_plan_artifact_owner_managed",
-            "extract" => "source_archive_retained_no_undo",
-            _ => "no_operation_undo_needed",
-        };
+        let (recovery, conditions) = recovery_classification(
+            state.operation,
+            &state.tool,
+            state.journal_enabled,
+            state.no_undo_needed,
+            state.recovery_operation.is_some(),
+        );
         let claim = |name: &str, verdict: &str| j::obj(&[("claim", j::str(name)), ("status", j::str(verdict))]);
         let reason = resolved_reason(code, state.reason.clone())
             .ok()
@@ -289,7 +483,7 @@ pub fn finish(code: ExitCode) {
                 ("unproven", j::arr([j::str("effects outside reported operation accounting; zero counters do not prove no effects")])),
             ])),
             ("verification", j::arr([claim("command_completed", if code == ExitCode::SUCCESS || code == ExitCode::from(1) { "pass" } else { "fail" }), claim("complete_read_coverage", "unproven"), claim("subprocess_network_absence", "unproven")])),
-            ("recovery", j::obj(&[("mode", j::str(recovery)), ("conditions", j::arr(if state.journal_enabled && !state.no_undo_needed && matches!(state.operation.as_str(), "apply" | "stash" | "review" | "undo" | "pop" | "apply_exported_plan") { vec![j::str("readable_journal_and_same_key"), j::str("unchanged_items_and_vacant_original_paths"), j::str(if state.tool == "stash" { "progress_writable" } else { "journal_not_expired_and_progress_writable" })] } else { vec![] })), ("verification", j::str("unproven; consult operation details and filesystem before retrying")), ("operation", j::str(state.recovery_operation.as_deref().unwrap_or("")))])),
+            ("recovery", j::obj(&[("mode", j::str(recovery)), ("conditions", j::arr(conditions.into_iter().map(j::str))), ("verification", j::str("unproven; consult operation details and filesystem before retrying")), ("operation", j::str(state.recovery_operation.as_deref().unwrap_or("")))])),
             ("disclosure", j::obj(&[("receipt_contains", j::str("read categories and outcomes only; no contents, keys or environment values")), ("zero_counters", j::str("not evidence of no access")), ("details", j::str("may contain operation paths; treat as sensitive"))])),
             ("details", details),
             ("reason", reason),
@@ -299,14 +493,147 @@ pub fn finish(code: ExitCode) {
 
 #[cfg(test)]
 mod tests {
+    use super::{Invocation, Operation};
+
     #[test]
     fn sweep_status_has_status_scope() {
-        super::begin("sweep", "0.5.4", &["status".into(), "--json".into()]);
+        super::begin(
+            "sweep",
+            "0.5.4",
+            Invocation {
+                operation: Operation::Status,
+                json: true,
+                ..Invocation::default()
+            },
+        );
         super::RESULT.with(|state| {
             let state = state.borrow();
-            assert_eq!(state.operation, "status");
+            assert_eq!(state.operation, Operation::Status);
             assert!(state.scope.contains("status"));
         });
+    }
+
+    #[test]
+    fn apply_saved_plan_reports_journal_recovery_with_and_without_no_journal() {
+        // Journalled apply_saved_plan: conditional_journal_restore with conditions.
+        super::begin(
+            "sweep",
+            "0.6.0",
+            Invocation {
+                operation: Operation::ApplySavedPlan,
+                json: true,
+                ..Invocation::default()
+            },
+        );
+        super::RESULT.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.operation, Operation::ApplySavedPlan);
+            assert!(state.journal_enabled);
+            let (mode, conditions) = super::recovery_classification(
+                state.operation,
+                &state.tool,
+                state.journal_enabled,
+                state.no_undo_needed,
+                state.recovery_operation.is_some(),
+            );
+            assert_eq!(mode, "conditional_journal_restore");
+            assert_eq!(
+                conditions,
+                vec![
+                    "readable_journal_and_same_key",
+                    "unchanged_items_and_vacant_original_paths",
+                    "journal_not_expired_and_progress_writable",
+                ]
+            );
+        });
+
+        // With --no-journal: manual_restore_required and empty conditions.
+        super::begin(
+            "sweep",
+            "0.6.0",
+            Invocation {
+                operation: Operation::ApplySavedPlan,
+                json: true,
+                no_journal: true,
+                ..Invocation::default()
+            },
+        );
+        super::RESULT.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.operation, Operation::ApplySavedPlan);
+            assert!(!state.journal_enabled);
+            let (mode, conditions) = super::recovery_classification(
+                state.operation,
+                &state.tool,
+                state.journal_enabled,
+                state.no_undo_needed,
+                state.recovery_operation.is_some(),
+            );
+            assert_eq!(mode, "manual_restore_required");
+            assert!(conditions.is_empty());
+        });
+
+        // When nothing moved (no_undo_needed), recovery mode is no_operation_undo_needed.
+        super::no_undo_needed();
+        super::RESULT.with(|state| {
+            let state = state.borrow();
+            let (mode, conditions) = super::recovery_classification(
+                state.operation,
+                &state.tool,
+                state.journal_enabled,
+                state.no_undo_needed,
+                state.recovery_operation.is_some(),
+            );
+            assert_eq!(mode, "no_operation_undo_needed");
+            assert!(conditions.is_empty());
+        });
+    }
+
+    #[test]
+    fn invocation_flags_control_envelope_mode_directly() {
+        super::begin(
+            "unpack",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Extract,
+                json: false,
+                no_journal: false,
+                progress_json: false,
+            },
+        );
+        super::RESULT.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.operation, Operation::Extract);
+            assert!(!state.enabled);
+            assert!(!state.progress_json);
+        });
+        super::begin(
+            "pack",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Pack,
+                json: true,
+                no_journal: false,
+                progress_json: false,
+            },
+        );
+        super::RESULT.with(|state| {
+            let state = state.borrow();
+            assert_eq!(state.operation, Operation::Pack);
+            assert!(state.enabled);
+            assert!(state.journal_enabled);
+        });
+        super::begin(
+            "stash",
+            "0.6.0",
+            Invocation {
+                operation: Operation::Stash,
+                json: false,
+                no_journal: false,
+                progress_json: true,
+            },
+        );
+        assert!(super::progress_json());
     }
 
     #[test]
@@ -333,7 +660,15 @@ mod tests {
 
     #[test]
     fn recovery_carries_a_durable_operation_id_separately() {
-        super::begin("sweep", "0.5.4", &["apply".into(), "--json".into()]);
+        super::begin(
+            "sweep",
+            "0.5.4",
+            Invocation {
+                operation: Operation::Apply,
+                json: true,
+                ..Invocation::default()
+            },
+        );
         super::recovery_operation("sweep-journal-123");
         super::RESULT.with(|state| {
             let state = state.borrow();
@@ -343,28 +678,6 @@ mod tests {
                 Some("sweep-journal-123")
             );
         });
-    }
-
-    #[test]
-    fn the_progress_flag_after_a_double_dash_is_a_name_and_not_a_request() {
-        let args = |words: &[&str]| {
-            words
-                .iter()
-                .map(|word| word.to_string())
-                .collect::<Vec<_>>()
-        };
-        super::begin(
-            "stash",
-            "0.5.4",
-            &args(&["select", "--progress-json", "--", "a"]),
-        );
-        assert!(super::progress_json());
-        super::begin(
-            "stash",
-            "0.5.4",
-            &args(&["select", "--", "--progress-json"]),
-        );
-        assert!(!super::progress_json());
     }
 
     #[test]

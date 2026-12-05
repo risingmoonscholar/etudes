@@ -1,11 +1,19 @@
 #!/bin/sh
-# M8: run the test suite with networking structurally impossible. On Darwin,
-# the process-control witness runs outside denial because Seatbelt hides children.
+# M8: run the test suite with networking structurally impossible.
+#
+# - On macOS (Darwin), Seatbelt (`sandbox-exec -f scripts/no-network.sb`)
+#   denies socket access; the process-control witness runs outside denial
+#   because Seatbelt hides child processes from the observer.
+# - On Linux, `unshare --user --map-current-user --net` creates a new user
+#   namespace first and then an isolated network namespace with no external
+#   interfaces or routes (unshare(1), user_namespaces(7), network_namespaces(7)).
+#   `--map-current-user` (-c) preserves the caller's non-root UID/GID instead
+#   of mapping to UID 0 (`-r`), which would trigger `etude-core`'s root refusal
+#   and grant `CAP_DAC_OVERRIDE` over read-only test directories.
 #
 # `deny.toml` stops a networking crate entering the tree and the symbol scan
 # checks the shipped binary, but both inspect the code. This runs the tests with
-# sockets denied; the Darwin process-control test makes no network calls and is
-# run separately because Seatbelt hides its child process from the observer.
+# networking denied at the OS boundary.
 #
 # The script PROVES THE SANDBOX WORKS before trusting it. A sandbox that
 # silently stopped denying network would turn this into a green light that
@@ -17,19 +25,46 @@
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+OS=$(uname -s)
 PROFILE="$ROOT/scripts/no-network.sb"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
-if [ ! -f "$PROFILE" ]; then
-    echo "no-network: missing $PROFILE" >&2
-    exit 2
-fi
-
-command -v sandbox-exec >/dev/null 2>&1 || {
-    echo "no-network: sandbox-exec unavailable; cannot make this claim on this host" >&2
-    exit 2
+run_denied() {
+    if [ "$OS" = Darwin ]; then
+        sandbox-exec -f "$PROFILE" "$@"
+    else
+        unshare --user --map-current-user --net "$@"
+    fi
 }
+
+case "$OS" in
+    Darwin)
+        if [ ! -f "$PROFILE" ]; then
+            echo "no-network: missing $PROFILE" >&2
+            exit 2
+        fi
+        command -v sandbox-exec >/dev/null 2>&1 || {
+            echo "no-network: sandbox-exec unavailable; cannot make this claim on this host" >&2
+            exit 2
+        }
+        ;;
+    Linux)
+        command -v unshare >/dev/null 2>&1 || {
+            echo "no-network: unshare(1) unavailable; cannot make this claim on this host" >&2
+            exit 2
+        }
+        if ! unshare --user --map-current-user --net true >/dev/null 2>&1; then
+            echo "no-network: unprivileged user+network namespaces (unshare --user --map-current-user --net) are unavailable on this host" >&2
+            echo "            (check kernel.unprivileged_userns_clone, Ubuntu 24.04 kernel.apparmor_restrict_unprivileged_userns, or container seccomp)" >&2
+            exit 2
+        fi
+        ;;
+    *)
+        echo "no-network: unsupported OS '$OS'; cannot make this claim on this host" >&2
+        exit 2
+        ;;
+esac
 
 # ---------------------------------------------------------------- step 1 of 3
 # Build a control program that deliberately opens a socket.
@@ -57,11 +92,11 @@ if "$WORK/probe"; then
 fi
 
 # And it must FAIL when sandboxed. This is the load-bearing check.
-if ! sandbox-exec -f "$PROFILE" "$WORK/probe"; then
-    echo "no-network: sandbox did NOT block a socket. the profile is broken" >&2
+if ! run_denied "$WORK/probe"; then
+    echo "no-network: sandbox did NOT block a socket. the isolation is broken" >&2
     exit 2
 fi
-echo "    ok: control probe connects unsandboxed, is denied under the profile"
+echo "    ok: control probe connects unsandboxed, is denied under OS network isolation"
 
 # ---------------------------------------------------------------- step 2 of 3
 # Build first, outside the sandbox. Compilation may legitimately touch the
@@ -70,7 +105,8 @@ echo "==> building (outside the sandbox; the claim is about runtime)"
 cargo build --tests --quiet
 
 # ---------------------------------------------------------------- step 3 of 3
-if [ "$(uname -s)" = Darwin ]; then
+status=0
+if [ "$OS" = Darwin ]; then
   echo "==> running the suite with networking denied (excluding process-control witness)"
   # Seatbelt hides child-process enumeration from this one process-control
   # test, which makes no network calls. Keep every other test under denial,
@@ -80,10 +116,13 @@ if [ "$(uname -s)" = Darwin ]; then
   # closed here; they are skipped by exact name because the keychain-fence CI
   # step (scripts/keychain-fenced-test.sh) runs them. This profile also denies
   # the keychain program, so nothing in this run can reach the keychain.
-  sandbox-exec -f "$PROFILE" cargo test --offline --quiet -- \
+  run_denied cargo test --offline --quiet -- \
     --skip sigterm_stops_extractor_cleans_staging_and_reports_final_result \
     --skip status_by_id_does_not_migrate_legacy_state \
-    --skip fenced_tool_runs_with_no_key --exact || {
+    --skip fenced_tool_runs_with_no_key \
+    --skip history_changes_no_record_and_mints_no_key \
+    --skip history_with_no_records_reads_no_key_and_makes_nothing \
+    --skip undo_with_nothing_on_record_says_so --exact || {
       status=$?
       echo "FAIL: the denied suite failed before the process-control test." >&2
       exit "$status"
@@ -96,19 +135,18 @@ if [ "$(uname -s)" = Darwin ]; then
       exit "$status"
     }
 else
-  echo "==> running the full suite with networking denied"
-  sandbox-exec -f "$PROFILE" cargo test --offline --quiet
+  echo "==> running the full suite inside an isolated network namespace"
+  run_denied cargo test --offline --quiet || status=$?
 fi
-status=$?
 
 if [ $status -eq 0 ]; then
     echo
-  if [ "$(uname -s)" = Darwin ]; then
+  if [ "$OS" = Darwin ]; then
     echo "PASS: all other tests completed with socket access denied by the OS."
     echo "      The process-control test ran outside denial; it makes no network calls."
   else
-    echo "PASS: the full suite completed with socket access denied by the OS."
-    echo "      A network call anywhere in sweep would have failed a test."
+    echo "PASS: the full suite completed inside an isolated Linux network namespace."
+    echo "      A network call anywhere in the workspace would have failed a test."
   fi
 else
     echo "FAIL: the suite did not pass under network denial." >&2

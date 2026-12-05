@@ -417,14 +417,148 @@ fn a_failed_journal_write_during_the_return_leaves_the_item_home_and_reported_he
     // Apply stopped at the journal failure: the next item was not touched.
     assert!(s.files[1].exists());
 
-    // The journal never learned of the return, so it reads Moved. Undo finds
-    // the recorded file at the origin and reconciles instead of failing.
+    // The return frame would not seal, so the stop republished the record
+    // with the return in its base. Undo has nothing of it to move.
     let mut journal = reload(&report);
-    assert_eq!(state_of(&journal, "a.txt"), EntryState::Moved);
+    assert_eq!(state_of(&journal, "a.txt"), EntryState::Returned);
     let undone = apply::undo(&mut journal, &TestSeal);
     assert!(undone.error.is_none(), "{:?}", undone.error);
-    assert_eq!(undone.reconciled, vec![s.files[0].clone()]);
+    assert_eq!(undone.restored, 0);
     assert!(s.files[0].exists() && s.files[1].exists());
+}
+
+/// The same failed return, and then another run moves the returned item to
+/// its planned place. The record says it came back, so undo leaves it there.
+#[test]
+fn an_unrecorded_return_is_recorded_before_the_stop() {
+    let _g = lock();
+    let s = scene("return_unrecorded_contended", &["a.txt", "b.txt"]);
+    let plan = plan_of(&s, false);
+    let first = s.files[0].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == first {
+            tag(from);
+        }
+    };
+    // Another file keeps the folder, so it is still the folder the record
+    // names when undo looks.
+    let mut keep_folder = |_: usize, to: &Path| {
+        fs::write(to.with_file_name("keeper.txt"), b"keep").unwrap();
+    };
+    let report = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&FailingSeal {
+            prefix: b"returned",
+        }),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            after_rename: Some(&mut keep_folder),
+            ..Default::default()
+        },
+    )
+    .expect("a report, not an error");
+    assert_eq!(report.hold_record_failed, 1);
+    let destination = s.root.join("Collected/a.txt");
+    fs::rename(&s.files[0], &destination).unwrap();
+
+    let mut journal = reload(&report);
+    let undone = apply::undo(&mut journal, &TestSeal);
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.restored, 0, "undo moved a file this run put back");
+    assert!(destination.exists(), "the other run's move was reversed");
+}
+
+/// The return of a tagged item could not be recorded, so apply stopped with a
+/// report. It records where it stopped: a later item another run then moves
+/// to its planned place is not taken for a move of this run's.
+#[test]
+fn a_stop_at_an_unrecorded_return_keeps_a_later_contender_out_of_undo() {
+    let _g = lock();
+    let s = scene("return_unrecorded_stop", &["a.txt", "b.txt", "c.txt"]);
+    let plan = plan_of(&s, false);
+    let second = s.files[1].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == second {
+            tag(from);
+        }
+    };
+    let report = apply::apply_with_faults_for_tests(
+        &plan,
+        "test",
+        Some(&FailingSeal {
+            prefix: b"returned",
+        }),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            ..Default::default()
+        },
+    )
+    .expect("a report, not an error");
+    assert_eq!(report.hold_record_failed, 1);
+    assert_eq!(report.moved, 1);
+    let third = s.root.join("Collected/c.txt");
+    assert!(s.files[2].exists(), "apply stopped before the third item");
+    fs::rename(&s.files[2], &third).unwrap();
+
+    let mut journal = reload(&report);
+    let undone = apply::undo(&mut journal, &TestSeal);
+    assert!(undone.error.is_none(), "{:?}", undone.error);
+    assert_eq!(undone.restored, 1, "undo moved a file this run never moved");
+    assert!(s.files[0].exists() && s.files[1].exists());
+    assert!(third.exists(), "the contender's file left its place");
+}
+
+/// Refuses the frames and the rewrite that could record a return or a stop,
+/// as a state folder that will take nothing more.
+struct NothingMoreSeal;
+impl Sealer for NothingMoreSeal {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, &'static str> {
+        if [&b"returned"[..], b"stopped", b"sweep-journal 4"]
+            .iter()
+            .any(|prefix| plaintext.starts_with(prefix))
+        {
+            return Err("injected journal write failure");
+        }
+        TestSeal.seal(plaintext)
+    }
+    fn open(&self, sealed: &[u8]) -> Result<Vec<u8>, &'static str> {
+        TestSeal.open(sealed)
+    }
+}
+
+/// When the stop after an unrecorded return cannot be recorded either, the
+/// run ends with the journal error, and its last progress event says so
+/// rather than done.
+#[test]
+fn a_stop_that_cannot_be_recorded_ends_the_progress_in_error() {
+    let _g = lock();
+    let s = scene("return_and_stop_unrecorded", &["a.txt", "b.txt"]);
+    let plan = plan_of(&s, false);
+    let first = s.files[0].clone();
+    let mut tag_it = |_: usize, from: &Path| {
+        if from == first {
+            tag(from);
+        }
+    };
+    let mut last = None;
+    let failure = apply::apply_with_faults_and_progress_for_tests(
+        &plan,
+        "test",
+        Some(&NothingMoreSeal),
+        ApplyFaults {
+            before_rename: Some(&mut tag_it),
+            ..Default::default()
+        },
+        |event| last = Some(event.phase),
+    )
+    .expect_err("the stop could not be recorded");
+    assert!(
+        matches!(failure.error, apply::ApplyError::Journal(_)),
+        "{:?}",
+        failure.error
+    );
+    assert_eq!(last, Some(apply::ProgressPhase::Error));
 }
 
 #[test]
@@ -537,8 +671,8 @@ fn an_item_whose_tag_cannot_be_read_is_held_by_default() {
 
 /// Finder comments are never read. The behavioural half: a comment changes
 /// nothing about how an item is treated. The structural half: no production
-/// source in the workspace names the comment attribute or lists attributes,
-/// so a read whose result was thrown away would also turn this red.
+/// source names the comment attribute, and code reachable on macOS cannot
+/// enumerate attribute names to discover it.
 #[test]
 fn finder_comments_are_never_read() {
     let _g = lock();
@@ -560,12 +694,26 @@ fn finder_comments_are_never_read() {
         collect_sources(&entry.path().join("src"), &mut sources);
     }
     assert!(sources.len() > 20, "the walk found the workspace sources");
+    // Linux moves enumerate access-control attribute names. Check the module
+    // gate as well as the path before allowing that one enumeration on Linux.
+    let core = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert!(
+        fs::read_to_string(core.join("apply.rs"))
+            .unwrap()
+            .contains("#[cfg(target_os = \"linux\")]\nmod linux;")
+    );
+    let linux_move = core.join("apply/linux.rs");
     for (path, text) in sources {
         let production = production(&text);
-        for forbidden in ["kMDItemFinderComment", "listxattr", "flistxattr"] {
+        assert!(
+            !production.contains("kMDItemFinderComment"),
+            "{} names the Finder comment attribute",
+            path.display()
+        );
+        if path != linux_move {
             assert!(
-                !production.contains(forbidden),
-                "{} mentions {forbidden}: Finder comments must never be read",
+                !production.contains("listxattr"),
+                "{} lists attribute names",
                 path.display()
             );
         }
@@ -645,12 +793,12 @@ fn the_default_holds_tagged_items_and_only_stash_overrides_it() {
             // Snapshot capture: reads no tags, only the tree layout.
             "etude-core/src/scan.rs",
             // The holder: forwards --include-tagged, defaults to holding.
-            "stash-cli/src/main.rs",
-            "sweep-cli/src/main.rs",
+            "stash-cli/src/lib.rs",
+            "sweep-cli/src/lib.rs",
         ],
         "a new consumer of ScanConfig must decide its tag policy and be named here"
     );
-    let stash = fs::read_to_string(crates.join("stash-cli/src/main.rs")).unwrap();
+    let stash = fs::read_to_string(crates.join("stash-cli/src/lib.rs")).unwrap();
     let production = production(&stash);
     assert_eq!(
         production.matches("ScanConfig {").count(),

@@ -75,6 +75,7 @@ def negative_controls(tool, binary):
             ("result_schema", "without a schema_version bump"),
             ("receipt_type", "without a schema_version bump"),
             ("behaviour", "archive list left mutations behind" if tool == "unpack"
+             else "pack changed paths outside its archive" if tool == "pack"
              else "tool mutated outside its selected tree"),
         ):
             wrapper = root / f"mutant-{mutation}"
@@ -121,6 +122,8 @@ def negative_controls(tool, binary):
                 probe.query()
                 if tool == "unpack":
                     probe.unpack()
+                elif tool == "pack":
+                    probe.pack()
                 else:
                     probe.custody()
             except AssertionError as error:
@@ -128,6 +131,104 @@ def negative_controls(tool, binary):
                         f"{mutation} control failed for an unrelated reason: {error}")
             else:
                 raise AssertionError(f"witness accepted the {mutation} mutant")
+
+
+# --- the no-network symbol witness -------------------------------------------
+#
+# A dynamically linked binary (Mach-O, or an ELF with a program interpreter)
+# imports libc's socket functions by name, so `nm -u` lists them. A static
+# musl binary imports nothing: `nm -u` is empty, and the libc code it uses is
+# linked in, each function under its own name. So a static ELF is judged by its
+# defined symbols instead.
+#
+# The names are the functions that make a network socket or resolve a name.
+# In musl v1.2.5 each is defined in its own file under src/network/
+# (socket.c, connect.c, bind.c, listen.c, accept.c, accept4.c, getaddrinfo.c,
+# gethostbyname.c, gethostbyname2.c, gethostbyname_r.c, getnameinfo.c,
+# res_query.c, res_send.c, res_msend.c, lookup_name.c, dns_parse.c):
+#   https://git.musl-libc.org/cgit/musl/tree/src/network?h=v1.2.5
+# A static link pulls an archive member in only when something references a
+# symbol it defines, so these names are in the binary exactly when that code
+# is. Rust's *-linux-musl targets bundle musl 1.2.5 from Rust 1.93:
+#   https://blog.rust-lang.org/2025/12/05/Updating-musl-1.2.5/
+#
+# Calls that use a socket made elsewhere are not on the list. Rust's standard
+# library links socketpair, recv, recvmsg and sendmsg into every static musl
+# build of these tools (seen in the 0.6.0 aarch64 build), for the descriptors
+# it passes while starting a child process. musl's recv is
+# recvfrom(fd, buf, len, flags, 0, 0) (src/network/recv.c), so recvfrom is
+# linked too. socketpair(2) returns two sockets connected to each other, both
+# held by the caller, and on Linux supports only AF_UNIX and AF_TIPC
+# (https://man7.org/linux/man-pages/man2/socketpair.2.html). A socket that
+# reaches another host still needs socket(), and a host name the resolver.
+#
+# Not proven by any of this: a raw syscall(2) that opens a socket without
+# libc's wrapper, or networking done by a program the binary runs.
+NETWORK_IMPORTS = frozenset({
+    "socket", "connect", "bind", "listen", "accept", "accept4",
+    "getaddrinfo", "gethostbyname", "gethostbyname2", "gethostbyname_r", "getnameinfo",
+    "res_query", "res_send", "SSL_connect", "SSL_new",
+})
+MUSL_NETWORK_DEFINITIONS = NETWORK_IMPORTS | {"__res_msend", "__lookup_name", "__dns_parse"}
+# Every Rust program on musl calls these through libc, so a static binary whose
+# symbol table lacks them has been stripped or is not musl, and the absence of
+# a networking name in it would prove nothing.
+MUSL_ANCHORS = frozenset({"__libc_start_main", "write", "read", "close", "mmap"})
+PT_INTERP = 3
+
+
+def binary_kind(path):
+    """'macho', 'elf-dynamic' or 'elf-static', from the file's own headers."""
+    with open(path, "rb") as handle:
+        header = handle.read(64)
+        if header[:4] in (b"\xcf\xfa\xed\xfe", b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe"):
+            return "macho"
+        require(header[:4] == b"\x7fELF", f"{path} is neither Mach-O nor ELF")
+        # ELF header and program headers: elf(5).
+        require(header[4] == 2, "only 64-bit ELF is shipped")
+        order = "<" if header[5] == 1 else ">"
+        phoff = int.from_bytes(header[0x20:0x28], "little" if order == "<" else "big")
+        phentsize = int.from_bytes(header[0x36:0x38], "little" if order == "<" else "big")
+        phnum = int.from_bytes(header[0x38:0x3a], "little" if order == "<" else "big")
+        handle.seek(phoff)
+        table = handle.read(phentsize * phnum)
+    for index in range(phnum):
+        entry = table[index * phentsize:index * phentsize + 4]
+        if int.from_bytes(entry, "little" if order == "<" else "big") == PT_INTERP:
+            return "elf-dynamic"
+    return "elf-static"
+
+
+def nm_names(binary, *flags):
+    result = subprocess.run(["nm", *flags, binary], stdin=subprocess.DEVNULL,
+                            capture_output=True, timeout=60)
+    require(result.returncode == 0, "nm could not inspect the binary")
+    # A glibc import reads socket@GLIBC_2.17; the name is before the @.
+    return {line.split()[-1].split("@")[0]
+            for line in result.stdout.decode().splitlines() if line.strip()}
+
+
+def network_symbol_witness(binary):
+    """Fail if BINARY links a networking function by name; say how it was judged."""
+    kind = binary_kind(binary)
+    if kind == "elf-static":
+        names = nm_names(binary, "--defined-only")
+        require(len(names) > 1000, "nm saw too few defined symbols in a static binary; "
+                "it may be stripped, and the witness cannot judge it")
+        missing = sorted(MUSL_ANCHORS - names)
+        require(not missing, "a static binary without musl's own symbols (" + ", ".join(missing)
+                + "); the witness cannot judge it")
+        found = sorted(MUSL_NETWORK_DEFINITIONS & names)
+        require(not found, "binary links networking code: " + ", ".join(found))
+        return f"static ELF: {len(names)} defined symbols, no musl networking definitions"
+    names = nm_names(binary, "-u")
+    if kind == "macho":
+        # Mach-O prefixes C names with an underscore.
+        names = {name.removeprefix("_") for name in names}
+    require(len(names) > 20, "nm saw too few symbols; witness is broken")
+    found = sorted(NETWORK_IMPORTS & names)
+    require(not found, "binary links direct networking symbols: " + ", ".join(found))
+    return f"{kind}: {len(names)} imported symbols, none of them networking"
 
 
 class Probe:
@@ -202,9 +303,10 @@ class Probe:
                 "retain the old pin and add a new version")
         current_fixture = ROOT / "docs/contracts/v1" / f"{self.tool}.json"
         require(current_fixture.read_bytes() == pin.read_bytes(), "published contract fixture differs from versioned pin")
-        historical_hashes = {'sweep': '9260c537fe634784dbf1230f69326ae3fd052cb4d804d973dadbe170e0d4f72d', 'stash': 'f394ed9f0b45a357c580e6394a6c6a0b5768ded1f3909edbff8efa43b8d8e0d8', 'unpack': '714024469ed4adad5b4a255ef2e1bbe629cce92f20bd8a081d167ed10213d583'}
-        historical = ROOT / "docs/contracts/history/v1" / f"{self.tool}.json"
-        require(hashlib.sha256(historical.read_bytes()).hexdigest() == historical_hashes[self.tool], "historical v1 contract pin changed")
+        historical_hashes = {'sweep': '9260c537fe634784dbf1230f69326ae3fd052cb4d804d973dadbe170e0d4f72d', 'stash': 'f394ed9f0b45a357c580e6394a6c6a0b5768ded1f3909edbff8efa43b8d8e0d8', 'unpack': '714024469ed4adad5b4a255ef2e1bbe629cce92f20bd8a081d167ed10213d583', 'pack': '21265d7ca4b51f71f6cbaa505aaecaac3129e3927f08843b64f6e22d66021af6'}
+        if self.tool in historical_hashes:
+            historical = ROOT / "docs/contracts/history/v1" / f"{self.tool}.json"
+            require(hashlib.sha256(historical.read_bytes()).hexdigest() == historical_hashes[self.tool], "historical v1 contract pin changed")
         self.contract = contract
         self.result_probes()
         # The query immutability probe has finished; remove its fake journals.
@@ -403,14 +505,7 @@ class Probe:
 
     def network(self):
         require(self.contract["network"]["policy"] == "none", "network policy drift")
-        result = subprocess.run(["nm", "-u", self.binary], stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
-        require(result.returncode == 0, "nm could not inspect the binary")
-        symbols = [line.split()[-1].split("@")[0].removeprefix("_")
-                   for line in result.stdout.decode().splitlines() if line.strip()]
-        require(len(symbols) > 20, "nm saw too few symbols; witness is broken")
-        forbidden = {"socket", "connect", "bind", "getaddrinfo", "gethostbyname",
-                     "SSL_connect", "SSL_new"}
-        require(not forbidden.intersection(symbols), "binary links direct networking symbols")
+        network_symbol_witness(self.binary)
         require(self.contract["network"]["subprocess_network_verified"] is False,
                 "a symbol scan does not verify subprocess network behaviour")
         require(self.contract["evidence"]["access_verified"] is False,
@@ -438,7 +533,9 @@ class Probe:
                 "custody metadata scope changed")
         require(self.contract["overwrite"]["user_destinations"] == "refused",
                 "custody overwrite policy changed")
-        require(self.contract["deletion"]["user_payloads"] == "never",
+        require(self.contract["deletion"]["user_payloads"] ==
+                ("expired_opt_in_ttl_batches_only;_by_stash_gc_or_at_the_end_of_a_stash_or_select_unless_--no-gc"
+                 if self.tool == "stash" else "never"),
                 "custody payload deletion policy changed")
         require(self.contract["reversibility"]["mode"] == "conditional_journal_restore",
                 "custody recovery declaration changed")
@@ -482,6 +579,13 @@ class Probe:
             self.run("status", tree, "--json")
             require(snapshot(tree) == held and snapshot(self.state) == state_before,
                     "status changed the tree or journals")
+            # A batch stashed without --ttl never expires: gc deletes nothing.
+            result = self.run("gc", "--json", codes=(1,))
+            require(json.loads(result.stdout)["details"]["purged_items"] == 0,
+                    "gc claimed to purge a batch stashed without --ttl")
+            require(snapshot(tree) == held and snapshot(self.state) == state_before,
+                    "gc touched a batch stashed without --ttl")
+            self.origins_and_lazy_purge(tree, held)
             self.run("pop", tree, "--if-due", codes=(2,))
             require(snapshot(tree) == held, "early pop moved files")
             collision = tree / names[0]
@@ -512,6 +616,51 @@ class Probe:
         require(snapshot(self.state) == state_before, "--no-journal still wrote persistent state")
         require("--no-journal" in self.contract["reversibility"]["disabled_by"],
                 "contract omits unjournaled recovery loss")
+
+    def origins_and_lazy_purge(self, tree, held):
+        """stash only. Origins are shown only when asked for, and a later stash
+        purges an expired --ttl batch and nothing else."""
+        require("held_entries_of_expired_opt_in_ttl_batches" in self.operation("stash")["writes"],
+                "a stash's purge of expired --ttl batches is not declared")
+        rows = json.loads(self.run("status", "--all", "--json").stdout)["details"]
+        require(all(row["root"] == "<redacted>" and "origins" not in row for row in rows["stashes"])
+                and rows["paths_shown"] is False,
+                "status --all disclosed a path without being asked")
+        state_before = snapshot(self.state)
+        shown = json.loads(self.run("status", "--all", "--show-origins", "--json").stdout)["details"]
+        require(shown["origins_shown"] is True and
+                [row["root"] for row in shown["stashes"]] == [str(tree.resolve())] and
+                shown["stashes"][0]["origins"] == [str(tree.resolve())],
+                "--show-origins did not give the stash's folder and origin folders")
+        require(not any(name in json.dumps(shown) for name in ("Screenshot", "Tax return")),
+                "--show-origins named a stashed item")
+        require(snapshot(tree) == held and snapshot(self.state) == state_before,
+                "status --show-origins changed the tree or journals")
+        doomed, later, plain = (self.directory / name for name in ("ttl-now", "ttl-later", "no-ttl-2"))
+        for folder in (doomed, later, plain):
+            folder.mkdir()
+            (folder / "payload.bin").write_bytes(b"opaque payload")
+        first = json.loads(self.run(doomed, "--ttl", "0m", "--json").stdout)["details"]
+        require(first["purged_expired"] == {"ran": True, "batches": 0, "items": 0,
+                                             "freed_bytes": 0, "skipped": 0},
+                "a stash purged something when nothing had expired, or purged itself")
+        require(len(list(doomed.glob(".stash-*/payload.bin"))) == 1,
+                "a --ttl 0m stash deleted what it had just stashed")
+        # --no-gc: an expired batch is left for an explicit gc.
+        kept = json.loads(self.run(later, "--ttl", "1w", "--no-gc", "--json").stdout)["details"]
+        require(kept["purged_expired"]["ran"] is False and
+                len(list(doomed.glob(".stash-*/payload.bin"))) == 1,
+                "--no-gc still purged an expired batch")
+        last = json.loads(self.run(plain, "--json").stdout)["details"]
+        require(last["purged_expired"] == {"ran": True, "batches": 1, "items": 1,
+                                            "freed_bytes": len(b"opaque payload"), "skipped": 0},
+                "a stash did not report the expired --ttl batch it purged")
+        require(not list(doomed.glob(".stash-*")), "the expired batch's holding folder is still there")
+        require(len(list(later.glob(".stash-*/payload.bin"))) == 1 and
+                len(list(plain.glob(".stash-*/payload.bin"))) == 1 and snapshot(tree) == held,
+                "the purge at the end of a stash touched a batch that had not expired")
+        for folder in (later, plain):
+            self.run("pop", folder)
 
     def tags(self):
         """`sweep --scheme tags`: the declared tag scopes, and that the tool only
@@ -575,8 +724,13 @@ class Probe:
     def unpack(self):
         require(self.contract["deletion"]["source_entries"] == "never",
                 "unpack source deletion declaration drift")
-        require(self.contract["persistent_state"]["journal_store"] == "none",
-                "unpack unexpectedly declares journals")
+        require(self.contract["persistent_state"]["journal_namespace"] == "unpack",
+                "unpack's undo record namespace is not declared")
+        require("journal_store" in self.operation("extract")["writes"] and
+                "journal_store" not in self.operation("list")["writes"],
+                "the undo record is not declared on extract alone")
+        require("--no-journal" in self.contract["reversibility"]["disabled_by"],
+                "contract omits unjournaled recovery loss")
         require("private_archive_copy" in self.operation("list")["writes"],
                 "list omits its private archive-copy mutation")
         payload = b"synthetic archive payload\n"
@@ -610,12 +764,27 @@ class Probe:
             self.read_category(result, "archive_bytes")
             self.read_category(result, "os_random_bytes")
             require(snapshot(self.directory) == before, "archive list left mutations behind")
-            self.run(archive, "--into", destination, "--json")
+            journals_before = set(self.state.glob("*"))
+            extracted = json.loads(self.run(archive, "--into", destination, "--json").stdout)
             after = snapshot(self.directory)
             changed = {key for key in before.keys() | after.keys()
                        if before.get(key) != after.get(key)}
+            # The state folder is inside this probe's folder; the one new
+            # record there is judged by itself just below.
             require(all(key == destination.name or key.startswith(destination.name + "/")
+                        or key == "state" or key.startswith("state/")
                         for key in changed), "extraction changed paths outside its destination")
+            made = set(self.state.glob("*")) - journals_before
+            undo = extracted["details"]["undo"]
+            require(undo["recorded"] is True and
+                    {path.name for path in made} == {f"unpack-{undo['id']}.journal"} and
+                    extracted["recovery"]["operation"] == undo["id"],
+                    "extraction did not save exactly one undo record under its declared namespace")
+            record = next(iter(made))
+            require(stat.S_IMODE(record.stat().st_mode) == 0o600 and
+                    b"payload" not in record.read_bytes() and
+                    destination.name.encode() not in record.read_bytes(),
+                    "the undo record is not private or holds a plaintext path")
             require((destination / "payload").read_bytes() == payload,
                     f"declared {suffix} support failed real extraction")
             require(hashlib.sha256(archive.read_bytes()).digest() == digest,
@@ -624,7 +793,18 @@ class Probe:
             self.run(archive, "--into", destination, codes=(2,))
             require(snapshot(destination) == published, "unpack overwrote an existing destination")
             require(not list(self.directory.glob(".unpack-*")), "staging cleanup left artifacts")
-        require(snapshot(self.state) == {}, "unpack wrote undeclared persistent state")
+        require(all(name.startswith("unpack-") and name.endswith(".journal")
+                    for name in snapshot(self.state)) and
+                len(snapshot(self.state)) == len(encodings),
+                "unpack wrote undeclared persistent state")
+        archive = self.directory / "payload.zip"
+        state_before = snapshot(self.state)
+        quiet = json.loads(self.run(archive, "--into", self.directory / "out-unrecorded",
+                                    "--no-journal", "--json").stdout)
+        require(snapshot(self.state) == state_before and
+                quiet["details"]["undo"] == {"recorded": False, "reason": "no_journal"} and
+                quiet["recovery"]["operation"] == "",
+                "--no-journal still wrote persistent state or claimed an undo record")
         require(".dmg" in formats["unsupported"] and formats["unlisted"] == "unsupported",
                 "unsupported formats were omitted")
         for suffix in [*formats["unsupported"], ".unknown"]:
@@ -636,6 +816,138 @@ class Probe:
             require("refused" in text if suffix == ".dmg" else "is not supported" in text,
                     f"{suffix} was not named unsupported")
             require(snapshot(self.directory) == before, "unsupported format had filesystem effects")
+
+    def pack(self):
+        """Pack real trees and judge the archive with Python's own tarfile."""
+        require(self.contract["deletion"]["source_entries"] == "never",
+                "pack source deletion declaration drift")
+        require(self.contract["persistent_state"]["journal_namespace"] == "pack",
+                "pack's undo record namespace is not declared")
+        require("journal_store" in self.operation("pack")["writes"],
+                "the undo record is not declared on pack")
+        require("--no-journal" in self.contract["reversibility"]["disabled_by"],
+                "contract omits unjournaled recovery loss")
+        require(self.contract["overwrite"]["user_destinations"] == "refused",
+                "pack overwrite declaration drift")
+        require(self.operation("dry_run")["writes"] == [], "a dry run declares writes")
+        formats = self.contract["formats"]["archive_creation"]
+        # Independent reading modes: not generated from the production table.
+        readers = {".tar.gz": "r:gz", ".tgz": "r:gz", ".tar": "r:"}
+        require(set(formats["supported"]) == set(readers), "exact archive formats drifted")
+        outside = self.directory / "outside"
+        outside.mkdir()
+        (outside / "sentinel").write_bytes(b"outside the source and the archive")
+        source = self.directory / "source"
+        payload = {
+            "a.txt": b"synthetic private text\n",
+            "sub/b.bin": os.urandom(3000),
+            "tool.sh": b"#!/bin/sh\n",
+            ".gitignore": b"*.log\n",
+            ("d" * 70) + "/" + ("long" * 10) + ".txt": b"a pax path\n",
+        }
+        for name, data in payload.items():
+            (source / name).parent.mkdir(parents=True, exist_ok=True)
+            (source / name).write_bytes(data)
+        (source / "tool.sh").chmod(0o700)
+        (source / "sub/b.bin").chmod(0o600)
+        (source / "ignored.log").write_bytes(b"left out by .gitignore")
+        # A folder .gitignore empties is left out; a folder empty in SOURCE stays.
+        (source / "logs/deep").mkdir(parents=True)
+        (source / "logs/deep/run.log").write_bytes(b"left out by .gitignore")
+        (source / "hollow").mkdir()
+        (source / ".git").mkdir()
+        (source / ".git/HEAD").write_bytes(b"ref: refs/heads/main\n")
+        (source / "link").symlink_to("a.txt")
+        expected_names = set(payload) | {"sub", "d" * 70, "hollow"}
+        for number, (suffix, mode) in enumerate(readers.items()):
+            archive = self.directory / f"packed-{number}{suffix}"
+            source_before = snapshot(source)
+            before = snapshot(self.directory)
+            journals_before = set(self.state.glob("*"))
+            result = self.run(source, "-o", archive, "--json")
+            self.read_category(result, "selected_tree_bytes")
+            self.read_category(result, "secret_prefix_bytes")
+            after = snapshot(self.directory)
+            # The state folder is inside this probe's folder; the one new
+            # record there is judged by itself just below.
+            changed = {key for key in before.keys() | after.keys()
+                       if before.get(key) != after.get(key)
+                       and key != "state" and not key.startswith("state/")}
+            require(changed == {archive.name}, "pack changed paths outside its archive")
+            made = set(self.state.glob("*")) - journals_before
+            packed = json.loads(result.stdout)
+            undo = packed["details"]["undo"]
+            require(undo["recorded"] is True and
+                    {path.name for path in made} == {f"pack-{undo['id']}.journal"} and
+                    packed["recovery"]["operation"] == undo["id"],
+                    "pack did not save exactly one undo record under its declared namespace")
+            record = next(iter(made))
+            require(stat.S_IMODE(record.stat().st_mode) == 0o600 and
+                    archive.name.encode() not in record.read_bytes(),
+                    "the undo record is not private or holds a plaintext path")
+            require(snapshot(source) == source_before, "pack changed its source")
+            data = archive.read_bytes()
+            details = json.loads(result.stdout)["details"]
+            require(details["sha256"] == hashlib.sha256(data).hexdigest() and details["bytes"] == len(data),
+                    "reported sha256 or size is not the archive's")
+            with tarfile.open(archive, mode) as reader:
+                members = reader.getmembers()
+                require({m.name for m in members} == expected_names,
+                        "packed members drifted: an ignored, .git or symlink entry, or a missing file")
+                require([m.name for m in members] == sorted(m.name for m in members),
+                        "members are not in path order")
+                for m in members:
+                    require((m.mtime, m.uid, m.gid, m.uname, m.gname) == (0, 0, 0, "", ""),
+                            "archive metadata is not normalized")
+                    require(m.mode == (0o755 if m.isdir() or m.name == "tool.sh" else 0o644),
+                            "archive modes are not normalized")
+                    if m.isfile():
+                        require(reader.extractfile(m).read() == payload[m.name],
+                                "a packed file's bytes differ from its source")
+            for path in source.rglob("*"):
+                if not path.is_symlink():
+                    os.utime(path, (1, 1))
+            repeat = self.directory / f"repeat-{number}{suffix}"
+            state_before = snapshot(self.state)
+            self.run(source, "-o", repeat, "--no-journal")
+            require(snapshot(self.state) == state_before, "--no-journal still wrote persistent state")
+            require(repeat.read_bytes() == data, "pack is not reproducible across mtimes")
+            repeat.unlink()
+            self.run(source, "-o", archive, codes=(2,))
+            require(archive.read_bytes() == data, "pack overwrote an existing destination")
+            dry = self.directory / f"dry-{number}{suffix}"
+            before = snapshot(self.directory)
+            self.run(source, "-o", dry, "--dry-run", "--json")
+            require(snapshot(self.directory) == before,
+                    "pack changed paths outside its archive in a dry run, or recorded one")
+            require(not list(self.directory.glob(".*.pack-*.partial")), "a temporary archive was left behind")
+        (source / ".env").write_bytes(b"SYNTHETIC_TOKEN=1\n")
+        before = snapshot(self.directory)
+        self.run(source, "-o", self.directory / "secret.tar.gz", codes=(2,))
+        require(snapshot(self.directory) == before, "a refused secret had filesystem effects")
+        (source / ".env").unlink()
+        for secret in ("kubeconfig", ".kube/config", "prod.kubeconfig"):
+            require(any(secret in name or name.endswith(secret.split(".")[-1])
+                        for name in self.contract["secret_refusal"]["names"]),
+                    f"{secret} is refused but not declared")
+            (source / secret).parent.mkdir(exist_ok=True)
+            (source / secret).write_bytes(b"apiVersion: v1\nkind: Config\n")
+            before = snapshot(self.directory)
+            self.run(source, "-o", self.directory / "secret.tar.gz", codes=(2,))
+            require(snapshot(self.directory) == before, f"a refused {secret} had filesystem effects")
+            (source / secret).unlink()
+        (source / ".kube").rmdir()
+        require(formats["unlisted"] == "unsupported", "unlisted formats are not refused")
+        for suffix in [*formats["unsupported"], ".unknown"]:
+            before = snapshot(self.directory)
+            output = self.run(source, "-o", self.directory / ("unsupported" + suffix), codes=(2,))
+            require("is not a name pack can write" in output.stderr.decode(),
+                    f"{suffix} was not named unsupported")
+            require(snapshot(self.directory) == before, "unsupported format had filesystem effects")
+        require(all(name.startswith("pack-") and name.endswith(".journal")
+                    for name in snapshot(self.state)) and
+                len(snapshot(self.state)) == len(readers),
+                "pack wrote undeclared persistent state")
 
 
 # A lookup that found nothing exits 1 with status nothing_to_do, and names
@@ -946,8 +1258,127 @@ def stash_unsafe_input(probe):
     return probe.run("select", tree / "link", "--json", codes=(2,))
 
 
+def pack_source(probe, name="source"):
+    source = probe.directory / name
+    source.mkdir()
+    (source / "a.txt").write_bytes(b"synthetic payload")
+    return source
+
+
+def pack_destination_exists(probe):
+    source = pack_source(probe)
+    (probe.directory / "taken.tar.gz").write_bytes(b"not pack's")
+    result = probe.run(source, "-o", probe.directory / "taken.tar.gz", "--json", codes=(2,))
+    require((probe.directory / "taken.tar.gz").read_bytes() == b"not pack's", "pack replaced a destination")
+    return result
+
+
+def pack_output_inside_source(probe):
+    source = pack_source(probe)
+    result = probe.run(source, "-o", source / "self.tar", "--json", codes=(2,))
+    require(not (source / "self.tar").exists(), "pack wrote inside its source")
+    return result
+
+
+def pack_special_file(probe):
+    source = pack_source(probe)
+    os.mkfifo(source / "pipe")
+    return probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(2,))
+
+
+def pack_secrets_found(probe):
+    source = pack_source(probe)
+    (source / "renamed.txt").write_bytes(b"-----BEGIN RSA PRIVATE KEY-----\nsynthetic\n")
+    result = probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(2,))
+    require(not (probe.directory / "x.tar").exists(), "a refused secret wrote an archive")
+    return result
+
+
+def pack_permission_denied(probe):
+    needs_denied_permissions()
+    source = pack_source(probe)
+    locked = source / "locked"
+    locked.mkdir()
+    locked.chmod(0)
+    try:
+        return probe.run(source, "-o", probe.directory / "x.tar", "--json", codes=(3,))
+    finally:
+        locked.chmod(0o700)
+
+
 def unpack_archive(probe):
     return zip_archive(probe.directory / "payload.zip", [("payload", os.urandom(200_000))])
+
+
+def output_bad_key(probe):
+    """unpack and pack take the key before writing: an unusable one refuses,
+    and nothing is extracted, packed or left behind."""
+    if probe.tool == "unpack":
+        arguments = (unpack_archive(probe),)
+    else:
+        arguments = (pack_source(probe), "-o", probe.directory / "out.tar.gz")
+    before = snapshot(probe.directory)
+    result = probe.run(*arguments, "--json", codes=(2,),
+                       environment={**probe.environment, "ETUDE_JOURNAL_KEY": "not-a-key"})
+    require(snapshot(probe.directory) == before, "a refused key still wrote something")
+    require(json.loads(result.stdout)["status"] == "refused", "an unusable key is not refused")
+    return result
+
+
+def output_store_unwritable(probe):
+    """The key is fine and the journal store is a file. That is found before
+    the work, so nothing is extracted or packed."""
+    if probe.tool == "unpack":
+        arguments = (unpack_archive(probe),)
+    else:
+        arguments = (pack_source(probe), "-o", probe.directory / "out.tar.gz")
+    blocked = probe.directory / "state-file"
+    blocked.write_bytes(b"synthetic file where the journal store belongs")
+    before = snapshot(probe.directory)
+    result = probe.run(*arguments, "--json", codes=(3,),
+                       environment={**probe.environment, "ETUDE_STATE_DIR": str(blocked)})
+    require(snapshot(probe.directory) == before,
+            "a journal store that cannot be written still let something be written")
+    require(json.loads(result.stdout)["status"] == "refused",
+            "a store that cannot be written, with nothing done, is not refused")
+    return result
+
+
+def output_record_unwritable(probe):
+    """The key and the store are fine, and the record still cannot be written
+    after publication. A file size limit smaller than one record stands in for
+    a disk that fills: the small output fits, the record does not. The output
+    stays, and the run is not a success."""
+    import resource
+    limit = 2048
+    if probe.tool == "unpack":
+        archive = zip_archive(probe.directory / "small.zip", [("small.txt", b"abc")])
+        require(archive.stat().st_size < limit, "the unsaved-record fixture is not smaller than the limit")
+        made, command = probe.directory / "small" / "small.txt", [probe.binary, str(archive), "--json"]
+    else:
+        made = probe.directory / "out.tar.gz"
+        command = [probe.binary, str(pack_source(probe)), "-o", str(made), "--json"]
+
+    def limited():
+        # An ignored signal stays ignored across exec, so a write past the
+        # limit fails with an error, as a write to a full disk does.
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    result = subprocess.run(command, cwd=probe.directory, env=probe.environment,
+                            stdin=subprocess.DEVNULL, capture_output=True, timeout=30,
+                            preexec_fn=limited)
+    require(result.returncode == 3, f"{probe.tool}: an unsaved record exited {result.returncode}, expected 3")
+    envelope = json.loads(result.stdout)
+    probe.envelope(envelope)
+    require(made.is_file(), "the published output was taken away without a record of it")
+    require(envelope["status"] == "incomplete" and
+            envelope["details"]["undo"] == {"recorded": False, "reason": "record_not_saved"} and
+            envelope["recovery"]["operation"] == "" and
+            not list(probe.state.glob("*.journal")) and
+            not list(probe.state.glob("*.journal.tmp")),
+            "an unsaved undo record was reported as a success or as an undo, or left a partial record")
+    return result
 
 
 def unpack_unsupported_format(probe):
@@ -1112,6 +1543,20 @@ CODE_PROBES = {
         "unsafe_input": unpack_unsafe_input,
         "permission_denied": unpack_permission_denied,
         "extraction_stopped": unpack_extraction_stopped,
+        "journal_key_unavailable": output_bad_key,
+        "journal_write_failed": (output_store_unwritable, output_record_unwritable),
+    },
+    "pack": {
+        "invalid_arguments": lambda p: p.run("--json", codes=(2,)),
+        "unknown_option": lambda p: p.run("--not-an-option", "--json", codes=(2,)),
+        "missing_input": lambda p: p.run(p.directory / "absent", "--json", codes=(3,)),
+        "unsupported_format": lambda p: p.run(pack_source(p), "-o", p.directory / "x.zip", "--json", codes=(2,)),
+        "destination_exists": pack_destination_exists,
+        "unsafe_input": (pack_output_inside_source, pack_special_file),
+        "secrets_found": pack_secrets_found,
+        "permission_denied": pack_permission_denied,
+        "journal_key_unavailable": output_bad_key,
+        "journal_write_failed": (output_store_unwritable, output_record_unwritable),
     },
 }
 
@@ -1124,6 +1569,8 @@ NO_PROBE = {
     "insufficient_space": "needs a full disk; stress scenarios 107 (sweep, stash) and 109 (unpack) fill a disk image to prove it",
     "journal_times_tied": "{tool} reaches it only through legacy or rewritten record ids, which this witness cannot seal; stash-cli's multi_batch tests write them",
     "private_copy_unopened": "needs macOS to refuse /dev/fd/N on every attempt, a race between processes this witness cannot stage; unpack's unit tests close the descriptor to prove it",
+    ("pack", "insufficient_space"): "needs a full disk while the archive is written; no stress scenario fills one for pack yet",
+    ("pack", "input_changed"): "needs a file to change between the walk and its read, a race this witness cannot stage",
 }
 
 
@@ -1145,7 +1592,7 @@ def refusal_codes(tool, binary, listed, directory):
         code = row["code"]
         attempt = CODE_PROBES[tool].get(code)
         if attempt is None:
-            why = NO_PROBE.get(code, "no probe is written for it").format(tool=tool)
+            why = NO_PROBE.get((tool, code), NO_PROBE.get(code, "no probe is written for it")).format(tool=tool)
             unproven.append(f"{code} ({why})")
             continue
         attempts = attempt if isinstance(attempt, tuple) else (attempt,)
@@ -1190,13 +1637,35 @@ def refusal_codes(tool, binary, listed, directory):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tool", choices=("sweep", "stash", "unpack"))
+    parser.add_argument("--tool", choices=("sweep", "stash", "unpack", "pack"))
     parser.add_argument("--bin", type=Path)
     parser.add_argument("--negative-controls", action="store_true")
+    parser.add_argument("--network-symbols", type=Path, nargs="+", metavar="BINARY",
+                        help="only the no-network symbol witness, for each BINARY "
+                             "(Mach-O, dynamic ELF or static musl ELF)")
+    parser.add_argument("--expect-network", action="store_true",
+                        help="with --network-symbols: a control; pass only if every BINARY "
+                             "is refused for linking networking code")
     arguments = parser.parse_args()
+    if arguments.network_symbols:
+        require(arguments.tool is None and arguments.bin is None,
+                "--network-symbols takes binaries, not --tool or --bin")
+        for binary in arguments.network_symbols:
+            try:
+                verdict = network_symbol_witness(str(binary))
+            except AssertionError as error:
+                require(arguments.expect_network and "links" in str(error),
+                        f"{binary}: {error}")
+                print(f"ok {binary}: control refused as expected: {error}")
+            else:
+                require(not arguments.expect_network,
+                        f"{binary}: the witness accepted a binary that links networking code")
+                print(f"ok {binary}: {verdict}")
+        return
+    require(not arguments.expect_network, "--expect-network requires --network-symbols")
     if arguments.tool is None:
         require(arguments.bin is None, "--bin requires --tool")
-        for tool in ("sweep", "stash", "unpack"):
+        for tool in ("sweep", "stash", "unpack", "pack"):
             result = subprocess.run(["python3", __file__, "--tool", tool, "--bin", str(ROOT / "target/debug" / tool)], stdin=subprocess.DEVNULL, check=False)
             require(result.returncode == 0, f"{tool} contract witness failed")
         return
@@ -1211,6 +1680,8 @@ def main():
         probe.network()
         if arguments.tool == "unpack":
             probe.unpack()
+        elif arguments.tool == "pack":
+            probe.pack()
         else:
             probe.custody()
             if arguments.tool == "sweep" and sys.platform == "darwin":

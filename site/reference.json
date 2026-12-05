@@ -61,6 +61,23 @@
           ]
         },
         {
+          "title": "Plan ids",
+          "says": "Saves the plan you were shown under an id, then moves exactly that plan.",
+          "claims": [
+            "sweep PATH --plan [--intent TEXT] [--proposer EXE]",
+            "sweep apply --plan-id ID --yes [--remember]",
+            "--plan",
+            "--intent TEXT",
+            "--proposer EXE",
+            "--remember",
+            "--no-memory"
+          ],
+          "operations": [
+            "save_plan",
+            "apply_saved_plan"
+          ]
+        },
+        {
           "title": "Saved plans",
           "says": "Saves a plan to a file, then moves exactly that plan.",
           "claims": [
@@ -75,8 +92,8 @@
           ]
         },
         {
-          "title": "Finder tags",
-          "says": "Plans Finder tags to add, by extension. Nothing moves.",
+          "title": "Finder tags (macOS only)",
+          "says": "Plans Finder tags to add, by extension (macOS only). Nothing moves.",
           "claims": [
             "sweep PATH --scheme tags --map EXT=TAG --export-plan F",
             "--scheme tags",
@@ -92,7 +109,8 @@
           "says": "Checks per-file folder decisions against a saved plan and writes a new plan.",
           "claims": [
             "sweep propose --plan F --plan-digest SHA --proposal P --export-plan OUT",
-            "--proposal P"
+            "--proposal P",
+            "sweep propose --plan-id ID --proposal P"
           ],
           "operations": [
             "propose"
@@ -182,7 +200,10 @@
           "claims": [
             "stash [PATH] [--for DURATION]",
             "--no-journal",
-            "--allow-home"
+            "--allow-home",
+            "--reason TEXT",
+            "--ttl DURATION",
+            "--no-gc"
           ],
           "operations": [
             "stash"
@@ -224,7 +245,8 @@
             "stash pop ID",
             "stash pop [PATH]",
             "stash pop [PATH] --latest",
-            "stash pop [PATH] --if-due"
+            "stash pop [PATH] --if-due",
+            "stash restore ID FILE"
           ],
           "operations": [
             "pop"
@@ -238,7 +260,9 @@
           "says": "Shows what is stashed, and when it is due back.",
           "claims": [
             "stash status [PATH]",
-            "stash status --all"
+            "stash status --all",
+            "stash list",
+            "--show-origins"
           ],
           "operations": [
             "status",
@@ -246,6 +270,16 @@
           ],
           "examples": [
             "stash-status-json"
+          ]
+        },
+        {
+          "title": "Purge expired stashes",
+          "says": "Permanently deletes what a stash made with `--ttl` holds, once that time has passed.",
+          "claims": [
+            "stash gc [--dry-run]"
+          ],
+          "operations": [
+            "gc"
           ]
         },
         {
@@ -283,7 +317,9 @@
           "says": "Opens an archive into one new folder, or places nothing.",
           "claims": [
             "unpack ARCHIVE [--into DIR]",
-            "--max-size N[G|M]"
+            "--max-size N[G|M]",
+            "--only PATTERN",
+            "--no-journal"
           ],
           "operations": [
             "extract"
@@ -296,7 +332,8 @@
           "title": "List",
           "says": "Shows what an archive holds. Nothing is placed.",
           "claims": [
-            "unpack ARCHIVE --list"
+            "unpack ARCHIVE --list",
+            "--glob PATTERN"
           ],
           "operations": [
             "list"
@@ -310,6 +347,56 @@
           "says": "Prints the versioned capability contract as JSON. It reads no application files and changes no application state.",
           "claims": [
             "unpack contract --json"
+          ],
+          "operations": []
+        }
+      ]
+    },
+    {
+      "tool": "pack",
+      "help": "pack-help",
+      "common": [
+        "--json",
+        "--version",
+        "pack help"
+      ],
+      "commands": [
+        {
+          "title": "Pack",
+          "says": "Writes a folder into one new archive, or writes nothing.",
+          "claims": [
+            "pack SOURCE [-o FILE]",
+            "-o, --output FILE",
+            "--exclude GLOB",
+            "--no-gitignore",
+            "--manifest FILE",
+            "--no-journal"
+          ],
+          "operations": [
+            "pack"
+          ],
+          "examples": [
+            "pack-json"
+          ]
+        },
+        {
+          "title": "Dry run",
+          "says": "Lists what would be packed and what would be refused. Nothing is written and no undo record is kept.",
+          "claims": [
+            "--dry-run"
+          ],
+          "operations": [
+            "dry_run"
+          ],
+          "examples": [
+            "pack-dry-run-json"
+          ]
+        },
+        {
+          "title": "Contract",
+          "says": "Prints the versioned capability contract as JSON. It reads no application files and changes no application state.",
+          "claims": [
+            "pack contract --json"
           ],
           "operations": []
         }

@@ -18,7 +18,7 @@ cleanup() {
 trap cleanup EXIT
 export HOME="$W/home"
 mkdir -p "$HOME" "$W/held" "$W/swept" "$W/scan"
-OLD=$(date -v-40d +%Y%m%d%H%M)
+FORTY_DAYS=$((40 * 24 * 60 * 60))
 
 python3 - "$W/held" <<'PY'
 import pathlib, sys
@@ -36,14 +36,23 @@ assert_eq 0 "$?" "stash takes the folder"
 assert_eq 0 "$?" "sweep apply writes a sweep record"
 stash_record=$(ls "$ETUDE_STATE_DIR" | grep '^stash-.*\.journal$')
 sweep_record=$(ls "$ETUDE_STATE_DIR" | grep '^sweep-.*\.journal$')
-touch -t "$OLD" "$ETUDE_STATE_DIR/$stash_record" "$ETUDE_STATE_DIR/$sweep_record"
+set_mtime_relative "$FORTY_DAYS" "$ETUDE_STATE_DIR/$stash_record" "$ETUDE_STATE_DIR/$sweep_record"
 
 # A scan holds no key, so it prunes nothing.
 "$SWEEP" "$W/scan" >/dev/null 2>"$W/scan.err"
 assert_eq 1 "$?" "a sweep scan of an empty folder runs (nothing to organise) with both records past 30 days"
 if [ -f "$ETUDE_STATE_DIR/$stash_record" ] && [ -f "$ETUDE_STATE_DIR/$sweep_record" ]; then pass "a scan drops no record"; else fail "a scan, which holds no key, deleted a record"; fi
 # With no key supplied, a scan must not reach for the keychain at all.
-if sandbox-exec -p "$KEYCHAIN_FENCE" /usr/bin/true >/dev/null 2>&1; then
+if [ "$(uname -s)" = Linux ]; then
+  empty_environment HOME="$HOME" ETUDE_STATE_DIR="$ETUDE_STATE_DIR" "$SWEEP" "$W/scan" --json >"$W/keyless.json"
+  assert_eq 1 "$?" "a keyless scan of an empty folder has nothing to organise"
+  if python3 -c 'import json,sys; assert "key_material" not in [c["category"] for c in json.load(open(sys.argv[1]))["observations"]["categories"]]' "$W/keyless.json" \
+     && [ ! -e "$ETUDE_STATE_DIR/journal.key" ] && [ -f "$ETUDE_STATE_DIR/$sweep_record" ]; then
+    pass "a Linux scan reads no key, creates no journal.key and keeps the old record"
+  else
+    fail "a Linux scan used key material or changed the old record"
+  fi
+elif sandbox-exec -p "$KEYCHAIN_FENCE" /usr/bin/true >/dev/null 2>&1; then
   keychain_fenced "$SWEEP" "$W/scan" --json >"$W/fenced.json" 2>"$W/fenced.err"
   assert_eq 1 "$?" "a scan with no key supplied runs inside the keychain fence"
   if python3 -c 'import json,sys; c=[x["category"] for x in json.load(open(sys.argv[1]))["observations"]["categories"]]; sys.exit("key_material" in c)' "$W/fenced.json" && [ -f "$ETUDE_STATE_DIR/$sweep_record" ]; then pass "a scan with an old record reads no key and keeps the record"; else fail "a keyless scan read key material or dropped a record: $(cat "$W/fenced.err")"; fi
@@ -69,7 +78,7 @@ if cmp -s "$W/before.sum" "$W/after.sum"; then pass "every stashed file is back 
 if ls -A "$W/held" | grep -q '^\.stash-'; then fail "a holding folder is left after pop"; else pass "no holding folder is left"; fi
 
 # Popped, then 30 days pass: the record holds nothing and expires.
-touch -t "$OLD" "$ETUDE_STATE_DIR/$stash_record"
+set_mtime_relative "$FORTY_DAYS" "$ETUDE_STATE_DIR/$stash_record"
 "$SWEEP" undo "$W/swept2" >/dev/null 2>&1
 if [ -f "$ETUDE_STATE_DIR/$stash_record" ]; then pass "sweep's prune leaves even a popped stash record to stash"; else fail "sweep's prune deleted a stash record"; fi
 stash_id=${stash_record#stash-}; stash_id=${stash_id%.journal}
@@ -88,7 +97,7 @@ touch -t 202401020000 "$W/keyed"/*.png
 "$SWEEP" apply "$W/keyed" --yes --since 0 >/dev/null 2>&1
 assert_eq 0 "$?" "sweep apply under the first key"
 keyed_record=$(ls -t "$ETUDE_STATE_DIR" | grep '^sweep-.*\.journal$' | head -1)
-touch -t "$OLD" "$ETUDE_STATE_DIR/$keyed_record"
+set_mtime_relative "$FORTY_DAYS" "$ETUDE_STATE_DIR/$keyed_record"
 OTHER_KEY=$(python3 -c 'import secrets; print(secrets.token_hex(32))')
 mkdir -p "$W/other"
 for n in 1 2 3; do printf 'other %s' "$n" >"$W/other/Screenshot 2024-01-04 at 00.00.0$n.png"; done

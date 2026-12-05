@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-source_file=crates/unpack-cli/src/main.rs
+source_file=crates/unpack-cli/src/lib.rs
 backup=$(mktemp "${TMPDIR:-/tmp}/etudes-unzip-mutation.XXXXXX")
 cp "$source_file" "$backup"
 
@@ -15,9 +15,10 @@ restore() {
 }
 trap restore EXIT
 
-# The absolute path is intentionally pinned in the product; fault exactly the
-# thing users run, not an unrelated PATH lookup.
-perl -0pi -e 's#/usr/bin/unzip#/usr/bin/unzip-nightwatch-missing#g' "$source_file"
+# The extractor name is resolved only inside trusted system directories
+# (`/usr/bin`, then `/bin`); fault that exact lookup so the stress witness
+# proves it reaches the pinned system extractor, not an unrelated PATH lookup.
+perl -0pi -e 's#const UNZIP_TOOL: &str = "unzip";#const UNZIP_TOOL: &str = "unzip-nightwatch-missing";#g' "$source_file"
 cargo build --release -p unpack-cli >/dev/null
 
 set +e

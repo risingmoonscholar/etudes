@@ -1,6 +1,6 @@
 {
   "checked_at": "2026-09-24T10:08:19Z",
-  "revision": "1ef5f5e2a41ef2eabd6a271f3607ebaf639ea3d3",
+  "revision": "021d4cd7c99180b57b8174e1466494c426a9416c",
   "commands": {
     "candidate_install": {
       "argv": [
@@ -11,7 +11,7 @@
       "exit_code": 0,
       "result": "PASS",
       "stdout": [
-        "mode=candidate checkout=1ef5f5e2a41ef2eabd6a271f3607ebaf639ea3d3",
+        "mode=candidate checkout=021d4cd7c99180b57b8174e1466494c426a9416c",
         "installing sweep 0.5.3",
         "PASS sweep: install, version, synthetic operation and recovery/refusal",
         "installing stash 0.5.3",

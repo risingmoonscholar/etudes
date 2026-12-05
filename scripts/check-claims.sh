@@ -92,23 +92,29 @@ claim CHANGELOG.md 'pruned after [0-9]+ days' '[0-9]+' "TTL days" "$ttl_actual"
 # remote tag existence, installation and the installed binary's behavior.
 # Candidate PRs may name pending tags; README must identify them as candidates.
 check_pin() {
-  local crate="$1" manifest="$2"
+  local tool="$1"
+  local crate="$tool-cli" manifest="crates/$tool-cli/Cargo.toml"
   local ver tag_line
   ver=$(grep -m1 '^version' "$manifest" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+')
-  tag_line=$(grep -oE -- "--tag [a-z-]*v[0-9.]+ $crate" README.md | head -1)
+  if [ -z "$ver" ]; then
+    bad "$manifest declares no literal version for $crate"
+    return
+  fi
+  tag_line=$(grep -oE -- "--tag [a-z-]*v[0-9.]+ $crate$" README.md)
   if [ -z "$tag_line" ]; then
     bad "README.md has no install line pinning a tag for $crate"
     return
   fi
-  if grep -qE -- "v$ver $crate\$" <<<"$tag_line"; then
+  if [ "$tag_line" = "--tag $tool-v$ver $crate" ]; then
     ok "README.md pin for $crate matches manifest v$ver (publication not checked)"
   else
     bad "README.md installs '$tag_line' but $manifest declares $ver"
   fi
 }
-check_pin sweep-cli  crates/sweep-cli/Cargo.toml
-check_pin stash-cli  crates/stash-cli/Cargo.toml
-check_pin unpack-cli crates/unpack-cli/Cargo.toml
+panel_tools=(sweep stash unpack pack)
+for tool in "${panel_tools[@]}" etudes; do
+  check_pin "$tool"
+done
 
 # The version the site shows, against the version the binaries report.
 # It was hardcoded in the page template as "v0.3" and stayed there through the
@@ -125,7 +131,7 @@ except Exception:
 # Per tool, against each tool's own manifest. One ambient version compared
 # against one manifest let the site show stash and unpack at a version they
 # are frozen below -- the freeze has to convey all the way to the page.
-for tool in sweep stash unpack; do
+for tool in "${panel_tools[@]}"; do
   panel_v=$(python3 -c "
 import json
 d=json.load(open('site/transcripts.json'))
@@ -187,12 +193,12 @@ esac
 # captured the panel goes empty and the page silently documents nothing --
 # which is how the hand-written table it replaced went wrong in the first
 # place, only quieter.
-helps=$(python3 - <<'PY_INNER'
-import json
+helps=$(python3 - "${panel_tools[@]}" <<'PY_INNER'
+import json, sys
 try:
     d = json.load(open("site/transcripts.json"))
-    have = {t["label"] for t in d["transcripts"]}
-    missing = [f"{t}-help" for t in ("sweep", "stash", "unpack") if f"{t}-help" not in have]
+    have = {t["label"] for t in d["transcripts"] if t.get("exit") == 0 and t.get("output", "").strip()}
+    missing = [f"{t}-help" for t in sys.argv[1:] if f"{t}-help" not in have]
     print(",".join(missing) if missing else "ALL")
 except Exception as e:
     print("ERROR " + str(e))

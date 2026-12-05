@@ -8,7 +8,7 @@ W=$(workdir) || exit 1
 MOUNTS=()
 cleanup() {
   for m in ${MOUNTS[@]+"${MOUNTS[@]}"}; do hdiutil detach "$m" -force >/dev/null 2>&1; done
-  chflags -R nouchg "$W" 2>/dev/null; chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"
+  clear_immutable_tree "$W" 2>/dev/null; chmod -R u+rwx "$W" 2>/dev/null; rm -rf "$W"
 }
 trap cleanup EXIT
 W=$(cd "${W:?}" && pwd -P) && [ -n "$W" ] || exit 1
@@ -164,7 +164,7 @@ mv "$H"/* "$D/" && intact "$D" 3 "cut: moving them by hand works"
 fresh_state torn
 D="$W/torn"; files "$D"; ID=$(stashed "$D")
 RECORD="$ETUDE_STATE_DIR/stash-$ID.journal"
-SIZE=$(stat -f%z "$RECORD"); head -c $((SIZE - 3)) "$RECORD" > "$RECORD.cut"; mv "$RECORD.cut" "$RECORD"
+SIZE=$(file_size "$RECORD"); head -c $((SIZE - 3)) "$RECORD" > "$RECORD.cut"; mv "$RECORD.cut" "$RECORD"
 OUT=$("$STASH" status "$D" 2>&1 </dev/null)
 clean "torn: status" "$OUT"
 has "torn: status warns" "$OUT" "this undo record is damaged"
@@ -225,10 +225,11 @@ mv "$W/parent2" "$P"
 assert_exit 0 "selection parent moved: moving it back works" -- "$STASH" pop --id "$ID"
 assert_eq x "$(cat "$P/one")" "selection parent moved: back"
 
+if require_immutable "$W" "stash pop with locked state folder and journal"; then
 fresh_state nosave
-D="$W/nosave"; files "$D"; ID=$(stashed "$D"); chflags uchg "$ETUDE_STATE_DIR"
+D="$W/nosave"; files "$D"; ID=$(stashed "$D"); set_immutable "$ETUDE_STATE_DIR"
 OUT=$("$STASH" pop --id "$ID" 2>&1 </dev/null); RC=$?
-chflags nouchg "$ETUDE_STATE_DIR"
+clear_immutable "$ETUDE_STATE_DIR"
 clean "record not updated" "$OUT"
 assert_eq 3 "$RC" "record not updated: exit"
 has "record not updated: the items are back" "$OUT" "the restored items are back"
@@ -240,15 +241,18 @@ hasnt "record not updated: next pop reports nothing false" "$OUT" "not where sta
 intact "$D" 3 "record not updated: next pop changes nothing"
 
 fresh_state nosave2
-D="$W/nosave2"; files "$D"; ID=$(stashed "$D"); chflags uchg "$ETUDE_STATE_DIR/stash-$ID.journal"
+D="$W/nosave2"; files "$D"; ID=$(stashed "$D"); set_immutable "$ETUDE_STATE_DIR/stash-$ID.journal"
 OUT=$("$STASH" pop --id "$ID" 2>&1 </dev/null); RC=$?
-chflags nouchg "$ETUDE_STATE_DIR/stash-$ID.journal"
+clear_immutable "$ETUDE_STATE_DIR/stash-$ID.journal"
 clean "record not writable" "$OUT"
 assert_eq 3 "$RC" "record not writable: exit"
-has "record not writable: names the place" "$OUT" "cannot save the undo record in $ETUDE_STATE_DIR"
-has "record not writable: what comes next" "$OUT" "The next \`stash pop --id $ID\` will see"
+has "record not writable: names the place" "$OUT" "could not open the undo record in $ETUDE_STATE_DIR: operation not permitted."
+has "record not writable: nothing moved" "$OUT" "Nothing was restored."
+has "record not writable: what comes next" "$OUT" "run the same command again."
+[ ! -e "$D/a.txt" ] && pass "record not writable: the items stay stashed" || fail "record not writable: something was restored"
 assert_exit 0 "record not writable: the printed step works" -- "$STASH" pop --id "$ID"
 intact "$D" 3 "record not writable: all back"
+fi
 
 # --- refusals that name the way forward (rows 39, 40, 41) ---------------------
 fresh_state refusals
@@ -424,7 +428,9 @@ say "select hard link" 2 unsafe_input "$S/one and $S/hard are the same file. $NO
 say "select fifo" 2 unsafe_input "$S/fifo is not a file or folder, so it cannot be stashed. $NOTHING" -- "$STASH" select "$S/fifo"
 say "select link" 2 unsafe_input "$S/link is a symbolic link" -- "$STASH" select "$S/link"
 say "select overlap" 2 unsafe_input "$S/dir/in is inside $S/dir, which you also selected. $NOTHING Name one." -- "$STASH" select "$S/dir" "$S/dir/in"
-say "select system" 2 unsafe_input "refused: /System/x is inside /System, a system folder." -- "$STASH" select /System/x
+system_root=/System
+[ "$(uname -s)" != Linux ] || system_root=/etc
+say "select system" 2 unsafe_input "refused: $system_root/x is inside $system_root, a system folder." -- "$STASH" select "$system_root/x"
 mkdir -p "$HOME/.ssh"; printf k > "$HOME/.ssh/k"
 say "select credentials" 2 unsafe_input "refused:" -- "$STASH" select "$HOME/.ssh/k"
 has "select credentials: names it" "$LAST" "$HOME/.ssh/k"

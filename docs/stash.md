@@ -1,6 +1,6 @@
 # stash
 
-Stash moves files into a hidden holding folder in the same folder, without deleting them. Nothing happens on its own; `stash pop` moves them back. Back to the [README](../README.md).
+Stash moves files into a hidden holding folder. Run `stash pop` to move them back. An optional `--ttl` lets a later stash or `stash gc` delete expired items. Back to the [README](../README.md).
 
 To save a plan and apply exactly that plan later, see [Apply the plan you exported](sweep.md#rules-the-tools-share). For restoring batches, see [independent stash batches](stash-batches.md).
 
@@ -69,3 +69,25 @@ claim. Receipts continue to name uninstrumented access as unproven, and no zero
 counter proves absence of reads.
 
 Journalled stash operations return a persistent `stash_id`. Use `stash pop --id ID` for exact restoration, or `stash pop --latest` to explicitly select the latest live batch. Folder operations can coexist; ambiguous path-based restores refuse. Deadlines remain information until an explicit pop. See [independent stash batches](stash-batches.md) for identity, legacy compatibility and disclosure semantics.
+
+## Stashes that expire
+
+`--ttl DURATION` on `stash` or `stash select` says that what this stash holds
+may be deleted after that time. A stash without `--ttl` is never deleted, and
+`--for` is only a reminder.
+
+`stash gc` deletes what expired `--ttl` stashes hold. `stash gc --dry-run`
+shows what it would delete and deletes nothing. A `stash` or `stash select`
+that succeeds also ends by doing what `stash gc` does, with the same checks:
+nothing is deleted through a link or outside the stash's own holding folder.
+It never deletes the stash it has just made. The JSON result says what it
+deleted in `details.purged_expired`. `--no-gc` skips this step. `stash status`
+and `stash list` never delete anything. A deletion by `gc` cannot be undone.
+
+## Where a stash came from
+
+`stash status --all` and `stash list --all` show `<redacted>` in place of each
+stash's folder. `--paths` shows the folders to a person at a terminal.
+`--show-origins` shows them to any caller that asks for them, including an
+agent: each row then gives the stash's folder and the folders its held items
+came from. It never gives the name of an item.

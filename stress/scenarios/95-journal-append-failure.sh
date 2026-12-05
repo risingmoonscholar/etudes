@@ -49,7 +49,9 @@ assert_snapshot_eq "$W/before.json" "$W/popped.json" 'pop restores every origina
 mkdir -p "$W/archive-source" "$W/archive-input"
 printf 'synthetic archive payload\n' >"$W/archive-source/payload.txt"
 tar -cf "$W/archive-input/example.tar" -C "$W/archive-source" payload.txt
-journals=$(shasum "$ETUDE_STATE_DIR"/*.journal)
+journals=$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)
 assert_exit 0 'unpack extracts beside the encrypted history' -- "$UNPACK" "$W/archive-input/example.tar"
 assert_eq 'synthetic archive payload' "$(cat "$W/archive-input/example/payload.txt")" 'unpack preserves extracted bytes'
-assert_eq "$journals" "$(shasum "$ETUDE_STATE_DIR"/*.journal)" 'unpack preserves journal bytes'
+# unpack writes its own undo record; every other tool's record must be untouched.
+assert_eq "$journals" "$(find "$ETUDE_STATE_DIR" -name '*.journal' ! -name 'unpack-*' -exec shasum {} + | sort)" 'unpack preserves journal bytes'
+assert_eq 1 "$(find "$ETUDE_STATE_DIR" -name 'unpack-*.journal' | wc -l | tr -d ' ')" 'unpack wrote one undo record of its own'

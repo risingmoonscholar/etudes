@@ -1,7 +1,7 @@
 //! Exact selections retain absolute original paths in the existing encrypted journal.
 use etude_cli_support::problems::{self, Problem};
 use etude_cli_support::reason::Code;
-use etude_cli_support::{plain_io_error, shown, shown_text};
+use etude_cli_support::{plain_io_error, shown};
 use etude_core::plan::{Group, Plan, Signal};
 use etude_core::scan;
 use std::io::Read;
@@ -14,40 +14,9 @@ pub struct Options {
     pub sources: Vec<PathBuf>,
     pub into: Option<PathBuf>,
     pub duration: Option<String>,
+    pub reason: Option<String>,
+    pub ttl: Option<String>,
     pub json: bool,
-}
-
-pub fn receipt_arguments(args: &[String]) -> Vec<String> {
-    let mut receipt = vec!["select".into()];
-    let mut i = 1;
-    while i < args.len() {
-        match args[i].as_str() {
-            "--" => break,
-            flag @ ("--for" | "--into" | "--from0") => {
-                // A missing value must not swallow the option after it, or a
-                // --json caller would get no result to read.
-                i += if args
-                    .get(i + 1)
-                    .is_some_and(|next| takes_as_value(flag, next))
-                {
-                    2
-                } else {
-                    1
-                };
-            }
-            flag @ ("--json" | etude_cli_support::progress::FLAG) => {
-                receipt.push(flag.into());
-                i += 1;
-            }
-            _ => i += 1,
-        }
-    }
-    receipt
-}
-
-/// `-` alone is the one dash-led value: `--from0 -` reads the list from stdin.
-fn takes_as_value(flag: &str, next: &str) -> bool {
-    !next.is_empty() && (!next.starts_with('-') || (flag == "--from0" && next == "-"))
 }
 
 fn bad_argument(text: String) -> Problem {
@@ -58,76 +27,22 @@ fn unsafe_input(text: String) -> Problem {
     Problem::refused(format!("stash: {text}"), Code::UnsafeInput)
 }
 
-pub fn parse(args: &[String]) -> Result<Options, Problem> {
+pub fn parse(args: &super::ParsedArgs) -> Result<Options, Problem> {
     let mut options = Options {
-        sources: vec![],
-        into: None,
-        duration: None,
-        json: false,
+        sources: args
+            .positionals
+            .iter()
+            .map(|p| PathBuf::from(super::expand_tilde(p)))
+            .collect(),
+        into: args
+            .value_ref("--into")
+            .map(|p| PathBuf::from(super::expand_tilde(p))),
+        duration: args.value("--for"),
+        reason: args.value("--reason"),
+        ttl: args.value("--ttl"),
+        json: args.has("--json"),
     };
-    let mut from0 = None;
-    let mut positional = false;
-    let mut i = 1;
-    while i < args.len() {
-        let token = &args[i];
-        if !positional && token == "--" {
-            positional = true;
-            i += 1;
-            continue;
-        }
-        if !positional && ["--for", "--into", "--from0"].contains(&token.as_str()) {
-            let next = args.get(i + 1);
-            let value = next
-                .filter(|value| takes_as_value(token, value))
-                .ok_or_else(|| {
-                    bad_argument(super::missing_value_text(token, next.map(String::as_str)))
-                })?;
-            match token.as_str() {
-                "--for" if options.duration.is_none() => options.duration = Some(value.clone()),
-                "--into" if options.into.is_none() => {
-                    options.into = Some(PathBuf::from(super::expand_tilde(value)))
-                }
-                "--from0" if from0.is_none() => from0 = Some(value.clone()),
-                _ => {
-                    return Err(bad_argument(format!(
-                        "{token} was given more than once, and only the first would have been used. \
-                         Remove the ones you do not mean."
-                    )));
-                }
-            }
-            i += 2;
-            continue;
-        }
-        if !positional && token == "--json" {
-            options.json = true;
-            i += 1;
-            continue;
-        }
-        if !positional && token == etude_cli_support::progress::FLAG {
-            i += 1;
-            continue;
-        }
-        if !positional && token == "--no-journal" {
-            return Err(unsafe_input(
-                "stash select cannot run without undo, so remove --no-journal. Nothing was moved."
-                    .to_owned(),
-            ));
-        }
-        if !positional && token.starts_with('-') {
-            return Err(Problem::refused(
-                format!(
-                    "stash: unknown option {}. Run `stash help`.",
-                    shown_text(token)
-                ),
-                Code::UnknownOption,
-            ));
-        }
-        options
-            .sources
-            .push(PathBuf::from(super::expand_tilde(token)));
-        i += 1;
-    }
-    if let Some(from0) = from0 {
+    if let Some(from0) = args.value("--from0") {
         let list = PathBuf::from(super::expand_tilde(&from0));
         let reader: Box<dyn Read> = if from0 == "-" {
             Box::new(std::io::stdin())
@@ -374,6 +289,50 @@ pub fn prepare(options: &Options) -> Result<Prepared, Problem> {
             shown(&typed)
         )));
     }
+    // Check that the holding parent is not locked BEFORE `reserve` creates a
+    // `.stash-selection-*` directory inside it: on Linux an append-only (`+a`)
+    // parent allows creating the directory but refuses removing it later.
+    match scan::check_lock_at(&parent) {
+        Ok(scan::LockState::Locked(kind)) => {
+            let check = if kind == scan::LockKind::FatSysImmutable {
+                format!(
+                    " Check with: fatattr {}.",
+                    etude_cli_support::quoted_path(&parent)
+                )
+            } else {
+                #[cfg(target_os = "linux")]
+                {
+                    format!(
+                        " Check with: lsattr -d {}.",
+                        etude_cli_support::quoted_path(&parent)
+                    )
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    String::new()
+                }
+            };
+            return Err(Problem::refused(
+                format!(
+                    "stash: {} is locked, so nothing can move into or out of it. Nothing was moved.\n       {}{check}",
+                    shown(&parent),
+                    problems::unlock_folder_for(kind),
+                ),
+                Code::PlanStale,
+            ));
+        }
+        Ok(scan::LockState::Unknown) => {
+            return Err(Problem::failed(
+                format!(
+                    "stash: cannot verify lock attributes for {}. Nothing was moved.",
+                    shown(&parent),
+                ),
+                Code::PermissionDenied,
+            ));
+        }
+        Ok(scan::LockState::Unlocked | scan::LockState::NotInspectable) => {}
+        Err(error) => return Err(parent_problem(&typed, named, &error)),
+    }
     for (source, source_metadata) in &entries {
         if parent.starts_with(source) {
             return Err(unsafe_input(format!(
@@ -525,11 +484,61 @@ pub fn is_selection_root(root: &Path) -> bool {
         })
 }
 
-pub fn remove_empty_root(journal: &etude_core::Journal) {
+fn symlink_dir_identity(path: &Path) -> Option<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        meta.is_dir().then(|| (meta.dev(), meta.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+fn selection_root_matches(journal: &etude_core::Journal) -> bool {
+    let Some(identity) = symlink_dir_identity(&journal.root) else {
+        return false;
+    };
+    journal.validated_directories.iter().any(|directory| {
+        directory.path == journal.root && (directory.device, directory.inode) == identity
+    })
+}
+
+fn created_dir_matches(journal: &etude_core::Journal, path: &Path) -> bool {
+    let Some(identity) = symlink_dir_identity(path) else {
+        return false;
+    };
+    journal
+        .created_directories
+        .iter()
+        .any(|made| made.path == path && (made.device, made.inode) == identity)
+}
+
+fn remove_empty_verified_root(
+    journal: &etude_core::Journal,
+    allow_active_entries: bool,
+    sealer: &dyn etude_core::journal::Sealer,
+    category: &'static str,
+) {
     let root = &journal.root;
     if !is_selection_root(root) || journal.entries.is_empty() {
         return;
     }
+    if !allow_active_entries && !etude_core::journal::is_finished(journal) {
+        return;
+    }
+    if !selection_root_matches(journal) {
+        return;
+    }
+    let others = etude_core::apply::OtherLiveJournals::load_excluding_as(
+        &journal.tool,
+        &journal.id,
+        sealer,
+        category,
+    );
     let mut directories = std::collections::BTreeSet::new();
     for entry in &journal.entries {
         let Ok(relative) = entry.to.strip_prefix(root) else {
@@ -556,7 +565,43 @@ pub fn remove_empty_root(journal: &etude_core::Journal) {
     let mut directories: Vec<_> = directories.into_iter().collect();
     directories.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
     for directory in directories {
-        let _ = std::fs::remove_dir(directory);
+        match std::fs::symlink_metadata(&directory) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return,
+            Ok(_) => {
+                if !created_dir_matches(journal, &directory) {
+                    return;
+                }
+            }
+        }
+        if symlink_dir_identity(&directory)
+            .is_none_or(|(dev, ino)| others.needs(&directory, dev, ino))
+        {
+            continue;
+        }
+        if let Err(error) = std::fs::remove_dir(&directory)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return;
+        }
+    }
+    if !selection_root_matches(journal) {
+        return;
+    }
+    if symlink_dir_identity(root).is_none_or(|(dev, ino)| others.needs(root, dev, ino)) {
+        return;
     }
     let _ = std::fs::remove_dir(root);
+}
+
+pub fn remove_empty_root(journal: &etude_core::Journal, sealer: &dyn etude_core::journal::Sealer) {
+    remove_empty_verified_root(journal, false, sealer, "directory_enumeration");
+}
+
+pub fn remove_empty_root_after_purge(
+    journal: &etude_core::Journal,
+    sealer: &dyn etude_core::journal::Sealer,
+    category: &'static str,
+) {
+    remove_empty_verified_root(journal, true, sealer, category);
 }

@@ -17,8 +17,8 @@
   "builds": {
     "before": {
       "ref": "v0.5.1",
-      "rev": "63ffb74d097a31925e7c5bdaa85f7fe57ee3b3db",
-      "commit": "63ffb74",
+      "rev": "a24cc8dd02f714e00e7d66c68b4c18796ed5849e",
+      "commit": "a24cc8d",
       "tag": "v0.5.1",
       "build": "cargo build --release --locked -p unpack-cli",
       "version_output": "unpack 0.5.1",
@@ -26,8 +26,8 @@
     },
     "after": {
       "ref": "unpack-v0.5.3",
-      "rev": "427582b850f7f4b461cc5eb1c4b27dbabdc9a14e",
-      "commit": "427582b",
+      "rev": "ac71ba06f511c3cc6895448f4c97d30c4851834f",
+      "commit": "ac71ba0",
       "tag": "unpack-v0.5.3",
       "build": "cargo build --release --locked -p unpack-cli",
       "version_output": "unpack 0.5.3",

@@ -24,6 +24,11 @@ assert_eq 5 "$BEFORE" "fixture built: 5 files, two of them the same name differi
 
 assert_exit 0 "planning a tree with a case-only name pair succeeds" -- "$SWEEP" "$D" --depth 2
 
+if [ "$(uname -s)" = Linux ] && [ ! -e "$D/ClientA/invoice_report.PDF" ]; then
+  assert_distinct_moves "$D" "$W"
+  exit 0
+fi
+
 assert_exit 2 "apply refuses the case-collision cleanly (DestinationCollision)" \
   -- "$SWEEP" apply "$D" --depth 2 --yes
 

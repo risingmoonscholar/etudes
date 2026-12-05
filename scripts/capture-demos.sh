@@ -73,10 +73,10 @@ capture() {
   set -e
 }
 
-capture sweep-plan    'sweep ~/Desktop'                "$bin/sweep" "$home/Desktop"
-capture sweep-explain 'sweep ~/Desktop --explain'      "$bin/sweep" "$home/Desktop" --explain
-capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$home/Desktop" --json
-# The three helps are captured, not restated. The page used to carry a
+capture sweep-plan    'sweep ~/Desktop'                "$bin/sweep" "$HOME/Desktop"
+capture sweep-explain 'sweep ~/Desktop --explain'      "$bin/sweep" "$HOME/Desktop" --explain
+capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$HOME/Desktop" --json
+# The help texts are captured, not restated. The page used to carry a
 # hand-written table of usage and flags beside these, and it drifted exactly
 # the way a second copy always does: it omitted --since and --max-size, said
 # `forget` destroys all journals and the key, and said stash moves EVERYTHING
@@ -85,10 +85,11 @@ capture sweep-json    'sweep ~/Desktop --json'         "$bin/sweep" "$home/Deskt
 capture sweep-help    'sweep help'                     "$bin/sweep" help
 capture stash-help    'stash help'                     "$bin/stash" help
 capture unpack-help   'unpack help'                    "$bin/unpack" help
+capture pack-help     'pack help'                      "$bin/pack" help
 
 # stash mutates the tree, so it runs last against its own copy.
-cp -R "$home/Desktop" "$home/Stashable"
-capture stash-put     'stash ~/Desktop --for 3d'       "$bin/stash" "$home/Stashable" --for 3d
+cp -R "$HOME/Desktop" "$HOME/Stashable"
+capture stash-put     'stash ~/Desktop --for 3d'       "$bin/stash" "$HOME/Stashable" --for 3d
 
 # One --json result per command for the command reference. These run after
 # every capture above, so none of those changes. sweep applies and undoes its
@@ -111,8 +112,15 @@ capture_json unpack-list-json  'unpack ~/Downloads/notes.zip --list --json' "$bi
 capture_json unpack-json       'unpack ~/Downloads/notes.zip --into ~/Downloads/notes --json' \
   "$bin/unpack" "$home/Downloads/notes.zip" --into "$home/Downloads/notes" --json
 
+# pack takes the folder unpack just made. The output is a plain .tar, which
+# pack writes itself, so its bytes do not depend on this machine's gzip.
+capture_json pack-dry-run-json 'pack ~/Downloads/notes -o ~/Downloads/notes.tar --dry-run --json' \
+  "$bin/pack" "$home/Downloads/notes" -o "$home/Downloads/notes.tar" --dry-run --json
+capture_json pack-json         'pack ~/Downloads/notes -o ~/Downloads/notes.tar --json' \
+  "$bin/pack" "$home/Downloads/notes" -o "$home/Downloads/notes.tar" --json
+
 mkdir -p site
-python3 - "$caps" "$home" "$work" site/transcripts.json "$bin" <<'PY'
+python3 - "$caps" "$HOME" "$work" site/transcripts.json "$bin" <<'PY'
 import json, os, re, subprocess, sys
 
 caps, home, work, out = sys.argv[1:5]
@@ -120,14 +128,14 @@ caps, home, work, out = sys.argv[1:5]
 # rather than read from a manifest. The page used to hardcode "v0.3" in its
 # template, so it went on saying 0.3 through the whole of 0.4 and nothing
 # noticed -- a version is a claim like any other here.
-# Per tool, asked of each binary. One ambient version stamped onto all three
+# Per tool, asked of each binary. One ambient version stamped onto all
 # panels is how the site showed stash and unpack at a version they are frozen
 # below -- the tools version separately now, and the page has to say what
 # each binary says, not what the workspace happens to be.
 versions = {}
-for tool in ("sweep", "stash", "unpack"):
+for tool in ("sweep", "stash", "unpack", "pack"):
     versions[tool] = subprocess.run([os.path.join(sys.argv[5], tool), "--version"],
-                                    capture_output=True, text=True).stdout.strip().split()[-1]
+                                    cwd=work, capture_output=True, text=True, check=True).stdout.strip().split()[-1]
 version = versions["sweep"]  # legacy field; per-tool is authoritative
 
 rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"],
@@ -149,13 +157,14 @@ subs = [
 # named placeholder. Declared in substitution_rule below; nothing else changes.
 # A placeholder in NUMBER_PLACEHOLDERS stands for a JSON number, so a reader of
 # the capture (the command reference) can still say the value is a number.
-NUMBER_PLACEHOLDERS = ["<inode>", "<device>", "<due-seconds>"]
+NUMBER_PLACEHOLDERS = ["<inode>", "<device>", "<due-seconds>", "<age-seconds>"]
 JSON_SUBS = [
     (r"\b[0-9]{19}-[0-9]+-[0-9]+-[0-9a-f]{1,16}\b", "<record-id>"),
     (r'"plan_digest":"[0-9a-f]{64}"', '"plan_digest":"<plan-digest>"'),
     (r'"root_inode":[0-9]+', '"root_inode":"<inode>"'),
     (r'"root_device":[0-9]+', '"root_device":"<device>"'),
     (r'"due":[0-9]+', '"due":"<due-seconds>"'),
+    (r'"age_seconds":[0-9]+', '"age_seconds":"<age-seconds>"'),
     (r'"(due|due_iso)":"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"', r'"\1":"<due>"'),
     (r"\.stash-[0-9]{10}-", ".stash-<due-seconds>-"),
     (r'"profile":"stash-metadata-v1;[^"]*"', '"profile":"stash-metadata-v1;<profile-hash>"'),
@@ -204,7 +213,8 @@ payload = {
                           "In --json results only, undo-record ids are rendered as <record-id>, "
                           "plan_digest as <plan-digest>, root_inode as <inode>, root_device (which differs by machine) as <device>, a due time in seconds "
                           "(a number, or in a .stash- holding folder name) as <due-seconds>, a due time "
-                          "as a date as <due>, and the hash in a stash "
+                          "as a date as <due>, a batch's age in seconds (which depends on how fast the "
+                          "fixture ran) as <age-seconds>, and the hash in a stash "
                           "binding profile as <profile-hash>. All other "
                           "output bytes are retained. The real path is a mktemp name "
                           "and is not recorded."),

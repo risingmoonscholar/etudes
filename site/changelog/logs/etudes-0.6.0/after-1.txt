@@ -1,0 +1,7 @@
+
+  Extracted to photos/
+  4 entries
+  Removed a duplicate wrapper folder
+  Checked 4 paths before writing anything
+  Audited 3 extracted paths before moving anything into place
+  Take it back while it is unchanged: etudes undo 1796269327249157000-17314-0-c002daca20f784d8
