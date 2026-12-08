@@ -10,6 +10,13 @@ reviewers were pointed at the tools before anyone else could be.
 
 ## [Unreleased]
 
+### Fixed
+
+- **sweep:** a folder that differs from a group's folder only by case, such as `images` beside `Images`, no longer stops an apply on a volume that ignores case. The plan now uses the folder that is there, under its own spelling. Before, an apply could move earlier groups and then stop part way, or refuse a fresh saved plan as `plan_stale`. A proposal that names a folder under another spelling is refused before anything moves.
+- **sweep:** with `--intent`, a built-in proposal that does not pass sweep's check now refuses the run and saves no plan. Before, sweep saved its own plan without the intent and reported success. Sweep capability declaration version 23.
+- **sweep:** `unknown_extensions` and `routing_hint.extensions` list only text that can be an extension. A trailing dot or the tail of a sentence is no longer counted.
+- **etudes:** the MCP descriptions of `etudes_history` and `etudes_undo` say what `reversible` means, where an operation id comes from, and which result shape undo returns.
+
 ## [0.6.0] candidate
 
 The five release tags (`sweep-v0.6.0`, `stash-v0.6.0`, `unpack-v0.6.0`, `pack-v0.6.0` and `etudes-v0.6.0`) are not published, and no release date or completed independent review is claimed here. This candidate adds pack and the `etudes` binary. Its capability declarations are sweep 19, stash 16, unpack 12 and pack 3. Changes made while it was prepared were declared under earlier numbers that were never published; each entry below names the declaration the change ships in.

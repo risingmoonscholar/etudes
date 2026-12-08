@@ -97,7 +97,7 @@
   "138-etudes-multicall-and-mcp": 73,
   "139-stash-ttl-gc-and-restore": 53,
   "140-unpack-selective-and-glob": 48,
-  "141-sweep-plan-id-proposer-memory": 57,
+  "141-sweep-plan-id-proposer-memory": 65,
   "142-pack-repro-secrets-and-atomic": 49,
   "143-real-agent-downloads-and-desktop": 86,
   "144-unpack-pack-exit-zero-means-undoable": 69,

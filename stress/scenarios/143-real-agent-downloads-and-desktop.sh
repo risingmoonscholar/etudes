@@ -120,8 +120,8 @@ assert_eq "[]" "$(field "$W/scan.json" "sorted(m for g in r['details']['groups']
   "no dotted or extensionless name is in any group"
 assert_eq "[]" "$(field "$W/scan.json" "sorted(m for g in r['details']['groups'] for m in g['members'] if '/.' in m or '/run-logs/' in m or '/old screenshots/' in m)")" \
   "no hidden item and nothing inside a subfolder is in any group"
-assert_eq 4 "$(field "$W/scan.json" 'r["details"]["left_alone"]["unknown_extensions"].get("", 0)')" \
-  "the four names that end in a dot are left alone as having no extension"
+assert_eq "[]" "$(field "$W/scan.json" 'sorted(k for k in r["details"]["left_alone"]["unknown_extensions"] if not k or " " in k or "," in k)')" \
+  "a trailing dot or the tail of a sentence is not counted as an extension"
 assert_eq 2 "$(field "$W/scan.json" 'r["details"]["skipped"]["hidden"]')" \
   "the hidden file and the hidden folder are skipped"
 if grep -qE '^  (Documents|Images|Scripts) ' "$W/scan.txt" && \

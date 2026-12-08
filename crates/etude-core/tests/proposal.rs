@@ -989,3 +989,81 @@ fn saved_preferences_come_before_built_in_groups_in_file_order() {
             .any(|g| g.signal == plan::Signal::Remembered { count: 2 })
     );
 }
+
+// Rule: one folder is spelled one way. Two spellings are one folder on a
+// volume that ignores case, and the apply would stop part way.
+#[test]
+fn two_spellings_of_one_new_folder_are_refused() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let create = |name: &str, folder: &str| {
+        format!(
+            r#"{{"item":"{}","folder":"{folder}","mode":"allow_create"}}"#,
+            id_of(&plan, name)
+        )
+    };
+    let text = proposal_json(
+        &plan,
+        &format!(
+            "{},{}",
+            create("report.pdf", "Keep"),
+            create("notes.xyz", "keep")
+        ),
+    );
+    let why = refused(&plan, &text);
+    assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
+}
+
+// Rule: a folder already there is named as it is spelled.
+#[test]
+fn another_spelling_of_an_existing_folder_is_refused_where_case_is_ignored() {
+    let fixture = Fixture::new();
+    if !fixture.root.join("READING").exists() {
+        return;
+    }
+    let plan = fixture.exported();
+    let text = proposal_json(&plan, &move_to(&id_of(&plan, "report.pdf"), "reading"));
+    let why = refused(&plan, &text);
+    assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
+    assert!(why.to_string().contains("Reading"), "{why}");
+}
+
+// Rule: apply finds a folded folder name before its first move, not when it
+// reaches that group.
+#[test]
+fn apply_refuses_two_spellings_of_one_folder_before_it_moves_anything() {
+    let fixture = Fixture::new();
+    if !fixture.root.join("READING").exists() {
+        return;
+    }
+    for second in ["new", "reading"] {
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hand_built = plan::build(&outcome);
+        let mut group = hand_built.groups[0].clone();
+        group.accepted = true;
+        let mut other = group.clone();
+        other.members = vec![group.members.pop().unwrap()];
+        group.name = "New".into();
+        other.name = second.into();
+        hand_built.groups = vec![group, other];
+        let before = tree_listing(&fixture.root);
+        let refused =
+            apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+                .unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                ApplyError::DestinationCollision(_) | ApplyError::DestinationDirectoryChanged(_)
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(tree_listing(&fixture.root), before, "{second}");
+    }
+}

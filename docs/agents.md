@@ -78,8 +78,13 @@ For example, this previews a folder without creating an archive.
 | `etudes_stash` | Choose `stash` for a folder's contents or `select` for specific items. `list` shows batches across folders. `inspect` shows one batch's item IDs. `pop` restores items. `gc` permanently deletes what expired TTL batches hold. Use `dry_run` to preview GC. |
 | `etudes_unpack` | `list` (default) shows archive members. `extract` creates the output folder. |
 | `etudes_pack` | Give a `source` folder to create an archive. Set `dry_run` to preview it. |
-| `etudes_history` | Lists undo records newest first. Filter by `tool` or set a `limit`. |
+| `etudes_history` | Lists undo records newest first. Filter by `tool` or set a `limit`. `reversible` means the record has work not yet reversed. The disk is checked only when you undo. |
 | `etudes_undo` | Give an `id` to undo one record, or omit it to undo the newest reversible operation. |
+
+The `id` of a record is `recovery.operation` in the result of the run that made
+it. Unpack and pack also give it as `details.undo.id`. Undo of a sweep or stash
+record answers with that tool's result object. Undo of an unpack or pack record
+answers with schema `etudes.undo/1`.
 
 For a CLI result, the first text item in `result.content` carries stdout.
 A second can carry stderr. Exits 0 and 1 give `isError: false`. A refusal or
