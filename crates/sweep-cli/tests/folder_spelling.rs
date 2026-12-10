@@ -357,3 +357,26 @@ fn the_built_in_proposer_never_files_into_a_package_or_a_project() {
     assert!(both(&refused).contains("one item"), "{}", both(&refused));
     assert!(fixture.root.join("tool.xyz").is_file());
 }
+
+#[test]
+fn an_intent_whose_file_cannot_go_where_asked_saves_no_plan() {
+    for intent in [
+        "report into Papers",
+        "report into Papers, picture into Pics",
+    ] {
+        let fixture = Fixture::new("intent-name-taken");
+        std::fs::create_dir(fixture.root.join("Papers")).unwrap();
+        std::fs::write(fixture.root.join("Papers/report-1.pdf"), "already there").unwrap();
+        let planned = fixture.plan(&["--intent", intent]);
+        assert_eq!(
+            planned.status.code(),
+            Some(2),
+            "{intent}: {}",
+            both(&planned)
+        );
+        let out = text(&planned);
+        assert!(out.contains("\"status\":\"refused\""), "{intent}: {out}");
+        assert!(out.contains("destination_exists"), "{intent}: {out}");
+        assert!(!out.contains("\"plan_id\""), "{intent}: {out}");
+    }
+}

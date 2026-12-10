@@ -699,11 +699,13 @@ pub fn propose(request: &Request) -> Answer {
             continue;
         }
         // A file keeps its name, so a name already there, or already given to
-        // another file in this proposal, is left where it is.
-        if request.root.is_some_and(|root| {
+        // another file in this proposal, is left where it is. A file the
+        // caller's intent chose is still proposed: the check then refuses it
+        // by name, and no plan without it reads as the plan that was asked for.
+        let name_taken = request.root.is_some_and(|root| {
             std::fs::symlink_metadata(root.join(folder).join(&item.name)).is_ok()
-        }) || !taken.insert((folder.to_lowercase(), item.name.to_lowercase()))
-        {
+        }) || !taken.insert((folder.to_lowercase(), item.name.to_lowercase()));
+        if name_taken && !asked_for {
             continue;
         }
         if item.group.as_deref() != Some(folder.as_str()) {
@@ -878,7 +880,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_taken_twice_is_left_where_it_is() {
+    fn a_name_the_intent_chose_twice_is_proposed_twice_for_the_check_to_judge() {
+        // Two names that differ by case are two files where case is kept.
+        // The intent chose both, so both are proposed and the check, which
+        // knows the volume, decides. Dropping one here would hide it.
         let items = [
             item(0, "notes.txt", None),
             item(1, "Notes.TXT", None),
@@ -886,7 +891,7 @@ mod tests {
         ];
         let answer = ask(Some("notes into Kept"), &[], &items, &[]);
         let ids: Vec<String> = placed(&answer).into_iter().map(|row| row.0).collect();
-        assert_eq!(ids, ["i-000000", "i-000002"]);
+        assert_eq!(ids, ["i-000000", "i-000001", "i-000002"]);
     }
 
     #[test]
