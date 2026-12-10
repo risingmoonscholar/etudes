@@ -920,11 +920,18 @@ fn cmd_stash(path: &Path, args: &ParsedArgs) -> ExitCode {
     if outcome.entries.is_empty() {
         etude_cli_support::envelope::no_undo_needed();
         let hidden = outcome.skipped_hidden;
-        etude_cli_support::envelope::detail(etude_core::json::obj(&[(
-            "skipped_hidden",
-            etude_core::json::num(hidden),
-        )]));
-        if hidden > 0 {
+        let projects = outcome.skipped_project;
+        etude_cli_support::envelope::detail(etude_core::json::obj(&[
+            ("skipped_hidden", etude_core::json::num(hidden)),
+            ("projects_skipped", etude_core::json::num(projects)),
+        ]));
+        if projects > 0 {
+            println!(
+                "Nothing to stash in {}. {}. The folder is NOT clear.",
+                etude_cli_support::shown(path),
+                project_note(projects)
+            );
+        } else if hidden > 0 {
             println!(
                 "Nothing to stash. {} still in {}.",
                 etude_cli_support::counted(hidden, "hidden item is", "hidden items are"),
@@ -1059,8 +1066,12 @@ fn execute_stash(
                 etude_cli_support::envelope::recovery_operation(&r.journal_id);
             }
             etude_cli_support::envelope::effect("items_moved", r.moved);
-            let clear =
-                folder_is_clear(&r) && bound.skipped_unreadable == 0 && bound.locked_skipped == 0;
+            // A folder left in place because it holds a project file is still
+            // there to see, so the folder is not clear.
+            let clear = folder_is_clear(&r)
+                && bound.skipped_unreadable == 0
+                && bound.locked_skipped == 0
+                && bound.skipped_project == 0;
             if json {
                 use etude_core::json as j;
                 println!(
@@ -1090,6 +1101,7 @@ fn execute_stash(
                         ("expires_at", expires_json(&bound.plan.journal_metadata)),
                         ("skipped_hidden", j::num(bound.skipped_hidden)),
                         ("skipped_unreadable", j::num(bound.skipped_unreadable)),
+                        ("projects_skipped", j::num(bound.skipped_project)),
                     ])
                 );
                 print_downloads_note(downloads);
@@ -1121,6 +1133,12 @@ fn execute_stash(
                     println!(
                         "{}. The selected folder is NOT clear.\n",
                         unreadable_note(bound.skipped_unreadable)
+                    );
+                }
+                if bound.skipped_project > 0 {
+                    println!(
+                        "{}. The selected folder is NOT clear.\n",
+                        project_note(bound.skipped_project)
                     );
                 }
             }
@@ -1618,6 +1636,15 @@ fn unreadable_note(count: usize) -> String {
         "1 item could not be read and stays in place".into()
     } else {
         format!("{count} items could not be read and stay in place")
+    }
+}
+
+/// Folders the scan left in place because they hold a project file.
+fn project_note(count: usize) -> String {
+    if count == 1 {
+        "1 folder holds a project file and stays in place".into()
+    } else {
+        format!("{count} folders hold a project file and stay in place")
     }
 }
 
@@ -3070,8 +3097,11 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         }
         print_pop_left(&j, &r, &sl, latest_any_folder);
         if r.already_reversed > 0 {
+            // The record says these were restored before this run, not how:
+            // a pop of one item and a pop that stopped part way leave it the
+            // same.
             println!(
-                "  {} already restored by an earlier run that did not finish.",
+                "  {} already restored before this run.",
                 etude_cli_support::counted(r.already_reversed, "item was", "items were")
             );
         }

@@ -2310,3 +2310,73 @@ fn pop_folder_restores_requested_stash_when_unrelated_journal_vanishes() {
         assert_eq!(fs::read(f.path("requested/keep.txt")).unwrap(), b"keep-me");
     }
 }
+
+#[test]
+fn a_project_folder_left_in_place_is_counted_and_the_folder_is_not_clear() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"a");
+    f.write("tree/proj/Cargo.toml", b"[package]\n");
+    let tree = f.path("tree");
+    let out = f.run(&[tree.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['status']"), "incomplete");
+    assert_eq!(query(&out, "value['details']['moved']"), "1");
+    assert_eq!(query(&out, "value['details']['clear']"), "False");
+    assert_eq!(query(&out, "value['details']['projects_skipped']"), "1");
+    // The report changed, not what moves: the project stays where it was.
+    assert_eq!(
+        fs::read(f.path("tree/proj/Cargo.toml")).unwrap(),
+        b"[package]\n"
+    );
+    assert!(!f.path("tree/a.txt").exists());
+
+    f.write("other/b.txt", b"b");
+    f.write("other/proj/Cargo.toml", b"[package]\n");
+    let other = f.path("other");
+    let out = f.run(&[other.to_str().unwrap()]);
+    let said = text(&out.stdout);
+    assert!(
+        said.contains(
+            "1 folder holds a project file and stays in place. The selected folder is NOT clear."
+        ),
+        "{said}"
+    );
+    assert!(!said.contains("The selected folder is clear"), "{said}");
+
+    // Only a project left: nothing moves, and the folder is not called clear.
+    let only = f.path("holding");
+    f.write("holding/proj/Cargo.toml", b"[package]\n");
+    let out = f.run(&[only.to_str().unwrap()]);
+    let said = text(&out.stdout);
+    assert_eq!(out.status.code(), Some(1), "{said}");
+    assert!(said.contains("NOT clear"), "{said}");
+    assert!(!said.contains("already clear"), "{said}");
+    let out = f.run(&[only.to_str().unwrap(), "--json"]);
+    assert_eq!(query(&out, "value['details']['projects_skipped']"), "1");
+}
+
+#[test]
+fn a_pop_after_one_item_was_restored_does_not_claim_a_run_failed() {
+    let f = Fixture::new();
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        f.write(&format!("tree/{name}"), name.as_bytes());
+    }
+    let id = f.stash("tree", &[]);
+    let out = f.run(&["pop", &id, "f1.txt"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    let out = f.run(&["pop", "--id", &id]);
+    let said = format!("{}{}", text(&out.stdout), text(&out.stderr));
+    assert_eq!(out.status.code(), Some(0), "{said}");
+    assert!(said.contains("Restored 2 items."), "{said}");
+    assert!(
+        said.contains("1 item was already restored before this run."),
+        "{said}"
+    );
+    assert!(!said.contains("did not finish"), "{said}");
+    for name in ["f1.txt", "f2.txt", "f3.txt"] {
+        assert_eq!(
+            fs::read(f.path(&format!("tree/{name}"))).unwrap(),
+            name.as_bytes()
+        );
+    }
+}
