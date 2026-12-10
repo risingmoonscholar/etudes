@@ -252,12 +252,19 @@ fn plain_folder(name: &str) -> bool {
         && name.trim() == name
 }
 
-/// The existing folder `name` means, compared without case and by stem, so
-/// `reports` finds `Reports` and `invoice` finds `Invoices`.
+/// The existing folder `name` means. The folder with exactly that name wins:
+/// where `papers` and `Papers` are both there, each is found by its own name.
+/// Otherwise names are compared without case and by stem, so `reports` finds
+/// `Reports` and `invoice` finds `Invoices`.
 fn existing<'a>(name: &str, folders: &'a [String]) -> Option<&'a String> {
     folders
         .iter()
-        .find(|folder| folder.eq_ignore_ascii_case(name))
+        .find(|folder| folder.as_str() == name)
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|folder| folder.eq_ignore_ascii_case(name))
+        })
         .or_else(|| {
             let wanted = stem(name);
             folders.iter().find(|folder| stem(folder) == wanted)
@@ -693,7 +700,12 @@ pub fn propose(request: &Request) -> Answer {
         let asked_for = chosen.is_some_and(|topic| topic.source == Source::Intent);
         if !asked_for
             && request.root.is_some_and(|root| {
-                std::fs::symlink_metadata(root.join(folder)).is_ok_and(|held| !held.is_dir())
+                std::fs::symlink_metadata(root.join(folder)).is_ok_and(|held| {
+                    // A group folder that is a project or a package is one
+                    // item to the check; its files stay rather than refuse
+                    // an intent about other files.
+                    !held.is_dir() || etude_core::scan::is_whole_unit(&root.join(folder))
+                })
             })
         {
             continue;
@@ -727,6 +739,18 @@ pub fn propose(request: &Request) -> Answer {
                 }),
             ),
         ]));
+    }
+    // The intent chose files and every one already has that place in the
+    // plan. The decisions still go out, so the check can refuse one whose
+    // name is taken there.
+    if changed == 0 && intent_matched > 0 {
+        return Answer {
+            proposal: proposal_json(request.digest, &decisions),
+            changed: 0,
+            content_files_read,
+            note: Some("the intent asks for what sweep's own plan already does"),
+            intent_matched,
+        };
     }
     if changed == 0 {
         return Answer {

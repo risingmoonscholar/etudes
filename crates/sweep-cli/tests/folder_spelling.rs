@@ -360,13 +360,16 @@ fn the_built_in_proposer_never_files_into_a_package_or_a_project() {
 
 #[test]
 fn an_intent_whose_file_cannot_go_where_asked_saves_no_plan() {
-    for intent in [
-        "report into Papers",
-        "report into Papers, picture into Pics",
+    // `Documents` is where sweep's own plan puts the reports: the intent
+    // changes nothing there, and the taken name must still refuse the run.
+    for (intent, folder) in [
+        ("report into Papers", "Papers"),
+        ("report into Papers, picture into Pics", "Papers"),
+        ("report into Documents", "Documents"),
     ] {
         let fixture = Fixture::new("intent-name-taken");
-        std::fs::create_dir(fixture.root.join("Papers")).unwrap();
-        std::fs::write(fixture.root.join("Papers/report-1.pdf"), "already there").unwrap();
+        std::fs::create_dir(fixture.root.join(folder)).unwrap();
+        std::fs::write(fixture.root.join(folder).join("report-1.pdf"), "there").unwrap();
         let planned = fixture.plan(&["--intent", intent]);
         assert_eq!(
             planned.status.code(),
@@ -379,4 +382,33 @@ fn an_intent_whose_file_cannot_go_where_asked_saves_no_plan() {
         assert!(out.contains("destination_exists"), "{intent}: {out}");
         assert!(!out.contains("\"plan_id\""), "{intent}: {out}");
     }
+}
+
+#[test]
+fn an_intent_names_each_of_two_folders_that_differ_by_case_by_its_own_name() {
+    let fixture = Fixture::new("intent-exact");
+    if fixture.folds {
+        return;
+    }
+    std::fs::create_dir(fixture.root.join("Papers")).unwrap();
+    std::fs::create_dir(fixture.root.join("papers")).unwrap();
+    let planned = fixture.plan(&["--intent", "report into papers"]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("papers").len(), 3);
+    assert!(fixture.names("Papers").is_empty());
+}
+
+#[test]
+fn a_group_folder_that_holds_a_project_does_not_refuse_an_intent_about_other_files() {
+    let fixture = Fixture::new("intent-project-group");
+    std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+    std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+    let planned = fixture.plan(&["--intent", "picture into Pics"]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Pics").len(), 3);
+    assert!(fixture.root.join("report-1.pdf").is_file());
 }

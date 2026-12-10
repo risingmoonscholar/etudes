@@ -921,11 +921,19 @@ fn cmd_stash(path: &Path, args: &ParsedArgs) -> ExitCode {
         etude_cli_support::envelope::no_undo_needed();
         let hidden = outcome.skipped_hidden;
         let projects = outcome.skipped_project;
+        let system = outcome.skipped_system;
         etude_cli_support::envelope::detail(etude_core::json::obj(&[
             ("skipped_hidden", etude_core::json::num(hidden)),
             ("projects_skipped", etude_core::json::num(projects)),
+            ("system_skipped", etude_core::json::num(system)),
         ]));
-        if projects > 0 {
+        if system > 0 {
+            println!(
+                "Nothing to stash in {}. {}. The folder is NOT clear.",
+                etude_cli_support::shown(path),
+                system_note(system)
+            );
+        } else if projects > 0 {
             println!(
                 "Nothing to stash in {}. {}. The folder is NOT clear.",
                 etude_cli_support::shown(path),
@@ -1072,7 +1080,7 @@ fn execute_stash(
             // its rule, not a failure, so the run is done and not clear.
             let did_all =
                 folder_is_clear(&r) && bound.skipped_unreadable == 0 && bound.locked_skipped == 0;
-            let clear = did_all && bound.skipped_project == 0;
+            let clear = did_all && bound.skipped_project == 0 && bound.skipped_system == 0;
             if json {
                 use etude_core::json as j;
                 println!(
@@ -1103,6 +1111,7 @@ fn execute_stash(
                         ("skipped_hidden", j::num(bound.skipped_hidden)),
                         ("skipped_unreadable", j::num(bound.skipped_unreadable)),
                         ("projects_skipped", j::num(bound.skipped_project)),
+                        ("system_skipped", j::num(bound.skipped_system)),
                     ])
                 );
                 print_downloads_note(downloads);
@@ -1140,6 +1149,12 @@ fn execute_stash(
                     println!(
                         "{}. The selected folder is NOT clear.\n",
                         project_note(bound.skipped_project)
+                    );
+                }
+                if bound.skipped_system > 0 {
+                    println!(
+                        "{}. The selected folder is NOT clear.\n",
+                        system_note(bound.skipped_system)
                     );
                 }
             }
@@ -1641,6 +1656,16 @@ fn unreadable_note(count: usize) -> String {
 }
 
 /// Folders the scan left in place because they hold a project file.
+/// Items stash never takes by name, such as `node_modules` or a keychain
+/// folder. They stay, so the folder is not clear.
+fn system_note(count: usize) -> String {
+    if count == 1 {
+        "1 item that stash never moves, such as node_modules, stays in place".into()
+    } else {
+        format!("{count} items that stash never moves, such as node_modules, stay in place")
+    }
+}
+
 fn project_note(count: usize) -> String {
     if count == 1 {
         "1 folder holds a project file and stays in place".into()

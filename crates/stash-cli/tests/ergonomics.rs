@@ -2357,6 +2357,26 @@ fn a_project_folder_left_in_place_is_counted_and_the_folder_is_not_clear() {
 }
 
 #[test]
+fn a_folder_stash_never_moves_is_counted_and_the_folder_is_not_clear() {
+    let f = Fixture::new();
+    f.write("tree/a.txt", b"a");
+    f.write("tree/node_modules/pkg/index.js", b"x");
+    let tree = f.path("tree");
+    let out = f.run(&[tree.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['details']['clear']"), "False");
+    assert_eq!(query(&out, "value['details']['system_skipped']"), "1");
+    assert!(f.path("tree/node_modules/pkg/index.js").exists());
+
+    f.write("only/node_modules/pkg/index.js", b"x");
+    let only = f.path("only");
+    let out = f.run(&[only.to_str().unwrap()]);
+    let said = text(&out.stdout);
+    assert!(said.contains("NOT clear"), "{said}");
+    assert!(!said.contains("already clear"), "{said}");
+}
+
+#[test]
 fn a_pop_after_one_item_was_restored_does_not_claim_a_run_failed() {
     let f = Fixture::new();
     for name in ["f1.txt", "f2.txt", "f3.txt"] {

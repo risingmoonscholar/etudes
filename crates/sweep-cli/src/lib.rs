@@ -2613,6 +2613,11 @@ fn run_builtin_proposer(
         ));
     }
     if answer.changed == 0 {
+        // Nothing to place differently. With an intent, its decisions are
+        // still checked: one that cannot be carried out refuses the run.
+        if intent.is_some() {
+            etude_core::proposal::propose(bound, answer.proposal.as_bytes())?;
+        }
         return Ok(BuiltIn {
             proposed: None,
             changed: 0,
