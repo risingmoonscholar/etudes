@@ -2318,8 +2318,9 @@ fn a_project_folder_left_in_place_is_counted_and_the_folder_is_not_clear() {
     f.write("tree/proj/Cargo.toml", b"[package]\n");
     let tree = f.path("tree");
     let out = f.run(&[tree.to_str().unwrap(), "--json"]);
-    assert_eq!(out.status.code(), Some(3), "{}", text(&out.stderr));
-    assert_eq!(query(&out, "value['status']"), "incomplete");
+    // Leaving a project is stash's rule, not a failure: done, and not clear.
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(query(&out, "value['status']"), "done");
     assert_eq!(query(&out, "value['details']['moved']"), "1");
     assert_eq!(query(&out, "value['details']['clear']"), "False");
     assert_eq!(query(&out, "value['details']['projects_skipped']"), "1");

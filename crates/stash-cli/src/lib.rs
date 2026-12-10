@@ -1068,10 +1068,11 @@ fn execute_stash(
             etude_cli_support::envelope::effect("items_moved", r.moved);
             // A folder left in place because it holds a project file is still
             // there to see, so the folder is not clear.
-            let clear = folder_is_clear(&r)
-                && bound.skipped_unreadable == 0
-                && bound.locked_skipped == 0
-                && bound.skipped_project == 0;
+            // Stash did all it does when only project folders stay: that is
+            // its rule, not a failure, so the run is done and not clear.
+            let did_all =
+                folder_is_clear(&r) && bound.skipped_unreadable == 0 && bound.locked_skipped == 0;
+            let clear = did_all && bound.skipped_project == 0;
             if json {
                 use etude_core::json as j;
                 println!(
@@ -1105,7 +1106,7 @@ fn execute_stash(
                     ])
                 );
                 print_downloads_note(downloads);
-                if !clear {
+                if !did_all {
                     return held_back(r.moved, r.held_locked);
                 }
                 return ExitCode::SUCCESS;
@@ -1175,7 +1176,7 @@ fn execute_stash(
                 );
             }
             print_downloads_note(downloads);
-            if !clear {
+            if !did_all {
                 return held_back(r.moved, r.held_locked);
             }
             ExitCode::SUCCESS

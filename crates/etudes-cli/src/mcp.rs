@@ -87,7 +87,7 @@ const TOOLS: &[Tool] = &[
             Param {
                 name: "path",
                 kind: Kind::Path,
-                about: "The folder. Required for plan and apply; for status and undo, give path or id.",
+                about: "The folder. Required for plan, and for apply unless plan_id is given (then leave it out); for status and undo, give path or id.",
             },
             Param {
                 name: "action",
