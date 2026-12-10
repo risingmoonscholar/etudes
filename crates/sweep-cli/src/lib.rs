@@ -2237,7 +2237,7 @@ fn memory_report(
     );
     if memory.set_aside > 0 {
         text.push_str(&format!(
-            " {} set aside: its folder name is held by a file or a link here, or is a package or a project folder.",
+            " {} set aside: the folder name is held by a file or a link here, or is a package or a project folder.",
             etude_cli_support::counted(memory.set_aside, "rule was", "rules were")
         ));
     }
@@ -3151,6 +3151,9 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
         println!("  {unclear} files matched no group and were left where they are");
     }
     if unclear > 0 {
+        for (folder, n) in p.held_by_folder() {
+            println!("  {}", held_by_folder_line(&p.root, folder, n));
+        }
         for (folder, n) in p.below_floor() {
             println!("  {}", below_floor_line(&p.root, folder, n));
         }
@@ -3400,6 +3403,22 @@ fn agent_named_note(p: &plan::Plan) -> Option<String> {
     (!note.is_empty()).then_some(note)
 }
 
+/// Why the files of a group stayed when the group's folder here takes no
+/// files: it is a package or a project folder, or it cannot be read.
+fn held_by_folder_line(root: &Path, folder: &str, n: usize) -> String {
+    let files = etude_cli_support::counted(n, "file", "files");
+    let unreadable = plan::is_unreadable_destination(root, folder);
+    let folder = shown_folder_name(folder);
+    if unreadable {
+        return format!(
+            "{files} would go to {folder}, but {folder} here cannot be read, so sweep cannot tell what it holds and moves nothing into it"
+        );
+    }
+    format!(
+        "{files} would go to {folder}, but {folder} here is a package or a project folder, which sweep keeps as one item, so sweep moves nothing into it"
+    )
+}
+
 /// Why files of a built-in kind stayed: too few for a new folder, or the name
 /// is held here by a link, a file, a package or a project folder, none of
 /// which sweep moves anything into.
@@ -3416,9 +3435,7 @@ fn below_floor_line(root: &Path, folder: &str, n: usize) -> String {
         );
     }
     if plan::is_unit_destination(root, folder) {
-        return format!(
-            "{files} would go to {folder}, but {folder} here is a package or a project folder, which sweep keeps as one item, so sweep moves nothing into it"
-        );
+        return held_by_folder_line(root, folder, n);
     }
     let article = if folder.starts_with(['A', 'E', 'I', 'O', 'U']) {
         "an"
@@ -3998,7 +4015,7 @@ fn refuse_apply(
             );
         }
         E::DestinationIsUnit(path) => eprintln!(
-            "sweep: \"{}\" in {} is now a package or a project folder, which sweep keeps as one item, so nothing moved. Scan again for a plan that leaves it alone.",
+            "sweep: \"{}\" in {} is a package or a project folder, which sweep keeps as one item, or a folder sweep cannot read, so nothing moved. Use another folder name, or scan again for a plan that leaves it alone.",
             path.file_name()
                 .map(|name| shown_text(&name.to_string_lossy()))
                 .unwrap_or_default(),

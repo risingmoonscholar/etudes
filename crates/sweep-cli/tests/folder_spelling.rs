@@ -536,3 +536,80 @@ fn a_folder_that_became_a_project_after_the_plan_takes_no_files() {
         assert!(fixture.root.join(format!("picture-{i}.png")).is_file());
     }
 }
+
+// The scan names the folder that kept each file out. A screenshot left out
+// because `Screenshots` is a project is not explained as too few images.
+#[test]
+fn a_scan_names_the_folder_that_takes_no_files() {
+    for (folder, files) in [
+        (
+            "Screenshots",
+            [
+                "Screenshot 2026-01-01 at 10.00.00.png",
+                "Screenshot 2026-01-02 at 10.00.00.png",
+                "Screenshot 2026-01-03 at 10.00.00.png",
+            ],
+        ),
+        ("Installers", ["tool-1.dmg", "tool-2.dmg", "tool-3.dmg"]),
+    ] {
+        let fixture = Fixture::new("held-by-folder");
+        std::fs::create_dir(fixture.root.join(folder)).unwrap();
+        std::fs::write(fixture.root.join(folder).join("package.json"), "{}").unwrap();
+        for name in files {
+            std::fs::write(fixture.root.join(name), name).unwrap();
+        }
+        let shown = fixture.run(&[fixture.root(), "--plan"]);
+        let out = text(&shown);
+        assert!(
+            out.contains(&format!(
+                "3 files would go to {folder}, but {folder} here is a package or a project folder"
+            )),
+            "{out}"
+        );
+        // The three ordinary PNGs still have their group, and no line says
+        // a held file waits for an Images folder.
+        assert!(!out.contains("would go to Images"), "{out}");
+        assert!(out.contains("Images"), "{out}");
+        for name in files {
+            assert!(fixture.root.join(name).is_file(), "{name}");
+        }
+        assert_eq!(fixture.names(folder), ["package.json"]);
+    }
+}
+
+#[test]
+fn a_folder_that_cannot_be_read_is_not_called_a_project() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("unreadable-folder");
+    let folder = fixture.root.join("Documents");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&folder).is_ok() {
+        // Root reads any folder; nothing to tell apart.
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+    let inbox = fixture.root.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o300)).unwrap();
+    for i in 1..=3 {
+        std::fs::write(fixture.root.join(format!("entry-{i}.xyz")), "entry").unwrap();
+    }
+    let shown = fixture.run(&[fixture.root(), "--plan"]);
+    let mapped = fixture.plan(&["--map", "xyz=inbox"]);
+    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let out = text(&shown);
+    assert!(
+        out.contains("3 files would go to Documents, but Documents here cannot be read"),
+        "{out}"
+    );
+    assert!(!out.contains("project folder"), "{out}");
+    assert_eq!(mapped.status.code(), Some(2), "{}", both(&mapped));
+    assert!(
+        both(&mapped).contains("cannot be read"),
+        "{}",
+        both(&mapped)
+    );
+    assert!(fixture.names("Documents").is_empty());
+}

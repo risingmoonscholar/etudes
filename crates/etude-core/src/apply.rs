@@ -421,7 +421,7 @@ impl std::fmt::Display for ApplyError {
             ),
             ApplyError::DestinationIsUnit(p) => write!(
                 f,
-                "a destination folder is a package or a project folder, which is one item: {}",
+                "a destination folder is a package or a project folder, or cannot be read; files are not put inside it: {}",
                 crate::redact::path(p)
             ),
             ApplyError::DestinationDirectoryChanged(p) => write!(
@@ -2526,8 +2526,9 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
                 ApplyError::DestinationBlocked(plan.root.join(other))
             });
         }
-        // A package or a project folder is one item. A plan never names one,
-        // so this folder became one after the plan was made.
+        // A package or a project folder is one item. Sweep's own planning
+        // never names one, so this folder became one after the plan was
+        // made, or a person or another program named it.
         if crate::plan::is_unit_destination(&plan.root, &group.name) {
             return Err(ApplyError::DestinationIsUnit(destination));
         }
