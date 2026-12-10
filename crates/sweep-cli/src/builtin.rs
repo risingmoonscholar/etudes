@@ -708,6 +708,11 @@ pub fn propose(request: &Request) -> Answer {
                 })
             })
         {
+            // Leaving it differs from the plan, which would move it there:
+            // the proposal must stand in for the plan, or that move comes back.
+            if item.group.is_some() {
+                changed += 1;
+            }
             continue;
         }
         // A file keeps its name, so a name already there, or already given to
@@ -718,6 +723,9 @@ pub fn propose(request: &Request) -> Answer {
             std::fs::symlink_metadata(root.join(folder).join(&item.name)).is_ok()
         }) || !taken.insert((folder.to_lowercase(), item.name.to_lowercase()));
         if name_taken && !asked_for {
+            if item.group.is_some() {
+                changed += 1;
+            }
             continue;
         }
         if item.group.as_deref() != Some(folder.as_str()) {

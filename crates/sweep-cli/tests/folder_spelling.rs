@@ -412,3 +412,26 @@ fn a_group_folder_that_holds_a_project_does_not_refuse_an_intent_about_other_fil
     assert_eq!(fixture.names("Pics").len(), 3);
     assert!(fixture.root.join("report-1.pdf").is_file());
 }
+
+#[test]
+fn an_intent_that_agrees_with_the_plan_still_leaves_a_project_group_alone() {
+    for arguments in [
+        vec!["--intent", "picture into Images"],
+        vec!["--proposer", "builtin"],
+    ] {
+        let fixture = Fixture::new("intent-agrees-project");
+        std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+        std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+        let planned = fixture.plan(&arguments);
+        assert!(planned.status.success(), "{}", both(&planned));
+        let applied = fixture.apply(&planned);
+        assert!(applied.status.success(), "{}", both(&applied));
+        assert_eq!(fixture.names("Images").len(), 3, "{arguments:?}");
+        assert_eq!(
+            fixture.names("Documents"),
+            ["package.json"],
+            "{arguments:?}"
+        );
+        assert!(fixture.root.join("report-1.pdf").is_file(), "{arguments:?}");
+    }
+}
