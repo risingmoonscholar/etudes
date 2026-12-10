@@ -40,6 +40,9 @@
 #    Papers` takes the PDFs though a file holds the name of the PNG group's
 #    folder; that group and a recovery-codes file stay, a file is not put
 #    inside an app whose name shares a word with it, and undo restores.
+# 7. stash pop by name returns a file whose name holds an accent, typed
+#    composed where the volume treats both forms as one name, and etudes
+#    undo returns the rest.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -461,3 +464,20 @@ U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
 assert_eq 0 "$code" "etudes undo takes it back"
 snapshot_tree "$D" "$W/found-undone.txt"
 assert_snapshot_eq "$W/found-orig.txt" "$W/found-undone.txt" "every file is back where it was"
+
+# 7. stash pop by name finds a file stored with a decomposed accent when the
+#    name is typed composed, where the volume treats the two as one name.
+P="$W/popname"; mkdir -p "$P"
+printf 'menu\n' >"$P/$(printf 'Cafe\314\201') menu.txt"; printf 'b\n' >"$P/b.txt"
+P=$(cd "$P" && pwd -P)
+if [ "$ONE" = yes ]; then TYPED="$COM menu.txt"; else TYPED="$DEC menu.txt"; fi
+snapshot_tree "$P" "$W/popname-orig.txt"
+"$STASH" "$P" --json >"$W/stash7.json" 2>"$W/stash7.err"; code=$?
+assert_eq 0 "$code" "stash holds a file with an accent in its name"
+SID=$(field "$W/stash7.json" 'r["details"]["stash_id"]')
+"$STASH" pop "$SID" "$TYPED" >"$W/pop7.out" 2>"$W/pop7.err"; code=$?
+assert_eq 0 "$code" "stash pop by name returns it under the name as typed"
+"$ETUDES" undo "$SID" --json >"$W/undo7.json" 2>"$W/undo7.err"; code=$?
+assert_eq 0 "$code" "etudes undo returns the rest"
+snapshot_tree "$P" "$W/popname-back.txt"
+assert_snapshot_eq "$W/popname-orig.txt" "$W/popname-back.txt" "both files are back under the names they had"

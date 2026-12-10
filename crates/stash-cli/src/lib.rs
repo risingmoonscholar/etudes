@@ -3288,6 +3288,23 @@ fn resolve_file(journal: &etude_core::Journal, file: &str) -> Result<usize, Exit
             have.ends_with(&wanted)
         })
         .collect();
+    // A name typed with a composed accent names the item stored with a
+    // decomposed one. Tried only when no name matches as written.
+    let matches = if matches.is_empty() && !asked.is_absolute() {
+        let form = |part: &std::ffi::OsStr| etude_core::apply::accent_form(&part.to_string_lossy());
+        let wanted: Vec<String> = wanted.iter().map(|part| form(part)).collect();
+        (0..journal.entries.len())
+            .filter(|&index| {
+                let from = &journal.entries[index].from;
+                let relative = from.strip_prefix(&journal.root).unwrap_or(from);
+                let have: Vec<String> =
+                    relative.components().map(|c| form(c.as_os_str())).collect();
+                have.ends_with(&wanted)
+            })
+            .collect()
+    } else {
+        matches
+    };
     let held: Vec<usize> = matches
         .iter()
         .copied()
