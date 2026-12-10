@@ -1399,10 +1399,14 @@ pub(crate) fn is_document_package(name: &str) -> bool {
     DOCUMENT_PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
-/// Whether `name` is a package's name (`Tool.app`, `Deck.key`), whatever is
-/// or is not there under it. A plan never makes a folder with such a name.
+/// Whether `name` is a package's name (`Tool.app`, `Deck.key`) or a media
+/// library's (`Wedding.fcpbundle`, `Song.band`, `Mix.logicx`), whatever is or
+/// is not there under it. A plan never makes a folder with such a name, and
+/// files are never put inside one. The library names are checked by name
+/// because the OS knows them only where their app is installed, and never on
+/// Linux.
 pub fn is_package_name(name: &str) -> bool {
-    is_package(name) || is_document_package(name)
+    is_package(name) || is_document_package(name) || name_matches(name, BUNDLE_MARKERS)
 }
 
 /// Whether the folder at `path` is one a scan moves or leaves whole: a

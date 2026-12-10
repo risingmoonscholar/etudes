@@ -621,3 +621,34 @@ fn a_file_a_proposal_places_is_not_counted_as_kept_out() {
     );
     assert!(!out.contains("3 files would go to Screenshots"), "{out}");
 }
+
+// A media library (`.fcpbundle`, `.band`, `.logicx`) is one item, though the
+// OS may not say so: nothing is filed inside it, by any rule.
+#[test]
+fn a_media_library_takes_no_files() {
+    for library in ["wedding.fcpbundle", "Song.band", "Mix.logicx"] {
+        let fixture = Fixture::new("media-library");
+        let stem = library.split('.').next().unwrap();
+        std::fs::create_dir(fixture.root.join(library)).unwrap();
+        std::fs::write(fixture.root.join(library).join("Settings.plist"), "x").unwrap();
+        for name in [format!("{stem} notes.xyz"), format!("{stem} list.xyz")] {
+            std::fs::write(fixture.root.join(name), "entry").unwrap();
+        }
+        let proposed = fixture.plan(&["--proposer", "builtin"]);
+        assert!(
+            !text(&proposed).contains(&format!("\"name\":\"{library}\"")),
+            "{library}: {}",
+            text(&proposed)
+        );
+        let mapped = fixture.plan(&["--map", &format!("xyz={library}")]);
+        assert_eq!(
+            mapped.status.code(),
+            Some(2),
+            "{library}: {}",
+            both(&mapped)
+        );
+        let asked = fixture.plan(&["--intent", &format!("{stem} into {library}")]);
+        assert_eq!(asked.status.code(), Some(2), "{library}: {}", both(&asked));
+        assert_eq!(fixture.names(library), ["Settings.plist"], "{library}");
+    }
+}
