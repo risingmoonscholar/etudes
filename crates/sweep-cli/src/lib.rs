@@ -2325,8 +2325,7 @@ fn routing_hint(p: &plan::Plan, path: &Path, args: &ParsedArgs) -> Option<(Strin
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for file in &p.unclaimed {
         if let Some(ext) = file.extension().and_then(|ext| ext.to_str())
-            && !ext.is_empty()
-            && !ext.chars().any(char::is_control)
+            && etude_core::classify::plausible_extension(ext)
         {
             *counts.entry(ext.to_ascii_lowercase()).or_default() += 1;
         }
@@ -2539,19 +2538,21 @@ impl BuiltIn {
 }
 
 /// Run the built-in proposer over `bound` and check its answer like any
-/// other proposal. It never refuses the run: when it has nothing to change,
-/// or its proposal does not pass the check, the plan stays sweep's own.
+/// other proposal. When it has nothing to change, the plan stays sweep's own.
+/// So does a proposal that does not pass the check, unless the caller gave an
+/// intent: then the check's refusal is returned, and nothing is saved, because
+/// a plan without the intent must not read as the plan that was asked for.
 fn run_builtin_proposer(
     bound: &plan::BoundPlan,
     intent: Option<&str>,
     scheme: &SchemeConfig,
-) -> BuiltIn {
+) -> Result<BuiltIn, etude_core::proposal::Refusal> {
     if bound.plan.adds_tags {
-        return BuiltIn::unused("a tags plan places no files");
+        return Ok(BuiltIn::unused("a tags plan places no files"));
     }
     let eligible = etude_core::proposal::eligible_items(bound);
     if eligible.is_empty() {
-        return BuiltIn::unused("no file here can be placed");
+        return Ok(BuiltIn::unused("no file here can be placed"));
     }
     let items: Vec<builtin::Item> = eligible
         .iter()
@@ -2577,27 +2578,30 @@ fn run_builtin_proposer(
         root: Some(&bound.root),
     });
     if answer.changed == 0 {
-        return BuiltIn {
+        return Ok(BuiltIn {
             proposed: None,
             changed: 0,
             content_files_read: answer.content_files_read,
             note: answer.note.map(str::to_owned),
-        };
+        });
     }
-    match etude_core::proposal::propose(bound, answer.proposal.as_bytes()) {
-        Ok(proposed) => BuiltIn {
-            proposed: Some(proposed),
-            changed: answer.changed,
-            content_files_read: answer.content_files_read,
-            note: None,
+    Ok(
+        match etude_core::proposal::propose(bound, answer.proposal.as_bytes()) {
+            Ok(proposed) => BuiltIn {
+                proposed: Some(proposed),
+                changed: answer.changed,
+                content_files_read: answer.content_files_read,
+                note: None,
+            },
+            Err(why) if intent.is_some() => return Err(why),
+            Err(why) => BuiltIn {
+                proposed: None,
+                changed: 0,
+                content_files_read: answer.content_files_read,
+                note: Some(format!("its proposal did not pass sweep's check: {why}")),
+            },
         },
-        Err(why) => BuiltIn {
-            proposed: None,
-            changed: 0,
-            content_files_read: answer.content_files_read,
-            note: Some(format!("its proposal did not pass sweep's check: {why}")),
-        },
-    }
+    )
 }
 
 fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
@@ -2681,7 +2685,15 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
         };
         let (bound, rules) = match chosen.filter(|name| name != builtin::NONE && !use_builtin) {
             _ if use_builtin => {
-                let built = run_builtin_proposer(&bound, intent.as_deref(), &scheme);
+                let built = match run_builtin_proposer(&bound, intent.as_deref(), &scheme) {
+                    Ok(built) => built,
+                    Err(why) => {
+                        return proposal_refusal(
+                            why,
+                            "The intent was not applied, so no plan was saved. Leave out --intent for sweep's own plan.",
+                        );
+                    }
+                };
                 proposer_read = built.content_files_read;
                 let j = |n: usize| etude_core::json::num(n);
                 let mut fields = vec![

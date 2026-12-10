@@ -157,6 +157,18 @@ pub fn is_screenshot(e: &Entry) -> bool {
         && matches!(e.ext.as_str(), "png" | "jpg" | "jpeg" | "heic")
 }
 
+/// Whether the text after a name's last dot can be an extension at all, so a
+/// result that counts or suggests extensions leaves out a trailing dot (an
+/// empty suffix) and the tail of a sentence such as `notes. linear, jira`.
+/// The length limit is the one `--map` has.
+pub fn plausible_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 32
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_'))
+}
+
 /// Camera-style stems that indicate an unedited capture.
 /// The folder a file's extension files it under, or None to leave it alone.
 ///
@@ -236,6 +248,26 @@ pub fn is_installer(e: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plausible_suffix_counts_as_an_extension() {
+        for real in ["pdf", "7z", "tar-gz", "c++", "my_ext", "mobileprovision"] {
+            assert!(plausible_extension(real), "{real}");
+        }
+        let long = "x".repeat(33);
+        for junk in [
+            "",
+            " linear, jira, and notion",
+            "2 final",
+            "a,b",
+            "tab\there",
+            "bell\u{7}",
+            "caf\u{e9}",
+            long.as_str(),
+        ] {
+            assert!(!plausible_extension(junk), "{junk:?}");
+        }
+    }
     use std::path::PathBuf;
 
     fn entry(name: &str) -> Entry {

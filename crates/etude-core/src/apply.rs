@@ -1067,6 +1067,7 @@ fn apply_plan_with_structured_progress(
         // intended operation before any of it happens.
         // Ask the destination filesystem once, not once per file.
         let folds = folds_case(&plan.root);
+        check_destination_spellings(plan, folds)?;
         let mut planned_destinations = HashSet::new();
         let existing_destinations: HashSet<PathBuf> = plan
             .groups
@@ -2455,6 +2456,37 @@ fn create_destination_dirs_under_root(
                 }
                 Err(error) => return Err(ApplyError::Io(error)),
             },
+        }
+    }
+    Ok(())
+}
+
+/// Refuse, before anything moves, a destination folder that the volume would
+/// open as something spelled differently: an entry already in the root, or
+/// another folder of this same plan. Found only at its own move, it would stop
+/// the apply with earlier groups already moved.
+fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyError> {
+    let mut names: HashMap<String, &str> = HashMap::new();
+    for group in plan.groups.iter().filter(|group| group.accepted) {
+        // Nested names are not folded here: only sweep's single folder names
+        // are chosen without looking at what the root already holds.
+        if group.name.contains('/') {
+            continue;
+        }
+        let destination = plan.root.join(&group.name);
+        if crate::plan::other_spelling(&plan.root, &group.name).is_some() {
+            return Err(if directory_identity(&destination).is_some() {
+                ApplyError::DestinationDirectoryChanged(destination)
+            } else {
+                ApplyError::DestinationBlocked(destination)
+            });
+        }
+        let key = dedupe_key(&destination, folds)?;
+        if names
+            .insert(key, &group.name)
+            .is_some_and(|first| first != group.name)
+        {
+            return Err(ApplyError::DestinationCollision(destination));
         }
     }
     Ok(())

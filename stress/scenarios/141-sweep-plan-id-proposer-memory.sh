@@ -218,3 +218,36 @@ assert_eq "Documents False" "$(field "$W/nomem.json" '" ".join([g["name"] for g 
   "--no-memory plans by sweep's own grouping, ignoring saved preferences"
 snapshot_tree "$T" "$W/final.txt"
 assert_snapshot_eq "$W/orig.txt" "$W/final.txt" "the folder ends exactly as it began"
+
+# --- a folder that differs from a group folder only by case ---------------------
+C="$W/case"
+mkdir -p "$C/images"
+for i in 1 2 3; do
+  printf 'pdf %d' "$i" >"$C/report-$i.pdf"
+  printf 'png %d' "$i" >"$C/picture-$i.png"
+done
+find "$C" -type f -exec touch -t 202001010000 {} +
+"$SWEEP" "$C" --plan --json --no-memory >"$W/case.json" 2>"$W/err"
+assert_eq 0 "$?" "a plan beside an images folder in another case exits 0"
+IDC=$(field "$W/case.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$IDC" --yes --json >"$W/case-apply.json" 2>"$W/err"
+assert_eq 0 "$?" "that plan applies in full, not part way"
+assert_eq "6" "$(find "$C" -mindepth 2 -type f | wc -l | tr -d ' ')" "all six files moved into their folders"
+snapshot_tree "$C" "$W/case-before.txt"
+"$STASH" "$C" >"$W/out" 2>"$W/err"
+assert_eq 0 "$?" "stash, which shares sweep's apply, takes the folder"
+"$STASH" pop "$C" >"$W/out" 2>"$W/err"
+assert_eq 0 "$?" "stash pop exits 0"
+snapshot_tree "$C" "$W/case-after.txt"
+assert_snapshot_eq "$W/case-before.txt" "$W/case-after.txt" "the stash round trip leaves the folder as it was"
+
+# --- an intent that cannot be applied saves no plan -----------------------------
+I="$W/intent"
+mkdir -p "$I"
+for i in 1 2 3; do printf 'pdf %d' "$i" >"$I/report-$i.pdf"; done
+printf 'a file, not a folder' >"$I/Finance"
+find "$I" -type f -exec touch -t 202001010000 {} +
+"$SWEEP" "$I" --plan --intent "report into Finance" --json --no-memory >"$W/refused.json" 2>"$W/err"
+assert_eq 2 "$?" "an intent whose proposal fails the check exits 2"
+assert_eq "refused False" "$(field "$W/refused.json" '" ".join([r["status"], str("plan_id" in r.get("details", {}))])')" \
+  "it reports refused and gives no plan id"

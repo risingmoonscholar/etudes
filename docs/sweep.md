@@ -393,8 +393,10 @@ intent, from a folder that exists, or from a saved preference. The contents
 only decide which of those folders a file matches. A file that matches
 nothing keeps the folder that sweep's own grouping gave it.
 
-Sweep checks the proposal by the same rules as `sweep propose`, and the plan it
-saves applies and undoes like any other plan. The plan summary says
+Sweep checks the proposal by the same rules as `sweep propose`. If you gave
+`--intent` and the proposal does not pass, sweep saves no plan and gives the
+reason. For example, a file may hold the name of a folder your intent asks for.
+The plan it saves applies and undoes like any other plan. The plan summary says
 `and the contents of some text files` when any were read, and
 `details.proposer` in the JSON result gives the counts.
 

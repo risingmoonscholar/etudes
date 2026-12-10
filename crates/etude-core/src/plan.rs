@@ -630,11 +630,10 @@ impl Plan {
                         let mut by_ext: BTreeMap<String, usize> = BTreeMap::new();
                         for (p, u) in &self.untouched {
                             if *u == Untouched::NoClearGroup
-                                && let Some(e) = p.extension()
+                                && let Some(e) = p.extension().and_then(|e| e.to_str())
+                                && classify::plausible_extension(e)
                             {
-                                *by_ext
-                                    .entry(e.to_string_lossy().to_ascii_lowercase())
-                                    .or_default() += 1;
+                                *by_ext.entry(e.to_ascii_lowercase()).or_default() += 1;
                             }
                         }
                         let pairs: Vec<(String, String)> =
@@ -705,6 +704,48 @@ fn folder_observed(scan: &ScanOutcome, name: &str) -> bool {
         .entries
         .iter()
         .any(|entry| entry.path == committed && entry.identity.kind == 2)
+}
+
+/// The name of the entry directly under `root` that the filesystem opens for
+/// `name`, when that entry is spelled differently. A volume that ignores case
+/// or Unicode composition (the macOS default) opens `images` for `Images`, so
+/// the two are one folder. `None` when nothing answers to `name`, or an entry
+/// is spelled exactly so. The filesystem is asked, so a case-sensitive volume
+/// keeps the two apart.
+pub(crate) fn other_spelling(root: &std::path::Path, name: &str) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let found = std::fs::symlink_metadata(root.join(name)).ok()?;
+    let mut other = None;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let spelled = entry.file_name();
+        if spelled == name {
+            return None;
+        }
+        if other.is_none()
+            && std::fs::symlink_metadata(entry.path())
+                .is_ok_and(|m| m.dev() == found.dev() && m.ino() == found.ino())
+        {
+            other = spelled.into_string().ok();
+        }
+    }
+    other
+}
+
+/// The spelling a group's folder takes: that of the folder already there, as
+/// the scan observed it, or `name` as given.
+fn folder_spelling(scan: &ScanOutcome, name: &str) -> String {
+    if !folder_observed(scan, name)
+        && let Some(other) = other_spelling(&scan.root, name)
+        && folder_observed(scan, &other)
+    {
+        return other;
+    }
+    name.to_owned()
+}
+
+/// Whether two folder names are one name on a volume that ignores case.
+fn same_folder_name(a: &str, b: &str) -> bool {
+    a.to_lowercase() == b.to_lowercase()
 }
 
 /// Settle one group whose folder is `name`. When that folder is already here,
@@ -1279,13 +1320,17 @@ fn group_entries(
                 untouched.push((e.path.clone(), Untouched::NoClearGroup));
                 continue;
             };
+            let folder = &folder_spelling(scan, folder);
             if folder_observed(scan, folder)
                 && e.path.parent() == Some(scan.root.join(folder).as_path())
             {
                 untouched.push((e.path.clone(), Untouched::AlreadyInDestination));
                 continue;
             }
-            match remembered.iter_mut().find(|group| &group.name == folder) {
+            match remembered
+                .iter_mut()
+                .find(|group| same_folder_name(&group.name, folder))
+            {
                 Some(group) => group.members.push(e.path.clone()),
                 None => remembered.push(Group {
                     name: folder.clone(),
@@ -1308,9 +1353,10 @@ fn group_entries(
         .copied()
         .filter(|e| classify::is_screenshot(e) && !claimed.contains(&e.path))
         .collect();
-    if let Some(shots) = settle(scan, "Screenshots", shots, &mut claimed, &mut untouched) {
+    let name = folder_spelling(scan, "Screenshots");
+    if let Some(shots) = settle(scan, &name, shots, &mut claimed, &mut untouched) {
         groups.push(Group {
-            name: "Screenshots".to_string(),
+            name,
             signal: Signal::Screenshot,
             members: shots.iter().map(|e| e.path.clone()).collect(),
             accepted: false,
@@ -1348,6 +1394,7 @@ fn group_entries(
         Some(r) => format!("Photos, {r}"),
         None => "Photos".to_string(),
     };
+    let name = folder_spelling(scan, &name);
     if !cams.is_empty()
         && let Some(cams) = settle(scan, &name, cams, &mut claimed, &mut untouched)
     {
@@ -1364,9 +1411,10 @@ fn group_entries(
         .copied()
         .filter(|e| classify::is_installer(e) && !claimed.contains(&e.path))
         .collect();
-    if let Some(inst) = settle(scan, "Installers", inst, &mut claimed, &mut untouched) {
+    let name = folder_spelling(scan, "Installers");
+    if let Some(inst) = settle(scan, &name, inst, &mut claimed, &mut untouched) {
         groups.push(Group {
-            name: "Installers".to_string(),
+            name,
             signal: Signal::Installer,
             members: inst.iter().map(|e| e.path.clone()).collect(),
             accepted: false,
@@ -1405,11 +1453,12 @@ fn group_entries(
             }
         }
         for (family, members) in by_family {
-            let Some(members) = settle(scan, family, members, &mut claimed, &mut untouched) else {
+            let name = folder_spelling(scan, family);
+            let Some(members) = settle(scan, &name, members, &mut claimed, &mut untouched) else {
                 continue;
             };
             groups.push(Group {
-                name: family.to_string(),
+                name,
                 signal: Signal::TypeFamily {
                     exts: members.iter().map(|e| e.ext.to_lowercase()).collect(),
                 },
@@ -1461,7 +1510,10 @@ fn group_entries(
     if !remembered.is_empty() {
         let mut rest = Vec::with_capacity(groups.len());
         for group in groups {
-            match remembered.iter_mut().find(|r| r.name == group.name) {
+            match remembered
+                .iter_mut()
+                .find(|r| same_folder_name(&r.name, &group.name))
+            {
                 Some(target) => target.members.extend(group.members),
                 None => rest.push(group),
             }

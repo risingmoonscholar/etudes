@@ -264,6 +264,7 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
     let mut checked_folders: HashSet<String> = HashSet::new();
     let mut taken: HashSet<(String, String)> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
+    let mut spellings: HashMap<String, String> = HashMap::new();
     let mut by_folder: HashMap<String, Vec<usize>> = HashMap::new();
     let mut created_folders: Vec<String> = Vec::new();
     let mut decided: Vec<(String, Option<String>, Option<String>)> = Vec::new();
@@ -292,7 +293,23 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
             continue;
         };
         check_folder_name(folder)?;
+        if let Some(first) = spellings.insert(folder.to_lowercase(), folder.clone())
+            && first != *folder
+        {
+            return Err(Refusal::DestinationExists(format!(
+                "folders {} and {} differ only by spelling; name one folder one way",
+                crate::shown_text(&first),
+                crate::shown_text(folder)
+            )));
+        }
         if checked_folders.insert(folder.clone()) {
+            if let Some(other) = crate::plan::other_spelling(&root, folder) {
+                return Err(Refusal::DestinationExists(format!(
+                    "{} differs from the existing {} only by spelling; use the existing name",
+                    crate::shown_text(folder),
+                    crate::shown_text(&other)
+                )));
+            }
             match check_folder_exists(plan, &root, folder) {
                 Ok(()) => {}
                 Err(Refusal::FolderMissing(_))

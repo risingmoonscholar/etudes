@@ -349,8 +349,12 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "etudes_history",
         about: "Every sweep, stash, unpack and pack undo record, newest first: id, tool, state, \
-                counts, whether it is still reversible, and when. For unpack and pack, moved \
-                counts the files and folders made. Read-only; never names a file.",
+                counts, whether it is still reversible, and when. reversible means the record \
+                has work not yet reversed; the disk is not checked until etudes_undo runs, \
+                which can still refuse. An id is the recovery.operation of the result that \
+                made the record (unpack and pack also give it as details.undo.id). For unpack \
+                and pack, moved counts the files and folders made. Read-only; never names a \
+                file.",
         params: &[
             Param {
                 name: "limit",
@@ -372,11 +376,14 @@ const TOOLS: &[Tool] = &[
                 removes the extracted folder and a pack record removes the archive, only while \
                 every file made is unchanged (same SHA-256 and identity) and nothing was added; \
                 otherwise nothing is removed (exit 3, reason output_changed). Refuses when a \
-                newer record cannot be read.",
+                newer record cannot be read. The result's shape follows the record: sweep and \
+                stash answer with their usual result object, unpack and pack with schema \
+                etudes.undo/1 (removed_files, removed_directories, already_gone).",
         params: &[Param {
             name: "id",
             kind: Kind::Id,
-            about: "The operation id (from etudes_history). Omit for the newest reversible one.",
+            about: "The operation id: recovery.operation of the run that made it, or id from \
+                    etudes_history. Omit for the newest reversible one.",
         }],
         required: &[],
     },
