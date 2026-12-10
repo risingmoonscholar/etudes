@@ -468,7 +468,8 @@ fn an_mcp_session_saves_a_plan_and_applies_it_by_id_with_remember() {
     std::fs::create_dir(folder.join("Reading")).unwrap();
     let init = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}"#.to_string();
 
-    // Plan, saved, with an intent.
+    // Plan, saved, with an intent that is recorded and not acted on: the
+    // caller's own proposal follows.
     let (stdout, stderr, code) = session(
         &base,
         &[
@@ -477,7 +478,7 @@ fn an_mcp_session_saves_a_plan_and_applies_it_by_id_with_remember() {
                 2,
                 "etudes_sweep",
                 &format!(
-                    r#"{{"path":{},"since":"0","save_plan":true,"intent":"papers into Reading"}}"#,
+                    r#"{{"path":{},"since":"0","save_plan":true,"intent":"papers into Reading","proposer":"none"}}"#,
                     path_json(&folder)
                 ),
             ),

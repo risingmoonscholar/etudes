@@ -36,6 +36,9 @@
 #    the sorted items and returns them, and `etudes undo` puts every file
 #    back. An intent that names a folder with a composed accent finds the
 #    folder stored decomposed, where the volume treats the two as one name.
+# 6. An intent that matches no file is refused and saves no plan. `pdfs into
+#    Papers` takes the PDFs though a file holds the name of the PNG group's
+#    folder; that group and a recovery-codes file stay, and undo restores.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -421,3 +424,37 @@ else
     "where the two accents are two names, the folder the intent wrote takes the files"
   assert_eq "[]" "$(names "$A/$DEC")" "and the other folder is left alone"
 fi
+
+# 6. What a second agent session on a messy folder found.
+D="$W/found"; mkdir -p "$D"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$D/scan-$i.pdf"
+  printf 'png %d\n' "$i" >"$D/shot-$i.png"
+done
+printf 'codes\n' >"$D/github-recovery-codes.txt"
+printf 'a file, not a folder\n' >"$D/Images"
+D=$(cd "$D" && pwd -P)
+find "$D" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+snapshot_tree "$D" "$W/found-orig.txt"
+
+"$SWEEP" "$D" --plan --intent "invoices into Finance" --json >"$W/plan7.json" 2>"$W/plan7.err"; code=$?
+assert_eq 2 "$code" "an intent that matches no file is refused"
+assert_eq refused "$(field "$W/plan7.json" 'r["status"]')" "and says so"
+assert_eq False "$(field "$W/plan7.json" '"plan_id" in r.get("details", {})')" "and saves no plan to apply by mistake"
+assert_no_panic "unmatched intent" "$(cat "$W/plan7.err")"
+
+"$SWEEP" "$D" --plan --intent "pdfs into Papers" --json >"$W/plan8.json" 2>"$W/plan8.err"; code=$?
+assert_eq 0 "$code" "an intent names files by kind, and a file holding another group's folder name does not refuse it"
+ID8=$(field "$W/plan8.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID8" --yes --json >"$W/apply8.json" 2>"$W/apply8.err"; code=$?
+assert_eq 0 "$code" "and the plan applies"
+assert_eq "['scan-1.pdf', 'scan-2.pdf', 'scan-3.pdf']" "$(names "$D/Papers")" "the PDFs are in the folder the intent named"
+assert_eq "['Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png']" "$(names "$D")" \
+  "the recovery codes and the blocked group stay where they were"
+U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U8" --json >"$W/undo8.json" 2>"$W/undo8.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$D" "$W/found-undone.txt"
+assert_snapshot_eq "$W/found-orig.txt" "$W/found-undone.txt" "every file is back where it was"

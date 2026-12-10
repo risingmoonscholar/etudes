@@ -2492,8 +2492,9 @@ fn create_destination_dirs_under_root(
 }
 
 /// Refuse, before anything moves, a destination folder that the volume would
-/// open as something spelled differently: an entry already in the root, or
-/// another folder of this same plan. Found only at its own move, it would stop
+/// open as something spelled differently (an entry already in the root, or
+/// another folder of this same plan), one whose name a file holds, and one
+/// this user cannot add files to. Found only at its own move, each would stop
 /// the apply with earlier groups already moved.
 fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyError> {
     let mut names: HashMap<String, &str> = HashMap::new();
@@ -2516,6 +2517,18 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
             } else {
                 ApplyError::DestinationBlocked(plan.root.join(other))
             });
+        }
+        // What already holds the name must be a folder. Met only at its own
+        // group, a file or a link there would stop the apply with earlier
+        // groups already moved.
+        match fs::symlink_metadata(&destination) {
+            Ok(found) if found.file_type().is_symlink() => return Err(destination_outside_root()),
+            Ok(found) if !found.is_dir() => {
+                return Err(ApplyError::DestinationBlocked(destination));
+            }
+            Ok(_) => {}
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(ApplyError::Io(error)),
         }
         let key = dedupe_key(&destination, folds)?;
         if let Some(first) = names.insert(key, &group.name)

@@ -168,6 +168,9 @@ pub struct Answer {
     pub content_files_read: usize,
     /// Why it proposes nothing different, when `changed` is 0.
     pub note: Option<&'static str>,
+    /// Files the caller's intent chose a folder for, moved or not. Zero with
+    /// an intent means the intent selected nothing here.
+    pub intent_matched: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -186,6 +189,10 @@ struct Topic {
     /// preference's `name_contains`.
     phrases: Vec<String>,
     source: Source,
+    /// The caller named a folder for these words, so a word that is a file's
+    /// extension (`pdfs into Papers`) selects the files of that kind. A bare
+    /// word does not: `tidy pdfs` must not make a folder for every PDF.
+    by_kind: bool,
 }
 
 fn stem(word: &str) -> String {
@@ -411,6 +418,7 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                     words: words_found,
                     phrases,
                     source: Source::Intent,
+                    by_kind: true,
                 });
             }
             None => {
@@ -424,6 +432,7 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             words: vec![word],
                             phrases: Vec::new(),
                             source: Source::Intent,
+                            by_kind: false,
                         });
                     }
                 }
@@ -437,6 +446,7 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             words: Vec::new(),
                             phrases: vec![phrase],
                             source: Source::Intent,
+                            by_kind: false,
                         });
                     }
                 }
@@ -463,6 +473,7 @@ fn topics(request: &Request) -> Vec<Topic> {
                 words: Vec::new(),
                 phrases: vec![text.to_lowercase()],
                 source: Source::Preference,
+                by_kind: false,
             });
         }
     }
@@ -479,6 +490,7 @@ fn topics(request: &Request) -> Vec<Topic> {
                 words: found,
                 phrases: Vec::new(),
                 source: Source::Folder,
+                by_kind: false,
             });
         }
     }
@@ -534,6 +546,9 @@ struct Signals {
     name_words: HashSet<String>,
     content_lower: Option<String>,
     content_words: BTreeMap<String, usize>,
+    /// The extension, lowercased, and as [`stem`] leaves it: an intent that
+    /// says `pdfs` or `.pdf` means the files of that kind.
+    kind: Option<String>,
 }
 
 fn signals(item: &Item) -> Signals {
@@ -552,16 +567,20 @@ fn signals(item: &Item) -> Signals {
         name_words: words(stem_of_name(&item.name)).into_iter().collect(),
         content_lower,
         content_words,
+        kind: extension(&item.name).map(|kind| stem(&kind)),
     }
 }
 
 /// Three for each keyword in the name, and one for each time a keyword is in
-/// the opening text, up to five.
+/// the opening text, up to five. Where the caller named the folder, a keyword that
+/// is the file's extension counts as in the name.
 fn score(topic: &Topic, signals: &Signals) -> usize {
     let mut in_name = 0usize;
     let mut in_text = 0usize;
     for word in &topic.words {
-        if signals.name_words.contains(word) {
+        if signals.name_words.contains(word)
+            || (topic.by_kind && signals.kind.as_ref() == Some(word))
+        {
             in_name += 1;
         }
         in_text += signals.content_words.get(word).copied().unwrap_or(0);
@@ -604,6 +623,7 @@ fn empty(request: &Request, note: &'static str, content_files_read: usize) -> An
         changed: 0,
         content_files_read,
         note: Some(note),
+        intent_matched: 0,
     }
 }
 
@@ -644,6 +664,7 @@ pub fn propose(request: &Request) -> Answer {
     let mut decisions = Vec::new();
     let mut changed = 0usize;
     let mut taken: HashSet<(String, String)> = HashSet::new();
+    let mut intent_matched = 0usize;
     for item in request.items {
         let chosen = if topics.is_empty() {
             None
@@ -654,12 +675,27 @@ pub fn propose(request: &Request) -> Answer {
             }
             choose(item, &signals, &topics)
         };
+        if chosen.is_some_and(|topic| topic.source == Source::Intent) {
+            intent_matched += 1;
+        }
         let folder = match (chosen, &item.group) {
             (Some(topic), _) => &topic.folder,
             (None, Some(group)) => group,
             (None, None) => continue,
         };
         if !plain_folder(folder) {
+            continue;
+        }
+        // A folder name that something other than a folder holds cannot take
+        // the file. It stays, and the plan reports the name as blocked; the
+        // rest of the proposal is not refused for it. A folder the caller's
+        // intent named is still proposed, so the check refuses it aloud.
+        let asked_for = chosen.is_some_and(|topic| topic.source == Source::Intent);
+        if !asked_for
+            && request.root.is_some_and(|root| {
+                std::fs::symlink_metadata(root.join(folder)).is_ok_and(|held| !held.is_dir())
+            })
+        {
             continue;
         }
         // A file keeps its name, so a name already there, or already given to
@@ -691,21 +727,25 @@ pub fn propose(request: &Request) -> Answer {
         ]));
     }
     if changed == 0 {
-        return empty(
-            request,
-            if topics.is_empty() {
-                "the intent names no keyword and no folder here matches a file"
-            } else {
-                "no eligible file matches the intent, a saved preference or an existing folder"
-            },
-            content_files_read,
-        );
+        return Answer {
+            intent_matched,
+            ..empty(
+                request,
+                if topics.is_empty() {
+                    "the intent names no keyword and no folder here matches a file"
+                } else {
+                    "no eligible file matches the intent, a saved preference or an existing folder"
+                },
+                content_files_read,
+            )
+        };
     }
     Answer {
         proposal: proposal_json(request.digest, &decisions),
         changed,
         content_files_read,
         note: None,
+        intent_matched,
     }
 }
 

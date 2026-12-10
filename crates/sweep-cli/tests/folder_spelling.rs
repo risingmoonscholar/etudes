@@ -272,18 +272,64 @@ fn a_map_folder_in_another_case_is_refused_only_where_case_is_ignored() {
 }
 
 #[test]
-fn only_with_the_other_case_of_a_group_names_the_group() {
+fn only_takes_a_group_by_the_other_spelling_of_its_folder_where_case_is_ignored() {
     let fixture = Fixture::new("only-case");
     std::fs::create_dir(fixture.root.join("images")).unwrap();
     if !fixture.folds {
+        // Here `Images` is a folder of its own, and the group's own name.
         return;
     }
     let out = fixture.run(&["apply", fixture.root(), "--only", "Images", "--yes"]);
-    assert_ne!(out.status.code(), Some(0), "{}", both(&out));
-    let said = both(&out);
-    assert!(said.contains("the group is named \"images\""), "{said}");
+    assert!(out.status.success(), "{}", both(&out));
+    assert_eq!(fixture.names("images").len(), 3);
     assert!(
-        fixture.root.join("picture-1.png").is_file(),
-        "nothing moved"
+        fixture.root.join("report-1.pdf").is_file(),
+        "only the one group moved"
     );
+}
+
+#[test]
+fn an_intent_that_matches_no_file_saves_no_plan() {
+    let fixture = Fixture::new("intent-nothing");
+    let planned = fixture.plan(&["--intent", "invoices into Finance"]);
+    assert_eq!(planned.status.code(), Some(2), "{}", both(&planned));
+    let out = text(&planned);
+    assert!(out.contains("\"status\":\"refused\""), "{out}");
+    assert!(!out.contains("\"plan_id\""), "{out}");
+    assert!(
+        both(&planned).contains("the intent matches no file here"),
+        "{}",
+        both(&planned)
+    );
+    assert!(
+        !fixture.base.join("state/plans").exists()
+            || std::fs::read_dir(fixture.base.join("state/plans"))
+                .unwrap()
+                .next()
+                .is_none(),
+        "no plan was cached"
+    );
+}
+
+#[test]
+fn an_intent_can_name_files_by_their_kind() {
+    let fixture = Fixture::new("intent-kind");
+    let planned = fixture.plan(&["--intent", "pdfs into Papers"]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Papers").len(), 3);
+}
+
+#[test]
+fn a_file_holding_another_groups_folder_name_does_not_refuse_the_intent() {
+    let fixture = Fixture::new("intent-blocked-elsewhere");
+    std::fs::write(fixture.root.join("Images"), b"a file, not a folder").unwrap();
+    let planned = fixture.plan(&["--intent", "report into Finance"]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Finance").len(), 3);
+    assert!(fixture.root.join("Images").is_file());
+    assert!(fixture.root.join("picture-1.png").is_file());
 }

@@ -1466,6 +1466,21 @@ fn validate_positionals(args: &ParsedArgs) -> Result<(), String> {
     }
 }
 
+/// `--only NAME` as the group spells it. A group takes the spelling of a folder
+/// already there, so on a volume that opens that folder under NAME too (it
+/// ignores case, or the way an accent is composed) NAME means that group. The
+/// volume is asked; where it keeps the two apart, NAME is left as given.
+fn only_as_spelled(only: Option<String>, groups: &[plan::Group], root: &Path) -> Option<String> {
+    let name = only?;
+    if groups.iter().any(|group| group.name == name) {
+        return Some(name);
+    }
+    match etude_core::plan::folder_spelled_on_disk(root, &name) {
+        Some(spelled) if groups.iter().any(|group| group.name == spelled) => Some(spelled),
+        _ => Some(name),
+    }
+}
+
 /// `--only` named a group the plan does not have. A plan with no groups at all
 /// is a different answer: there is nothing to apply, and the notes say why.
 fn no_such_group(only: &str, groups: &[plan::Group], place: &str) -> Option<String> {
@@ -2001,6 +2016,7 @@ fn apply_bound_plan(args: &ParsedArgs, mut bound: plan::BoundPlan, after: AfterA
         eprintln!("sweep: applying requires --yes or --only NAME");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
+    let only = only_as_spelled(only, &bound.plan.groups, &bound.root);
     if let Some(msg) = only
         .as_deref()
         .and_then(|name| no_such_group(name, &bound.plan.groups, "in this plan"))
@@ -2589,6 +2605,13 @@ fn run_builtin_proposer(
         rules,
         root: Some(&bound.root),
     });
+    // An intent that chose no file is not the plan that was asked for, and
+    // sweep's own plan under its id would read as if it were.
+    if intent.is_some() && answer.intent_matched == 0 {
+        return Err(etude_core::proposal::Refusal::InvalidArguments(
+            "the intent matches no file here that sweep can place".into(),
+        ));
+    }
     if answer.changed == 0 {
         return Ok(BuiltIn {
             proposed: None,
@@ -5087,6 +5110,7 @@ fn cmd_apply(args: &ParsedArgs) -> ExitCode {
         );
     }
     let mut p = plan_for(&scheme, &outcome, None);
+    let only = only_as_spelled(only, &p.groups, &p.root);
     if let Some(msg) = only
         .as_deref()
         .and_then(|name| no_such_group(name, &p.groups, "here"))

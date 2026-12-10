@@ -382,6 +382,8 @@ a hidden item are never in front of it.
 For each of those files it looks at:
 
 - the words in the file's name;
+- the file's extension, when your intent names a folder for it
+  (`pdfs into Papers`); a bare `pdfs` does not make a folder for every PDF;
 - at most the first 4 KiB of the file, if it is plain text, Markdown, code,
   JSON, CSV or a log;
 - the words of your intent;
@@ -396,14 +398,15 @@ nothing keeps the folder that sweep's own grouping gave it.
 Sweep checks the proposal by the same rules as `sweep propose`. If you gave
 `--intent` and the proposal does not pass, sweep saves no plan and gives the
 reason. For example, a file may hold the name of a folder your intent asks for.
+The same goes for an intent that matches no file sweep can place: a plan
+without the intent would not be the plan you asked for.
 The plan it saves applies and undoes like any other plan. The plan summary says
 `and the contents of some text files` when any were read, and
 `details.proposer` in the JSON result gives the counts.
 
 A folder already there keeps its spelling. On a volume that ignores case (the
 macOS default), `images` and `Images` are one folder: sweep uses the one that
-is there, an intent that names it either way finds it, and `--only` takes the
-name as it is spelled on disk. On a volume that keeps case (most Linux
+is there, and an intent or `--only` that names it either way finds it. On a volume that keeps case (most Linux
 folders), they are two folders, and sweep keeps them apart. Sweep finds out
 which by looking up a name already in the folder; it writes nothing to do so.
 

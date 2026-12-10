@@ -1082,6 +1082,42 @@ fn apply_refuses_two_spellings_of_one_folder_before_it_moves_anything() {
     }
 }
 
+// Rule: a later group whose folder name a file holds refuses the apply before
+// the first group moves.
+#[test]
+fn apply_refuses_a_later_folder_name_held_by_a_file_before_it_moves_anything() {
+    let fixture = Fixture::new();
+    let outcome = scan::scan(
+        &fixture.root,
+        &ScanConfig {
+            grace: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut hand_built = plan::build(&outcome);
+    let mut group = hand_built.groups[0].clone();
+    group.accepted = true;
+    let mut later = group.clone();
+    later.members = vec![group.members.pop().unwrap()];
+    group.name = "First".into();
+    later.name = "Later".into();
+    hand_built.groups = vec![group, later];
+    std::fs::write(fixture.root.join("Later"), b"a file, not a folder").unwrap();
+    let before = tree_listing(&fixture.root);
+    let refused = apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(refused, ApplyError::DestinationBlocked(_)),
+        "{refused:?}"
+    );
+    assert_eq!(tree_listing(&fixture.root), before);
+    assert!(
+        !fixture.root.join("First").exists(),
+        "the first group moved"
+    );
+}
+
 // Rule: where case is kept, two names that differ by case are two folders, and
 // apply makes both.
 #[test]
