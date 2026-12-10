@@ -57,6 +57,22 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("paystub", Category::Financial),
     ("mortgage", Category::Financial),
     ("brokerage", Category::Financial),
+    // Account recovery
+    ("recovery-codes", Category::Credential),
+    ("recovery_codes", Category::Credential),
+    ("recovery codes", Category::Credential),
+    ("recovery-code", Category::Credential),
+    ("recovery_code", Category::Credential),
+    ("recovery code", Category::Credential),
+    ("backup-codes", Category::Credential),
+    ("backup_codes", Category::Credential),
+    ("backup codes", Category::Credential),
+    ("recovery-key", Category::Credential),
+    ("recovery_key", Category::Credential),
+    ("recovery key", Category::Credential),
+    ("seed-phrase", Category::Credential),
+    ("seed_phrase", Category::Credential),
+    ("seed phrase", Category::Credential),
     // Legal
     ("divorce", Category::Legal),
     ("custody", Category::Legal),
@@ -315,6 +331,23 @@ mod tests {
             sensitive(&entry("recovery_codes.txt")),
             Some(Category::Credential)
         );
+    }
+
+    #[test]
+    fn account_recovery_codes_are_credentials_however_the_name_is_joined() {
+        for name in [
+            "github-recovery-codes.txt",
+            "Google backup codes.pdf",
+            "wallet_seed_phrase.txt",
+            "BitLocker Recovery Key 1234.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        assert!(sensitive(&entry("disaster recovery plan.docx")).is_none());
     }
 
     #[test]

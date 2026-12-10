@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A developer's and an agent's Desktop and Downloads, modelled synthetically
-# (every name and byte is made up), through sweep, unpack, pack and etudes.
+# (every name and byte is made up), through sweep, stash, unpack, pack and
+# etudes.
 #
 # 1. A Desktop of agent sprawl -- .json, .jsonl, .log, .py, .html, .md, .png,
 #    .patch, .result, .stdout, .sha256 and .bundle files, subfolders, hidden
@@ -28,6 +29,17 @@
 #    `etudes undo` refuses (exit 3, output_changed) the archive that was
 #    changed and keeps its bytes, then removes the unchanged one, and the
 #    project folder is never touched.
+# 5. A folder named `images` is already there and a saved preference sends
+#    .pdf to `images`. The plan applies to the end. Where the volume ignores
+#    case, the one folder takes all six files under its own spelling; where it
+#    keeps case, `images` takes the PDFs and `Images` the PNGs. stash holds
+#    the sorted items and returns them, and `etudes undo` puts every file
+#    back. An intent that names a folder with a composed accent finds the
+#    folder stored decomposed, where the volume treats the two as one name.
+# 6. An intent that matches no file is refused and saves no plan. `pdfs into
+#    Papers` takes the PDFs though a file holds the name of the PNG group's
+#    folder; that group and a recovery-codes file stay, a file is not put
+#    inside an app whose name shares a word with it, and undo restores.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -331,3 +343,121 @@ assert_eq 0 "$code" "etudes undo of the unchanged archive exits 0"
 [ ! -e "$DL/agent-kit.tar.gz" ] && pass "undo removed the unchanged archive" || fail "undo left the unchanged archive"
 snapshot_tree "$K" "$W/kit-after.txt"
 assert_snapshot_eq "$W/kit-orig.txt" "$W/kit-after.txt" "the packed project was never touched"
+
+# --- 5. a folder under another spelling, through sweep, stash and etudes undo ---
+# What a volume does with `images` and `Images` is looked at, not assumed: one
+# folder where case is ignored (the macOS default), two where it is kept.
+S="$W/spelling"; mkdir -p "$S/images"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$S/report-$i.pdf"
+  printf 'png %d\n' "$i" >"$S/picture-$i.png"
+done
+S=$(cd "$S" && pwd -P)
+: >"$S/.probe"
+if [ -e "$S/.PROBE" ]; then FOLDS=yes; else FOLDS=no; fi
+rm -f "$S/.probe"
+[ "$FOLDS" = yes ] || mkdir "$S/Images"
+find "$S" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-spelling"
+mkdir -p "$ETUDE_STATE_DIR"
+printf 'schema_version = 1\n\n[[rules]]\nextension = "pdf"\naction = "move"\nfolder = "images"\n' \
+  >"$ETUDE_STATE_DIR/sweep-preferences.toml"
+chmod 600 "$ETUDE_STATE_DIR/sweep-preferences.toml"
+snapshot_tree "$S" "$W/spelling-orig.txt"
+# names DIR: the sorted names directly inside DIR.
+names() { python3 -c 'import os,sys;print(sorted(os.listdir(sys.argv[1])))' "$1"; }
+
+"$SWEEP" "$S" --plan --json >"$W/plan5.json" 2>"$W/plan5.err"; code=$?
+assert_eq 0 "$code" "a plan with a saved folder in another case is made"
+assert_no_panic "spelling plan" "$(cat "$W/plan5.err")"
+ID5=$(field "$W/plan5.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID5" --yes --json >"$W/apply5.json" 2>"$W/apply5.err"; code=$?
+assert_eq 0 "$code" "the apply runs to the end, with no stop part way"
+assert_no_panic "spelling apply" "$(cat "$W/apply5.err")"
+if [ "$FOLDS" = yes ]; then
+  assert_eq "['picture-1.png', 'picture-2.png', 'picture-3.png', 'report-1.pdf', 'report-2.pdf', 'report-3.pdf']" \
+    "$(names "$S/images")" "where case is ignored, the one folder takes all six files under its own spelling"
+  assert_eq "['images']" "$(names "$S")" "and no second folder is made"
+else
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$S/images")" \
+    "where case is kept, the saved folder takes only the files its preference names"
+  assert_eq "['picture-1.png', 'picture-2.png', 'picture-3.png']" "$(names "$S/Images")" \
+    "and the built-in folder keeps its own files"
+fi
+snapshot_tree "$S" "$W/spelling-sorted.txt"
+
+# stash takes the sorted folder away and brings it back as it was.
+"$STASH" "$S" >"$W/stash5.out" 2>"$W/stash5.err"; code=$?
+assert_eq 0 "$code" "stash holds the sorted folder's items"
+"$STASH" pop "$S" >"$W/pop5.out" 2>"$W/pop5.err"; code=$?
+assert_eq 0 "$code" "stash pop returns them"
+snapshot_tree "$S" "$W/spelling-popped.txt"
+assert_snapshot_eq "$W/spelling-sorted.txt" "$W/spelling-popped.txt" "the folders came back under the same spelling"
+
+U5=$(field "$W/apply5.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U5" --json >"$W/undo5.json" 2>"$W/undo5.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes the sweep back"
+snapshot_tree "$S" "$W/spelling-undone.txt"
+assert_snapshot_eq "$W/spelling-orig.txt" "$W/spelling-undone.txt" "every file is back where it was, and the folder that was there stays"
+
+# An intent typed with a composed accent finds a folder stored decomposed.
+A="$W/accent"; DEC=$(printf 'Cafe\314\201'); COM=$(printf 'Caf\303\251')
+mkdir -p "$A/$DEC"
+for i in 1 2 3; do printf 'pdf %d\n' "$i" >"$A/report-$i.pdf"; done
+A=$(cd "$A" && pwd -P)
+if [ -d "$A/$COM" ]; then ONE=yes; else ONE=no; fi
+find "$A" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+"$SWEEP" "$A" --plan --intent "report into $COM" --json >"$W/plan6.json" 2>"$W/plan6.err"; code=$?
+assert_eq 0 "$code" "an intent that names the folder with a composed accent is planned, not refused"
+ID6=$(field "$W/plan6.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID6" --yes --json >"$W/apply6.json" 2>"$W/apply6.err"; code=$?
+assert_eq 0 "$code" "and it applies"
+if [ "$ONE" = yes ]; then
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$A/$DEC")" \
+    "where the two accents are one name, the folder there takes the files as it is spelled"
+  assert_eq 1 "$(python3 -c 'import os,sys;print(len(os.listdir(sys.argv[1])))' "$A")" "and no second folder is made"
+else
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$A/$COM")" \
+    "where the two accents are two names, the folder the intent wrote takes the files"
+  assert_eq "[]" "$(names "$A/$DEC")" "and the other folder is left alone"
+fi
+
+# 6. What a second agent session on a messy folder found.
+D="$W/found"; mkdir -p "$D"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$D/scan-$i.pdf"
+  printf 'png %d\n' "$i" >"$D/shot-$i.png"
+done
+printf 'codes\n' >"$D/github-recovery-codes.txt"
+printf 'a file, not a folder\n' >"$D/Images"
+mkdir -p "$D/Fake Tool.app/Contents"; printf 'x\n' >"$D/tool.xyz"
+D=$(cd "$D" && pwd -P)
+find "$D" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+snapshot_tree "$D" "$W/found-orig.txt"
+
+"$SWEEP" "$D" --plan --intent "invoices into Finance" --json >"$W/plan7.json" 2>"$W/plan7.err"; code=$?
+assert_eq 2 "$code" "an intent that matches no file is refused"
+assert_eq refused "$(field "$W/plan7.json" 'r["status"]')" "and says so"
+assert_eq False "$(field "$W/plan7.json" '"plan_id" in r.get("details", {})')" "and saves no plan to apply by mistake"
+assert_no_panic "unmatched intent" "$(cat "$W/plan7.err")"
+
+"$SWEEP" "$D" --plan --intent "pdfs into Papers" --json >"$W/plan8.json" 2>"$W/plan8.err"; code=$?
+assert_eq 0 "$code" "an intent names files by kind, and a file holding another group's folder name does not refuse it"
+ID8=$(field "$W/plan8.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID8" --yes --json >"$W/apply8.json" 2>"$W/apply8.err"; code=$?
+assert_eq 0 "$code" "and the plan applies"
+assert_eq "['scan-1.pdf', 'scan-2.pdf', 'scan-3.pdf']" "$(names "$D/Papers")" "the PDFs are in the folder the intent named"
+assert_eq "['Fake Tool.app', 'Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png', 'tool.xyz']" "$(names "$D")" \
+  "the recovery codes and the blocked group stay where they were"
+assert_eq "['Contents']" "$(names "$D/Fake Tool.app")" "and no file is put inside the app that shares a word with its name"
+U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U8" --json >"$W/undo8.json" 2>"$W/undo8.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$D" "$W/found-undone.txt"
+assert_snapshot_eq "$W/found-orig.txt" "$W/found-undone.txt" "every file is back where it was"

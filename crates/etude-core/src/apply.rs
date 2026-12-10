@@ -243,6 +243,19 @@ fn without_copy_left(error: io::Error) -> io::Error {
     }
 }
 
+/// Two folder names that are one folder on the volume: see
+/// [`ApplyError::DestinationSpelling`].
+#[derive(Debug)]
+pub struct SpellingClash {
+    /// The plan's destination folder.
+    pub folder: PathBuf,
+    /// The other name it is one folder with.
+    pub other: String,
+    /// `other` is an entry already in the root; otherwise it is another
+    /// folder of the same plan.
+    pub on_disk: bool,
+}
+
 #[derive(Debug)]
 pub enum ApplyError {
     Io(io::Error),
@@ -254,6 +267,11 @@ pub enum ApplyError {
     DestinationBlocked(PathBuf),
     /// A folder was replaced or ceased to be a real directory after planning.
     DestinationDirectoryChanged(PathBuf),
+    /// A destination folder of the plan is one folder with `other` on this
+    /// volume, which ignores the difference in spelling: an entry already in
+    /// the root (`on_disk`), or another folder of the same plan. Found before
+    /// anything moves.
+    DestinationSpelling(Box<SpellingClash>),
     /// The folder an item was to be moved out of is not the folder that was
     /// checked: it is gone, it is a link now, or it is another folder under
     /// the same name. Nothing was moved for that item.
@@ -402,6 +420,18 @@ impl std::fmt::Display for ApplyError {
                 f,
                 "refused: destination folder identity changed or was unavailable: {}",
                 crate::redact::path(p)
+            ),
+            ApplyError::DestinationSpelling(clash) => write!(
+                f,
+                "refused: the destination folder {} is one folder with {} here, where the two \
+                 names differ only by spelling: {}; nothing moved",
+                crate::redact::path(&clash.folder),
+                if clash.on_disk {
+                    "an existing folder"
+                } else {
+                    "another folder of this plan"
+                },
+                crate::shown_text(&clash.other)
             ),
             ApplyError::SourceDirectoryChanged(p) => write!(
                 f,
@@ -2462,8 +2492,9 @@ fn create_destination_dirs_under_root(
 }
 
 /// Refuse, before anything moves, a destination folder that the volume would
-/// open as something spelled differently: an entry already in the root, or
-/// another folder of this same plan. Found only at its own move, it would stop
+/// open as something spelled differently (an entry already in the root, or
+/// another folder of this same plan), one whose name a file holds, and one
+/// this user cannot add files to. Found only at its own move, each would stop
 /// the apply with earlier groups already moved.
 fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyError> {
     let mut names: HashMap<String, &str> = HashMap::new();
@@ -2474,19 +2505,40 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
             continue;
         }
         let destination = plan.root.join(&group.name);
-        if crate::plan::other_spelling(&plan.root, &group.name).is_some() {
+        if let Some(other) =
+            crate::plan::other_spelling(&plan.root, &group.name).map_err(ApplyError::Io)?
+        {
             return Err(if directory_identity(&destination).is_some() {
-                ApplyError::DestinationDirectoryChanged(destination)
+                ApplyError::DestinationSpelling(Box::new(SpellingClash {
+                    folder: destination,
+                    other,
+                    on_disk: true,
+                }))
             } else {
-                ApplyError::DestinationBlocked(destination)
+                ApplyError::DestinationBlocked(plan.root.join(other))
             });
         }
+        // What already holds the name must be a folder. Met only at its own
+        // group, a file or a link there would stop the apply with earlier
+        // groups already moved.
+        match fs::symlink_metadata(&destination) {
+            Ok(found) if found.file_type().is_symlink() => return Err(destination_outside_root()),
+            Ok(found) if !found.is_dir() => {
+                return Err(ApplyError::DestinationBlocked(destination));
+            }
+            Ok(_) => {}
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(ApplyError::Io(error)),
+        }
         let key = dedupe_key(&destination, folds)?;
-        if names
-            .insert(key, &group.name)
-            .is_some_and(|first| first != group.name)
+        if let Some(first) = names.insert(key, &group.name)
+            && first != group.name
         {
-            return Err(ApplyError::DestinationCollision(destination));
+            return Err(ApplyError::DestinationSpelling(Box::new(SpellingClash {
+                folder: destination,
+                other: first.to_owned(),
+                on_disk: false,
+            })));
         }
     }
     Ok(())

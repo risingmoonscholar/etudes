@@ -87,7 +87,7 @@ const TOOLS: &[Tool] = &[
             Param {
                 name: "path",
                 kind: Kind::Path,
-                about: "The folder. Required for plan and apply; for status and undo, give path or id.",
+                about: "The folder. Required for plan, and for apply unless plan_id is given (then leave it out); for status and undo, give path or id.",
             },
             Param {
                 name: "action",
@@ -349,7 +349,11 @@ const TOOLS: &[Tool] = &[
     Tool {
         name: "etudes_history",
         about: "Every sweep, stash, unpack and pack undo record, newest first: id, tool, state, \
-                counts, whether it is still reversible, and when. reversible means the record \
+                counts, whether it is still reversible, and when. state \"completed\" means \
+                every item in the record was moved or made. It does not mean nothing was left \
+                behind: a stash that left a locked file or a project folder in place is \
+                completed too. The result of the run that made the record says what it left \
+                (stash: details.clear). reversible means the record \
                 has work not yet reversed; the disk is not checked until etudes_undo runs, \
                 which can still refuse. An id is the recovery.operation of the result that \
                 made the record (unpack and pack also give it as details.undo.id). For unpack \
@@ -374,8 +378,10 @@ const TOOLS: &[Tool] = &[
         about: "Reverse one recorded operation: the given id, or the newest one still \
                 reversible. A sweep or stash record moves its files back. An unpack record \
                 removes the extracted folder and a pack record removes the archive, only while \
-                every file made is unchanged (same SHA-256 and identity) and nothing was added; \
-                otherwise nothing is removed (exit 3, reason output_changed). Refuses when a \
+                every file made is unchanged (same device, inode, size, modified second and \
+                SHA-256; a folder the same device and inode) and nothing was added. Otherwise \
+                nothing is removed (exit 3, reason output_changed), even when only a file's \
+                modified time changed. Refuses when a \
                 newer record cannot be read. The result's shape follows the record: sweep and \
                 stash answer with their usual result object, unpack and pack with schema \
                 etudes.undo/1 (removed_files, removed_directories, already_gone).",

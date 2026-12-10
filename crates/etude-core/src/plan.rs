@@ -711,31 +711,96 @@ fn folder_observed(scan: &ScanOutcome, name: &str) -> bool {
 /// or Unicode composition (the macOS default) opens `images` for `Images`, so
 /// the two are one folder. `None` when nothing answers to `name`, or an entry
 /// is spelled exactly so. The filesystem is asked, so a case-sensitive volume
-/// keeps the two apart.
-pub(crate) fn other_spelling(root: &std::path::Path, name: &str) -> Option<String> {
+/// keeps the two apart. A root that cannot be listed is an error, never "no
+/// other spelling": the caller cannot rule a clash out.
+pub(crate) fn other_spelling(
+    root: &std::path::Path,
+    name: &str,
+) -> std::io::Result<Option<String>> {
     use std::os::unix::fs::MetadataExt;
-    let found = std::fs::symlink_metadata(root.join(name)).ok()?;
+    let found = match std::fs::symlink_metadata(root.join(name)) {
+        Ok(found) => found,
+        Err(error) if crate::apply::is_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
     let mut other = None;
-    for entry in std::fs::read_dir(root).ok()?.flatten() {
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
         let spelled = entry.file_name();
         if spelled == name {
-            return None;
+            return Ok(None);
         }
-        if other.is_none()
-            && std::fs::symlink_metadata(entry.path())
-                .is_ok_and(|m| m.dev() == found.dev() && m.ino() == found.ino())
-        {
-            other = spelled.into_string().ok();
+        if other.is_none() {
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(m) if m.dev() == found.dev() && m.ino() == found.ino() => {
+                    other = spelled.into_string().ok();
+                }
+                Ok(_) => {}
+                // Gone since it was listed: it is not what `name` opened.
+                Err(error) if crate::apply::is_absent(&error) => {}
+                Err(error) => return Err(error),
+            }
         }
     }
-    other
+    Ok(other)
+}
+
+/// The spelling of the folder directly under `root` that the filesystem opens
+/// for `name`, when it is spelled differently there: `images` for `Images`
+/// where case is ignored, or a decomposed `Café` for a composed one. A caller
+/// that chose `name` itself takes this spelling, so no one has to type a name
+/// in a form their keyboard does not produce. `None` when nothing differs or
+/// the root cannot be listed.
+pub fn folder_spelled_on_disk(root: &std::path::Path, name: &str) -> Option<String> {
+    other_spelling(root, name)
+        .ok()
+        .flatten()
+        .filter(|other| root.join(other).is_dir())
+}
+
+/// Whether the folder `root` ignores letter case in the names it holds, found
+/// without writing: one entry already there is looked up under its name with
+/// the ASCII case flipped. The same file answering means case is ignored;
+/// nothing, or another file, means it is kept. `None` when no entry has an
+/// ASCII letter to flip or the folder cannot be read; callers then take the
+/// two names for one, which is what a volume that ignores case does.
+pub(crate) fn root_ignores_case(root: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let flipped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if flipped == name {
+            continue;
+        }
+        let Ok(here) = std::fs::symlink_metadata(root.join(&name)) else {
+            continue;
+        };
+        return match std::fs::symlink_metadata(root.join(&flipped)) {
+            Ok(there) => Some(there.dev() == here.dev() && there.ino() == here.ino()),
+            Err(error) if crate::apply::is_absent(&error) => Some(false),
+            Err(_) => None,
+        };
+    }
+    None
 }
 
 /// The spelling a group's folder takes: that of the folder already there, as
-/// the scan observed it, or `name` as given.
+/// the scan observed it, or `name` as given. A root that cannot be listed
+/// keeps `name`; apply asks again before it moves anything and refuses then.
 fn folder_spelling(scan: &ScanOutcome, name: &str) -> String {
     if !folder_observed(scan, name)
-        && let Some(other) = other_spelling(&scan.root, name)
+        && let Ok(Some(other)) = other_spelling(&scan.root, name)
         && folder_observed(scan, &other)
     {
         return other;
@@ -743,9 +808,10 @@ fn folder_spelling(scan: &ScanOutcome, name: &str) -> String {
     name.to_owned()
 }
 
-/// Whether two folder names are one name on a volume that ignores case.
-fn same_folder_name(a: &str, b: &str) -> bool {
-    a.to_lowercase() == b.to_lowercase()
+/// Whether two folder names are one folder under a root that ignores case
+/// (`ignores_case`), or the same name where case is kept.
+fn same_folder_name(a: &str, b: &str, ignores_case: bool) -> bool {
+    a == b || (ignores_case && a.to_lowercase() == b.to_lowercase())
 }
 
 /// Settle one group whose folder is `name`. When that folder is already here,
@@ -987,19 +1053,19 @@ fn validate_maps_impl(
             });
             continue;
         };
-        if let Ok(rd) = std::fs::read_dir(root) {
-            for e in rd.flatten() {
-                let existing = e.file_name().to_string_lossy().into_owned();
-                if existing != *folder
-                    && existing.to_lowercase() == folder.to_lowercase()
-                    && e.path().is_dir()
-                {
-                    let existing_shown = crate::shown_text(&existing);
-                    return Err(format!(
-                        "--map: {folder_shown} differs from the existing folder {existing_shown} \
-                         only by spelling; use the existing name"
-                    ));
-                }
+        match other_spelling(root, folder) {
+            Ok(Some(existing)) if root.join(&existing).is_dir() => {
+                let existing_shown = crate::shown_text(&existing);
+                return Err(format!(
+                    "--map: {folder_shown} differs from the existing folder {existing_shown} \
+                     only by spelling; use the existing name"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "--map: cannot list the folder to check the name {folder_shown}: {error}"
+                ));
             }
         }
         let dest = root.join(folder);
@@ -1306,6 +1372,7 @@ fn group_entries(
 
     // Saved preferences: after every refusal above, before any built-in
     // group. Regular files only; a package or folder is never matched.
+    let ignores_case = root_ignores_case(&scan.root).unwrap_or(true);
     let mut remembered: Vec<Group> = Vec::new();
     if !memory.is_empty() {
         for e in remaining.iter().filter(|e| !e.is_dir) {
@@ -1329,7 +1396,7 @@ fn group_entries(
             }
             match remembered
                 .iter_mut()
-                .find(|group| same_folder_name(&group.name, folder))
+                .find(|group| same_folder_name(&group.name, folder, ignores_case))
             {
                 Some(group) => group.members.push(e.path.clone()),
                 None => remembered.push(Group {
@@ -1512,7 +1579,7 @@ fn group_entries(
         for group in groups {
             match remembered
                 .iter_mut()
-                .find(|r| same_folder_name(&r.name, &group.name))
+                .find(|r| same_folder_name(&r.name, &group.name, ignores_case))
             {
                 Some(target) => target.members.extend(group.members),
                 None => rest.push(group),
@@ -1839,6 +1906,61 @@ fn civil_date(secs: i64) -> (i64, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spelling_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "etude-spelling-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    // Rule: a root that cannot be listed is an error, never "no other
+    // spelling", so apply refuses before it moves anything.
+    #[test]
+    fn a_root_that_cannot_be_listed_is_an_error_not_no_other_spelling() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = spelling_root("unlisted");
+        std::fs::create_dir(root.join("images")).unwrap();
+        // Search but no read: the name opens, the listing does not.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listed = std::fs::read_dir(&root).is_ok();
+        let found = other_spelling(&root, "images");
+        let missing = other_spelling(&root, "absent");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if listed {
+            // A user who may read any folder: the permission does not bind.
+            return;
+        }
+        assert!(found.is_err(), "{found:?}");
+        assert!(matches!(missing, Ok(None)), "{missing:?}");
+    }
+
+    // Rule: whether case is ignored is read from the folder, without writing.
+    #[test]
+    fn the_case_probe_agrees_with_the_volume_and_writes_nothing() {
+        let root = spelling_root("probe");
+        assert_eq!(root_ignores_case(&root), None, "no entry to ask about");
+        std::fs::write(root.join("1234"), b"").unwrap();
+        assert_eq!(root_ignores_case(&root), None, "no letter to flip");
+        std::fs::write(root.join("probe"), b"").unwrap();
+        let folds = root.join("PROBE").exists();
+        assert_eq!(root_ignores_case(&root), Some(folds));
+        let mut names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["1234", "probe"]);
+        assert!(same_folder_name("images", "images", false));
+        assert!(!same_folder_name("images", "Images", false));
+        assert!(same_folder_name("images", "Images", true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn map_messages_show_names_as_typed_without_debug_quotes() {

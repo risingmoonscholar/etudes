@@ -1466,6 +1466,21 @@ fn validate_positionals(args: &ParsedArgs) -> Result<(), String> {
     }
 }
 
+/// `--only NAME` as the group spells it. A group takes the spelling of a folder
+/// already there, so on a volume that opens that folder under NAME too (it
+/// ignores case, or the way an accent is composed) NAME means that group. The
+/// volume is asked; where it keeps the two apart, NAME is left as given.
+fn only_as_spelled(only: Option<String>, groups: &[plan::Group], root: &Path) -> Option<String> {
+    let name = only?;
+    if groups.iter().any(|group| group.name == name) {
+        return Some(name);
+    }
+    match etude_core::plan::folder_spelled_on_disk(root, &name) {
+        Some(spelled) if groups.iter().any(|group| group.name == spelled) => Some(spelled),
+        _ => Some(name),
+    }
+}
+
 /// `--only` named a group the plan does not have. A plan with no groups at all
 /// is a different answer: there is nothing to apply, and the notes say why.
 fn no_such_group(only: &str, groups: &[plan::Group], place: &str) -> Option<String> {
@@ -1476,6 +1491,18 @@ fn no_such_group(only: &str, groups: &[plan::Group], place: &str) -> Option<Stri
         .iter()
         .map(|group| etude_cli_support::shown_text(&group.name))
         .collect();
+    // The group takes the spelling of a folder already there.
+    if let Some(group) = groups
+        .iter()
+        .find(|group| group.name.to_lowercase() == only.to_lowercase())
+    {
+        return Some(format!(
+            "no group named \"{}\" {place}; the group is named \"{}\", after the folder that is there. Use --only \"{}\". Nothing was moved.",
+            etude_cli_support::shown_text(only),
+            etude_cli_support::shown_text(&group.name),
+            etude_cli_support::shown_text(&group.name),
+        ));
+    }
     Some(format!(
         "no group named \"{}\" {place}. Groups: {}. Nothing was moved.",
         etude_cli_support::shown_text(only),
@@ -1989,6 +2016,7 @@ fn apply_bound_plan(args: &ParsedArgs, mut bound: plan::BoundPlan, after: AfterA
         eprintln!("sweep: applying requires --yes or --only NAME");
         return refusal(etude_cli_support::reason::Code::InvalidArguments, None);
     }
+    let only = only_as_spelled(only, &bound.plan.groups, &bound.root);
     if let Some(msg) = only
         .as_deref()
         .and_then(|name| no_such_group(name, &bound.plan.groups, "in this plan"))
@@ -2577,7 +2605,19 @@ fn run_builtin_proposer(
         rules,
         root: Some(&bound.root),
     });
+    // An intent that chose no file is not the plan that was asked for, and
+    // sweep's own plan under its id would read as if it were.
+    if intent.is_some() && answer.intent_matched == 0 {
+        return Err(etude_core::proposal::Refusal::InvalidArguments(
+            "the intent matches no file here that sweep can place".into(),
+        ));
+    }
     if answer.changed == 0 {
+        // Nothing to place differently. With an intent, its decisions are
+        // still checked: one that cannot be carried out refuses the run.
+        if intent.is_some() {
+            etude_core::proposal::propose(bound, answer.proposal.as_bytes())?;
+        }
         return Ok(BuiltIn {
             proposed: None,
             changed: 0,
@@ -3990,6 +4030,21 @@ fn refuse_apply(
                 &format!("sweep {}", etude_cli_support::quoted_path(root))
             )
         ),
+        E::DestinationSpelling(clash) => {
+            let (name, parent) = name_in(&clash.folder);
+            let other = &clash.other;
+            if clash.on_disk {
+                eprintln!(
+                    "sweep: refused: the plan would make the folder {name} in {parent}, and the folder \"{}\" already there is the same folder on this volume, which ignores that difference in spelling. Nothing was moved. Plan again, and sweep will use the folder that is there.",
+                    shown_text(other)
+                );
+            } else {
+                eprintln!(
+                    "sweep: refused: the plan has the folders {name} and \"{}\" in {parent}, and they are one folder on this volume, which ignores that difference in spelling. Nothing was moved. Give the two one spelling, then plan again.",
+                    shown_text(other)
+                );
+            }
+        }
         E::DestinationDirectoryChanged(path) => {
             eprintln!(
                 "sweep: {doing}: {} was moved or replaced while sweep was working.",
@@ -4065,7 +4120,10 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
         | DestinationLocked(_) => refusal(Code::PlanStale, Some(Subject::wait("plan", None))),
-        DestinationExists(_) | DestinationCollision(_) => refusal(
+        DestinationSpelling(clash) if clash.on_disk => {
+            refusal(Code::PlanStale, Some(Subject::wait("plan", None)))
+        }
+        DestinationExists(_) | DestinationCollision(_) | DestinationSpelling(_) => refusal(
             Code::DestinationExists,
             Some(Subject::wait("destination", None)),
         ),
@@ -5057,6 +5115,7 @@ fn cmd_apply(args: &ParsedArgs) -> ExitCode {
         );
     }
     let mut p = plan_for(&scheme, &outcome, None);
+    let only = only_as_spelled(only, &p.groups, &p.root);
     if let Some(msg) = only
         .as_deref()
         .and_then(|name| no_such_group(name, &p.groups, "here"))
@@ -8476,6 +8535,21 @@ mod tests {
         let io = etude_core::apply::ApplyError::Io(std::io::Error::other("x"));
         assert_eq!(apply_exit_code(&collision, 0), ExitCode::from(2));
         assert_eq!(apply_exit_code(&io, 0), ExitCode::from(3));
+        for on_disk in [true, false] {
+            let spelling = etude_core::apply::ApplyError::DestinationSpelling(Box::new(
+                etude_core::apply::SpellingClash {
+                    folder: PathBuf::from("/root/Images"),
+                    other: "images".into(),
+                    on_disk,
+                },
+            ));
+            assert_eq!(apply_exit_code(&spelling, 0), ExitCode::from(2));
+            let said = spelling.to_string();
+            assert!(said.contains("differ only by spelling"), "{said}");
+            assert!(said.contains("images"), "{said}");
+            assert!(!said.contains("identity changed"), "{said}");
+            assert!(!said.contains("two files"), "{said}");
+        }
     }
 
     fn sample_entry(moved: bool) -> etude_core::journal::Entry {

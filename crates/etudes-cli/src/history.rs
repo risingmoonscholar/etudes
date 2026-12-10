@@ -32,8 +32,10 @@ pub const HISTORY_USAGE: &str = "\
 etudes history [--json] [--limit N] [--tool sweep|stash|unpack|pack]
     every sweep, stash, unpack and pack undo record, newest first: id, tool,
     state, counts, whether it can still be reversed, and when it was made.
-    For unpack and pack, moved counts the files and folders made. Reads only;
-    never creates a key; never prints a file name.";
+    For unpack and pack, moved counts the files and folders made. completed
+    means every item in the record was moved or made, not that nothing was
+    left behind: a stash that left a locked file in place is completed too.
+    Reads only; never creates a key; never prints a file name.";
 
 pub const UNDO_USAGE: &str = "\
 etudes undo [ID] [--json]
@@ -42,8 +44,10 @@ etudes undo [ID] [--json]
     A sweep or stash record moves its files back (sweep undo --id ID, or
     stash pop --id ID). An unpack record removes the extracted folder, and a
     pack record removes the archive, only while every file made is unchanged
-    (same SHA-256 and identity) and nothing was added; otherwise nothing is
-    removed and the exit status is 3.";
+    (same device, inode, size, modified second and SHA-256; a folder the same
+    device and inode) and nothing was added. A file with the same bytes but a
+    new modified time counts as changed. Otherwise nothing is removed and the
+    exit status is 3.";
 
 struct Seal([u8; 32]);
 
