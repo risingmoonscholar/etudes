@@ -421,7 +421,7 @@ impl std::fmt::Display for ApplyError {
             ),
             ApplyError::DestinationIsUnit(p) => write!(
                 f,
-                "a destination folder is a package or a project folder, or cannot be read; files are not put inside it: {}",
+                "a destination folder is a package or a project folder, which is one item; files are not put inside it: {}",
                 crate::redact::path(p)
             ),
             ApplyError::DestinationDirectoryChanged(p) => write!(

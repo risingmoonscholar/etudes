@@ -577,41 +577,25 @@ fn a_scan_names_the_folder_that_takes_no_files() {
     }
 }
 
+// A folder the user may write but not list still takes files, as it always
+// has: not being able to ask what it holds does not make it a project.
 #[test]
-fn a_folder_that_cannot_be_read_is_not_called_a_project() {
+fn a_folder_that_cannot_be_listed_still_takes_files() {
     use std::os::unix::fs::PermissionsExt;
-    let fixture = Fixture::new("unreadable-folder");
-    let folder = fixture.root.join("Documents");
-    std::fs::create_dir(&folder).unwrap();
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o300)).unwrap();
-    if std::fs::read_dir(&folder).is_ok() {
-        // Root reads any folder; nothing to tell apart.
-        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
-        return;
-    }
+    let fixture = Fixture::new("write-only-folder");
     let inbox = fixture.root.join("inbox");
     std::fs::create_dir(&inbox).unwrap();
-    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o300)).unwrap();
     for i in 1..=3 {
         std::fs::write(fixture.root.join(format!("entry-{i}.xyz")), "entry").unwrap();
     }
-    let shown = fixture.run(&[fixture.root(), "--plan"]);
-    let mapped = fixture.plan(&["--map", "xyz=inbox"]);
-    std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let planned = fixture.plan(&["--map", "xyz=inbox"]);
+    let applied = planned.status.success().then(|| fixture.apply(&planned));
     std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let out = text(&shown);
-    assert!(
-        out.contains("3 files would go to Documents, but Documents here cannot be read"),
-        "{out}"
-    );
-    assert!(!out.contains("project folder"), "{out}");
-    assert_eq!(mapped.status.code(), Some(2), "{}", both(&mapped));
-    assert!(
-        both(&mapped).contains("cannot be read"),
-        "{}",
-        both(&mapped)
-    );
-    assert!(fixture.names("Documents").is_empty());
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = applied.unwrap();
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("inbox").len(), 3);
 }
 
 // A proposal may place a file that a project folder kept out of sweep's own

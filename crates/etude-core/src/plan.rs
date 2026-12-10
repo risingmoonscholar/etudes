@@ -466,7 +466,7 @@ impl Plan {
     }
 
     /// Files a group would have taken, by the folder that takes no files
-    /// here: a package or a project folder, or one that cannot be read.
+    /// here: a package or a project folder.
     pub fn held_by_folder(&self) -> Vec<(&str, usize)> {
         let mut by_folder: BTreeMap<&str, usize> = BTreeMap::new();
         for (_, folder) in self.still_held() {
@@ -860,24 +860,15 @@ fn same_folder_name(a: &str, b: &str, ignores_case: bool) -> bool {
 
 /// Whether a group folder `name` under `root` is one item that takes no
 /// files: a package by its name, or a folder already there that is a package
-/// or holds a project. A name nothing holds yet is asked only about its
-/// spelling.
+/// or is seen to hold a project. A name nothing holds yet is asked only about
+/// its spelling, and a folder that cannot be listed is not counted.
 pub fn is_unit_destination(root: &std::path::Path, name: &str) -> bool {
     if crate::scan::is_package_name(name) {
         return true;
     }
     let path = root.join(name);
     std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
-        && crate::scan::is_whole_unit(&path)
-}
-
-/// Whether the folder `name` under `root` is there and cannot be listed. Such
-/// a folder counts as one item because nobody could ask what it holds, and a
-/// message about it says that, not that it is a project.
-pub fn is_unreadable_destination(root: &std::path::Path, name: &str) -> bool {
-    let path = root.join(name);
-    std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
-        && std::fs::read_dir(&path).is_err()
+        && crate::scan::is_known_unit(&path)
 }
 
 /// Settle one group whose folder is `name`. When that folder is already here,
@@ -1147,13 +1138,7 @@ fn validate_maps_impl(
         let created = match std::fs::symlink_metadata(&dest) {
             // A folder that is a package or holds a project is one item. A
             // file routed into it would become part of that item.
-            Ok(m) if m.is_dir() && std::fs::read_dir(&dest).is_err() => {
-                return Err(format!(
-                    "--map: {folder_shown} is here but cannot be read, so sweep cannot \
-                     tell what it holds; files are not put inside it"
-                ));
-            }
-            Ok(m) if m.is_dir() && crate::scan::is_whole_unit(&dest) => {
+            Ok(m) if m.is_dir() && crate::scan::is_known_unit(&dest) => {
                 return Err(format!(
                     "--map: {folder_shown} is a package or a project folder here, which \
                      sweep keeps as one item; files are not put inside it"

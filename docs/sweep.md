@@ -394,7 +394,7 @@ A package, such as `Tool.app` or `Deck.key`, and a project folder are each one
 item. Neither is offered as a folder, and a proposal that names one is refused.
 The same holds outside a proposal. Sweep's own plan leaves a group out when
 its folder here is a project folder, and the scan names that folder as the
-reason those files stay. A folder that cannot be read is treated the same way.
+reason those files stay.
 `--map` and a saved route that name one are refused, and a saved preference
 that names one is set aside in that folder. An apply checks once more before
 it moves anything.

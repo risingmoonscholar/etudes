@@ -1417,6 +1417,22 @@ pub fn is_whole_unit(path: &Path) -> bool {
     is_package_name(&name) || os_says_package(path) || !matches!(project_marker_in(path), Ok(None))
 }
 
+/// Whether the folder at `path` is known to be one item: a package by its
+/// name or by the system's answer, or a folder seen to hold a project marker.
+/// Unlike `is_whole_unit`, a folder that cannot be listed does not count:
+/// sweep's own groups, routes and mappings have always filed into a folder
+/// the user may write but not list, and "could not ask" must not take that
+/// away.
+pub fn is_known_unit(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_package_name(&name)
+        || os_says_package(path)
+        || matches!(project_marker_in(path), Ok(Some(_)))
+}
+
 /// Is this directory a package, asked of the OS?
 ///
 /// macOS answers generically: a `.logicx` reports a content-type tree
