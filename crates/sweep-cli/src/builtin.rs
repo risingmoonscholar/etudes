@@ -630,7 +630,16 @@ pub fn propose(request: &Request) -> Answer {
             0,
         );
     }
-    let topics = topics(request);
+    let mut topics = topics(request);
+    // The intent's folder is the one already there when the volume opens it
+    // under the name the caller wrote.
+    if let Some(root) = request.root {
+        for topic in &mut topics {
+            if let Some(spelled) = etude_core::plan::folder_spelled_on_disk(root, &topic.folder) {
+                topic.folder = spelled;
+            }
+        }
+    }
     let mut content_files_read = 0usize;
     let mut decisions = Vec::new();
     let mut changed = 0usize;

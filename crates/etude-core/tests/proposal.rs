@@ -991,9 +991,10 @@ fn saved_preferences_come_before_built_in_groups_in_file_order() {
 }
 
 // Rule: one folder is spelled one way. Two spellings are one folder on a
-// volume that ignores case, and the apply would stop part way.
+// volume that ignores case, and the apply would stop part way. Where case is
+// kept they are two folders, and the proposal stands.
 #[test]
-fn two_spellings_of_one_new_folder_are_refused() {
+fn two_spellings_of_one_new_folder_are_refused_where_case_is_ignored() {
     let fixture = Fixture::new();
     let plan = fixture.exported();
     let create = |name: &str, folder: &str| {
@@ -1010,6 +1011,13 @@ fn two_spellings_of_one_new_folder_are_refused() {
             create("notes.xyz", "keep")
         ),
     );
+    if !fixture.root.join("READING").exists() {
+        assert!(
+            proposal::propose(&plan, text.as_bytes()).is_ok(),
+            "two folders where case is kept"
+        );
+        return;
+    }
     let why = refused(&plan, &text);
     assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
 }
@@ -1018,14 +1026,17 @@ fn two_spellings_of_one_new_folder_are_refused() {
 #[test]
 fn another_spelling_of_an_existing_folder_is_refused_where_case_is_ignored() {
     let fixture = Fixture::new();
-    if !fixture.root.join("READING").exists() {
-        return;
-    }
+    let folds = fixture.root.join("READING").exists();
     let plan = fixture.exported();
     let text = proposal_json(&plan, &move_to(&id_of(&plan, "report.pdf"), "reading"));
     let why = refused(&plan, &text);
-    assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
-    assert!(why.to_string().contains("Reading"), "{why}");
+    if folds {
+        assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
+        assert!(why.to_string().contains("Reading"), "{why}");
+    } else {
+        // Where case is kept, `reading` is its own name and no folder has it.
+        assert!(matches!(why, Refusal::FolderMissing(_)), "{why:?}");
+    }
 }
 
 // Rule: apply finds a folded folder name before its first move, not when it
@@ -1034,6 +1045,8 @@ fn another_spelling_of_an_existing_folder_is_refused_where_case_is_ignored() {
 fn apply_refuses_two_spellings_of_one_folder_before_it_moves_anything() {
     let fixture = Fixture::new();
     if !fixture.root.join("READING").exists() {
+        // Where case is kept the same plans are two folders each, and apply
+        // makes both: see `apply_keeps_two_spellings_apart_where_case_is_kept`.
         return;
     }
     for second in ["new", "reading"] {
@@ -1058,12 +1071,48 @@ fn apply_refuses_two_spellings_of_one_folder_before_it_moves_anything() {
             apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
                 .unwrap_err();
         assert!(
-            matches!(
-                refused,
-                ApplyError::DestinationCollision(_) | ApplyError::DestinationDirectoryChanged(_)
-            ),
+            matches!(refused, ApplyError::DestinationSpelling(_)),
             "{refused:?}"
+        );
+        assert!(
+            refused.to_string().contains("differ only by spelling"),
+            "{refused}"
         );
         assert_eq!(tree_listing(&fixture.root), before, "{second}");
     }
+}
+
+// Rule: where case is kept, two names that differ by case are two folders, and
+// apply makes both.
+#[test]
+fn apply_keeps_two_spellings_apart_where_case_is_kept() {
+    let fixture = Fixture::new();
+    if fixture.root.join("READING").exists() {
+        return;
+    }
+    let outcome = scan::scan(
+        &fixture.root,
+        &ScanConfig {
+            grace: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut hand_built = plan::build(&outcome);
+    let mut group = hand_built.groups[0].clone();
+    group.accepted = true;
+    let mut other = group.clone();
+    other.members = vec![group.members.pop().unwrap()];
+    let (kept, moved) = (group.members.len(), other.members.len());
+    group.name = "New".into();
+    other.name = "new".into();
+    hand_built.groups = vec![group, other];
+    apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {}).unwrap();
+    let count = |folder: &str| {
+        std::fs::read_dir(fixture.root.join(folder))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(count("New"), kept);
+    assert_eq!(count("new"), moved);
 }

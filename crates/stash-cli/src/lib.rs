@@ -465,7 +465,10 @@ fn apply_reason(error: &etude_core::apply::ApplyError) -> etude_cli_support::rea
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
         | DestinationLocked(_) => Code::PlanStale,
-        DestinationExists(_) | DestinationCollision(_) => Code::DestinationExists,
+        DestinationSpelling(clash) if clash.on_disk => Code::PlanStale,
+        DestinationExists(_) | DestinationCollision(_) | DestinationSpelling(_) => {
+            Code::DestinationExists
+        }
         DestinationIsSynced(_) | CannotCompareNames(_) => Code::UnsafeInput,
         DestinationBlocked(_) => Code::DestinationExists,
         Io(error) if etude_cli_support::problems::disk_full(error) => Code::InsufficientSpace,
@@ -1659,6 +1662,7 @@ fn apply_error_reason(error: &etude_core::apply::ApplyError) -> &'static str {
         DestinationIsSynced(_) => "destination is synced",
         DestinationBlocked(_) => "a file holds the name of the holding folder",
         DestinationDirectoryChanged(_) => "destination folder identity changed or was unavailable",
+        DestinationSpelling(_) => "two destination folder names are one folder here",
         SourceDirectoryChanged(_) => "source folder identity changed or was unavailable",
         SourceItemChanged(_) => "source item identity changed or was unavailable",
         DestinationLocked(_) => "a folder is locked",
@@ -1679,6 +1683,7 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError) -> ExitCode {
         | DestinationIsSynced(_)
         | DestinationBlocked(_)
         | DestinationDirectoryChanged(_)
+        | DestinationSpelling(_)
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
         | DestinationLocked(_)

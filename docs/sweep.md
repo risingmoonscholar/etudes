@@ -400,6 +400,13 @@ The plan it saves applies and undoes like any other plan. The plan summary says
 `and the contents of some text files` when any were read, and
 `details.proposer` in the JSON result gives the counts.
 
+A folder already there keeps its spelling. On a volume that ignores case (the
+macOS default), `images` and `Images` are one folder: sweep uses the one that
+is there, an intent that names it either way finds it, and `--only` takes the
+name as it is spelled on disk. On a volume that keeps case (most Linux
+folders), they are two folders, and sweep keeps them apart. Sweep finds out
+which by looking up a name already in the folder; it writes nothing to do so.
+
 `--proposer none` runs no proposer: the intent is recorded and no file is
 read. `--proposer builtin` runs the built-in proposer when you give no intent.
 `etudes proposer` is the same proposer as a program for `--proposer`: it

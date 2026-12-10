@@ -173,3 +173,117 @@ fn a_trailing_dot_or_a_sentence_tail_is_not_reported_as_an_extension() {
     assert!(out.contains("\"unknown_extensions\":{\"xyz\":1}"), "{out}");
     assert!(out.contains("\"extensions\":[\"xyz\"]"), "{out}");
 }
+
+fn save_preference(fixture: &Fixture, extension: &str, folder: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let state = fixture.base.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = state.join("sweep-preferences.toml");
+    std::fs::write(
+        &file,
+        format!(
+            "schema_version = 1\n\n[[rules]]\nextension = \"{extension}\"\naction = \"move\"\nfolder = \"{folder}\"\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+#[test]
+fn a_saved_folder_in_another_case_joins_the_group_only_where_case_is_ignored() {
+    let fixture = Fixture::new("saved-case");
+    std::fs::create_dir(fixture.root.join("images")).unwrap();
+    if !fixture.folds {
+        std::fs::create_dir(fixture.root.join("Images")).unwrap();
+    }
+    save_preference(&fixture, "pdf", "images");
+    let planned = fixture.plan(&[]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    if fixture.folds {
+        // One folder under both names: the six files share it.
+        assert_eq!(fixture.names("images").len(), 6, "{}", both(&applied));
+    } else {
+        // Two folders: the saved one takes the PDFs, the built-in one the PNGs.
+        let saved = fixture.names("images");
+        let built_in = fixture.names("Images");
+        assert_eq!(saved.len(), 3, "{saved:?} {built_in:?}");
+        assert!(saved.iter().all(|name| name.ends_with(".pdf")), "{saved:?}");
+        assert_eq!(built_in.len(), 3, "{saved:?} {built_in:?}");
+        assert!(
+            built_in.iter().all(|name| name.ends_with(".png")),
+            "{built_in:?}"
+        );
+    }
+}
+
+#[test]
+fn an_intent_typed_composed_takes_a_folder_spelled_decomposed() {
+    let fixture = Fixture::new("intent-composition");
+    let decomposed = "Cafe\u{301}";
+    let composed = "Caf\u{e9}";
+    std::fs::create_dir(fixture.root.join(decomposed)).unwrap();
+    let one_folder = fixture.root.join(composed).exists();
+    let planned = fixture.plan(&["--intent", &format!("report into {composed}")]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    let on_disk: Vec<String> = std::fs::read_dir(&fixture.root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.starts_with("Caf"))
+        .collect();
+    if one_folder {
+        // The volume opens one for the other: the folder there is used as it
+        // is spelled, and no second one is made.
+        assert_eq!(on_disk, [decomposed]);
+        assert_eq!(fixture.names(decomposed).len(), 3);
+    } else {
+        // Two names: the one the caller wrote is made beside the other.
+        assert_eq!(on_disk.len(), 2, "{on_disk:?}");
+        assert_eq!(fixture.names(composed).len(), 3);
+        assert!(fixture.names(decomposed).is_empty());
+    }
+}
+
+#[test]
+fn a_map_folder_in_another_case_is_refused_only_where_case_is_ignored() {
+    let fixture = Fixture::new("map-case");
+    std::fs::create_dir(fixture.root.join("Keep")).unwrap();
+    for i in 1..=3 {
+        std::fs::write(fixture.root.join(format!("model-{i}.xyz")), b"synthetic").unwrap();
+    }
+    let planned = fixture.plan(&["--map", "xyz=keep"]);
+    if fixture.folds {
+        assert_eq!(planned.status.code(), Some(2), "{}", both(&planned));
+        assert!(
+            both(&planned).contains("only by spelling"),
+            "{}",
+            both(&planned)
+        );
+    } else {
+        assert!(planned.status.success(), "{}", both(&planned));
+        let applied = fixture.apply(&planned);
+        assert!(applied.status.success(), "{}", both(&applied));
+        assert_eq!(fixture.names("keep").len(), 3);
+        assert!(fixture.names("Keep").is_empty());
+    }
+}
+
+#[test]
+fn only_with_the_other_case_of_a_group_names_the_group() {
+    let fixture = Fixture::new("only-case");
+    std::fs::create_dir(fixture.root.join("images")).unwrap();
+    if !fixture.folds {
+        return;
+    }
+    let out = fixture.run(&["apply", fixture.root(), "--only", "Images", "--yes"]);
+    assert_ne!(out.status.code(), Some(0), "{}", both(&out));
+    let said = both(&out);
+    assert!(said.contains("the group is named \"images\""), "{said}");
+    assert!(
+        fixture.root.join("picture-1.png").is_file(),
+        "nothing moved"
+    );
+}

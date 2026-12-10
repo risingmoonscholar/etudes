@@ -1476,6 +1476,18 @@ fn no_such_group(only: &str, groups: &[plan::Group], place: &str) -> Option<Stri
         .iter()
         .map(|group| etude_cli_support::shown_text(&group.name))
         .collect();
+    // The group takes the spelling of a folder already there.
+    if let Some(group) = groups
+        .iter()
+        .find(|group| group.name.to_lowercase() == only.to_lowercase())
+    {
+        return Some(format!(
+            "no group named \"{}\" {place}; the group is named \"{}\", after the folder that is there. Use --only \"{}\". Nothing was moved.",
+            etude_cli_support::shown_text(only),
+            etude_cli_support::shown_text(&group.name),
+            etude_cli_support::shown_text(&group.name),
+        ));
+    }
     Some(format!(
         "no group named \"{}\" {place}. Groups: {}. Nothing was moved.",
         etude_cli_support::shown_text(only),
@@ -3990,6 +4002,21 @@ fn refuse_apply(
                 &format!("sweep {}", etude_cli_support::quoted_path(root))
             )
         ),
+        E::DestinationSpelling(clash) => {
+            let (name, parent) = name_in(&clash.folder);
+            let other = &clash.other;
+            if clash.on_disk {
+                eprintln!(
+                    "sweep: refused: the plan would make the folder {name} in {parent}, and the folder \"{}\" already there is the same folder on this volume, which ignores that difference in spelling. Nothing was moved. Plan again, and sweep will use the folder that is there.",
+                    shown_text(other)
+                );
+            } else {
+                eprintln!(
+                    "sweep: refused: the plan has the folders {name} and \"{}\" in {parent}, and they are one folder on this volume, which ignores that difference in spelling. Nothing was moved. Give the two one spelling, then plan again.",
+                    shown_text(other)
+                );
+            }
+        }
         E::DestinationDirectoryChanged(path) => {
             eprintln!(
                 "sweep: {doing}: {} was moved or replaced while sweep was working.",
@@ -4065,7 +4092,10 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
         | DestinationLocked(_) => refusal(Code::PlanStale, Some(Subject::wait("plan", None))),
-        DestinationExists(_) | DestinationCollision(_) => refusal(
+        DestinationSpelling(clash) if clash.on_disk => {
+            refusal(Code::PlanStale, Some(Subject::wait("plan", None)))
+        }
+        DestinationExists(_) | DestinationCollision(_) | DestinationSpelling(_) => refusal(
             Code::DestinationExists,
             Some(Subject::wait("destination", None)),
         ),
@@ -8476,6 +8506,21 @@ mod tests {
         let io = etude_core::apply::ApplyError::Io(std::io::Error::other("x"));
         assert_eq!(apply_exit_code(&collision, 0), ExitCode::from(2));
         assert_eq!(apply_exit_code(&io, 0), ExitCode::from(3));
+        for on_disk in [true, false] {
+            let spelling = etude_core::apply::ApplyError::DestinationSpelling(Box::new(
+                etude_core::apply::SpellingClash {
+                    folder: PathBuf::from("/root/Images"),
+                    other: "images".into(),
+                    on_disk,
+                },
+            ));
+            assert_eq!(apply_exit_code(&spelling, 0), ExitCode::from(2));
+            let said = spelling.to_string();
+            assert!(said.contains("differ only by spelling"), "{said}");
+            assert!(said.contains("images"), "{said}");
+            assert!(!said.contains("identity changed"), "{said}");
+            assert!(!said.contains("two files"), "{said}");
+        }
     }
 
     fn sample_entry(moved: bool) -> etude_core::journal::Entry {
