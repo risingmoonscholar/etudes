@@ -435,3 +435,220 @@ fn an_intent_that_agrees_with_the_plan_still_leaves_a_project_group_alone() {
         assert!(fixture.root.join("report-1.pdf").is_file(), "{arguments:?}");
     }
 }
+
+// A package or a project folder is one item whichever rule names it: sweep's
+// own groups, `--map`, a saved preference. None of them files into one.
+#[test]
+fn sweeps_own_plan_never_files_into_a_project_folder() {
+    let fixture = Fixture::new("plain-project");
+    std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+    std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+    // The plan says why the PDFs stay, and does not say they would move.
+    let shown = fixture.run(&[fixture.root(), "--plan"]);
+    assert!(
+        text(&shown).contains("Documents here is a package or a project folder"),
+        "{}",
+        text(&shown)
+    );
+    assert!(!text(&shown).contains("already here"), "{}", text(&shown));
+    let planned = fixture.plan(&[]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    assert!(
+        !text(&planned).contains("\"name\":\"Documents\""),
+        "{}",
+        text(&planned)
+    );
+    let applied = fixture.apply(&planned);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Images").len(), 3);
+    assert_eq!(fixture.names("Documents"), ["package.json"]);
+    for i in 1..=3 {
+        assert!(fixture.root.join(format!("report-{i}.pdf")).is_file());
+    }
+}
+
+#[test]
+fn a_map_into_a_package_or_a_project_is_refused() {
+    let fixture = Fixture::new("map-unit");
+    std::fs::create_dir(fixture.root.join("ledger")).unwrap();
+    std::fs::write(fixture.root.join("ledger/Cargo.toml"), "[package]\n").unwrap();
+    for i in 1..=3 {
+        std::fs::write(fixture.root.join(format!("entry-{i}.xyz")), "entry").unwrap();
+    }
+    for folder in ["ledger", "Fake Tool.app", "Deck.key"] {
+        let refused = fixture.plan(&["--map", &format!("xyz={folder}")]);
+        assert_eq!(refused.status.code(), Some(2), "{}", both(&refused));
+        assert!(
+            both(&refused).contains("one item"),
+            "{folder}: {}",
+            both(&refused)
+        );
+        assert!(!text(&refused).contains("\"plan_id\""), "{folder}");
+    }
+    assert_eq!(fixture.names("ledger"), ["Cargo.toml"]);
+    assert!(!fixture.root.join("Fake Tool.app").exists());
+    assert!(fixture.root.join("entry-1.xyz").is_file());
+}
+
+#[test]
+fn a_saved_preference_never_files_into_a_package_or_a_project() {
+    for folder in ["ledger", "Notes.app"] {
+        let fixture = Fixture::new("saved-unit");
+        std::fs::create_dir(fixture.root.join("ledger")).unwrap();
+        std::fs::write(fixture.root.join("ledger/Cargo.toml"), "[package]\n").unwrap();
+        save_preference(&fixture, "pdf", folder);
+        let planned = fixture.plan(&[]);
+        assert!(planned.status.success(), "{}", both(&planned));
+        let out = text(&planned);
+        assert!(out.contains("\"set_aside\":1"), "{folder}: {out}");
+        assert!(!out.contains(&format!("\"name\":\"{folder}\"")), "{out}");
+        let applied = fixture.apply(&planned);
+        assert!(applied.status.success(), "{}", both(&applied));
+        assert_eq!(fixture.names("ledger"), ["Cargo.toml"], "{folder}");
+        assert!(!fixture.root.join("Notes.app").exists(), "{folder}");
+        // Set aside, the rule's files fall to sweep's own group.
+        assert_eq!(fixture.names("Documents").len(), 3, "{folder}");
+    }
+}
+
+#[test]
+fn a_folder_that_became_a_project_after_the_plan_takes_no_files() {
+    let fixture = Fixture::new("late-project");
+    std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+    let planned = fixture.plan(&[]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    assert!(text(&planned).contains("\"name\":\"Documents\""));
+    std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+    let applied = fixture.apply(&planned);
+    assert_eq!(applied.status.code(), Some(2), "{}", both(&applied));
+    // The saved plan is checked against the folder first, and that check
+    // already sees the change. The engine's own refusal of such a folder is
+    // tested in etude-core.
+    assert!(
+        both(&applied).contains("Nothing was moved"),
+        "{}",
+        both(&applied)
+    );
+    assert_eq!(fixture.names("Documents"), ["package.json"]);
+    assert!(!fixture.root.join("Images").exists(), "nothing moved");
+    for i in 1..=3 {
+        assert!(fixture.root.join(format!("report-{i}.pdf")).is_file());
+        assert!(fixture.root.join(format!("picture-{i}.png")).is_file());
+    }
+}
+
+// The scan names the folder that kept each file out. A screenshot left out
+// because `Screenshots` is a project is not explained as too few images.
+#[test]
+fn a_scan_names_the_folder_that_takes_no_files() {
+    for (folder, files) in [
+        (
+            "Screenshots",
+            [
+                "Screenshot 2026-01-01 at 10.00.00.png",
+                "Screenshot 2026-01-02 at 10.00.00.png",
+                "Screenshot 2026-01-03 at 10.00.00.png",
+            ],
+        ),
+        ("Installers", ["tool-1.dmg", "tool-2.dmg", "tool-3.dmg"]),
+    ] {
+        let fixture = Fixture::new("held-by-folder");
+        std::fs::create_dir(fixture.root.join(folder)).unwrap();
+        std::fs::write(fixture.root.join(folder).join("package.json"), "{}").unwrap();
+        for name in files {
+            std::fs::write(fixture.root.join(name), name).unwrap();
+        }
+        let shown = fixture.run(&[fixture.root(), "--plan"]);
+        let out = text(&shown);
+        assert!(
+            out.contains(&format!(
+                "3 files would go to {folder}, but {folder} here is a package or a project folder"
+            )),
+            "{out}"
+        );
+        // The three ordinary PNGs still have their group, and no line says
+        // a held file waits for an Images folder.
+        assert!(!out.contains("would go to Images"), "{out}");
+        assert!(out.contains("Images"), "{out}");
+        for name in files {
+            assert!(fixture.root.join(name).is_file(), "{name}");
+        }
+        assert_eq!(fixture.names(folder), ["package.json"]);
+    }
+}
+
+// A folder the user may write but not list still takes files, as it always
+// has: not being able to ask what it holds does not make it a project.
+#[test]
+fn a_folder_that_cannot_be_listed_still_takes_files() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("write-only-folder");
+    let inbox = fixture.root.join("inbox");
+    std::fs::create_dir(&inbox).unwrap();
+    for i in 1..=3 {
+        std::fs::write(fixture.root.join(format!("entry-{i}.xyz")), "entry").unwrap();
+    }
+    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let planned = fixture.plan(&["--map", "xyz=inbox"]);
+    let applied = planned.status.success().then(|| fixture.apply(&planned));
+    std::fs::set_permissions(&inbox, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(planned.status.success(), "{}", both(&planned));
+    let applied = applied.unwrap();
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("inbox").len(), 3);
+}
+
+// A proposal may place a file that a project folder kept out of sweep's own
+// group. The scan then counts only the files that still stay.
+#[test]
+fn a_file_a_proposal_places_is_not_counted_as_kept_out() {
+    let fixture = Fixture::new("held-then-placed");
+    std::fs::create_dir(fixture.root.join("Screenshots")).unwrap();
+    std::fs::write(fixture.root.join("Screenshots/package.json"), "{}").unwrap();
+    for name in [
+        "Screenshot 2026-01-01 at 10.00.00 alpha.png",
+        "Screenshot 2026-01-02 at 10.00.00.png",
+        "Screenshot 2026-01-03 at 10.00.00.png",
+    ] {
+        std::fs::write(fixture.root.join(name), name).unwrap();
+    }
+    let shown = fixture.run(&[fixture.root(), "--plan", "--intent", "alpha into Pictures"]);
+    assert!(shown.status.success(), "{}", both(&shown));
+    let out = text(&shown);
+    assert!(
+        out.contains("2 files would go to Screenshots, but Screenshots here is"),
+        "{out}"
+    );
+    assert!(!out.contains("3 files would go to Screenshots"), "{out}");
+}
+
+// A media library (`.fcpbundle`, `.band`, `.logicx`) is one item, though the
+// OS may not say so: nothing is filed inside it, by any rule.
+#[test]
+fn a_media_library_takes_no_files() {
+    for library in ["wedding.fcpbundle", "Song.band", "Mix.logicx"] {
+        let fixture = Fixture::new("media-library");
+        let stem = library.split('.').next().unwrap();
+        std::fs::create_dir(fixture.root.join(library)).unwrap();
+        std::fs::write(fixture.root.join(library).join("Settings.plist"), "x").unwrap();
+        for name in [format!("{stem} notes.xyz"), format!("{stem} list.xyz")] {
+            std::fs::write(fixture.root.join(name), "entry").unwrap();
+        }
+        let proposed = fixture.plan(&["--proposer", "builtin"]);
+        assert!(
+            !text(&proposed).contains(&format!("\"name\":\"{library}\"")),
+            "{library}: {}",
+            text(&proposed)
+        );
+        let mapped = fixture.plan(&["--map", &format!("xyz={library}")]);
+        assert_eq!(
+            mapped.status.code(),
+            Some(2),
+            "{library}: {}",
+            both(&mapped)
+        );
+        let asked = fixture.plan(&["--intent", &format!("{stem} into {library}")]);
+        assert_eq!(asked.status.code(), Some(2), "{library}: {}", both(&asked));
+        assert_eq!(fixture.names(library), ["Settings.plist"], "{library}");
+    }
+}

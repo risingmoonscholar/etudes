@@ -209,6 +209,10 @@ pub struct Plan {
     /// The recent files would form a group if the window were ignored, so
     /// waiting can change the answer. Decided while planning; never stored.
     pub recent_would_group: bool,
+    /// Files a group would have taken, left out because the group's folder
+    /// here takes no files: by file, with that folder's name. Each is also in
+    /// `untouched` with no group. Decided while planning; never stored.
+    pub held_for_folder: Vec<(PathBuf, String)>,
     /// Entries refused by policy. See `ScanOutcome::skipped_system`.
     pub skipped_system: usize,
     /// Directories not entered because they hold a project marker.
@@ -292,6 +296,7 @@ impl Plan {
             locked_system: 0,
             locked_fat: 0,
             recent_would_group: false,
+            held_for_folder: Vec::new(),
             skipped_system: 0,
             skipped_project: 0,
             skipped_in_flight: 0,
@@ -330,6 +335,7 @@ impl Plan {
             locked_system: scan.locked_system,
             locked_fat: scan.locked_fat,
             recent_would_group: false,
+            held_for_folder: Vec::new(),
             skipped_system: scan.skipped_system,
             skipped_project: scan.skipped_project,
             skipped_in_flight: scan.skipped_in_flight,
@@ -438,9 +444,16 @@ impl Plan {
     /// there were fewer than three of them: a folder of that name already
     /// here takes any number.
     pub fn below_floor(&self) -> Vec<(&'static str, usize)> {
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        let held: std::collections::HashSet<PathBuf> = self
+            .still_held()
+            .iter()
+            .map(|(path, _)| commit(path))
+            .collect();
         let mut by_family: BTreeMap<&'static str, usize> = BTreeMap::new();
         for (path, reason) in &self.untouched {
             if *reason == Untouched::NoClearGroup
+                && !held.contains(&commit(path))
                 && let Some(family) = path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -450,6 +463,37 @@ impl Plan {
             }
         }
         by_family.into_iter().collect()
+    }
+
+    /// Files a group would have taken, by the folder that takes no files
+    /// here: a package or a project folder.
+    pub fn held_by_folder(&self) -> Vec<(&str, usize)> {
+        let mut by_folder: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, folder) in self.still_held() {
+            *by_folder.entry(folder).or_default() += 1;
+        }
+        by_folder.into_iter().collect()
+    }
+
+    /// The `held_for_folder` entries whose file is still left alone with no
+    /// group. A proposal made from this plan may since have placed one, and
+    /// a file that moves is not one that stays.
+    fn still_held(&self) -> Vec<(&std::path::Path, &str)> {
+        if self.held_for_folder.is_empty() {
+            return Vec::new();
+        }
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        let left: std::collections::HashSet<PathBuf> = self
+            .untouched
+            .iter()
+            .filter(|(_, reason)| *reason == Untouched::NoClearGroup)
+            .map(|(path, _)| commit(path))
+            .collect();
+        self.held_for_folder
+            .iter()
+            .filter(|(path, _)| left.contains(&commit(path)))
+            .map(|(path, folder)| (path.as_path(), folder.as_str()))
+            .collect()
     }
 
     /// Files already directly inside the folder their group moves files into.
@@ -814,6 +858,19 @@ fn same_folder_name(a: &str, b: &str, ignores_case: bool) -> bool {
     a == b || (ignores_case && a.to_lowercase() == b.to_lowercase())
 }
 
+/// Whether a group folder `name` under `root` is one item that takes no
+/// files: a package by its name, or a folder already there that is a package
+/// or is seen to hold a project. A name nothing holds yet is asked only about
+/// its spelling, and a folder that cannot be listed is not counted.
+pub fn is_unit_destination(root: &std::path::Path, name: &str) -> bool {
+    if crate::scan::is_package_name(name) {
+        return true;
+    }
+    let path = root.join(name);
+    std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
+        && crate::scan::is_known_unit(&path)
+}
+
 /// Settle one group whose folder is `name`. When that folder is already here,
 /// files directly inside it stay where they are (they are already home) and
 /// any number of the rest moves in. When sweep would have to make the folder,
@@ -1024,6 +1081,15 @@ fn validate_maps_impl(
                  there would fold them into a built-in group's count"
             ));
         }
+        // A package is one item, whatever its name is given to: nothing is
+        // filed inside `Tool.app` or `Deck.key`, and no folder is made with
+        // such a name.
+        if crate::scan::is_package_name(folder) {
+            return Err(format!(
+                "--map: {folder_shown} is the name of a package, which is one item; \
+                 files are not put inside it"
+            ));
+        }
         // Two extensions may not name the same folder: --only NAME targets
         // one group, and two groups wearing one name defeats it.
         if out
@@ -1070,6 +1136,14 @@ fn validate_maps_impl(
         }
         let dest = root.join(folder);
         let created = match std::fs::symlink_metadata(&dest) {
+            // A folder that is a package or holds a project is one item. A
+            // file routed into it would become part of that item.
+            Ok(m) if m.is_dir() && crate::scan::is_known_unit(&dest) => {
+                return Err(format!(
+                    "--map: {folder_shown} is a package or a project folder here, which \
+                     sweep keeps as one item; files are not put inside it"
+                ));
+            }
             Ok(m) if m.is_dir() => false,
             Ok(_) => {
                 return Err(format!(
@@ -1589,6 +1663,22 @@ fn group_entries(
         groups = remembered;
     }
 
+    // A package or a project folder is one item, and nothing is filed inside
+    // one, whichever rule chose the name: a built-in group, a saved
+    // preference, a route or a mapping. Such a group is not planned, and its
+    // files stay where they are with no group.
+    let mut held_for_folder: Vec<(PathBuf, String)> = Vec::new();
+    groups.retain(|group| {
+        if !is_unit_destination(&scan.root, &group.name) {
+            return true;
+        }
+        for path in &group.members {
+            untouched.push((path.clone(), Untouched::NoClearGroup));
+            held_for_folder.push((path.clone(), group.name.clone()));
+        }
+        false
+    });
+
     // A destination folder that already exists and carries the immutable
     // flag cannot receive anything. Its group is held here, by name, and its
     // members are counted as locked, so apply never has to refuse it.
@@ -1646,6 +1736,7 @@ fn group_entries(
         locked_system,
         locked_fat,
         recent_would_group: false,
+        held_for_folder,
         skipped_system: scan.skipped_system,
         skipped_project: scan.skipped_project,
         skipped_in_flight: scan.skipped_in_flight,
@@ -1762,6 +1853,8 @@ fn tag_entries(
 ) -> Plan {
     use std::collections::{BTreeMap, HashSet};
     let mut plan = group_entries(scan, inspector, &[], false, ignore_window, &[]);
+    // A tag plan moves nothing, so no folder keeps a file out of it.
+    plan.held_for_folder.clear();
     let refused: HashSet<PathBuf> = plan
         .untouched
         .iter()
