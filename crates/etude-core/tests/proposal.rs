@@ -1148,6 +1148,89 @@ fn apply_refuses_a_later_folder_name_held_by_a_file_before_it_moves_anything() {
     );
 }
 
+// Rule: a package or a project folder is one item. Apply refuses a plan that
+// names one, before the first group moves, whoever built the plan.
+#[test]
+fn apply_refuses_a_package_or_a_project_folder_before_it_moves_anything() {
+    for unit in ["proj", "Northwind Deck.app", "New Tool.app"] {
+        let fixture = Fixture::new();
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hand_built = plan::build(&outcome);
+        let mut group = hand_built.groups[0].clone();
+        group.accepted = true;
+        let mut later = group.clone();
+        later.members = vec![group.members.pop().unwrap()];
+        group.name = "First".into();
+        later.name = unit.into();
+        hand_built.groups = vec![group, later];
+        let before = tree_listing(&fixture.root);
+        let refused =
+            apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+                .unwrap_err();
+        assert!(
+            matches!(refused, ApplyError::DestinationIsUnit(_)),
+            "{unit}: {refused:?}"
+        );
+        assert_eq!(tree_listing(&fixture.root), before, "{unit}");
+    }
+}
+
+// Rule: a saved preference that names a package or a project folder places
+// nothing: its files stay, with no group.
+#[test]
+fn a_plan_never_groups_files_into_a_package_or_a_project_folder() {
+    for unit in ["proj", "Northwind Deck.app", "New Tool.app"] {
+        let fixture = Fixture::new();
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rule = plan::MemoryRule {
+            extension: Some("pdf".into()),
+            name_contains: None,
+            folder: Some(unit.into()),
+        };
+        let free = plan::MemoryRule {
+            folder: Some("Kept Papers".into()),
+            ..rule.clone()
+        };
+        let placed = plan::build_remembered(&outcome, None, &[], &[free]);
+        assert!(
+            placed
+                .groups
+                .iter()
+                .any(|group| group.name == "Kept Papers"),
+            "the rule places a file when its folder is plain"
+        );
+        let built = plan::build_remembered(&outcome, None, &[], &[rule]);
+        assert!(
+            built.groups.iter().all(|group| group.name != unit),
+            "{unit}: {:?}",
+            built.groups
+        );
+        assert!(
+            built
+                .untouched
+                .iter()
+                .any(|(path, reason)| path.ends_with("report.pdf")
+                    && *reason == etude_core::Untouched::NoClearGroup),
+            "{unit}: {:?}",
+            built.untouched
+        );
+    }
+}
+
 // Rule: where case is kept, two names that differ by case are two folders, and
 // apply makes both.
 #[test]

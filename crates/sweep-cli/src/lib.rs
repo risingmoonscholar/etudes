@@ -2237,7 +2237,7 @@ fn memory_report(
     );
     if memory.set_aside > 0 {
         text.push_str(&format!(
-            " {} set aside: a file or link holds the folder name here.",
+            " {} set aside: its folder name is held by a file or a link here, or is a package or a project folder.",
             etude_cli_support::counted(memory.set_aside, "rule was", "rules were")
         ));
     }
@@ -3401,7 +3401,8 @@ fn agent_named_note(p: &plan::Plan) -> Option<String> {
 }
 
 /// Why files of a built-in kind stayed: too few for a new folder, or the name
-/// is held here by a link or a file that sweep never moves anything into.
+/// is held here by a link, a file, a package or a project folder, none of
+/// which sweep moves anything into.
 fn below_floor_line(root: &Path, folder: &str, n: usize) -> String {
     let files = etude_cli_support::counted(n, "file", "files");
     let held = match std::fs::symlink_metadata(root.join(folder)) {
@@ -3412,6 +3413,11 @@ fn below_floor_line(root: &Path, folder: &str, n: usize) -> String {
     if let Some(what) = held {
         return format!(
             "{files} would go to {folder}, but {folder} here is {what}, not a folder, so sweep moves nothing into it. Use a plain folder named {folder}"
+        );
+    }
+    if plan::is_unit_destination(root, folder) {
+        return format!(
+            "{files} would go to {folder}, but {folder} here is a package or a project folder, which sweep keeps as one item, so sweep moves nothing into it"
         );
     }
     let article = if folder.starts_with(['A', 'E', 'I', 'O', 'U']) {
@@ -3991,6 +3997,13 @@ fn refuse_apply(
                 "       Free some space or fix that folder, or set ETUDE_STATE_DIR to another one."
             );
         }
+        E::DestinationIsUnit(path) => eprintln!(
+            "sweep: \"{}\" in {} is now a package or a project folder, which sweep keeps as one item, so nothing moved. Scan again for a plan that leaves it alone.",
+            path.file_name()
+                .map(|name| shown_text(&name.to_string_lossy()))
+                .unwrap_or_default(),
+            path.parent().map(shown).unwrap_or_default(),
+        ),
         E::DestinationBlocked(path) => eprintln!(
             "sweep: a file named \"{}\" is where sweep would make that folder, in {}. Rename it, then apply again.",
             path.file_name()
@@ -4119,6 +4132,7 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         | DestinationDirectoryChanged(_)
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
+        | DestinationIsUnit(_)
         | DestinationLocked(_) => refusal(Code::PlanStale, Some(Subject::wait("plan", None))),
         DestinationSpelling(clash) if clash.on_disk => {
             refusal(Code::PlanStale, Some(Subject::wait("plan", None)))

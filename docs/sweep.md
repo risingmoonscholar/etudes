@@ -392,6 +392,11 @@ For each of those files it looks at:
 
 A package, such as `Tool.app` or `Deck.key`, and a project folder are each one
 item. Neither is offered as a folder, and a proposal that names one is refused.
+The same holds outside a proposal. Sweep's own plan leaves a group out when
+its folder here is a project folder, and the plan says why those files stay.
+`--map` and a saved route that name one are refused, and a saved preference
+that names one is set aside in that folder. An apply checks once more before
+it moves anything.
 
 A folder name never comes from the contents of a file. It comes from your
 intent, from a folder that exists, or from a saved preference. The contents

@@ -814,6 +814,19 @@ fn same_folder_name(a: &str, b: &str, ignores_case: bool) -> bool {
     a == b || (ignores_case && a.to_lowercase() == b.to_lowercase())
 }
 
+/// Whether a group folder `name` under `root` is one item that takes no
+/// files: a package by its name, or a folder already there that is a package
+/// or holds a project. A name nothing holds yet is asked only about its
+/// spelling.
+pub fn is_unit_destination(root: &std::path::Path, name: &str) -> bool {
+    if crate::scan::is_package_name(name) {
+        return true;
+    }
+    let path = root.join(name);
+    std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
+        && crate::scan::is_whole_unit(&path)
+}
+
 /// Settle one group whose folder is `name`. When that folder is already here,
 /// files directly inside it stay where they are (they are already home) and
 /// any number of the rest moves in. When sweep would have to make the folder,
@@ -1024,6 +1037,15 @@ fn validate_maps_impl(
                  there would fold them into a built-in group's count"
             ));
         }
+        // A package is one item, whatever its name is given to: nothing is
+        // filed inside `Tool.app` or `Deck.key`, and no folder is made with
+        // such a name.
+        if crate::scan::is_package_name(folder) {
+            return Err(format!(
+                "--map: {folder_shown} is the name of a package, which is one item; \
+                 files are not put inside it"
+            ));
+        }
         // Two extensions may not name the same folder: --only NAME targets
         // one group, and two groups wearing one name defeats it.
         if out
@@ -1070,6 +1092,14 @@ fn validate_maps_impl(
         }
         let dest = root.join(folder);
         let created = match std::fs::symlink_metadata(&dest) {
+            // A folder that is a package or holds a project is one item. A
+            // file routed into it would become part of that item.
+            Ok(m) if m.is_dir() && crate::scan::is_whole_unit(&dest) => {
+                return Err(format!(
+                    "--map: {folder_shown} is a package or a project folder here, which \
+                     sweep keeps as one item; files are not put inside it"
+                ));
+            }
             Ok(m) if m.is_dir() => false,
             Ok(_) => {
                 return Err(format!(
@@ -1588,6 +1618,23 @@ fn group_entries(
         remembered.extend(rest);
         groups = remembered;
     }
+
+    // A package or a project folder is one item, and nothing is filed inside
+    // one, whichever rule chose the name: a built-in group, a saved
+    // preference, a route or a mapping. Such a group is not planned, and its
+    // files stay where they are with no group.
+    groups.retain(|group| {
+        if !is_unit_destination(&scan.root, &group.name) {
+            return true;
+        }
+        untouched.extend(
+            group
+                .members
+                .iter()
+                .map(|path| (path.clone(), Untouched::NoClearGroup)),
+        );
+        false
+    });
 
     // A destination folder that already exists and carries the immutable
     // flag cannot receive anything. Its group is held here, by name, and its

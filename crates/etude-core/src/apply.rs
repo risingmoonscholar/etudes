@@ -265,6 +265,9 @@ pub enum ApplyError {
     DestinationIsSynced(PathBuf),
     /// A file sits where a destination folder has to be made.
     DestinationBlocked(PathBuf),
+    /// A destination folder is a package or holds a project: one item, which
+    /// takes no files. Found before anything moves.
+    DestinationIsUnit(PathBuf),
     /// A folder was replaced or ceased to be a real directory after planning.
     DestinationDirectoryChanged(PathBuf),
     /// A destination folder of the plan is one folder with `other` on this
@@ -414,6 +417,11 @@ impl std::fmt::Display for ApplyError {
             ApplyError::DestinationBlocked(p) => write!(
                 f,
                 "a file holds the name of a destination folder: {}",
+                crate::redact::path(p)
+            ),
+            ApplyError::DestinationIsUnit(p) => write!(
+                f,
+                "a destination folder is a package or a project folder, which is one item: {}",
                 crate::redact::path(p)
             ),
             ApplyError::DestinationDirectoryChanged(p) => write!(
@@ -2517,6 +2525,11 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
             } else {
                 ApplyError::DestinationBlocked(plan.root.join(other))
             });
+        }
+        // A package or a project folder is one item. A plan never names one,
+        // so this folder became one after the plan was made.
+        if crate::plan::is_unit_destination(&plan.root, &group.name) {
+            return Err(ApplyError::DestinationIsUnit(destination));
         }
         // What already holds the name must be a folder. Met only at its own
         // group, a file or a link there would stop the apply with earlier

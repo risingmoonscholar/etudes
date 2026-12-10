@@ -464,6 +464,7 @@ fn apply_reason(error: &etude_core::apply::ApplyError) -> etude_cli_support::rea
         | DestinationDirectoryChanged(_)
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
+        | DestinationIsUnit(_)
         | DestinationLocked(_) => Code::PlanStale,
         DestinationSpelling(clash) if clash.on_disk => Code::PlanStale,
         DestinationExists(_) | DestinationCollision(_) | DestinationSpelling(_) => {
@@ -1714,6 +1715,7 @@ fn apply_error_reason(error: &etude_core::apply::ApplyError) -> &'static str {
         DestinationCollision(_) => "destination names collide",
         DestinationIsSynced(_) => "destination is synced",
         DestinationBlocked(_) => "a file holds the name of the holding folder",
+        DestinationIsUnit(_) => "a destination folder is a package or a project folder",
         DestinationDirectoryChanged(_) => "destination folder identity changed or was unavailable",
         DestinationSpelling(_) => "two destination folder names are one folder here",
         SourceDirectoryChanged(_) => "source folder identity changed or was unavailable",
@@ -1735,6 +1737,7 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError) -> ExitCode {
         | DestinationCollision(_)
         | DestinationIsSynced(_)
         | DestinationBlocked(_)
+        | DestinationIsUnit(_)
         | DestinationDirectoryChanged(_)
         | DestinationSpelling(_)
         | SourceDirectoryChanged(_)

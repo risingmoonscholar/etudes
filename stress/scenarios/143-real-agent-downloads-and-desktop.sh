@@ -43,6 +43,11 @@
 # 7. stash pop by name returns a file whose name holds an accent, typed
 #    composed where the volume treats both forms as one name, and etudes
 #    undo returns the rest.
+# 8. A package or a project folder is one item whichever rule names it:
+#    sweep's own plan leaves out the group whose folder holds a project file,
+#    `--map` into a project folder or a package name is refused, a saved
+#    preference that names a project folder is set aside, the apply puts
+#    nothing inside either, and undo restores.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -481,3 +486,54 @@ assert_eq 0 "$code" "stash pop by name returns it under the name as typed"
 assert_eq 0 "$code" "etudes undo returns the rest"
 snapshot_tree "$P" "$W/popname-back.txt"
 assert_snapshot_eq "$W/popname-orig.txt" "$W/popname-back.txt" "both files are back under the names they had"
+
+# 8. A package or a project folder is one item, whichever rule names it.
+U="$W/units"; mkdir -p "$U/Documents" "$U/ledger" "$U/Fake Tool.app/Contents"
+printf '{}\n' >"$U/Documents/package.json"; printf '[package]\n' >"$U/ledger/Cargo.toml"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$U/scan-$i.pdf"
+  printf 'png %d\n' "$i" >"$U/shot-$i.png"
+  printf 'xyz %d\n' "$i" >"$U/entry-$i.xyz"
+done
+U=$(cd "$U" && pwd -P)
+find "$U" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-units"
+mkdir -p "$ETUDE_STATE_DIR"
+snapshot_tree "$U" "$W/units-orig.txt"
+
+"$SWEEP" "$U" --plan --no-memory >"$W/plan9.out" 2>"$W/plan9.err"; code=$?
+assert_eq 0 "$code" "a scan beside a Documents folder that is a project still plans"
+case "$(cat "$W/plan9.out")" in
+  *"Documents here is a package or a project folder"*) pass "and says why the PDFs stay instead of saying they would move" ;;
+  *) fail "the scan does not say why the PDFs stay" ;;
+esac
+for folder in "ledger" "Fake Tool.app" "Deck.key"; do
+  "$SWEEP" "$U" --plan --no-memory --map "xyz=$folder" --json >"$W/plan10.json" 2>"$W/plan10.err"; code=$?
+  assert_eq 2 "$code" "--map into $folder is refused"
+  case "$(cat "$W/plan10.err")" in
+    *"one item"*) pass "and the refusal says $folder is one item" ;;
+    *) fail "the refusal of --map into $folder does not say it is one item" ;;
+  esac
+done
+printf 'schema_version = 1\n\n[[rules]]\nextension = "pdf"\naction = "move"\nfolder = "ledger"\n' \
+  >"$ETUDE_STATE_DIR/sweep-preferences.toml"
+chmod 600 "$ETUDE_STATE_DIR/sweep-preferences.toml"
+"$SWEEP" "$U" --plan --json >"$W/plan11.json" 2>"$W/plan11.err"; code=$?
+assert_eq 0 "$code" "a saved preference that names a project folder does not refuse the plan"
+assert_eq 1 "$(field "$W/plan11.json" 'r["details"]["memory"]["set_aside"]')" "the rule is set aside here"
+assert_eq "['Images']" "$(field "$W/plan11.json" 'sorted(g["name"] for g in r["details"]["groups"])')" \
+  "and the plan holds only the group whose folder is not a project"
+ID11=$(field "$W/plan11.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID11" --yes --json >"$W/apply11.json" 2>"$W/apply11.err"; code=$?
+assert_eq 0 "$code" "and the plan applies"
+assert_eq "['Cargo.toml']" "$(names "$U/ledger")" "nothing is put inside the project the preference named"
+assert_eq "['package.json']" "$(names "$U/Documents")" "nothing is put inside the Documents project"
+assert_eq "['Contents']" "$(names "$U/Fake Tool.app")" "nothing is put inside the app"
+assert_eq "['shot-1.png', 'shot-2.png', 'shot-3.png']" "$(names "$U/Images")" "the PNGs moved into Images"
+U11=$(field "$W/apply11.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U11" --json >"$W/undo11.json" 2>"$W/undo11.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$U" "$W/units-undone.txt"
+assert_snapshot_eq "$W/units-orig.txt" "$W/units-undone.txt" "every file is back where it was"
