@@ -468,6 +468,12 @@ fn check_folder_name(folder: &str) -> Result<(), Refusal> {
             crate::shown_text(folder)
         )));
     }
+    if crate::scan::is_package_name(folder) {
+        return Err(Refusal::DestinationOutsideRoot(format!(
+            "{} is the name of a package, which is one item; files are not put inside it",
+            crate::shown_text(folder)
+        )));
+    }
     Ok(())
 }
 
@@ -503,6 +509,12 @@ fn check_folder_exists(plan: &BoundPlan, root: &Path, folder: &str) -> Result<()
     };
     #[cfg(not(unix))]
     let current = (0, 0);
+    if crate::scan::is_whole_unit(&path) {
+        return Err(Refusal::DestinationExists(format!(
+            "{} is a package or a project folder, which sweep keeps as one item; files are not put inside it",
+            crate::shown_text(folder)
+        )));
+    }
     if plan.observed_directory_identity(&path) != Some(current) {
         return Err(Refusal::PlanStale(format!(
             "folder {} was not in the plan's observation, or was replaced; export a fresh plan",

@@ -390,6 +390,9 @@ For each of those files it looks at:
 - the names of the folders already in the folder you swept;
 - your saved preferences in `sweep-preferences.toml`.
 
+A package, such as `Tool.app` or `Deck.key`, and a project folder are each one
+item. Neither is offered as a folder, and a proposal that names one is refused.
+
 A folder name never comes from the contents of a file. It comes from your
 intent, from a folder that exists, or from a saved preference. The contents
 only decide which of those folders a file matches. A file that matches

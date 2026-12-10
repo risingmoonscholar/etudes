@@ -333,3 +333,27 @@ fn a_file_holding_another_groups_folder_name_does_not_refuse_the_intent() {
     assert!(fixture.root.join("Images").is_file());
     assert!(fixture.root.join("picture-1.png").is_file());
 }
+
+#[test]
+fn the_built_in_proposer_never_files_into_a_package_or_a_project() {
+    let fixture = Fixture::new("unit-folders");
+    std::fs::create_dir_all(fixture.root.join("Fake Tool.app/Contents")).unwrap();
+    std::fs::create_dir(fixture.root.join("ledger")).unwrap();
+    std::fs::write(fixture.root.join("ledger/Cargo.toml"), "[package]\n").unwrap();
+    std::fs::write(fixture.root.join("tool.xyz"), "no group of its own").unwrap();
+    std::fs::write(fixture.root.join("ledger.xyz"), "no group of its own").unwrap();
+    // A plain folder still takes its file: one package beside it must not
+    // cost the whole proposal.
+    std::fs::create_dir(fixture.root.join("minutes")).unwrap();
+    std::fs::write(fixture.root.join("minutes.xyz"), "no group of its own").unwrap();
+    let planned = fixture.plan(&["--proposer", "builtin"]);
+    assert!(planned.status.success(), "{}", both(&planned));
+    let out = text(&planned);
+    assert!(!out.contains("\"name\":\"Fake Tool.app\""), "{out}");
+    assert!(!out.contains("\"name\":\"ledger\""), "{out}");
+    assert!(out.contains("\"name\":\"minutes\""), "{out}");
+    let refused = fixture.plan(&["--intent", "tool into Fake Tool.app"]);
+    assert_eq!(refused.status.code(), Some(2), "{}", both(&refused));
+    assert!(both(&refused).contains("one item"), "{}", both(&refused));
+    assert!(fixture.root.join("tool.xyz").is_file());
+}

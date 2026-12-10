@@ -404,6 +404,36 @@ fn a_file_or_a_link_holding_the_folder_name_is_refused() {
     }
 }
 
+// Rule: a package or a project folder is one item. No decision files into
+// one that is there, and none makes a folder with a package's name.
+#[test]
+fn a_package_or_a_project_folder_is_never_a_destination() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let before = tree_listing(&fixture.root);
+    for folder in ["Northwind Deck.app", "proj"] {
+        let err = refused(&plan, &proposal_json(&plan, &move_to(&id, folder)));
+        assert!(
+            matches!(
+                err,
+                Refusal::DestinationExists(_) | Refusal::DestinationOutsideRoot(_)
+            ),
+            "{folder}: {err}"
+        );
+        assert!(err.to_string().contains("one item"), "{folder}: {err}");
+    }
+    for folder in ["New Tool.app", "Deck.key"] {
+        let decision = format!(r#"{{"item":"{id}","folder":"{folder}","mode":"allow_create"}}"#);
+        let err = refused(&plan, &proposal_json(&plan, &decision));
+        assert!(
+            matches!(err, Refusal::DestinationOutsideRoot(_)),
+            "{folder}: {err}"
+        );
+    }
+    assert_eq!(tree_listing(&fixture.root), before);
+}
+
 // Rule: a folder made after the export is not the folder the plan observed.
 #[test]
 fn a_folder_created_after_the_export_is_stale() {

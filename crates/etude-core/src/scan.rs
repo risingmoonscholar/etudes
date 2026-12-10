@@ -1399,6 +1399,24 @@ pub(crate) fn is_document_package(name: &str) -> bool {
     DOCUMENT_PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
+/// Whether `name` is a package's name (`Tool.app`, `Deck.key`), whatever is
+/// or is not there under it. A plan never makes a folder with such a name.
+pub fn is_package_name(name: &str) -> bool {
+    is_package(name) || is_document_package(name)
+}
+
+/// Whether the folder at `path` is one a scan moves or leaves whole: a
+/// package by its name or by the system's answer, or a folder that holds a
+/// project marker. A folder that cannot be listed counts, because "could not
+/// ask" is not "no". Nothing is ever filed into such a folder.
+pub fn is_whole_unit(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_package_name(&name) || os_says_package(path) || !matches!(project_marker_in(path), Ok(None))
+}
+
 /// Is this directory a package, asked of the OS?
 ///
 /// macOS answers generically: a `.logicx` reports a content-type tree

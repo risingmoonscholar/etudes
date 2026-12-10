@@ -38,7 +38,8 @@
 #    folder stored decomposed, where the volume treats the two as one name.
 # 6. An intent that matches no file is refused and saves no plan. `pdfs into
 #    Papers` takes the PDFs though a file holds the name of the PNG group's
-#    folder; that group and a recovery-codes file stay, and undo restores.
+#    folder; that group and a recovery-codes file stay, a file is not put
+#    inside an app whose name shares a word with it, and undo restores.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -433,6 +434,7 @@ for i in 1 2 3; do
 done
 printf 'codes\n' >"$D/github-recovery-codes.txt"
 printf 'a file, not a folder\n' >"$D/Images"
+mkdir -p "$D/Fake Tool.app/Contents"; printf 'x\n' >"$D/tool.xyz"
 D=$(cd "$D" && pwd -P)
 find "$D" -mindepth 1 -exec python3 -c 'import os,sys,time
 t=time.time()-864000
@@ -451,8 +453,9 @@ ID8=$(field "$W/plan8.json" 'r["details"]["plan_id"]')
 "$SWEEP" apply --plan-id "$ID8" --yes --json >"$W/apply8.json" 2>"$W/apply8.err"; code=$?
 assert_eq 0 "$code" "and the plan applies"
 assert_eq "['scan-1.pdf', 'scan-2.pdf', 'scan-3.pdf']" "$(names "$D/Papers")" "the PDFs are in the folder the intent named"
-assert_eq "['Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png']" "$(names "$D")" \
+assert_eq "['Fake Tool.app', 'Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png', 'tool.xyz']" "$(names "$D")" \
   "the recovery codes and the blocked group stay where they were"
+assert_eq "['Contents']" "$(names "$D/Fake Tool.app")" "and no file is put inside the app that shares a word with its name"
 U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
 "$ETUDES" undo "$U8" --json >"$W/undo8.json" 2>"$W/undo8.err"; code=$?
 assert_eq 0 "$code" "etudes undo takes it back"
