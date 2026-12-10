@@ -233,6 +233,22 @@ fn a_stash_without_a_reason_lists_null_and_bad_reasons_or_ttls_move_nothing() {
     );
 }
 
+/// macOS answers which accent form is which; elsewhere a name is its bytes.
+#[cfg(target_os = "macos")]
+#[test]
+fn restore_one_item_typed_with_a_composed_accent_when_it_is_stored_decomposed() {
+    let f = Fixture::new();
+    let stored = "Cafe\u{301} menu.txt";
+    let typed = "Caf\u{e9} menu.txt";
+    f.write(&format!("tree/{stored}"), b"menu");
+    f.write("tree/b.txt", b"bravo");
+    let id = f.stash("tree", &[]);
+    let out = f.run(&["pop", &id, typed, "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(fs::read(f.path("tree").join(stored)).unwrap(), b"menu");
+    assert!(!f.path("tree/b.txt").exists());
+}
+
 #[test]
 fn restore_one_item_by_name_or_with_file_and_refuse_an_unknown_name() {
     let f = Fixture::new();

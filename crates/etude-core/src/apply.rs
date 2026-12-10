@@ -2627,6 +2627,21 @@ fn folds_case(dir: &Path) -> bool {
     folds
 }
 
+/// `name` in one accent form, so a name typed composed and the same name
+/// stored decomposed compare equal. macOS is asked for the composed form;
+/// when it cannot answer, and on other systems, the name is returned as it
+/// is, and only an exact match is a match.
+pub fn accent_form(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos_unicode::normalize_nfc(name).unwrap_or_else(|| name.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        name.to_owned()
+    }
+}
+
 /// Case- and composition-insensitive dedupe key for a planned destination
 /// path. Issue #9.
 ///
