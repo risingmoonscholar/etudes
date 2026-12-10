@@ -24,6 +24,7 @@ reviewers were pointed at the tools before anyone else could be.
 - **sweep:** an apply now checks every destination folder before it moves anything: a name held by a file or a link refuses the apply with nothing moved. Before, earlier groups moved and the apply stopped part way.
 - **sweep:** files named for account recovery (`recovery-codes`, `backup codes`, `recovery key`, `seed phrase`, with a space, hyphen or underscore) are left alone as credentials. `github-recovery-codes.txt` was planned into Documents.
 - **sweep:** `unknown_extensions` and `routing_hint.extensions` list only text that can be an extension. A trailing dot or the tail of a sentence is no longer counted.
+- **stash:** a pop no longer fails when another folder's undo record is removed while the pop chooses which stash to restore, for example by `stash gc`. That record drops out of the choice and the pop restores the stash asked for. Before, the pop stopped with "cannot restore: no such file or directory" and restored nothing. When the removed record may have been the one to restore, the newest for `--latest` or a newer stash of the same folder, the pop still restores nothing and says it was removed.
 - **etudes:** the MCP descriptions of `etudes_history` and `etudes_undo` say what `reversible` means, where an operation id comes from, and which result shape undo returns.
 
 ## [0.6.0] candidate

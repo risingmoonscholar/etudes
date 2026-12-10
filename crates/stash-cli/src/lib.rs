@@ -2350,7 +2350,23 @@ fn try_hold_record_for_gc(journal: &etude_core::Journal) -> Result<std::fs::File
 /// changing; that is not a damaged record. A record another run holds is
 /// waited for, through its hold. Before its first recorded move a stash holds
 /// nothing, so its record is read again until it stops changing.
+///
+/// A record removed by another run while this pop chooses drops out of the
+/// choice. It is kept with the records this pop waited on, so that
+/// [`restored_while_waiting`] can still refuse to go on to an older stash when
+/// the removed record may have been the one this pop would restore.
 fn select_waiting(
+    selector: &batches::Selector,
+    sl: &dyn etude_core::journal::Sealer,
+) -> Result<Option<etude_core::Journal>, etude_core::journal::JournalError> {
+    let chosen = select_waiting_unnoted(selector, sl);
+    for (id, root) in batches::take_gone() {
+        record_waited(&id, root);
+    }
+    chosen
+}
+
+fn select_waiting_unnoted(
     selector: &batches::Selector,
     sl: &dyn etude_core::journal::Sealer,
 ) -> Result<Option<etude_core::Journal>, etude_core::journal::JournalError> {
@@ -8391,6 +8407,153 @@ mod tests {
         WAITED_ON.lock().unwrap().retain(|(id, _)| id != &id2);
         let _ = std::fs::remove_dir_all(&base);
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+    }
+
+    /// Two stashes for choosing tests: an older one of `first` and a newer one
+    /// of `second`, each a live record in a fresh state folder.
+    struct TwoStashes {
+        base: PathBuf,
+        older: etude_core::Journal,
+        newer: etude_core::Journal,
+    }
+
+    impl TwoStashes {
+        fn new(name: &str, same_folder: bool) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "stash_{name}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let first = base.join("first");
+            let second = if same_folder {
+                first.clone()
+            } else {
+                base.join("second")
+            };
+            std::fs::create_dir_all(&first).unwrap();
+            std::fs::create_dir_all(&second).unwrap();
+            unsafe { std::env::set_var("ETUDE_STATE_DIR", base.join("state")) };
+            let mk = |id: &str, root: PathBuf| etude_core::Journal {
+                id: id.to_owned(),
+                tool: "stash".into(),
+                entries: vec![etude_core::journal::Entry {
+                    from: root.join("item.txt"),
+                    to: root.join(format!(".stash-{id}/item.txt")),
+                    method: etude_core::journal::Method::Rename,
+                    size: 1,
+                    mtime_secs: 0,
+                    inode: 0,
+                    edge_hash: 0,
+                    state: etude_core::journal::EntryState::Moved,
+                    tag: None,
+                }],
+                root,
+                ..Default::default()
+            };
+            let older = mk("1795900000000000001-1-0-aa", first.canonicalize().unwrap());
+            let newer = mk("1795900000000000002-1-0-bb", second.canonicalize().unwrap());
+            older.save_sealed(&TestSeal).unwrap();
+            newer.save_sealed(&TestSeal).unwrap();
+            batches::forget_seen();
+            TwoStashes { base, older, newer }
+        }
+
+        /// Remove the newer stash's record just after the store is listed and
+        /// before that record is read, as a `stash gc` running then would.
+        fn remove_newer_once_listed(&self) {
+            let record = batches::record_path(&self.newer.id).unwrap();
+            let id = self.newer.id.clone();
+            *batches::BEFORE_READ.lock().unwrap() = Some(Box::new(move |listed| {
+                if listed == id {
+                    let _ = std::fs::remove_file(&record);
+                }
+            }));
+        }
+
+        fn choose(&self, selector: batches::Selector) -> (Option<String>, Option<Waited>) {
+            let chosen = select_waiting(&selector, &TestSeal).unwrap();
+            let waited =
+                restored_while_waiting(&selector, chosen.as_ref(), &[], u128::MAX, &TestSeal);
+            (chosen.map(|journal| journal.id), waited)
+        }
+    }
+
+    impl Drop for TwoStashes {
+        fn drop(&mut self) {
+            *batches::BEFORE_READ.lock().unwrap() = None;
+            batches::forget_seen();
+            WAITED_ON.lock().unwrap().clear();
+            let _ = std::fs::remove_dir_all(&self.base);
+            unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        }
+    }
+
+    #[test]
+    fn pop_by_folder_chooses_its_stash_when_another_folders_record_goes_while_choosing() {
+        let _g = lock();
+        let s = TwoStashes::new("other_gone", false);
+        let first = s.older.root.clone();
+        // The other folder's record goes before this pop ever read it.
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(first.clone())),
+            (Some(s.older.id.clone()), None)
+        );
+        assert_eq!(
+            s.choose(batches::Selector::Latest(Some(first.clone()))),
+            (Some(s.older.id.clone()), None)
+        );
+        drop(s);
+
+        // The other folder's record goes after this pop read it once.
+        let s = TwoStashes::new("other_gone_read", false);
+        batches::survey(&TestSeal).unwrap();
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(s.older.root.clone())),
+            (Some(s.older.id.clone()), None)
+        );
+    }
+
+    #[test]
+    fn pop_does_not_go_on_to_an_older_stash_when_the_newer_record_goes_while_choosing() {
+        let _g = lock();
+        // --latest: any folder's newer record may have been the one to restore,
+        // read or not.
+        let s = TwoStashes::new("latest_gone", false);
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Latest(None)),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
+        drop(s);
+
+        // A pop of the folder whose newer record goes after this pop read it.
+        let s = TwoStashes::new("same_folder_gone", true);
+        let folder = s.older.root.clone();
+        batches::survey(&TestSeal).unwrap();
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(folder.clone())),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
+        assert_eq!(
+            s.choose(batches::Selector::Latest(Some(folder))),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
     }
 
     #[test]
