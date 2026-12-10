@@ -2237,7 +2237,7 @@ fn memory_report(
     );
     if memory.set_aside > 0 {
         text.push_str(&format!(
-            " {} set aside: the folder name is held by a file or a link here, or is a package or a project folder.",
+            " {} set aside: the folder name is held by a file or a link here, or is a package, a project folder or a folder that cannot be read.",
             etude_cli_support::counted(memory.set_aside, "rule was", "rules were")
         ));
     }

@@ -444,10 +444,16 @@ impl Plan {
     /// there were fewer than three of them: a folder of that name already
     /// here takes any number.
     pub fn below_floor(&self) -> Vec<(&'static str, usize)> {
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        let held: std::collections::HashSet<PathBuf> = self
+            .still_held()
+            .iter()
+            .map(|(path, _)| commit(path))
+            .collect();
         let mut by_family: BTreeMap<&'static str, usize> = BTreeMap::new();
         for (path, reason) in &self.untouched {
             if *reason == Untouched::NoClearGroup
-                && !self.held_for_folder.iter().any(|(held, _)| held == path)
+                && !held.contains(&commit(path))
                 && let Some(family) = path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -463,10 +469,31 @@ impl Plan {
     /// here: a package or a project folder, or one that cannot be read.
     pub fn held_by_folder(&self) -> Vec<(&str, usize)> {
         let mut by_folder: BTreeMap<&str, usize> = BTreeMap::new();
-        for (_, folder) in &self.held_for_folder {
-            *by_folder.entry(folder.as_str()).or_default() += 1;
+        for (_, folder) in self.still_held() {
+            *by_folder.entry(folder).or_default() += 1;
         }
         by_folder.into_iter().collect()
+    }
+
+    /// The `held_for_folder` entries whose file is still left alone with no
+    /// group. A proposal made from this plan may since have placed one, and
+    /// a file that moves is not one that stays.
+    fn still_held(&self) -> Vec<(&std::path::Path, &str)> {
+        if self.held_for_folder.is_empty() {
+            return Vec::new();
+        }
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        let left: std::collections::HashSet<PathBuf> = self
+            .untouched
+            .iter()
+            .filter(|(_, reason)| *reason == Untouched::NoClearGroup)
+            .map(|(path, _)| commit(path))
+            .collect();
+        self.held_for_folder
+            .iter()
+            .filter(|(path, _)| left.contains(&commit(path)))
+            .map(|(path, folder)| (path.as_path(), folder.as_str()))
+            .collect()
     }
 
     /// Files already directly inside the folder their group moves files into.
@@ -1841,6 +1868,8 @@ fn tag_entries(
 ) -> Plan {
     use std::collections::{BTreeMap, HashSet};
     let mut plan = group_entries(scan, inspector, &[], false, ignore_window, &[]);
+    // A tag plan moves nothing, so no folder keeps a file out of it.
+    plan.held_for_folder.clear();
     let refused: HashSet<PathBuf> = plan
         .untouched
         .iter()

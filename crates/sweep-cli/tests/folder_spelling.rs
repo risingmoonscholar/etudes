@@ -613,3 +613,27 @@ fn a_folder_that_cannot_be_read_is_not_called_a_project() {
     );
     assert!(fixture.names("Documents").is_empty());
 }
+
+// A proposal may place a file that a project folder kept out of sweep's own
+// group. The scan then counts only the files that still stay.
+#[test]
+fn a_file_a_proposal_places_is_not_counted_as_kept_out() {
+    let fixture = Fixture::new("held-then-placed");
+    std::fs::create_dir(fixture.root.join("Screenshots")).unwrap();
+    std::fs::write(fixture.root.join("Screenshots/package.json"), "{}").unwrap();
+    for name in [
+        "Screenshot 2026-01-01 at 10.00.00 alpha.png",
+        "Screenshot 2026-01-02 at 10.00.00.png",
+        "Screenshot 2026-01-03 at 10.00.00.png",
+    ] {
+        std::fs::write(fixture.root.join(name), name).unwrap();
+    }
+    let shown = fixture.run(&[fixture.root(), "--plan", "--intent", "alpha into Pictures"]);
+    assert!(shown.status.success(), "{}", both(&shown));
+    let out = text(&shown);
+    assert!(
+        out.contains("2 files would go to Screenshots, but Screenshots here is"),
+        "{out}"
+    );
+    assert!(!out.contains("3 files would go to Screenshots"), "{out}");
+}
