@@ -75,7 +75,8 @@ same_as() {  # same_as A B LABEL
   [ "$ok" = 1 ] && pass "$3" || fail "$3: a manifest changed between '$1' and '$2'"
 }
 
-REASON="renewal paperwork QX7 for the visa office"
+REASON_MARKER="etudes-ttl-reason-7a43d80cf619"
+REASON="renewal paperwork $REASON_MARKER for the visa office"
 mkdir -p "$W/tree/x" "$W/tree/y" "$W/keep" "$W/later"
 printf 'from x' >"$W/tree/x/same.txt"
 printf 'from y' >"$W/tree/y/same.txt"
@@ -103,7 +104,16 @@ for f in x/same.txt y/same.txt solo.txt; do
 done
 n=$(find "$ETUDE_STATE_DIR" -name '*.journal' -type f | wc -l | tr -d ' ')
 assert_eq 3 "$n" "three journals are on disk"
-leaks=$(grep -rlF -e "$REASON" -e "QX7" "$ETUDE_STATE_DIR" 2>/dev/null | wc -l | tr -d ' ')
+# A short marker can occur by chance in ciphertext. A longer marker still
+# catches a plaintext fragment without treating random bytes as a leak.
+leaks=$(python3 - "$ETUDE_STATE_DIR" "$REASON_MARKER" <<'PY'
+import pathlib, sys
+
+state = pathlib.Path(sys.argv[1])
+marker = sys.argv[2].encode()
+print(sum(marker in path.read_bytes() for path in state.rglob("*") if path.is_file()))
+PY
+) || leaks=unreadable
 assert_eq 0 "$leaks" "the reason appears in plaintext in no journal or state file"
 
 # --- 2. list reports and changes nothing ------------------------------------

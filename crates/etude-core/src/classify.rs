@@ -65,6 +65,43 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("will_and_testament", Category::Legal),
 ];
 
+/// Account-recovery secrets, as two words: the second may follow the first
+/// with a space, `-`, `_`, `.` or nothing between, and may end in `s`. Each
+/// word must stand on its own, so `recovery-codec` is not `recovery code`
+/// and `disaster recovery plan` is nothing.
+const RECOVERY_PHRASES: &[(&str, &str)] = &[
+    ("recovery", "code"),
+    ("backup", "code"),
+    ("recovery", "key"),
+    ("seed", "phrase"),
+];
+
+/// Whether `lower` (a lowercase name) holds one of `RECOVERY_PHRASES` as
+/// words of its own.
+fn names_a_recovery_secret(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let letter = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+    RECOVERY_PHRASES.iter().any(|(first, second)| {
+        lower.match_indices(first).any(|(start, _)| {
+            if start > 0 && letter(start - 1) {
+                return false;
+            }
+            let mut at = start + first.len();
+            while matches!(bytes.get(at), Some(b' ' | b'-' | b'_' | b'.')) {
+                at += 1;
+            }
+            if !lower[at..].starts_with(second) {
+                return false;
+            }
+            at += second.len();
+            if bytes.get(at) == Some(&b's') {
+                at += 1;
+            }
+            !letter(at)
+        })
+    })
+}
+
 /// Extensions and exact names that are credentials regardless of context.
 const CREDENTIAL_EXTS: &[&str] = &["pem", "key", "p12", "pfx", "keychain", "kdbx", "jks", "asc"];
 const CREDENTIAL_NAMES: &[&str] = &[
@@ -134,6 +171,9 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     if CREDENTIAL_NAMES.iter().any(|n| stem == *n || lower == *n) {
         return Some(Category::Credential);
     }
+    if names_a_recovery_secret(&lower) {
+        return Some(Category::Credential);
+    }
 
     // A camera's own counter carries no information about content, so a
     // numeric marker matching only because it landed inside that counter is
@@ -155,6 +195,18 @@ pub fn is_screenshot(e: &Entry) -> bool {
     let l = e.name.to_ascii_lowercase();
     (l.starts_with("screenshot") || l.starts_with("screen shot") || l.starts_with("cleanshot"))
         && matches!(e.ext.as_str(), "png" | "jpg" | "jpeg" | "heic")
+}
+
+/// Whether the text after a name's last dot can be an extension at all, so a
+/// result that counts or suggests extensions leaves out a trailing dot (an
+/// empty suffix) and the tail of a sentence such as `notes. linear, jira`.
+/// The length limit is the one `--map` has.
+pub fn plausible_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 32
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_'))
 }
 
 /// Camera-style stems that indicate an unedited capture.
@@ -236,6 +288,26 @@ pub fn is_installer(e: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plausible_suffix_counts_as_an_extension() {
+        for real in ["pdf", "7z", "tar-gz", "c++", "my_ext", "mobileprovision"] {
+            assert!(plausible_extension(real), "{real}");
+        }
+        let long = "x".repeat(33);
+        for junk in [
+            "",
+            " linear, jira, and notion",
+            "2 final",
+            "a,b",
+            "tab\there",
+            "bell\u{7}",
+            "caf\u{e9}",
+            long.as_str(),
+        ] {
+            assert!(!plausible_extension(junk), "{junk:?}");
+        }
+    }
     use std::path::PathBuf;
 
     fn entry(name: &str) -> Entry {
@@ -283,6 +355,54 @@ mod tests {
             sensitive(&entry("recovery_codes.txt")),
             Some(Category::Credential)
         );
+    }
+
+    #[test]
+    fn account_recovery_codes_are_credentials_however_the_name_is_joined() {
+        for name in [
+            "github-recovery-codes.txt",
+            "Google backup codes.pdf",
+            "wallet_seed_phrase.txt",
+            "BitLocker Recovery Key 1234.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        assert!(sensitive(&entry("disaster recovery plan.docx")).is_none());
+    }
+
+    #[test]
+    fn recovery_secrets_are_caught_as_words_however_they_are_joined() {
+        for name in [
+            "backup code.pdf",
+            "seedphrase.txt",
+            "Seed.Phrase.txt",
+            "recoverycodes.txt",
+            "my backup_code 2.png",
+            "recovery-keys.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        for name in [
+            "recovery-codec.txt",
+            "backup codebook.pdf",
+            "seedphrasebook-recovery.png",
+            "reseed phrasebook.txt",
+            "keyboard recovery keynote.key.txt",
+        ] {
+            assert_ne!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
     }
 
     #[test]

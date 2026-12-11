@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # A developer's and an agent's Desktop and Downloads, modelled synthetically
-# (every name and byte is made up), through sweep, unpack, pack and etudes.
+# (every name and byte is made up), through sweep, stash, unpack, pack and
+# etudes.
 #
 # 1. A Desktop of agent sprawl -- .json, .jsonl, .log, .py, .html, .md, .png,
 #    .patch, .result, .stdout, .sha256 and .bundle files, subfolders, hidden
@@ -28,6 +29,34 @@
 #    `etudes undo` refuses (exit 3, output_changed) the archive that was
 #    changed and keeps its bytes, then removes the unchanged one, and the
 #    project folder is never touched.
+# 5. A folder named `images` is already there and a saved preference sends
+#    .pdf to `images`. The plan applies to the end. Where the volume ignores
+#    case, the one folder takes all six files under its own spelling; where it
+#    keeps case, `images` takes the PDFs and `Images` the PNGs. stash holds
+#    the sorted items and returns them, and `etudes undo` puts every file
+#    back. An intent that names a folder with a composed accent finds the
+#    folder stored decomposed, where the volume treats the two as one name.
+# 6. An intent that matches no file is refused and saves no plan. `pdfs into
+#    Papers` takes the PDFs though a file holds the name of the PNG group's
+#    folder; that group and a recovery-codes file stay, a file is not put
+#    inside an app whose name shares a word with it, and undo restores.
+# 7. stash pop by name returns a file whose name holds an accent, typed
+#    composed where the volume treats both forms as one name, and etudes
+#    undo returns the rest.
+# 8. A package or a project folder is one item whichever rule names it:
+#    sweep's own plan leaves out the group whose folder holds a project file,
+#    `--map` into a project folder or a package name is refused, a saved
+#    preference that names a project folder is set aside, the apply puts
+#    nothing inside either, and undo restores.
+# 9. An `Images` folder the user cannot add files to (mode 555) refuses the
+#    apply before anything moves (exit 2, permission_denied), and the PDFs
+#    stay too, and it says to plan again; made writable, a fresh plan
+#    applies and undo restores.
+#    An intent with a part that matches no file names that part in
+#    details.proposer.unused_intent and keeps the part that did.
+# 10. On macOS, files on a FAT32 disk image mounted inside the swept folder
+#    are moved across volumes (copied, flushed to disk, then removed), land
+#    byte for byte, and `etudes undo` puts each back on its own volume.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -40,6 +69,7 @@ case "$W" in
 esac
 [ -d "$W" ] || { echo "workdir missing: $W" >&2; exit 1; }
 cleanup() {
+  detach_registered_mounts
   case "$W" in
     "${TMPDIR:-/tmp}"/*|/private/var/folders/*|/tmp/*|/private/tmp/*) rm -rf "$W" ;;
   esac
@@ -120,8 +150,8 @@ assert_eq "[]" "$(field "$W/scan.json" "sorted(m for g in r['details']['groups']
   "no dotted or extensionless name is in any group"
 assert_eq "[]" "$(field "$W/scan.json" "sorted(m for g in r['details']['groups'] for m in g['members'] if '/.' in m or '/run-logs/' in m or '/old screenshots/' in m)")" \
   "no hidden item and nothing inside a subfolder is in any group"
-assert_eq 4 "$(field "$W/scan.json" 'r["details"]["left_alone"]["unknown_extensions"].get("", 0)')" \
-  "the four names that end in a dot are left alone as having no extension"
+assert_eq "[]" "$(field "$W/scan.json" 'sorted(k for k in r["details"]["left_alone"]["unknown_extensions"] if not k or " " in k or "," in k)')" \
+  "a trailing dot or the tail of a sentence is not counted as an extension"
 assert_eq 2 "$(field "$W/scan.json" 'r["details"]["skipped"]["hidden"]')" \
   "the hidden file and the hidden folder are skipped"
 if grep -qE '^  (Documents|Images|Scripts) ' "$W/scan.txt" && \
@@ -331,3 +361,281 @@ assert_eq 0 "$code" "etudes undo of the unchanged archive exits 0"
 [ ! -e "$DL/agent-kit.tar.gz" ] && pass "undo removed the unchanged archive" || fail "undo left the unchanged archive"
 snapshot_tree "$K" "$W/kit-after.txt"
 assert_snapshot_eq "$W/kit-orig.txt" "$W/kit-after.txt" "the packed project was never touched"
+
+# --- 5. a folder under another spelling, through sweep, stash and etudes undo ---
+# What a volume does with `images` and `Images` is looked at, not assumed: one
+# folder where case is ignored (the macOS default), two where it is kept.
+S="$W/spelling"; mkdir -p "$S/images"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$S/report-$i.pdf"
+  printf 'png %d\n' "$i" >"$S/picture-$i.png"
+done
+S=$(cd "$S" && pwd -P)
+: >"$S/.probe"
+if [ -e "$S/.PROBE" ]; then FOLDS=yes; else FOLDS=no; fi
+rm -f "$S/.probe"
+[ "$FOLDS" = yes ] || mkdir "$S/Images"
+find "$S" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-spelling"
+mkdir -p "$ETUDE_STATE_DIR"
+printf 'schema_version = 1\n\n[[rules]]\nextension = "pdf"\naction = "move"\nfolder = "images"\n' \
+  >"$ETUDE_STATE_DIR/sweep-preferences.toml"
+chmod 600 "$ETUDE_STATE_DIR/sweep-preferences.toml"
+snapshot_tree "$S" "$W/spelling-orig.txt"
+# names DIR: the sorted names directly inside DIR.
+names() { python3 -c 'import os,sys;print(sorted(os.listdir(sys.argv[1])))' "$1"; }
+
+"$SWEEP" "$S" --plan --json >"$W/plan5.json" 2>"$W/plan5.err"; code=$?
+assert_eq 0 "$code" "a plan with a saved folder in another case is made"
+assert_no_panic "spelling plan" "$(cat "$W/plan5.err")"
+ID5=$(field "$W/plan5.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID5" --yes --json >"$W/apply5.json" 2>"$W/apply5.err"; code=$?
+assert_eq 0 "$code" "the apply runs to the end, with no stop part way"
+assert_no_panic "spelling apply" "$(cat "$W/apply5.err")"
+if [ "$FOLDS" = yes ]; then
+  assert_eq "['picture-1.png', 'picture-2.png', 'picture-3.png', 'report-1.pdf', 'report-2.pdf', 'report-3.pdf']" \
+    "$(names "$S/images")" "where case is ignored, the one folder takes all six files under its own spelling"
+  assert_eq "['images']" "$(names "$S")" "and no second folder is made"
+else
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$S/images")" \
+    "where case is kept, the saved folder takes only the files its preference names"
+  assert_eq "['picture-1.png', 'picture-2.png', 'picture-3.png']" "$(names "$S/Images")" \
+    "and the built-in folder keeps its own files"
+fi
+snapshot_tree "$S" "$W/spelling-sorted.txt"
+
+# stash takes the sorted folder away and brings it back as it was.
+"$STASH" "$S" >"$W/stash5.out" 2>"$W/stash5.err"; code=$?
+assert_eq 0 "$code" "stash holds the sorted folder's items"
+"$STASH" pop "$S" >"$W/pop5.out" 2>"$W/pop5.err"; code=$?
+assert_eq 0 "$code" "stash pop returns them"
+snapshot_tree "$S" "$W/spelling-popped.txt"
+assert_snapshot_eq "$W/spelling-sorted.txt" "$W/spelling-popped.txt" "the folders came back under the same spelling"
+
+U5=$(field "$W/apply5.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U5" --json >"$W/undo5.json" 2>"$W/undo5.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes the sweep back"
+snapshot_tree "$S" "$W/spelling-undone.txt"
+assert_snapshot_eq "$W/spelling-orig.txt" "$W/spelling-undone.txt" "every file is back where it was, and the folder that was there stays"
+
+# An intent typed with a composed accent finds a folder stored decomposed.
+A="$W/accent"; DEC=$(printf 'Cafe\314\201'); COM=$(printf 'Caf\303\251')
+mkdir -p "$A/$DEC"
+for i in 1 2 3; do printf 'pdf %d\n' "$i" >"$A/report-$i.pdf"; done
+A=$(cd "$A" && pwd -P)
+if [ -d "$A/$COM" ]; then ONE=yes; else ONE=no; fi
+find "$A" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+"$SWEEP" "$A" --plan --intent "report into $COM" --json >"$W/plan6.json" 2>"$W/plan6.err"; code=$?
+assert_eq 0 "$code" "an intent that names the folder with a composed accent is planned, not refused"
+ID6=$(field "$W/plan6.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID6" --yes --json >"$W/apply6.json" 2>"$W/apply6.err"; code=$?
+assert_eq 0 "$code" "and it applies"
+if [ "$ONE" = yes ]; then
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$A/$DEC")" \
+    "where the two accents are one name, the folder there takes the files as it is spelled"
+  assert_eq 1 "$(python3 -c 'import os,sys;print(len(os.listdir(sys.argv[1])))' "$A")" "and no second folder is made"
+else
+  assert_eq "['report-1.pdf', 'report-2.pdf', 'report-3.pdf']" "$(names "$A/$COM")" \
+    "where the two accents are two names, the folder the intent wrote takes the files"
+  assert_eq "[]" "$(names "$A/$DEC")" "and the other folder is left alone"
+fi
+
+# 6. What a second agent session on a messy folder found.
+D="$W/found"; mkdir -p "$D"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$D/scan-$i.pdf"
+  printf 'png %d\n' "$i" >"$D/shot-$i.png"
+done
+printf 'codes\n' >"$D/github-recovery-codes.txt"
+printf 'a file, not a folder\n' >"$D/Images"
+mkdir -p "$D/Fake Tool.app/Contents"; printf 'x\n' >"$D/tool.xyz"
+D=$(cd "$D" && pwd -P)
+find "$D" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+snapshot_tree "$D" "$W/found-orig.txt"
+
+"$SWEEP" "$D" --plan --intent "invoices into Finance" --json >"$W/plan7.json" 2>"$W/plan7.err"; code=$?
+assert_eq 2 "$code" "an intent that matches no file is refused"
+assert_eq refused "$(field "$W/plan7.json" 'r["status"]')" "and says so"
+assert_eq False "$(field "$W/plan7.json" '"plan_id" in r.get("details", {})')" "and saves no plan to apply by mistake"
+assert_no_panic "unmatched intent" "$(cat "$W/plan7.err")"
+
+"$SWEEP" "$D" --plan --intent "pdfs into Papers" --json >"$W/plan8.json" 2>"$W/plan8.err"; code=$?
+assert_eq 0 "$code" "an intent names files by kind, and a file holding another group's folder name does not refuse it"
+ID8=$(field "$W/plan8.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID8" --yes --json >"$W/apply8.json" 2>"$W/apply8.err"; code=$?
+assert_eq 0 "$code" "and the plan applies"
+assert_eq "['scan-1.pdf', 'scan-2.pdf', 'scan-3.pdf']" "$(names "$D/Papers")" "the PDFs are in the folder the intent named"
+assert_eq "['Fake Tool.app', 'Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png', 'tool.xyz']" "$(names "$D")" \
+  "the recovery codes and the blocked group stay where they were"
+assert_eq "['Contents']" "$(names "$D/Fake Tool.app")" "and no file is put inside the app that shares a word with its name"
+U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U8" --json >"$W/undo8.json" 2>"$W/undo8.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$D" "$W/found-undone.txt"
+assert_snapshot_eq "$W/found-orig.txt" "$W/found-undone.txt" "every file is back where it was"
+
+# 7. stash pop by name finds a file stored with a decomposed accent when the
+#    name is typed composed, where the volume treats the two as one name.
+P="$W/popname"; mkdir -p "$P"
+printf 'menu\n' >"$P/$(printf 'Cafe\314\201') menu.txt"; printf 'b\n' >"$P/b.txt"
+P=$(cd "$P" && pwd -P)
+if [ "$ONE" = yes ]; then TYPED="$COM menu.txt"; else TYPED="$DEC menu.txt"; fi
+snapshot_tree "$P" "$W/popname-orig.txt"
+"$STASH" "$P" --json >"$W/stash7.json" 2>"$W/stash7.err"; code=$?
+assert_eq 0 "$code" "stash holds a file with an accent in its name"
+SID=$(field "$W/stash7.json" 'r["details"]["stash_id"]')
+"$STASH" pop "$SID" "$TYPED" >"$W/pop7.out" 2>"$W/pop7.err"; code=$?
+assert_eq 0 "$code" "stash pop by name returns it under the name as typed"
+"$ETUDES" undo "$SID" --json >"$W/undo7.json" 2>"$W/undo7.err"; code=$?
+assert_eq 0 "$code" "etudes undo returns the rest"
+snapshot_tree "$P" "$W/popname-back.txt"
+assert_snapshot_eq "$W/popname-orig.txt" "$W/popname-back.txt" "both files are back under the names they had"
+
+# 8. A package or a project folder is one item, whichever rule names it.
+U="$W/units"; mkdir -p "$U/Documents" "$U/ledger" "$U/Fake Tool.app/Contents"
+printf '{}\n' >"$U/Documents/package.json"; printf '[package]\n' >"$U/ledger/Cargo.toml"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$U/scan-$i.pdf"
+  printf 'png %d\n' "$i" >"$U/shot-$i.png"
+  printf 'xyz %d\n' "$i" >"$U/entry-$i.xyz"
+done
+U=$(cd "$U" && pwd -P)
+find "$U" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-units"
+mkdir -p "$ETUDE_STATE_DIR"
+snapshot_tree "$U" "$W/units-orig.txt"
+
+"$SWEEP" "$U" --plan --no-memory >"$W/plan9.out" 2>"$W/plan9.err"; code=$?
+assert_eq 0 "$code" "a scan beside a Documents folder that is a project still plans"
+case "$(cat "$W/plan9.out")" in
+  *"Documents here is a package or a project folder"*) pass "and says why the PDFs stay instead of saying they would move" ;;
+  *) fail "the scan does not say why the PDFs stay" ;;
+esac
+for folder in "ledger" "Fake Tool.app" "Deck.key"; do
+  "$SWEEP" "$U" --plan --no-memory --map "xyz=$folder" --json >"$W/plan10.json" 2>"$W/plan10.err"; code=$?
+  assert_eq 2 "$code" "--map into $folder is refused"
+  case "$(cat "$W/plan10.err")" in
+    *"one item"*) pass "and the refusal says $folder is one item" ;;
+    *) fail "the refusal of --map into $folder does not say it is one item" ;;
+  esac
+done
+printf 'schema_version = 1\n\n[[rules]]\nextension = "pdf"\naction = "move"\nfolder = "ledger"\n' \
+  >"$ETUDE_STATE_DIR/sweep-preferences.toml"
+chmod 600 "$ETUDE_STATE_DIR/sweep-preferences.toml"
+"$SWEEP" "$U" --plan --json >"$W/plan11.json" 2>"$W/plan11.err"; code=$?
+assert_eq 0 "$code" "a saved preference that names a project folder does not refuse the plan"
+assert_eq 1 "$(field "$W/plan11.json" 'r["details"]["memory"]["set_aside"]')" "the rule is set aside here"
+assert_eq "['Images']" "$(field "$W/plan11.json" 'sorted(g["name"] for g in r["details"]["groups"])')" \
+  "and the plan holds only the group whose folder is not a project"
+ID11=$(field "$W/plan11.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID11" --yes --json >"$W/apply11.json" 2>"$W/apply11.err"; code=$?
+assert_eq 0 "$code" "and the plan applies"
+assert_eq "['Cargo.toml']" "$(names "$U/ledger")" "nothing is put inside the project the preference named"
+assert_eq "['package.json']" "$(names "$U/Documents")" "nothing is put inside the Documents project"
+assert_eq "['Contents']" "$(names "$U/Fake Tool.app")" "nothing is put inside the app"
+assert_eq "['shot-1.png', 'shot-2.png', 'shot-3.png']" "$(names "$U/Images")" "the PNGs moved into Images"
+U11=$(field "$W/apply11.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U11" --json >"$W/undo11.json" 2>"$W/undo11.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$U" "$W/units-undone.txt"
+assert_snapshot_eq "$W/units-orig.txt" "$W/units-undone.txt" "every file is back where it was"
+
+# 9. A destination that takes no new files refuses before anything moves.
+R="$W/readonly"; mkdir -p "$R/Images"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$R/paper-$i.pdf"
+  printf 'png %d\n' "$i" >"$R/pic-$i.png"
+done
+R=$(cd "$R" && pwd -P)
+find "$R" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-readonly"
+mkdir -p "$ETUDE_STATE_DIR"
+snapshot_tree "$R" "$W/ro-orig.txt"
+chmod 555 "$R/Images"
+"$SWEEP" "$R" --plan --json >"$W/plan12.json" 2>"$W/plan12.err"; code=$?
+assert_eq 0 "$code" "a folder with a read-only Images folder plans"
+ID12=$(field "$W/plan12.json" 'r["details"]["plan_id"]')
+if [ "$(id -u)" = 0 ]; then
+  pass "running as root: every folder takes files, so there is no refusal to see"
+else
+  "$SWEEP" apply --plan-id "$ID12" --yes --json >"$W/apply12.json" 2>"$W/apply12.err"; code=$?
+  assert_eq 2 "$code" "an apply into a read-only Images folder is refused"
+  assert_eq permission_denied "$(field "$W/apply12.json" 'r["reason"]["code"]')" "the reason is permission_denied"
+  case "$(cat "$W/apply12.err")" in
+    *"Nothing was moved"*"then plan and apply again"*) pass "and it says nothing was moved and to plan again" ;;
+    *) fail "the refusal does not say nothing was moved and to plan again" ;;
+  esac
+  chmod 755 "$R/Images"
+  snapshot_tree "$R" "$W/ro-refused.txt"
+  assert_snapshot_eq "$W/ro-orig.txt" "$W/ro-refused.txt" "nothing moved, the PDFs included"
+fi
+chmod 755 "$R/Images"
+"$SWEEP" "$R" --plan --json >"$W/plan12b.json" 2>"$W/plan12b.err"; code=$?
+assert_eq 0 "$code" "made writable, a fresh plan is saved"
+ID12=$(field "$W/plan12b.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID12" --yes --json >"$W/apply12b.json" 2>"$W/apply12b.err"; code=$?
+assert_eq 0 "$code" "and it applies"
+assert_eq "['pic-1.png', 'pic-2.png', 'pic-3.png']" "$(names "$R/Images")" "the PNGs moved into Images"
+U12=$(field "$W/apply12b.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U12" --json >"$W/undo12.json" 2>"$W/undo12.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$R" "$W/ro-undone.txt"
+assert_snapshot_eq "$W/ro-orig.txt" "$W/ro-undone.txt" "every file is back where it was"
+
+"$SWEEP" "$R" --plan --json --intent "pdfs into Papers, receipts into Money" >"$W/plan13.json" 2>"$W/plan13.err"; code=$?
+assert_eq 0 "$code" "an intent with one part that matches nothing still plans the part that does"
+assert_eq "['receipts into Money']" "$(field "$W/plan13.json" 'r["details"]["proposer"]["unused_intent"]')" \
+  "the part that matched nothing is named"
+"$SWEEP" "$R" --plan --intent "pdfs into Papers, receipts into Money" >"$W/plan13.out" 2>"$W/plan13.err"
+case "$(cat "$W/plan13.err")" in
+  *"chose no file and did nothing: receipts into Money"*) pass "and said on stderr" ;;
+  *) fail "stderr does not name the unused part" ;;
+esac
+assert_eq "['Images', 'Papers']" "$(field "$W/plan13.json" 'sorted(g["name"] for g in r["details"]["groups"])')" \
+  "the PDFs go to Papers and the PNGs keep their group"
+
+# 10. A move across volumes copies, flushes and removes, and undo returns it.
+if command -v hdiutil >/dev/null 2>&1; then
+  X="$W/crossvol"; mkdir -p "$X/aaa_fat"
+  if create_disk_image "$W/fat.dmg" 64m "MS-DOS FAT32" CROSSFAT \
+     && hdiutil attach "$W/fat.dmg" -mountpoint "$X/aaa_fat" -nobrowse >/dev/null 2>&1; then
+    register_mount "$X/aaa_fat"
+    for i in 1 2; do printf 'outer notes %d\n' "$i" >"$X/notes-$i.txt"; done
+    for i in 3 4; do printf 'fat notes %d\n' "$i" >"$X/aaa_fat/notes-$i.txt"; done
+    X=$(cd "$X" && pwd -P)
+    find "$X" -mindepth 1 -name '*.txt' -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+    export ETUDE_STATE_DIR="$W/state-crossvol"
+    mkdir -p "$ETUDE_STATE_DIR"
+    files "$X" >"$W/cross-orig.txt"
+    "$SWEEP" apply "$X" --depth 2 --yes --json >"$W/apply14.json" 2>"$W/apply14.err"; code=$?
+    assert_eq 0 "$code" "a group spanning two volumes applies"
+    assert_eq "['notes-1.txt', 'notes-2.txt', 'notes-3.txt', 'notes-4.txt']" "$(names "$X/Documents")" \
+      "the files on the FAT32 volume were copied across, flushed and removed"
+    assert_eq "fat notes 3" "$(cat "$X/Documents/notes-3.txt")" "a file from the other volume landed byte for byte"
+    U14=$(field "$W/apply14.json" 'r["recovery"]["operation"]')
+    "$ETUDES" undo "$U14" --json >"$W/undo14.json" 2>"$W/undo14.err"; code=$?
+    assert_eq 0 "$code" "etudes undo takes the cross-volume move back"
+    files "$X" >"$W/cross-undone.txt"
+    if cmp -s "$W/cross-orig.txt" "$W/cross-undone.txt"; then
+      pass "every file is back on its own volume, byte for byte"
+    else
+      fail "undo did not restore the cross-volume files: $(diff "$W/cross-orig.txt" "$W/cross-undone.txt" | head -5)"
+    fi
+  else
+    unproven "a move across volumes flushes and undoes" "hdiutil could not make or attach a FAT32 image on this host"
+  fi
+else
+  pass "not macOS: the cross-volume step needs hdiutil, and 60-cross-volume-exdev covers the move elsewhere"
+fi

@@ -168,6 +168,12 @@ pub struct Answer {
     pub content_files_read: usize,
     /// Why it proposes nothing different, when `changed` is 0.
     pub note: Option<&'static str>,
+    /// Files the caller's intent chose a folder for, moved or not. Zero with
+    /// an intent means the intent selected nothing here.
+    pub intent_matched: usize,
+    /// The parts of the intent, as written, that chose no file here: a clause
+    /// that matches nothing, or one whose folder is not one plain name.
+    pub unused_intent: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -186,6 +192,12 @@ struct Topic {
     /// preference's `name_contains`.
     phrases: Vec<String>,
     source: Source,
+    /// The caller named a folder for these words, so a word that is a file's
+    /// extension (`pdfs into Papers`) selects the files of that kind. A bare
+    /// word does not: `tidy pdfs` must not make a folder for every PDF.
+    by_kind: bool,
+    /// For an intent's topic, which clause of the intent asked for it.
+    clause: Option<usize>,
 }
 
 fn stem(word: &str) -> String {
@@ -245,12 +257,19 @@ fn plain_folder(name: &str) -> bool {
         && name.trim() == name
 }
 
-/// The existing folder `name` means, compared without case and by stem, so
-/// `reports` finds `Reports` and `invoice` finds `Invoices`.
+/// The existing folder `name` means. The folder with exactly that name wins:
+/// where `papers` and `Papers` are both there, each is found by its own name.
+/// Otherwise names are compared without case and by stem, so `reports` finds
+/// `Reports` and `invoice` finds `Invoices`.
 fn existing<'a>(name: &str, folders: &'a [String]) -> Option<&'a String> {
     folders
         .iter()
-        .find(|folder| folder.eq_ignore_ascii_case(name))
+        .find(|folder| folder.as_str() == name)
+        .or_else(|| {
+            folders
+                .iter()
+                .find(|folder| folder.eq_ignore_ascii_case(name))
+        })
         .or_else(|| {
             let wanted = stem(name);
             folders.iter().find(|folder| stem(folder) == wanted)
@@ -329,12 +348,35 @@ fn intent_tokens(intent: &str) -> Vec<Token> {
 /// of its keywords a folder of its own: the existing folder of that name, or
 /// a new one. A clause that names a folder and no keyword asks for nothing.
 fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
+    intent_clauses(intent, folders).0
+}
+
+/// The intent's topics, and the text of each clause as written, by index.
+/// Every part of an intent, as written, for a report that none was used.
+pub fn intent_parts(intent: &str) -> Vec<String> {
+    intent_clauses(intent, &[]).1
+}
+
+fn intent_clauses(intent: &str, folders: &[String]) -> (Vec<Topic>, Vec<String>) {
     let tokens = intent_tokens(intent);
     let mut topics: Vec<Topic> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
     for clause in tokens.split(|token| *token == Token::Break) {
         if clause.is_empty() {
             continue;
         }
+        let index = texts.len();
+        texts.push(
+            clause
+                .iter()
+                .filter_map(|token| match token {
+                    Token::Word(word) => Some(word.clone()),
+                    Token::Quoted(text) => Some(format!("\"{text}\"")),
+                    Token::Break => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
         let lower = |token: &Token| match token {
             Token::Word(word) => word.to_lowercase(),
             _ => String::new(),
@@ -411,6 +453,8 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                     words: words_found,
                     phrases,
                     source: Source::Intent,
+                    by_kind: true,
+                    clause: Some(index),
                 });
             }
             None => {
@@ -424,6 +468,8 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             words: vec![word],
                             phrases: Vec::new(),
                             source: Source::Intent,
+                            by_kind: false,
+                            clause: Some(index),
                         });
                     }
                 }
@@ -437,13 +483,15 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             words: Vec::new(),
                             phrases: vec![phrase],
                             source: Source::Intent,
+                            by_kind: false,
+                            clause: Some(index),
                         });
                     }
                 }
             }
         }
     }
-    topics
+    (topics, texts)
 }
 
 fn topics(request: &Request) -> Vec<Topic> {
@@ -463,6 +511,8 @@ fn topics(request: &Request) -> Vec<Topic> {
                 words: Vec::new(),
                 phrases: vec![text.to_lowercase()],
                 source: Source::Preference,
+                by_kind: false,
+                clause: None,
             });
         }
     }
@@ -479,6 +529,8 @@ fn topics(request: &Request) -> Vec<Topic> {
                 words: found,
                 phrases: Vec::new(),
                 source: Source::Folder,
+                by_kind: false,
+                clause: None,
             });
         }
     }
@@ -534,6 +586,9 @@ struct Signals {
     name_words: HashSet<String>,
     content_lower: Option<String>,
     content_words: BTreeMap<String, usize>,
+    /// The extension, lowercased, and as [`stem`] leaves it: an intent that
+    /// says `pdfs` or `.pdf` means the files of that kind.
+    kind: Option<String>,
 }
 
 fn signals(item: &Item) -> Signals {
@@ -552,16 +607,20 @@ fn signals(item: &Item) -> Signals {
         name_words: words(stem_of_name(&item.name)).into_iter().collect(),
         content_lower,
         content_words,
+        kind: extension(&item.name).map(|kind| stem(&kind)),
     }
 }
 
 /// Three for each keyword in the name, and one for each time a keyword is in
-/// the opening text, up to five.
+/// the opening text, up to five. Where the caller named the folder, a keyword that
+/// is the file's extension counts as in the name.
 fn score(topic: &Topic, signals: &Signals) -> usize {
     let mut in_name = 0usize;
     let mut in_text = 0usize;
     for word in &topic.words {
-        if signals.name_words.contains(word) {
+        if signals.name_words.contains(word)
+            || (topic.by_kind && signals.kind.as_ref() == Some(word))
+        {
             in_name += 1;
         }
         in_text += signals.content_words.get(word).copied().unwrap_or(0);
@@ -604,6 +663,8 @@ fn empty(request: &Request, note: &'static str, content_files_read: usize) -> An
         changed: 0,
         content_files_read,
         note: Some(note),
+        intent_matched: 0,
+        unused_intent: Vec::new(),
     }
 }
 
@@ -630,11 +691,26 @@ pub fn propose(request: &Request) -> Answer {
             0,
         );
     }
-    let topics = topics(request);
+    let mut topics = topics(request);
+    // The intent's folder is the one already there when the volume opens it
+    // under the name the caller wrote.
+    if let Some(root) = request.root {
+        for topic in &mut topics {
+            if let Some(spelled) = etude_core::plan::folder_spelled_on_disk(root, &topic.folder) {
+                topic.folder = spelled;
+            }
+        }
+    }
     let mut content_files_read = 0usize;
     let mut decisions = Vec::new();
     let mut changed = 0usize;
     let mut taken: HashSet<(String, String)> = HashSet::new();
+    let mut intent_matched = 0usize;
+    let clause_texts = request
+        .intent
+        .map(|intent| intent_clauses(intent, request.existing_folders).1)
+        .unwrap_or_default();
+    let mut clause_used = vec![false; clause_texts.len()];
     for item in request.items {
         let chosen = if topics.is_empty() {
             None
@@ -645,6 +721,14 @@ pub fn propose(request: &Request) -> Answer {
             }
             choose(item, &signals, &topics)
         };
+        if chosen.is_some_and(|topic| topic.source == Source::Intent) {
+            intent_matched += 1;
+        }
+        if let Some(index) = chosen.and_then(|topic| topic.clause)
+            && let Some(used) = clause_used.get_mut(index)
+        {
+            *used = true;
+        }
         let folder = match (chosen, &item.group) {
             (Some(topic), _) => &topic.folder,
             (None, Some(group)) => group,
@@ -653,12 +737,39 @@ pub fn propose(request: &Request) -> Answer {
         if !plain_folder(folder) {
             continue;
         }
-        // A file keeps its name, so a name already there, or already given to
-        // another file in this proposal, is left where it is.
-        if request.root.is_some_and(|root| {
-            std::fs::symlink_metadata(root.join(folder).join(&item.name)).is_ok()
-        }) || !taken.insert((folder.to_lowercase(), item.name.to_lowercase()))
+        // A folder name that something other than a folder holds cannot take
+        // the file. It stays, and the plan reports the name as blocked; the
+        // rest of the proposal is not refused for it. A folder the caller's
+        // intent named is still proposed, so the check refuses it aloud.
+        let asked_for = chosen.is_some_and(|topic| topic.source == Source::Intent);
+        if !asked_for
+            && request.root.is_some_and(|root| {
+                std::fs::symlink_metadata(root.join(folder)).is_ok_and(|held| {
+                    // A group folder that is a project or a package is one
+                    // item to the check; its files stay rather than refuse
+                    // an intent about other files.
+                    !held.is_dir() || etude_core::scan::is_whole_unit(&root.join(folder))
+                })
+            })
         {
+            // Leaving it differs from the plan, which would move it there:
+            // the proposal must stand in for the plan, or that move comes back.
+            if item.group.is_some() {
+                changed += 1;
+            }
+            continue;
+        }
+        // A file keeps its name, so a name already there, or already given to
+        // another file in this proposal, is left where it is. A file the
+        // caller's intent chose is still proposed: the check then refuses it
+        // by name, and no plan without it reads as the plan that was asked for.
+        let name_taken = request.root.is_some_and(|root| {
+            std::fs::symlink_metadata(root.join(folder).join(&item.name)).is_ok()
+        }) || !taken.insert((folder.to_lowercase(), item.name.to_lowercase()));
+        if name_taken && !asked_for {
+            if item.group.is_some() {
+                changed += 1;
+            }
             continue;
         }
         if item.group.as_deref() != Some(folder.as_str()) {
@@ -681,22 +792,47 @@ pub fn propose(request: &Request) -> Answer {
             ),
         ]));
     }
-    if changed == 0 {
-        return empty(
-            request,
-            if topics.is_empty() {
-                "the intent names no keyword and no folder here matches a file"
-            } else {
-                "no eligible file matches the intent, a saved preference or an existing folder"
-            },
+    let unused_intent: Vec<String> = clause_texts
+        .into_iter()
+        .zip(clause_used)
+        .filter(|(_, used)| !used)
+        .map(|(text, _)| text)
+        .collect();
+    // The intent chose files and every one already has that place in the
+    // plan. The decisions still go out, so the check can refuse one whose
+    // name is taken there.
+    if changed == 0 && intent_matched > 0 {
+        return Answer {
+            proposal: proposal_json(request.digest, &decisions),
+            changed: 0,
             content_files_read,
-        );
+            note: Some("the intent asks for what sweep's own plan already does"),
+            intent_matched,
+            unused_intent,
+        };
+    }
+    if changed == 0 {
+        return Answer {
+            intent_matched,
+            unused_intent,
+            ..empty(
+                request,
+                if topics.is_empty() {
+                    "the intent names no keyword and no folder here matches a file"
+                } else {
+                    "no eligible file matches the intent, a saved preference or an existing folder"
+                },
+                content_files_read,
+            )
+        };
     }
     Answer {
         proposal: proposal_json(request.digest, &decisions),
         changed,
         content_files_read,
         note: None,
+        intent_matched,
+        unused_intent,
     }
 }
 
@@ -829,7 +965,10 @@ mod tests {
     }
 
     #[test]
-    fn a_name_taken_twice_is_left_where_it_is() {
+    fn a_name_the_intent_chose_twice_is_proposed_twice_for_the_check_to_judge() {
+        // Two names that differ by case are two files where case is kept.
+        // The intent chose both, so both are proposed and the check, which
+        // knows the volume, decides. Dropping one here would hide it.
         let items = [
             item(0, "notes.txt", None),
             item(1, "Notes.TXT", None),
@@ -837,7 +976,7 @@ mod tests {
         ];
         let answer = ask(Some("notes into Kept"), &[], &items, &[]);
         let ids: Vec<String> = placed(&answer).into_iter().map(|row| row.0).collect();
-        assert_eq!(ids, ["i-000000", "i-000002"]);
+        assert_eq!(ids, ["i-000000", "i-000001", "i-000002"]);
     }
 
     #[test]

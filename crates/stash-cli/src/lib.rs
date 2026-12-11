@@ -464,10 +464,15 @@ fn apply_reason(error: &etude_core::apply::ApplyError) -> etude_cli_support::rea
         | DestinationDirectoryChanged(_)
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
+        | DestinationIsUnit(_)
         | DestinationLocked(_) => Code::PlanStale,
-        DestinationExists(_) | DestinationCollision(_) => Code::DestinationExists,
+        DestinationSpelling(clash) if clash.on_disk => Code::PlanStale,
+        DestinationExists(_) | DestinationCollision(_) | DestinationSpelling(_) => {
+            Code::DestinationExists
+        }
         DestinationIsSynced(_) | CannotCompareNames(_) => Code::UnsafeInput,
         DestinationBlocked(_) => Code::DestinationExists,
+        DestinationNotWritable(_) => Code::PermissionDenied,
         Io(error) if etude_cli_support::problems::disk_full(error) => Code::InsufficientSpace,
         Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Code::DestinationExists,
         Io(error)
@@ -917,11 +922,26 @@ fn cmd_stash(path: &Path, args: &ParsedArgs) -> ExitCode {
     if outcome.entries.is_empty() {
         etude_cli_support::envelope::no_undo_needed();
         let hidden = outcome.skipped_hidden;
-        etude_cli_support::envelope::detail(etude_core::json::obj(&[(
-            "skipped_hidden",
-            etude_core::json::num(hidden),
-        )]));
-        if hidden > 0 {
+        let projects = outcome.skipped_project;
+        let system = outcome.skipped_system;
+        etude_cli_support::envelope::detail(etude_core::json::obj(&[
+            ("skipped_hidden", etude_core::json::num(hidden)),
+            ("projects_skipped", etude_core::json::num(projects)),
+            ("system_skipped", etude_core::json::num(system)),
+        ]));
+        if system > 0 {
+            println!(
+                "Nothing to stash in {}. {}. The folder is NOT clear.",
+                etude_cli_support::shown(path),
+                system_note(system)
+            );
+        } else if projects > 0 {
+            println!(
+                "Nothing to stash in {}. {}. The folder is NOT clear.",
+                etude_cli_support::shown(path),
+                project_note(projects)
+            );
+        } else if hidden > 0 {
             println!(
                 "Nothing to stash. {} still in {}.",
                 etude_cli_support::counted(hidden, "hidden item is", "hidden items are"),
@@ -1056,8 +1076,13 @@ fn execute_stash(
                 etude_cli_support::envelope::recovery_operation(&r.journal_id);
             }
             etude_cli_support::envelope::effect("items_moved", r.moved);
-            let clear =
+            // A folder left in place because it holds a project file is still
+            // there to see, so the folder is not clear.
+            // Stash did all it does when only project folders stay: that is
+            // its rule, not a failure, so the run is done and not clear.
+            let did_all =
                 folder_is_clear(&r) && bound.skipped_unreadable == 0 && bound.locked_skipped == 0;
+            let clear = did_all && bound.skipped_project == 0 && bound.skipped_system == 0;
             if json {
                 use etude_core::json as j;
                 println!(
@@ -1087,10 +1112,12 @@ fn execute_stash(
                         ("expires_at", expires_json(&bound.plan.journal_metadata)),
                         ("skipped_hidden", j::num(bound.skipped_hidden)),
                         ("skipped_unreadable", j::num(bound.skipped_unreadable)),
+                        ("projects_skipped", j::num(bound.skipped_project)),
+                        ("system_skipped", j::num(bound.skipped_system)),
                     ])
                 );
                 print_downloads_note(downloads);
-                if !clear {
+                if !did_all {
                     return held_back(r.moved, r.held_locked);
                 }
                 return ExitCode::SUCCESS;
@@ -1118,6 +1145,18 @@ fn execute_stash(
                     println!(
                         "{}. The selected folder is NOT clear.\n",
                         unreadable_note(bound.skipped_unreadable)
+                    );
+                }
+                if bound.skipped_project > 0 {
+                    println!(
+                        "{}. The selected folder is NOT clear.\n",
+                        project_note(bound.skipped_project)
+                    );
+                }
+                if bound.skipped_system > 0 {
+                    println!(
+                        "{}. The selected folder is NOT clear.\n",
+                        system_note(bound.skipped_system)
                     );
                 }
             }
@@ -1154,7 +1193,7 @@ fn execute_stash(
                 );
             }
             print_downloads_note(downloads);
-            if !clear {
+            if !did_all {
                 return held_back(r.moved, r.held_locked);
             }
             ExitCode::SUCCESS
@@ -1618,6 +1657,25 @@ fn unreadable_note(count: usize) -> String {
     }
 }
 
+/// Folders the scan left in place because they hold a project file.
+/// Items stash never takes by name, such as `node_modules` or a keychain
+/// folder. They stay, so the folder is not clear.
+fn system_note(count: usize) -> String {
+    if count == 1 {
+        "1 item that stash never moves, such as node_modules, stays in place".into()
+    } else {
+        format!("{count} items that stash never moves, such as node_modules, stay in place")
+    }
+}
+
+fn project_note(count: usize) -> String {
+    if count == 1 {
+        "1 folder holds a project file and stays in place".into()
+    } else {
+        format!("{count} folders hold a project file and stay in place")
+    }
+}
+
 /// Locked items the scan held: never selected, never moved.
 fn print_locked_skipped(
     locked_skipped: usize,
@@ -1658,7 +1716,10 @@ fn apply_error_reason(error: &etude_core::apply::ApplyError) -> &'static str {
         DestinationCollision(_) => "destination names collide",
         DestinationIsSynced(_) => "destination is synced",
         DestinationBlocked(_) => "a file holds the name of the holding folder",
+        DestinationIsUnit(_) => "a destination folder is a package or a project folder",
+        DestinationNotWritable(_) => "a destination folder does not take new files",
         DestinationDirectoryChanged(_) => "destination folder identity changed or was unavailable",
+        DestinationSpelling(_) => "two destination folder names are one folder here",
         SourceDirectoryChanged(_) => "source folder identity changed or was unavailable",
         SourceItemChanged(_) => "source item identity changed or was unavailable",
         DestinationLocked(_) => "a folder is locked",
@@ -1678,7 +1739,10 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError) -> ExitCode {
         | DestinationCollision(_)
         | DestinationIsSynced(_)
         | DestinationBlocked(_)
+        | DestinationIsUnit(_)
+        | DestinationNotWritable(_)
         | DestinationDirectoryChanged(_)
+        | DestinationSpelling(_)
         | SourceDirectoryChanged(_)
         | SourceItemChanged(_)
         | DestinationLocked(_)
@@ -2345,7 +2409,23 @@ fn try_hold_record_for_gc(journal: &etude_core::Journal) -> Result<std::fs::File
 /// changing; that is not a damaged record. A record another run holds is
 /// waited for, through its hold. Before its first recorded move a stash holds
 /// nothing, so its record is read again until it stops changing.
+///
+/// A record removed by another run while this pop chooses drops out of the
+/// choice. It is kept with the records this pop waited on, so that
+/// [`restored_while_waiting`] can still refuse to go on to an older stash when
+/// the removed record may have been the one this pop would restore.
 fn select_waiting(
+    selector: &batches::Selector,
+    sl: &dyn etude_core::journal::Sealer,
+) -> Result<Option<etude_core::Journal>, etude_core::journal::JournalError> {
+    let chosen = select_waiting_unnoted(selector, sl);
+    for (id, root) in batches::take_gone() {
+        record_waited(&id, root);
+    }
+    chosen
+}
+
+fn select_waiting_unnoted(
     selector: &batches::Selector,
     sl: &dyn etude_core::journal::Sealer,
 ) -> Result<Option<etude_core::Journal>, etude_core::journal::JournalError> {
@@ -3049,8 +3129,11 @@ fn cmd_pop(args: &ParsedArgs) -> ExitCode {
         }
         print_pop_left(&j, &r, &sl, latest_any_folder);
         if r.already_reversed > 0 {
+            // The record says these were restored before this run, not how:
+            // a pop of one item and a pop that stopped part way leave it the
+            // same.
             println!(
-                "  {} already restored by an earlier run that did not finish.",
+                "  {} already restored before this run.",
                 etude_cli_support::counted(r.already_reversed, "item was", "items were")
             );
         }
@@ -3211,6 +3294,23 @@ fn resolve_file(journal: &etude_core::Journal, file: &str) -> Result<usize, Exit
             have.ends_with(&wanted)
         })
         .collect();
+    // A name typed with a composed accent names the item stored with a
+    // decomposed one. Tried only when no name matches as written.
+    let matches = if matches.is_empty() && !asked.is_absolute() {
+        let form = |part: &std::ffi::OsStr| etude_core::apply::accent_form(&part.to_string_lossy());
+        let wanted: Vec<String> = wanted.iter().map(|part| form(part)).collect();
+        (0..journal.entries.len())
+            .filter(|&index| {
+                let from = &journal.entries[index].from;
+                let relative = from.strip_prefix(&journal.root).unwrap_or(from);
+                let have: Vec<String> =
+                    relative.components().map(|c| form(c.as_os_str())).collect();
+                have.ends_with(&wanted)
+            })
+            .collect()
+    } else {
+        matches
+    };
     let held: Vec<usize> = matches
         .iter()
         .copied()
@@ -8386,6 +8486,153 @@ mod tests {
         WAITED_ON.lock().unwrap().retain(|(id, _)| id != &id2);
         let _ = std::fs::remove_dir_all(&base);
         unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+    }
+
+    /// Two stashes for choosing tests: an older one of `first` and a newer one
+    /// of `second`, each a live record in a fresh state folder.
+    struct TwoStashes {
+        base: PathBuf,
+        older: etude_core::Journal,
+        newer: etude_core::Journal,
+    }
+
+    impl TwoStashes {
+        fn new(name: &str, same_folder: bool) -> Self {
+            let base = std::env::temp_dir().join(format!(
+                "stash_{name}_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let first = base.join("first");
+            let second = if same_folder {
+                first.clone()
+            } else {
+                base.join("second")
+            };
+            std::fs::create_dir_all(&first).unwrap();
+            std::fs::create_dir_all(&second).unwrap();
+            unsafe { std::env::set_var("ETUDE_STATE_DIR", base.join("state")) };
+            let mk = |id: &str, root: PathBuf| etude_core::Journal {
+                id: id.to_owned(),
+                tool: "stash".into(),
+                entries: vec![etude_core::journal::Entry {
+                    from: root.join("item.txt"),
+                    to: root.join(format!(".stash-{id}/item.txt")),
+                    method: etude_core::journal::Method::Rename,
+                    size: 1,
+                    mtime_secs: 0,
+                    inode: 0,
+                    edge_hash: 0,
+                    state: etude_core::journal::EntryState::Moved,
+                    tag: None,
+                }],
+                root,
+                ..Default::default()
+            };
+            let older = mk("1795900000000000001-1-0-aa", first.canonicalize().unwrap());
+            let newer = mk("1795900000000000002-1-0-bb", second.canonicalize().unwrap());
+            older.save_sealed(&TestSeal).unwrap();
+            newer.save_sealed(&TestSeal).unwrap();
+            batches::forget_seen();
+            TwoStashes { base, older, newer }
+        }
+
+        /// Remove the newer stash's record just after the store is listed and
+        /// before that record is read, as a `stash gc` running then would.
+        fn remove_newer_once_listed(&self) {
+            let record = batches::record_path(&self.newer.id).unwrap();
+            let id = self.newer.id.clone();
+            *batches::BEFORE_READ.lock().unwrap() = Some(Box::new(move |listed| {
+                if listed == id {
+                    let _ = std::fs::remove_file(&record);
+                }
+            }));
+        }
+
+        fn choose(&self, selector: batches::Selector) -> (Option<String>, Option<Waited>) {
+            let chosen = select_waiting(&selector, &TestSeal).unwrap();
+            let waited =
+                restored_while_waiting(&selector, chosen.as_ref(), &[], u128::MAX, &TestSeal);
+            (chosen.map(|journal| journal.id), waited)
+        }
+    }
+
+    impl Drop for TwoStashes {
+        fn drop(&mut self) {
+            *batches::BEFORE_READ.lock().unwrap() = None;
+            batches::forget_seen();
+            WAITED_ON.lock().unwrap().clear();
+            let _ = std::fs::remove_dir_all(&self.base);
+            unsafe { std::env::remove_var("ETUDE_STATE_DIR") };
+        }
+    }
+
+    #[test]
+    fn pop_by_folder_chooses_its_stash_when_another_folders_record_goes_while_choosing() {
+        let _g = lock();
+        let s = TwoStashes::new("other_gone", false);
+        let first = s.older.root.clone();
+        // The other folder's record goes before this pop ever read it.
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(first.clone())),
+            (Some(s.older.id.clone()), None)
+        );
+        assert_eq!(
+            s.choose(batches::Selector::Latest(Some(first.clone()))),
+            (Some(s.older.id.clone()), None)
+        );
+        drop(s);
+
+        // The other folder's record goes after this pop read it once.
+        let s = TwoStashes::new("other_gone_read", false);
+        batches::survey(&TestSeal).unwrap();
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(s.older.root.clone())),
+            (Some(s.older.id.clone()), None)
+        );
+    }
+
+    #[test]
+    fn pop_does_not_go_on_to_an_older_stash_when_the_newer_record_goes_while_choosing() {
+        let _g = lock();
+        // --latest: any folder's newer record may have been the one to restore,
+        // read or not.
+        let s = TwoStashes::new("latest_gone", false);
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Latest(None)),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
+        drop(s);
+
+        // A pop of the folder whose newer record goes after this pop read it.
+        let s = TwoStashes::new("same_folder_gone", true);
+        let folder = s.older.root.clone();
+        batches::survey(&TestSeal).unwrap();
+        s.remove_newer_once_listed();
+        assert_eq!(
+            s.choose(batches::Selector::Root(folder.clone())),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
+        assert_eq!(
+            s.choose(batches::Selector::Latest(Some(folder))),
+            (
+                Some(s.older.id.clone()),
+                Some(Waited::Removed(s.newer.id.clone()))
+            )
+        );
     }
 
     #[test]

@@ -1399,6 +1399,44 @@ pub(crate) fn is_document_package(name: &str) -> bool {
     DOCUMENT_PACKAGE_SUFFIXES.iter().any(|s| lower.ends_with(s))
 }
 
+/// Whether `name` is a package's name (`Tool.app`, `Deck.key`) or a media
+/// library's (`Wedding.fcpbundle`, `Song.band`, `Mix.logicx`), whatever is or
+/// is not there under it. A plan never makes a folder with such a name, and
+/// files are never put inside one. The library names are checked by name
+/// because the OS knows them only where their app is installed, and never on
+/// Linux.
+pub fn is_package_name(name: &str) -> bool {
+    is_package(name) || is_document_package(name) || name_matches(name, BUNDLE_MARKERS)
+}
+
+/// Whether the folder at `path` is one a scan moves or leaves whole: a
+/// package by its name or by the system's answer, or a folder that holds a
+/// project marker. A folder that cannot be listed counts, because "could not
+/// ask" is not "no". Nothing is ever filed into such a folder.
+pub fn is_whole_unit(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_package_name(&name) || os_says_package(path) || !matches!(project_marker_in(path), Ok(None))
+}
+
+/// Whether the folder at `path` is known to be one item: a package by its
+/// name or by the system's answer, or a folder seen to hold a project marker.
+/// Unlike `is_whole_unit`, a folder that cannot be listed does not count:
+/// sweep's own groups, routes and mappings have always filed into a folder
+/// the user may write but not list, and "could not ask" must not take that
+/// away.
+pub fn is_known_unit(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    is_package_name(&name)
+        || os_says_package(path)
+        || matches!(project_marker_in(path), Ok(Some(_)))
+}
+
 /// Is this directory a package, asked of the OS?
 ///
 /// macOS answers generically: a `.logicx` reports a content-type tree

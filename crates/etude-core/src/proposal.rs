@@ -264,8 +264,10 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
     let mut checked_folders: HashSet<String> = HashSet::new();
     let mut taken: HashSet<(String, String)> = HashSet::new();
     let mut order: Vec<String> = Vec::new();
+    let mut spellings: HashMap<String, String> = HashMap::new();
     let mut by_folder: HashMap<String, Vec<usize>> = HashMap::new();
     let mut created_folders: Vec<String> = Vec::new();
+    let ignores_case = crate::plan::root_ignores_case(&root).unwrap_or(true);
     let mut decided: Vec<(String, Option<String>, Option<String>)> = Vec::new();
     let mut skipped = 0usize;
     for decision in &parsed.decisions {
@@ -292,7 +294,37 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
             continue;
         };
         check_folder_name(folder)?;
+        let folded = if ignores_case {
+            folder.to_lowercase()
+        } else {
+            folder.clone()
+        };
+        if let Some(first) = spellings.insert(folded, folder.clone())
+            && first != *folder
+        {
+            return Err(Refusal::DestinationExists(format!(
+                "folders {} and {} differ only by spelling; name one folder one way",
+                crate::shown_text(&first),
+                crate::shown_text(folder)
+            )));
+        }
         if checked_folders.insert(folder.clone()) {
+            match crate::plan::other_spelling(&root, folder) {
+                Ok(Some(other)) => {
+                    return Err(Refusal::DestinationExists(format!(
+                        "{} differs from the existing {} only by spelling; use the existing name",
+                        crate::shown_text(folder),
+                        crate::shown_text(&other)
+                    )));
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    return Err(Refusal::PlanStale(format!(
+                        "cannot list the folder to check the name {}: {error}",
+                        crate::shown_text(folder)
+                    )));
+                }
+            }
             match check_folder_exists(plan, &root, folder) {
                 Ok(()) => {}
                 Err(Refusal::FolderMissing(_))
@@ -326,7 +358,14 @@ pub fn propose(plan: &BoundPlan, proposal: &[u8]) -> Result<Proposed, Refusal> {
                 crate::shown_text(folder)
             )));
         }
-        if !taken.insert((folder.to_lowercase(), entry.name.to_lowercase())) {
+        let fold = |name: &str| {
+            if ignores_case {
+                name.to_lowercase()
+            } else {
+                name.to_owned()
+            }
+        };
+        if !taken.insert((fold(folder), fold(&entry.name))) {
             return Err(Refusal::DestinationExists(format!(
                 "two items would both become {} in {}",
                 crate::shown_text(&entry.name),
@@ -429,6 +468,12 @@ fn check_folder_name(folder: &str) -> Result<(), Refusal> {
             crate::shown_text(folder)
         )));
     }
+    if crate::scan::is_package_name(folder) {
+        return Err(Refusal::DestinationOutsideRoot(format!(
+            "{} is the name of a package, which is one item; files are not put inside it",
+            crate::shown_text(folder)
+        )));
+    }
     Ok(())
 }
 
@@ -464,6 +509,20 @@ fn check_folder_exists(plan: &BoundPlan, root: &Path, folder: &str) -> Result<()
     };
     #[cfg(not(unix))]
     let current = (0, 0);
+    if crate::scan::is_known_unit(&path) {
+        return Err(Refusal::DestinationExists(format!(
+            "{} is a package or a project folder, which sweep keeps as one item; files are not put inside it",
+            crate::shown_text(folder)
+        )));
+    }
+    // A folder sweep cannot list may hold a project. A proposal names its
+    // folders on purpose, so it is refused, and told the real reason.
+    if crate::scan::is_whole_unit(&path) {
+        return Err(Refusal::DestinationExists(format!(
+            "{} cannot be listed, so sweep cannot see whether it is a project folder; files are not put inside it. Make it readable, or name another folder",
+            crate::shown_text(folder)
+        )));
+    }
     if plan.observed_directory_identity(&path) != Some(current) {
         return Err(Refusal::PlanStale(format!(
             "folder {} was not in the plan's observation, or was replaced; export a fresh plan",

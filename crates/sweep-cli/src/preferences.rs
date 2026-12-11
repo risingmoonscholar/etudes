@@ -488,7 +488,8 @@ pub(crate) fn save_at(path: &Path, new: &[MemoryRule]) -> Result<Saved, String> 
 }
 
 /// The rules usable in `root`: a move rule whose folder name is held there by
-/// a file or a link is set aside, so the files it would take fall through to
+/// a file or a link, or names a package or a project folder (one item, which
+/// takes no files), is set aside, so the files it would take fall through to
 /// the built-in groups. Returns the usable rules and how many were set aside.
 pub fn usable_in(rules: &[MemoryRule], root: &Path) -> (Vec<MemoryRule>, usize) {
     let mut usable = Vec::new();
@@ -496,6 +497,7 @@ pub fn usable_in(rules: &[MemoryRule], root: &Path) -> (Vec<MemoryRule>, usize) 
     for rule in rules {
         let blocked = rule.folder.as_ref().is_some_and(|folder| {
             std::fs::symlink_metadata(root.join(folder)).is_ok_and(|meta| !meta.is_dir())
+                || etude_core::plan::is_unit_destination(root, folder)
         });
         if blocked {
             set_aside += 1;

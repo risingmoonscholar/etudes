@@ -73,6 +73,10 @@ jobs:
       # Linux release target.
       - name: Test suite, cross-device and locked-item tests
         run: bash scripts/linux-test-suite.sh --second-fs
+      # On a real ext4 volume: a directory that keeps case, and one that
+      # ignores case and Unicode composition (casefold, chattr +F).
+      - name: Folder spelling on ext4, where case is kept and where it is ignored
+        run: bash scripts/linux-casefold-tests.sh
       - name: Recover interrupted moves on FAT and exFAT
         run: |
           set -euo pipefail
@@ -121,6 +125,10 @@ jobs:
       # Linux release target.
       - name: Test suite, cross-device and locked-item tests
         run: bash scripts/linux-test-suite.sh --second-fs
+      # On a real ext4 volume: a directory that keeps case, and one that
+      # ignores case and Unicode composition (casefold, chattr +F).
+      - name: Folder spelling on ext4, where case is kept and where it is ignored
+        run: bash scripts/linux-casefold-tests.sh
 
   macos:
     name: fmt, clippy, test, no-network (macos)
