@@ -2552,6 +2552,8 @@ struct BuiltIn {
     content_files_read: usize,
     /// Why the plan is sweep's own, when it is.
     note: Option<String>,
+    /// The parts of the intent that chose no file, as written.
+    unused_intent: Vec<String>,
 }
 
 impl BuiltIn {
@@ -2561,6 +2563,7 @@ impl BuiltIn {
             changed: 0,
             content_files_read: 0,
             note: Some(note.to_owned()),
+            unused_intent: Vec::new(),
         }
     }
 }
@@ -2623,6 +2626,7 @@ fn run_builtin_proposer(
             changed: 0,
             content_files_read: answer.content_files_read,
             note: answer.note.map(str::to_owned),
+            unused_intent: answer.unused_intent,
         });
     }
     Ok(
@@ -2632,6 +2636,7 @@ fn run_builtin_proposer(
                 changed: answer.changed,
                 content_files_read: answer.content_files_read,
                 note: None,
+                unused_intent: answer.unused_intent,
             },
             Err(why) if intent.is_some() => return Err(why),
             Err(why) => BuiltIn {
@@ -2639,6 +2644,7 @@ fn run_builtin_proposer(
                 changed: 0,
                 content_files_read: answer.content_files_read,
                 note: Some(format!("its proposal did not pass sweep's check: {why}")),
+                unused_intent: Vec::new(),
             },
         },
     )
@@ -2710,6 +2716,13 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
     // Files whose opening bytes the built-in proposer read. The summary line
     // says "no contents read" only when this is 0.
     let mut proposer_read = 0usize;
+    // An intent without --plan is recorded and nothing reads it. Said on
+    // stderr, so a caller that expected it to place files is not misled.
+    if intent.is_some() && !args.has("--plan") {
+        eprintln!(
+            "sweep: the intent was recorded but not read: only --plan runs a proposer on it. This is sweep's own plan."
+        );
+    }
     if args.has("--plan") {
         let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
         let bound = match bound_or_refuse(plan.clone(), context) {
@@ -2767,6 +2780,17 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
                 if let Some(note) = &built.note {
                     fields.push(("note", etude_core::json::str(note)));
                 }
+                if intent.is_some() {
+                    fields.push((
+                        "unused_intent",
+                        etude_core::json::arr(
+                            built
+                                .unused_intent
+                                .iter()
+                                .map(|part| etude_core::json::str(part)),
+                        ),
+                    ));
+                }
                 proposer_json = Some(etude_core::json::obj(&fields));
                 if !quiet && !args.has("--json") {
                     match (&built.proposed, &built.note) {
@@ -2779,6 +2803,16 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
                             "The built-in proposer changed nothing ({note}); this is sweep's own plan."
                         ),
                         (None, None) => {}
+                    }
+                }
+                // Said even when quiet: a part of the request that did
+                // nothing is not decoration.
+                if !args.has("--json") {
+                    for part in &built.unused_intent {
+                        eprintln!(
+                            "sweep: this part of the intent matched no file here and did nothing: {}",
+                            etude_core::shown_text(part)
+                        );
                     }
                 }
                 match built.proposed {
