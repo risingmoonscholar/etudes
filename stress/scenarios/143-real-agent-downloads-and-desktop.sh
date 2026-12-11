@@ -48,6 +48,12 @@
 #    `--map` into a project folder or a package name is refused, a saved
 #    preference that names a project folder is set aside, the apply puts
 #    nothing inside either, and undo restores.
+# 9. An `Images` folder the user cannot add files to (mode 555) refuses the
+#    apply before anything moves (exit 2, permission_denied), and the PDFs
+#    stay too, and it says to plan again; made writable, a fresh plan
+#    applies and undo restores.
+#    An intent with a part that matches no file names that part in
+#    details.proposer.unused_intent and keeps the part that did.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -537,3 +543,59 @@ U11=$(field "$W/apply11.json" 'r["recovery"]["operation"]')
 assert_eq 0 "$code" "etudes undo takes it back"
 snapshot_tree "$U" "$W/units-undone.txt"
 assert_snapshot_eq "$W/units-orig.txt" "$W/units-undone.txt" "every file is back where it was"
+
+# 9. A destination that takes no new files refuses before anything moves.
+R="$W/readonly"; mkdir -p "$R/Images"
+for i in 1 2 3; do
+  printf 'pdf %d\n' "$i" >"$R/paper-$i.pdf"
+  printf 'png %d\n' "$i" >"$R/pic-$i.png"
+done
+R=$(cd "$R" && pwd -P)
+find "$R" -mindepth 1 -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+export ETUDE_STATE_DIR="$W/state-readonly"
+mkdir -p "$ETUDE_STATE_DIR"
+snapshot_tree "$R" "$W/ro-orig.txt"
+chmod 555 "$R/Images"
+"$SWEEP" "$R" --plan --json >"$W/plan12.json" 2>"$W/plan12.err"; code=$?
+assert_eq 0 "$code" "a folder with a read-only Images folder plans"
+ID12=$(field "$W/plan12.json" 'r["details"]["plan_id"]')
+if [ "$(id -u)" = 0 ]; then
+  pass "running as root: every folder takes files, so there is no refusal to see"
+else
+  "$SWEEP" apply --plan-id "$ID12" --yes --json >"$W/apply12.json" 2>"$W/apply12.err"; code=$?
+  assert_eq 2 "$code" "an apply into a read-only Images folder is refused"
+  assert_eq permission_denied "$(field "$W/apply12.json" 'r["reason"]["code"]')" "the reason is permission_denied"
+  case "$(cat "$W/apply12.err")" in
+    *"Nothing was moved"*"then plan and apply again"*) pass "and it says nothing was moved and to plan again" ;;
+    *) fail "the refusal does not say nothing was moved and to plan again" ;;
+  esac
+  chmod 755 "$R/Images"
+  snapshot_tree "$R" "$W/ro-refused.txt"
+  assert_snapshot_eq "$W/ro-orig.txt" "$W/ro-refused.txt" "nothing moved, the PDFs included"
+fi
+chmod 755 "$R/Images"
+"$SWEEP" "$R" --plan --json >"$W/plan12b.json" 2>"$W/plan12b.err"; code=$?
+assert_eq 0 "$code" "made writable, a fresh plan is saved"
+ID12=$(field "$W/plan12b.json" 'r["details"]["plan_id"]')
+"$SWEEP" apply --plan-id "$ID12" --yes --json >"$W/apply12b.json" 2>"$W/apply12b.err"; code=$?
+assert_eq 0 "$code" "and it applies"
+assert_eq "['pic-1.png', 'pic-2.png', 'pic-3.png']" "$(names "$R/Images")" "the PNGs moved into Images"
+U12=$(field "$W/apply12b.json" 'r["recovery"]["operation"]')
+"$ETUDES" undo "$U12" --json >"$W/undo12.json" 2>"$W/undo12.err"; code=$?
+assert_eq 0 "$code" "etudes undo takes it back"
+snapshot_tree "$R" "$W/ro-undone.txt"
+assert_snapshot_eq "$W/ro-orig.txt" "$W/ro-undone.txt" "every file is back where it was"
+
+"$SWEEP" "$R" --plan --json --intent "pdfs into Papers, receipts into Money" >"$W/plan13.json" 2>"$W/plan13.err"; code=$?
+assert_eq 0 "$code" "an intent with one part that matches nothing still plans the part that does"
+assert_eq "['receipts into Money']" "$(field "$W/plan13.json" 'r["details"]["proposer"]["unused_intent"]')" \
+  "the part that matched nothing is named"
+"$SWEEP" "$R" --plan --intent "pdfs into Papers, receipts into Money" >"$W/plan13.out" 2>"$W/plan13.err"
+case "$(cat "$W/plan13.err")" in
+  *"chose no file and did nothing: receipts into Money"*) pass "and said on stderr" ;;
+  *) fail "stderr does not name the unused part" ;;
+esac
+assert_eq "['Images', 'Papers']" "$(field "$W/plan13.json" 'sorted(g["name"] for g in r["details"]["groups"])')" \
+  "the PDFs go to Papers and the PNGs keep their group"
