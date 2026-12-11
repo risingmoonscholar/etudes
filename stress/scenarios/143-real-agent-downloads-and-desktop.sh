@@ -54,6 +54,9 @@
 #    applies and undo restores.
 #    An intent with a part that matches no file names that part in
 #    details.proposer.unused_intent and keeps the part that did.
+# 10. On macOS, files on a FAT32 disk image mounted inside the swept folder
+#    are moved across volumes (copied, flushed to disk, then removed), land
+#    byte for byte, and `etudes undo` puts each back on its own volume.
 # Everything is synthetic, in a temp dir, and removed on exit.
 source "$(dirname "${BASH_SOURCE[0]}")/../lib.sh"
 exec </dev/null
@@ -66,6 +69,7 @@ case "$W" in
 esac
 [ -d "$W" ] || { echo "workdir missing: $W" >&2; exit 1; }
 cleanup() {
+  detach_registered_mounts
   case "$W" in
     "${TMPDIR:-/tmp}"/*|/private/var/folders/*|/tmp/*|/private/tmp/*) rm -rf "$W" ;;
   esac
@@ -599,3 +603,39 @@ case "$(cat "$W/plan13.err")" in
 esac
 assert_eq "['Images', 'Papers']" "$(field "$W/plan13.json" 'sorted(g["name"] for g in r["details"]["groups"])')" \
   "the PDFs go to Papers and the PNGs keep their group"
+
+# 10. A move across volumes copies, flushes and removes, and undo returns it.
+if command -v hdiutil >/dev/null 2>&1; then
+  X="$W/crossvol"; mkdir -p "$X/aaa_fat"
+  if create_disk_image "$W/fat.dmg" 64m "MS-DOS FAT32" CROSSFAT \
+     && hdiutil attach "$W/fat.dmg" -mountpoint "$X/aaa_fat" -nobrowse >/dev/null 2>&1; then
+    register_mount "$X/aaa_fat"
+    for i in 1 2; do printf 'outer notes %d\n' "$i" >"$X/notes-$i.txt"; done
+    for i in 3 4; do printf 'fat notes %d\n' "$i" >"$X/aaa_fat/notes-$i.txt"; done
+    X=$(cd "$X" && pwd -P)
+    find "$X" -mindepth 1 -name '*.txt' -exec python3 -c 'import os,sys,time
+t=time.time()-864000
+[os.utime(p,(t,t),follow_symlinks=False) for p in sys.argv[1:]]' {} +
+    export ETUDE_STATE_DIR="$W/state-crossvol"
+    mkdir -p "$ETUDE_STATE_DIR"
+    files "$X" >"$W/cross-orig.txt"
+    "$SWEEP" apply "$X" --depth 2 --yes --json >"$W/apply14.json" 2>"$W/apply14.err"; code=$?
+    assert_eq 0 "$code" "a group spanning two volumes applies"
+    assert_eq "['notes-1.txt', 'notes-2.txt', 'notes-3.txt', 'notes-4.txt']" "$(names "$X/Documents")" \
+      "the files on the FAT32 volume were copied across, flushed and removed"
+    assert_eq "fat notes 3" "$(cat "$X/Documents/notes-3.txt")" "a file from the other volume landed byte for byte"
+    U14=$(field "$W/apply14.json" 'r["recovery"]["operation"]')
+    "$ETUDES" undo "$U14" --json >"$W/undo14.json" 2>"$W/undo14.err"; code=$?
+    assert_eq 0 "$code" "etudes undo takes the cross-volume move back"
+    files "$X" >"$W/cross-undone.txt"
+    if cmp -s "$W/cross-orig.txt" "$W/cross-undone.txt"; then
+      pass "every file is back on its own volume, byte for byte"
+    else
+      fail "undo did not restore the cross-volume files: $(diff "$W/cross-orig.txt" "$W/cross-undone.txt" | head -5)"
+    fi
+  else
+    unproven "a move across volumes flushes and undoes" "hdiutil could not make or attach a FAT32 image on this host"
+  fi
+else
+  pass "not macOS: the cross-volume step needs hdiutil, and 60-cross-volume-exdev covers the move elsewhere"
+fi
