@@ -652,3 +652,68 @@ fn a_media_library_takes_no_files() {
         assert_eq!(fixture.names(library), ["Settings.plist"], "{library}");
     }
 }
+
+// A file a saved `skip` rule keeps is kept by the rule. It is not also
+// counted as waiting for a project folder, so the reason prints once, and
+// the JSON names the folder that kept the others out.
+#[test]
+fn a_skip_rule_beside_a_project_folder_gives_each_file_one_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("skip-beside-project");
+    std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+    std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+    let state = fixture.base.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = state.join("sweep-preferences.toml");
+    std::fs::write(
+        &file,
+        "schema_version = 1\n\n[[rules]]\nname_contains = \"report-1\"\naction = \"skip\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shown = fixture.run(&[fixture.root(), "--plan"]);
+    let out = text(&shown);
+    assert_eq!(out.matches("would go to Documents").count(), 1, "{out}");
+    assert!(
+        out.contains("2 files would go to Documents, but Documents here is"),
+        "{out}"
+    );
+    let json = text(&fixture.plan(&[]));
+    assert!(
+        json.contains("\"held_by_folder\":[{\"folder\":\"Documents\",\"count\":2}]"),
+        "{json}"
+    );
+    assert!(fixture.root.join("report-1.pdf").is_file());
+}
+
+// A plan a proposal made has the proposal's groups. A file it did not place
+// is said to be not placed, not explained by its kind as if sweep's own
+// rule had left it.
+#[test]
+fn a_file_a_proposal_leaves_is_not_explained_by_its_kind() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("proposal-leaves");
+    let proposer = fixture.base.join("one-file");
+    std::fs::write(
+        &proposer,
+        "#!/bin/sh\nrequest=$(cat)\n\
+         digest=$(printf '%s' \"$request\" | sed -n 's/.*\"plan_digest\":\"\\([0-9a-f]*\\)\".*/\\1/p')\n\
+         printf '{\"schema_version\":1,\"plan_digest\":\"%s\",\"rest\":\"leave\",\"decisions\":[{\"item\":\"i-000000\",\"folder\":\"Papers\",\"mode\":\"allow_create\"}]}' \"$digest\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&proposer, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shown = fixture.run(&[
+        fixture.root(),
+        "--plan",
+        "--proposer",
+        proposer.to_str().unwrap(),
+    ]);
+    assert!(shown.status.success(), "{}", both(&shown));
+    let out = text(&shown);
+    assert!(
+        out.contains("5 files were not placed by the proposal and were left where they are"),
+        "{out}"
+    );
+    assert!(!out.contains("would go to"), "{out}");
+    assert!(!out.contains("matched no group"), "{out}");
+}

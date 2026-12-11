@@ -509,9 +509,17 @@ fn check_folder_exists(plan: &BoundPlan, root: &Path, folder: &str) -> Result<()
     };
     #[cfg(not(unix))]
     let current = (0, 0);
-    if crate::scan::is_whole_unit(&path) {
+    if crate::scan::is_known_unit(&path) {
         return Err(Refusal::DestinationExists(format!(
             "{} is a package or a project folder, which sweep keeps as one item; files are not put inside it",
+            crate::shown_text(folder)
+        )));
+    }
+    // A folder sweep cannot list may hold a project. A proposal names its
+    // folders on purpose, so it is refused, and told the real reason.
+    if crate::scan::is_whole_unit(&path) {
+        return Err(Refusal::DestinationExists(format!(
+            "{} cannot be listed, so sweep cannot see whether it is a project folder; files are not put inside it. Make it readable, or name another folder",
             crate::shown_text(folder)
         )));
     }

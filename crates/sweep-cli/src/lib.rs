@@ -3179,7 +3179,15 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
             "  {near_locked} files kept: beside a locked folder whose documents may reference them"
         );
     }
-    if unclear == 1 {
+    if p.is_proposed() {
+        if unclear == 1 {
+            println!("  1 file was not placed by the proposal and was left where it is");
+        } else if unclear > 1 {
+            println!(
+                "  {unclear} files were not placed by the proposal and were left where they are"
+            );
+        }
+    } else if unclear == 1 {
         println!("  1 file matched no group and was left where it is");
     } else if unclear > 1 {
         println!("  {unclear} files matched no group and were left where they are");

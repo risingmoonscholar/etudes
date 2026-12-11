@@ -213,6 +213,9 @@ pub struct Plan {
     /// here takes no files: by file, with that folder's name. Each is also in
     /// `untouched` with no group. Decided while planning; never stored.
     pub held_for_folder: Vec<(PathBuf, String)>,
+    /// Files a saved `skip` rule kept where they are. Each is also in
+    /// `untouched` with no group. Decided while planning; never stored.
+    pub kept_by_rule: Vec<PathBuf>,
     /// Entries refused by policy. See `ScanOutcome::skipped_system`.
     pub skipped_system: usize,
     /// Directories not entered because they hold a project marker.
@@ -297,6 +300,7 @@ impl Plan {
             locked_fat: 0,
             recent_would_group: false,
             held_for_folder: Vec::new(),
+            kept_by_rule: Vec::new(),
             skipped_system: 0,
             skipped_project: 0,
             skipped_in_flight: 0,
@@ -336,6 +340,7 @@ impl Plan {
             locked_fat: scan.locked_fat,
             recent_would_group: false,
             held_for_folder: Vec::new(),
+            kept_by_rule: Vec::new(),
             skipped_system: scan.skipped_system,
             skipped_project: scan.skipped_project,
             skipped_in_flight: scan.skipped_in_flight,
@@ -443,12 +448,20 @@ impl Plan {
     /// They stay only because sweep would have had to make the folder and
     /// there were fewer than three of them: a folder of that name already
     /// here takes any number.
+    ///
+    /// Empty for a plan a proposal made: its groups are the proposal's, and
+    /// a file it left alone was left by the proposal, not by the floor.
     pub fn below_floor(&self) -> Vec<(&'static str, usize)> {
+        if self.is_proposed() {
+            return Vec::new();
+        }
         let commit = crate::scan::TreeSnapshot::path_commitment;
+        // A file a folder or a saved skip rule kept has that reason instead.
         let held: std::collections::HashSet<PathBuf> = self
             .still_held()
             .iter()
             .map(|(path, _)| commit(path))
+            .chain(self.kept_by_rule.iter().map(|path| commit(path)))
             .collect();
         let mut by_family: BTreeMap<&'static str, usize> = BTreeMap::new();
         for (path, reason) in &self.untouched {
@@ -463,6 +476,13 @@ impl Plan {
             }
         }
         by_family.into_iter().collect()
+    }
+
+    /// Whether a proposal made this plan's groups.
+    pub fn is_proposed(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(group.signal, Signal::Proposed { .. }))
     }
 
     /// Files a group would have taken, by the folder that takes no files
@@ -701,6 +721,14 @@ impl Plan {
                     ("in_place_paths", in_place),
                     ("no_clear_group", j::num(self.no_clear_group())),
                     ("no_clear_group_paths", no_group),
+                    // Why some of those files stayed: their group's folder
+                    // here is a package or a project folder.
+                    (
+                        "held_by_folder",
+                        j::arr(self.held_by_folder().into_iter().map(|(folder, n)| {
+                            j::obj(&[("folder", j::str(folder)), ("count", j::num(n))])
+                        })),
+                    ),
                 ]),
             ),
             (
@@ -1448,6 +1476,7 @@ fn group_entries(
     // group. Regular files only; a package or folder is never matched.
     let ignores_case = root_ignores_case(&scan.root).unwrap_or(true);
     let mut remembered: Vec<Group> = Vec::new();
+    let mut kept_by_rule: Vec<PathBuf> = Vec::new();
     if !memory.is_empty() {
         for e in remaining.iter().filter(|e| !e.is_dir) {
             if claimed.contains(&e.path) {
@@ -1459,6 +1488,7 @@ fn group_entries(
             claimed.push(e.path.clone());
             let Some(folder) = &rule.folder else {
                 untouched.push((e.path.clone(), Untouched::NoClearGroup));
+                kept_by_rule.push(e.path.clone());
                 continue;
             };
             let folder = &folder_spelling(scan, folder);
@@ -1737,6 +1767,7 @@ fn group_entries(
         locked_fat,
         recent_would_group: false,
         held_for_folder,
+        kept_by_rule,
         skipped_system: scan.skipped_system,
         skipped_project: scan.skipped_project,
         skipped_in_flight: scan.skipped_in_flight,
