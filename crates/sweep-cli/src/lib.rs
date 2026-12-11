@@ -2552,6 +2552,8 @@ struct BuiltIn {
     content_files_read: usize,
     /// Why the plan is sweep's own, when it is.
     note: Option<String>,
+    /// The parts of the intent that chose no file, as written.
+    unused_intent: Vec<String>,
 }
 
 impl BuiltIn {
@@ -2561,6 +2563,7 @@ impl BuiltIn {
             changed: 0,
             content_files_read: 0,
             note: Some(note.to_owned()),
+            unused_intent: Vec::new(),
         }
     }
 }
@@ -2575,12 +2578,18 @@ fn run_builtin_proposer(
     intent: Option<&str>,
     scheme: &SchemeConfig,
 ) -> Result<BuiltIn, etude_core::proposal::Refusal> {
+    // Nothing ran, so no part of the intent chose a file: every part is
+    // listed as unused.
+    let unread = |note: &str| BuiltIn {
+        unused_intent: intent.map(builtin::intent_parts).unwrap_or_default(),
+        ..BuiltIn::unused(note)
+    };
     if bound.plan.adds_tags {
-        return Ok(BuiltIn::unused("a tags plan places no files"));
+        return Ok(unread("a tags plan places no files"));
     }
     let eligible = etude_core::proposal::eligible_items(bound);
     if eligible.is_empty() {
-        return Ok(BuiltIn::unused("no file here can be placed"));
+        return Ok(unread("no file here can be placed"));
     }
     let items: Vec<builtin::Item> = eligible
         .iter()
@@ -2623,6 +2632,7 @@ fn run_builtin_proposer(
             changed: 0,
             content_files_read: answer.content_files_read,
             note: answer.note.map(str::to_owned),
+            unused_intent: answer.unused_intent,
         });
     }
     Ok(
@@ -2632,6 +2642,7 @@ fn run_builtin_proposer(
                 changed: answer.changed,
                 content_files_read: answer.content_files_read,
                 note: None,
+                unused_intent: answer.unused_intent,
             },
             Err(why) if intent.is_some() => return Err(why),
             Err(why) => BuiltIn {
@@ -2639,6 +2650,7 @@ fn run_builtin_proposer(
                 changed: 0,
                 content_files_read: answer.content_files_read,
                 note: Some(format!("its proposal did not pass sweep's check: {why}")),
+                unused_intent: Vec::new(),
             },
         },
     )
@@ -2710,6 +2722,13 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
     // Files whose opening bytes the built-in proposer read. The summary line
     // says "no contents read" only when this is 0.
     let mut proposer_read = 0usize;
+    // An intent without --plan is recorded and nothing reads it. Said on
+    // stderr, so a caller that expected it to place files is not misled.
+    if intent.is_some() && !args.has("--plan") {
+        eprintln!(
+            "sweep: the intent was recorded but not read: only --plan runs a proposer on it. This is sweep's own plan."
+        );
+    }
     if args.has("--plan") {
         let context = current_binding_context(&planning_profile(args, stats.is_some(), &scheme));
         let bound = match bound_or_refuse(plan.clone(), context) {
@@ -2767,6 +2786,17 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
                 if let Some(note) = &built.note {
                     fields.push(("note", etude_core::json::str(note)));
                 }
+                if intent.is_some() {
+                    fields.push((
+                        "unused_intent",
+                        etude_core::json::arr(
+                            built
+                                .unused_intent
+                                .iter()
+                                .map(|part| etude_core::json::str(part)),
+                        ),
+                    ));
+                }
                 proposer_json = Some(etude_core::json::obj(&fields));
                 if !quiet && !args.has("--json") {
                     match (&built.proposed, &built.note) {
@@ -2779,6 +2809,16 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
                             "The built-in proposer changed nothing ({note}); this is sweep's own plan."
                         ),
                         (None, None) => {}
+                    }
+                }
+                // Said even when quiet: a part of the request that did
+                // nothing is not decoration.
+                if !args.has("--json") {
+                    for part in &built.unused_intent {
+                        eprintln!(
+                            "sweep: this part of the intent chose no file and did nothing: {}",
+                            etude_core::shown_text(part)
+                        );
                     }
                 }
                 match built.proposed {
@@ -3145,7 +3185,15 @@ fn print_left_alone_notes(p: &plan::Plan, explain: bool) {
             "  {near_locked} files kept: beside a locked folder whose documents may reference them"
         );
     }
-    if unclear == 1 {
+    if p.is_proposed() {
+        if unclear == 1 {
+            println!("  1 file was not placed by the proposal and was left where it is");
+        } else if unclear > 1 {
+            println!(
+                "  {unclear} files were not placed by the proposal and were left where they are"
+            );
+        }
+    } else if unclear == 1 {
         println!("  1 file matched no group and was left where it is");
     } else if unclear > 1 {
         println!("  {unclear} files matched no group and were left where they are");
@@ -4008,6 +4056,13 @@ fn refuse_apply(
                 "       Free some space or fix that folder, or set ETUDE_STATE_DIR to another one."
             );
         }
+        E::DestinationNotWritable(path) => eprintln!(
+            "sweep: cannot add files to the folder \"{}\" in {}: it is read-only for you, or on a read-only volume. Nothing was moved. Give yourself write access to it, then plan and apply again: a saved plan is out of date once the folder changes.",
+            path.file_name()
+                .map(|name| shown_text(&name.to_string_lossy()))
+                .unwrap_or_default(),
+            path.parent().map(shown).unwrap_or_default(),
+        ),
         E::DestinationIsUnit(path) => eprintln!(
             "sweep: \"{}\" in {} is a package or a project folder, which sweep keeps as one item, so nothing moved. Use another folder name, or scan again for a plan that leaves it alone.",
             path.file_name()
@@ -4154,6 +4209,11 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         ),
         DestinationIsSynced(_) | CannotCompareNames(_) => {
             refusal(Code::UnsafeInput, Some(Subject::wait("input", None)))
+        }
+        // Found before the first move: nothing moved. Once the folder takes
+        // files, a fresh plan applies; a saved one is out of date by then.
+        DestinationNotWritable(_) => {
+            refusal(Code::PermissionDenied, Some(Subject::wait("input", None)))
         }
         Io(error) if disk_full(error) => failure(
             Code::InsufficientSpace,

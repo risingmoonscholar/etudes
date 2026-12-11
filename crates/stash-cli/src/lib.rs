@@ -472,6 +472,7 @@ fn apply_reason(error: &etude_core::apply::ApplyError) -> etude_cli_support::rea
         }
         DestinationIsSynced(_) | CannotCompareNames(_) => Code::UnsafeInput,
         DestinationBlocked(_) => Code::DestinationExists,
+        DestinationNotWritable(_) => Code::PermissionDenied,
         Io(error) if etude_cli_support::problems::disk_full(error) => Code::InsufficientSpace,
         Io(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Code::DestinationExists,
         Io(error)
@@ -1716,6 +1717,7 @@ fn apply_error_reason(error: &etude_core::apply::ApplyError) -> &'static str {
         DestinationIsSynced(_) => "destination is synced",
         DestinationBlocked(_) => "a file holds the name of the holding folder",
         DestinationIsUnit(_) => "a destination folder is a package or a project folder",
+        DestinationNotWritable(_) => "a destination folder does not take new files",
         DestinationDirectoryChanged(_) => "destination folder identity changed or was unavailable",
         DestinationSpelling(_) => "two destination folder names are one folder here",
         SourceDirectoryChanged(_) => "source folder identity changed or was unavailable",
@@ -1738,6 +1740,7 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError) -> ExitCode {
         | DestinationIsSynced(_)
         | DestinationBlocked(_)
         | DestinationIsUnit(_)
+        | DestinationNotWritable(_)
         | DestinationDirectoryChanged(_)
         | DestinationSpelling(_)
         | SourceDirectoryChanged(_)

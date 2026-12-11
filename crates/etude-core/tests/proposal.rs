@@ -434,6 +434,32 @@ fn a_package_or_a_project_folder_is_never_a_destination() {
     assert_eq!(tree_listing(&fixture.root), before);
 }
 
+// Rule: a folder sweep cannot list may hold a project, so no proposal files
+// into it, and the refusal says it could not be listed, not that it is a
+// project folder.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_is_refused_for_that_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let reading = fixture.root.join("Reading");
+    let before = tree_listing(&fixture.root);
+    std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&reading).is_ok() {
+        // Running as root: every folder can be listed.
+        std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let err = refused(&plan, &proposal_json(&plan, &move_to(&id, "Reading")));
+    std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(err, Refusal::DestinationExists(_)), "{err}");
+    assert!(err.to_string().contains("cannot be listed"), "{err}");
+    assert!(!err.to_string().contains("project folder,"), "{err}");
+    assert_eq!(tree_listing(&fixture.root), before);
+}
+
 // Rule: a folder made after the export is not the folder the plan observed.
 #[test]
 fn a_folder_created_after_the_export_is_stale() {

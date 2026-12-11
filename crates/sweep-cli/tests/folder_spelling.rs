@@ -652,3 +652,126 @@ fn a_media_library_takes_no_files() {
         assert_eq!(fixture.names(library), ["Settings.plist"], "{library}");
     }
 }
+
+// A file a saved `skip` rule keeps is kept by the rule. It is not also
+// counted as waiting for a project folder, so the reason prints once, and
+// the JSON names the folder that kept the others out.
+#[test]
+fn a_skip_rule_beside_a_project_folder_gives_each_file_one_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("skip-beside-project");
+    std::fs::create_dir(fixture.root.join("Documents")).unwrap();
+    std::fs::write(fixture.root.join("Documents/package.json"), "{}").unwrap();
+    let state = fixture.base.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let file = state.join("sweep-preferences.toml");
+    std::fs::write(
+        &file,
+        "schema_version = 1\n\n[[rules]]\nname_contains = \"report-1\"\naction = \"skip\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let shown = fixture.run(&[fixture.root(), "--plan"]);
+    let out = text(&shown);
+    assert_eq!(out.matches("would go to Documents").count(), 1, "{out}");
+    assert!(
+        out.contains("2 files would go to Documents, but Documents here is"),
+        "{out}"
+    );
+    let json = text(&fixture.plan(&[]));
+    assert!(
+        json.contains("\"held_by_folder\":[{\"folder\":\"Documents\",\"count\":2}]"),
+        "{json}"
+    );
+    assert!(fixture.root.join("report-1.pdf").is_file());
+}
+
+// A plan a proposal made has the proposal's groups. A file it did not place
+// is said to be not placed, not explained by its kind as if sweep's own
+// rule had left it.
+#[test]
+fn a_file_a_proposal_leaves_is_not_explained_by_its_kind() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("proposal-leaves");
+    let proposer = fixture.base.join("one-file");
+    std::fs::write(
+        &proposer,
+        "#!/bin/sh\nrequest=$(cat)\n\
+         digest=$(printf '%s' \"$request\" | sed -n 's/.*\"plan_digest\":\"\\([0-9a-f]*\\)\".*/\\1/p')\n\
+         printf '{\"schema_version\":1,\"plan_digest\":\"%s\",\"rest\":\"leave\",\"decisions\":[{\"item\":\"i-000000\",\"folder\":\"Papers\",\"mode\":\"allow_create\"}]}' \"$digest\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&proposer, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let shown = fixture.run(&[
+        fixture.root(),
+        "--plan",
+        "--proposer",
+        proposer.to_str().unwrap(),
+    ]);
+    assert!(shown.status.success(), "{}", both(&shown));
+    let out = text(&shown);
+    assert!(
+        out.contains("5 files were not placed by the proposal and were left where they are"),
+        "{out}"
+    );
+    assert!(!out.contains("would go to"), "{out}");
+    assert!(!out.contains("matched no group"), "{out}");
+}
+
+// A saved plan into a folder that takes no new files is refused with
+// nothing moved. Making the folder writable changes it, so the advice is to
+// plan again, and the fresh plan applies.
+#[test]
+fn a_saved_plan_into_a_read_only_folder_says_to_plan_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("read-only-saved");
+    let images = fixture.root.join("Images");
+    std::fs::create_dir(&images).unwrap();
+    std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let planned = fixture.plan(&[]);
+    let applied = fixture.apply(&planned);
+    std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !applied.status.success() || text(&applied).contains("permission_denied") {
+        assert_eq!(applied.status.code(), Some(2), "{}", both(&applied));
+        assert!(text(&applied).contains("\"code\":\"permission_denied\""));
+        let stderr = String::from_utf8_lossy(&applied.stderr);
+        assert!(stderr.contains("then plan and apply again"), "{stderr}");
+        assert!(fixture.names("Images").is_empty(), "something moved");
+        for i in 1..=3 {
+            assert!(fixture.root.join(format!("report-{i}.pdf")).is_file());
+        }
+    } else {
+        // Running as root: every folder takes files.
+        return;
+    }
+    let again = fixture.plan(&[]);
+    let applied = fixture.apply(&again);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Images").len(), 3);
+}
+
+// When no file can be placed, nothing reads the intent, and every part of it
+// is listed as unused rather than none.
+#[test]
+fn an_intent_nothing_could_read_lists_every_part_as_unused() {
+    let fixture = Fixture::new("intent-unread");
+    for i in 1..=3 {
+        std::fs::remove_file(fixture.root.join(format!("report-{i}.pdf"))).unwrap();
+        std::fs::remove_file(fixture.root.join(format!("picture-{i}.png"))).unwrap();
+    }
+    std::fs::write(fixture.root.join("passport scan.pdf"), "id").unwrap();
+    let out = fixture.plan(&["--intent", "pdfs into Papers, notes into Reading"]);
+    assert!(
+        text(&out).contains("\"unused_intent\":[\"pdfs into Papers\",\"notes into Reading\"]"),
+        "{}",
+        both(&out)
+    );
+    let shown = fixture.run(&[fixture.root(), "--plan", "--intent", "pdfs into Papers"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stderr)
+            .contains("this part of the intent chose no file and did nothing: pdfs into Papers"),
+        "{}",
+        both(&shown)
+    );
+    assert!(fixture.root.join("passport scan.pdf").is_file());
+}

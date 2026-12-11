@@ -171,6 +171,9 @@ pub struct Answer {
     /// Files the caller's intent chose a folder for, moved or not. Zero with
     /// an intent means the intent selected nothing here.
     pub intent_matched: usize,
+    /// The parts of the intent, as written, that chose no file here: a clause
+    /// that matches nothing, or one whose folder is not one plain name.
+    pub unused_intent: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -193,6 +196,8 @@ struct Topic {
     /// extension (`pdfs into Papers`) selects the files of that kind. A bare
     /// word does not: `tidy pdfs` must not make a folder for every PDF.
     by_kind: bool,
+    /// For an intent's topic, which clause of the intent asked for it.
+    clause: Option<usize>,
 }
 
 fn stem(word: &str) -> String {
@@ -343,12 +348,35 @@ fn intent_tokens(intent: &str) -> Vec<Token> {
 /// of its keywords a folder of its own: the existing folder of that name, or
 /// a new one. A clause that names a folder and no keyword asks for nothing.
 fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
+    intent_clauses(intent, folders).0
+}
+
+/// The intent's topics, and the text of each clause as written, by index.
+/// Every part of an intent, as written, for a report that none was used.
+pub fn intent_parts(intent: &str) -> Vec<String> {
+    intent_clauses(intent, &[]).1
+}
+
+fn intent_clauses(intent: &str, folders: &[String]) -> (Vec<Topic>, Vec<String>) {
     let tokens = intent_tokens(intent);
     let mut topics: Vec<Topic> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
     for clause in tokens.split(|token| *token == Token::Break) {
         if clause.is_empty() {
             continue;
         }
+        let index = texts.len();
+        texts.push(
+            clause
+                .iter()
+                .filter_map(|token| match token {
+                    Token::Word(word) => Some(word.clone()),
+                    Token::Quoted(text) => Some(format!("\"{text}\"")),
+                    Token::Break => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
         let lower = |token: &Token| match token {
             Token::Word(word) => word.to_lowercase(),
             _ => String::new(),
@@ -426,6 +454,7 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                     phrases,
                     source: Source::Intent,
                     by_kind: true,
+                    clause: Some(index),
                 });
             }
             None => {
@@ -440,6 +469,7 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             phrases: Vec::new(),
                             source: Source::Intent,
                             by_kind: false,
+                            clause: Some(index),
                         });
                     }
                 }
@@ -454,13 +484,14 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
                             phrases: vec![phrase],
                             source: Source::Intent,
                             by_kind: false,
+                            clause: Some(index),
                         });
                     }
                 }
             }
         }
     }
-    topics
+    (topics, texts)
 }
 
 fn topics(request: &Request) -> Vec<Topic> {
@@ -481,6 +512,7 @@ fn topics(request: &Request) -> Vec<Topic> {
                 phrases: vec![text.to_lowercase()],
                 source: Source::Preference,
                 by_kind: false,
+                clause: None,
             });
         }
     }
@@ -498,6 +530,7 @@ fn topics(request: &Request) -> Vec<Topic> {
                 phrases: Vec::new(),
                 source: Source::Folder,
                 by_kind: false,
+                clause: None,
             });
         }
     }
@@ -631,6 +664,7 @@ fn empty(request: &Request, note: &'static str, content_files_read: usize) -> An
         content_files_read,
         note: Some(note),
         intent_matched: 0,
+        unused_intent: Vec::new(),
     }
 }
 
@@ -672,6 +706,11 @@ pub fn propose(request: &Request) -> Answer {
     let mut changed = 0usize;
     let mut taken: HashSet<(String, String)> = HashSet::new();
     let mut intent_matched = 0usize;
+    let clause_texts = request
+        .intent
+        .map(|intent| intent_clauses(intent, request.existing_folders).1)
+        .unwrap_or_default();
+    let mut clause_used = vec![false; clause_texts.len()];
     for item in request.items {
         let chosen = if topics.is_empty() {
             None
@@ -684,6 +723,11 @@ pub fn propose(request: &Request) -> Answer {
         };
         if chosen.is_some_and(|topic| topic.source == Source::Intent) {
             intent_matched += 1;
+        }
+        if let Some(index) = chosen.and_then(|topic| topic.clause)
+            && let Some(used) = clause_used.get_mut(index)
+        {
+            *used = true;
         }
         let folder = match (chosen, &item.group) {
             (Some(topic), _) => &topic.folder,
@@ -748,6 +792,12 @@ pub fn propose(request: &Request) -> Answer {
             ),
         ]));
     }
+    let unused_intent: Vec<String> = clause_texts
+        .into_iter()
+        .zip(clause_used)
+        .filter(|(_, used)| !used)
+        .map(|(text, _)| text)
+        .collect();
     // The intent chose files and every one already has that place in the
     // plan. The decisions still go out, so the check can refuse one whose
     // name is taken there.
@@ -758,11 +808,13 @@ pub fn propose(request: &Request) -> Answer {
             content_files_read,
             note: Some("the intent asks for what sweep's own plan already does"),
             intent_matched,
+            unused_intent,
         };
     }
     if changed == 0 {
         return Answer {
             intent_matched,
+            unused_intent,
             ..empty(
                 request,
                 if topics.is_empty() {
@@ -780,6 +832,7 @@ pub fn propose(request: &Request) -> Answer {
         content_files_read,
         note: None,
         intent_matched,
+        unused_intent,
     }
 }
 
