@@ -44,16 +44,19 @@ const COPY_MISMATCH: &str = "cross-device copy size mismatch";
 // https://github.com/torvalds/linux/blob/v6.14/fs/sync.c (vfs_fsync_range)
 fn supported_directory_sync(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
+        Err(e) if directory_sync_unsupported(e.kind(), e.raw_os_error()) => Ok(()),
         other => other,
     }
+}
+
+/// Whether a failed folder sync means the filesystem has none. By kind, and
+/// on macOS also by number: Darwin sys/errno.h ENOTSUP (45) has no kind of
+/// its own in some Rust releases, as for the file flush below.
+fn directory_sync_unsupported(kind: io::ErrorKind, raw: Option<i32>) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || (cfg!(target_os = "macos") && raw == Some(45))
 }
 
 fn finish_copy(source_sync: io::Result<()>, mut outcome: MoveOutcome) -> MoveOutcome {
@@ -5979,6 +5982,17 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unsupported_directory_sync_is_known_by_its_number_whatever_its_kind() {
+        assert!(directory_sync_unsupported(
+            io::ErrorKind::Other,
+            Some(at::ENOTSUP)
+        ));
+        assert!(!directory_sync_unsupported(io::ErrorKind::Other, Some(5)));
+        assert!(!directory_sync_unsupported(io::ErrorKind::Other, None));
     }
 
     #[test]
