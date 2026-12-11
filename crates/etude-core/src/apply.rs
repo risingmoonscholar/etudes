@@ -268,6 +268,10 @@ pub enum ApplyError {
     /// A destination folder is a package or holds a project: one item, which
     /// takes no files. Found before anything moves.
     DestinationIsUnit(PathBuf),
+    /// A destination folder already there takes no new entry from this user
+    /// (no write or search permission, or a read-only volume). Found before
+    /// anything moves.
+    DestinationNotWritable(PathBuf),
     /// A folder was replaced or ceased to be a real directory after planning.
     DestinationDirectoryChanged(PathBuf),
     /// A destination folder of the plan is one folder with `other` on this
@@ -417,6 +421,11 @@ impl std::fmt::Display for ApplyError {
             ApplyError::DestinationBlocked(p) => write!(
                 f,
                 "a file holds the name of a destination folder: {}",
+                crate::redact::path(p)
+            ),
+            ApplyError::DestinationNotWritable(p) => write!(
+                f,
+                "sweep cannot add files to a destination folder: {}",
                 crate::redact::path(p)
             ),
             ApplyError::DestinationIsUnit(p) => write!(
@@ -2540,6 +2549,13 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
             Ok(found) if !found.is_dir() => {
                 return Err(ApplyError::DestinationBlocked(destination));
             }
+            // A folder already there that this user cannot add a file to
+            // (read-only, say mode 555, or on a read-only volume). Met only
+            // at its own group, it would stop the apply with earlier groups
+            // already moved.
+            Ok(_) if !can_add_entries(&destination) => {
+                return Err(ApplyError::DestinationNotWritable(destination));
+            }
             Ok(_) => {}
             Err(error) if is_absent(&error) => {}
             Err(error) => return Err(ApplyError::Io(error)),
@@ -2556,6 +2572,31 @@ fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyErro
         }
     }
     Ok(())
+}
+
+/// Whether this process may add an entry to the folder `dir`: write and
+/// search permission, asked of the kernel with access(2), which applies the
+/// mode bits, any ACL and a read-only mount (EROFS). See access(2) on Linux
+/// (man7.org/linux/man-pages/man2/access.2.html) and on macOS. An error
+/// other than a denial counts as yes: the move itself then reports it, as
+/// before this check.
+fn can_add_entries(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    // <unistd.h> on Linux and macOS: W_OK is 2 and X_OK is 1.
+    const W_OK_X_OK: i32 = 2 | 1;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    if unsafe { access(path.as_ptr(), W_OK_X_OK) } == 0 {
+        return true;
+    }
+    let error = io::Error::last_os_error();
+    !(error.kind() == io::ErrorKind::PermissionDenied
+        || error.kind() == io::ErrorKind::ReadOnlyFilesystem)
 }
 
 fn directory_identity(path: &Path) -> Option<(u64, u64)> {

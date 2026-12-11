@@ -4008,6 +4008,13 @@ fn refuse_apply(
                 "       Free some space or fix that folder, or set ETUDE_STATE_DIR to another one."
             );
         }
+        E::DestinationNotWritable(path) => eprintln!(
+            "sweep: cannot add files to the folder \"{}\" in {}: it is read-only for you, or on a read-only volume. Nothing was moved. Give yourself write access to it, then apply again.",
+            path.file_name()
+                .map(|name| shown_text(&name.to_string_lossy()))
+                .unwrap_or_default(),
+            path.parent().map(shown).unwrap_or_default(),
+        ),
         E::DestinationIsUnit(path) => eprintln!(
             "sweep: \"{}\" in {} is a package or a project folder, which sweep keeps as one item, so nothing moved. Use another folder name, or scan again for a plan that leaves it alone.",
             path.file_name()
@@ -4154,6 +4161,11 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         ),
         DestinationIsSynced(_) | CannotCompareNames(_) => {
             refusal(Code::UnsafeInput, Some(Subject::wait("input", None)))
+        }
+        // Found before the first move: nothing moved, and the same apply
+        // works once the folder takes files.
+        DestinationNotWritable(_) => {
+            refusal(Code::PermissionDenied, Some(Subject::wait("input", None)))
         }
         Io(error) if disk_full(error) => failure(
             Code::InsufficientSpace,
