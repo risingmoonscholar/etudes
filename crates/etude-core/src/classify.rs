@@ -57,22 +57,6 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("paystub", Category::Financial),
     ("mortgage", Category::Financial),
     ("brokerage", Category::Financial),
-    // Account recovery
-    ("recovery-codes", Category::Credential),
-    ("recovery_codes", Category::Credential),
-    ("recovery codes", Category::Credential),
-    ("recovery-code", Category::Credential),
-    ("recovery_code", Category::Credential),
-    ("recovery code", Category::Credential),
-    ("backup-codes", Category::Credential),
-    ("backup_codes", Category::Credential),
-    ("backup codes", Category::Credential),
-    ("recovery-key", Category::Credential),
-    ("recovery_key", Category::Credential),
-    ("recovery key", Category::Credential),
-    ("seed-phrase", Category::Credential),
-    ("seed_phrase", Category::Credential),
-    ("seed phrase", Category::Credential),
     // Legal
     ("divorce", Category::Legal),
     ("custody", Category::Legal),
@@ -80,6 +64,43 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("subpoena", Category::Legal),
     ("will_and_testament", Category::Legal),
 ];
+
+/// Account-recovery secrets, as two words: the second may follow the first
+/// with a space, `-`, `_`, `.` or nothing between, and may end in `s`. Each
+/// word must stand on its own, so `recovery-codec` is not `recovery code`
+/// and `disaster recovery plan` is nothing.
+const RECOVERY_PHRASES: &[(&str, &str)] = &[
+    ("recovery", "code"),
+    ("backup", "code"),
+    ("recovery", "key"),
+    ("seed", "phrase"),
+];
+
+/// Whether `lower` (a lowercase name) holds one of `RECOVERY_PHRASES` as
+/// words of its own.
+fn names_a_recovery_secret(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let letter = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+    RECOVERY_PHRASES.iter().any(|(first, second)| {
+        lower.match_indices(first).any(|(start, _)| {
+            if start > 0 && letter(start - 1) {
+                return false;
+            }
+            let mut at = start + first.len();
+            while matches!(bytes.get(at), Some(b' ' | b'-' | b'_' | b'.')) {
+                at += 1;
+            }
+            if !lower[at..].starts_with(second) {
+                return false;
+            }
+            at += second.len();
+            if bytes.get(at) == Some(&b's') {
+                at += 1;
+            }
+            !letter(at)
+        })
+    })
+}
 
 /// Extensions and exact names that are credentials regardless of context.
 const CREDENTIAL_EXTS: &[&str] = &["pem", "key", "p12", "pfx", "keychain", "kdbx", "jks", "asc"];
@@ -148,6 +169,9 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     }
     let stem = lower.rsplit_once('.').map(|(s, _)| s).unwrap_or(&lower);
     if CREDENTIAL_NAMES.iter().any(|n| stem == *n || lower == *n) {
+        return Some(Category::Credential);
+    }
+    if names_a_recovery_secret(&lower) {
         return Some(Category::Credential);
     }
 
@@ -348,6 +372,37 @@ mod tests {
             );
         }
         assert!(sensitive(&entry("disaster recovery plan.docx")).is_none());
+    }
+
+    #[test]
+    fn recovery_secrets_are_caught_as_words_however_they_are_joined() {
+        for name in [
+            "backup code.pdf",
+            "seedphrase.txt",
+            "Seed.Phrase.txt",
+            "recoverycodes.txt",
+            "my backup_code 2.png",
+            "recovery-keys.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        for name in [
+            "recovery-codec.txt",
+            "backup codebook.pdf",
+            "seedphrasebook-recovery.png",
+            "reseed phrasebook.txt",
+            "keyboard recovery keynote.key.txt",
+        ] {
+            assert_ne!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
     }
 
     #[test]
