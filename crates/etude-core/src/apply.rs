@@ -94,17 +94,22 @@ fn full_sync_or_fsync(
     fsync: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     match result {
-        // Darwin sys/errno.h: ENOTTY (25), for an unsupported control operation.
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) || e.raw_os_error() == Some(25) =>
-        {
-            fsync()
-        }
+        Err(e) if full_sync_unsupported(e.kind(), e.raw_os_error()) => fsync(),
         result => result,
     }
+}
+
+/// Whether a failed F_FULLFSYNC means the filesystem does not offer it.
+/// Darwin sys/errno.h: EINVAL (22), ENOTTY (25) for an unsupported control
+/// operation, and ENOTSUP (45). Matched by number as well as by kind: the
+/// kind std gives 45 differs between Rust releases, and where it is not
+/// `Unsupported` a copy to such a disk failed instead of falling back.
+#[cfg(target_os = "macos")]
+fn full_sync_unsupported(kind: io::ErrorKind, raw: Option<i32>) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || matches!(raw, Some(22 | 25 | 45))
 }
 
 /// A Finder tag arrived on the original while it was copied to another
@@ -5940,6 +5945,20 @@ mod tests {
         assert!(matches!(method, Ok(Method::Rename)), "{method:?}");
         assert!(!source.exists());
         assert_eq!(fs::read(dropbox.join("a.txt")).expect("moved"), b"payload");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unsupported_full_sync_is_known_by_its_number_whatever_its_kind() {
+        // Some Rust releases give ENOTSUP (45) no kind of its own.
+        for errno in [22, 25, at::ENOTSUP] {
+            assert!(
+                full_sync_unsupported(io::ErrorKind::Other, Some(errno)),
+                "{errno}"
+            );
+        }
+        assert!(!full_sync_unsupported(io::ErrorKind::Other, Some(5)));
+        assert!(!full_sync_unsupported(io::ErrorKind::Other, None));
     }
 
     #[cfg(target_os = "macos")]
