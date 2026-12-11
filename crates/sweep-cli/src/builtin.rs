@@ -352,6 +352,11 @@ fn intent_topics(intent: &str, folders: &[String]) -> Vec<Topic> {
 }
 
 /// The intent's topics, and the text of each clause as written, by index.
+/// Every part of an intent, as written, for a report that none was used.
+pub fn intent_parts(intent: &str) -> Vec<String> {
+    intent_clauses(intent, &[]).1
+}
+
 fn intent_clauses(intent: &str, folders: &[String]) -> (Vec<Topic>, Vec<String>) {
     let tokens = intent_tokens(intent);
     let mut topics: Vec<Topic> = Vec::new();

@@ -717,3 +717,61 @@ fn a_file_a_proposal_leaves_is_not_explained_by_its_kind() {
     assert!(!out.contains("would go to"), "{out}");
     assert!(!out.contains("matched no group"), "{out}");
 }
+
+// A saved plan into a folder that takes no new files is refused with
+// nothing moved. Making the folder writable changes it, so the advice is to
+// plan again, and the fresh plan applies.
+#[test]
+fn a_saved_plan_into_a_read_only_folder_says_to_plan_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new("read-only-saved");
+    let images = fixture.root.join("Images");
+    std::fs::create_dir(&images).unwrap();
+    std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let planned = fixture.plan(&[]);
+    let applied = fixture.apply(&planned);
+    std::fs::set_permissions(&images, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !applied.status.success() || text(&applied).contains("permission_denied") {
+        assert_eq!(applied.status.code(), Some(2), "{}", both(&applied));
+        assert!(text(&applied).contains("\"code\":\"permission_denied\""));
+        let stderr = String::from_utf8_lossy(&applied.stderr);
+        assert!(stderr.contains("then plan and apply again"), "{stderr}");
+        assert!(fixture.names("Images").is_empty(), "something moved");
+        for i in 1..=3 {
+            assert!(fixture.root.join(format!("report-{i}.pdf")).is_file());
+        }
+    } else {
+        // Running as root: every folder takes files.
+        return;
+    }
+    let again = fixture.plan(&[]);
+    let applied = fixture.apply(&again);
+    assert!(applied.status.success(), "{}", both(&applied));
+    assert_eq!(fixture.names("Images").len(), 3);
+}
+
+// When no file can be placed, nothing reads the intent, and every part of it
+// is listed as unused rather than none.
+#[test]
+fn an_intent_nothing_could_read_lists_every_part_as_unused() {
+    let fixture = Fixture::new("intent-unread");
+    for i in 1..=3 {
+        std::fs::remove_file(fixture.root.join(format!("report-{i}.pdf"))).unwrap();
+        std::fs::remove_file(fixture.root.join(format!("picture-{i}.png"))).unwrap();
+    }
+    std::fs::write(fixture.root.join("passport scan.pdf"), "id").unwrap();
+    let out = fixture.plan(&["--intent", "pdfs into Papers, notes into Reading"]);
+    assert!(
+        text(&out).contains("\"unused_intent\":[\"pdfs into Papers\",\"notes into Reading\"]"),
+        "{}",
+        both(&out)
+    );
+    let shown = fixture.run(&[fixture.root(), "--plan", "--intent", "pdfs into Papers"]);
+    assert!(
+        String::from_utf8_lossy(&shown.stderr)
+            .contains("this part of the intent chose no file and did nothing: pdfs into Papers"),
+        "{}",
+        both(&shown)
+    );
+    assert!(fixture.root.join("passport scan.pdf").is_file());
+}

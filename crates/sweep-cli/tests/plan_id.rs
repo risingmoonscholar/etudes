@@ -759,7 +759,7 @@ fn a_part_of_the_intent_that_chose_nothing_is_named_not_dropped() {
     let human = fixture.run(&[fixture.root(), "--plan", "--intent", intent]);
     assert!(
         text(&human.stderr).contains(
-            "this part of the intent matched no file here and did nothing: ptarmigan into Money"
+            "this part of the intent chose no file and did nothing: ptarmigan into Money"
         ),
         "{}",
         text(&human.stderr)

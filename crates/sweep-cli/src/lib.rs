@@ -2578,12 +2578,18 @@ fn run_builtin_proposer(
     intent: Option<&str>,
     scheme: &SchemeConfig,
 ) -> Result<BuiltIn, etude_core::proposal::Refusal> {
+    // Nothing ran, so no part of the intent chose a file: every part is
+    // listed as unused.
+    let unread = |note: &str| BuiltIn {
+        unused_intent: intent.map(builtin::intent_parts).unwrap_or_default(),
+        ..BuiltIn::unused(note)
+    };
     if bound.plan.adds_tags {
-        return Ok(BuiltIn::unused("a tags plan places no files"));
+        return Ok(unread("a tags plan places no files"));
     }
     let eligible = etude_core::proposal::eligible_items(bound);
     if eligible.is_empty() {
-        return Ok(BuiltIn::unused("no file here can be placed"));
+        return Ok(unread("no file here can be placed"));
     }
     let items: Vec<builtin::Item> = eligible
         .iter()
@@ -2810,7 +2816,7 @@ fn run_scan(path: &Path, args: &ParsedArgs) -> ExitCode {
                 if !args.has("--json") {
                     for part in &built.unused_intent {
                         eprintln!(
-                            "sweep: this part of the intent matched no file here and did nothing: {}",
+                            "sweep: this part of the intent chose no file and did nothing: {}",
                             etude_core::shown_text(part)
                         );
                     }
@@ -4051,7 +4057,7 @@ fn refuse_apply(
             );
         }
         E::DestinationNotWritable(path) => eprintln!(
-            "sweep: cannot add files to the folder \"{}\" in {}: it is read-only for you, or on a read-only volume. Nothing was moved. Give yourself write access to it, then apply again.",
+            "sweep: cannot add files to the folder \"{}\" in {}: it is read-only for you, or on a read-only volume. Nothing was moved. Give yourself write access to it, then plan and apply again: a saved plan is out of date once the folder changes.",
             path.file_name()
                 .map(|name| shown_text(&name.to_string_lossy()))
                 .unwrap_or_default(),
@@ -4204,8 +4210,8 @@ fn apply_exit_code(e: &etude_core::apply::ApplyError, moved: usize) -> ExitCode 
         DestinationIsSynced(_) | CannotCompareNames(_) => {
             refusal(Code::UnsafeInput, Some(Subject::wait("input", None)))
         }
-        // Found before the first move: nothing moved, and the same apply
-        // works once the folder takes files.
+        // Found before the first move: nothing moved. Once the folder takes
+        // files, a fresh plan applies; a saved one is out of date by then.
         DestinationNotWritable(_) => {
             refusal(Code::PermissionDenied, Some(Subject::wait("input", None)))
         }

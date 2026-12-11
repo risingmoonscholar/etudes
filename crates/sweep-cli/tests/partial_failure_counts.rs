@@ -241,6 +241,7 @@ fn a_read_only_destination_is_refused_before_anything_moves() {
         "{stdout}"
     );
     assert!(stderr.contains("Nothing was moved"), "{stderr}");
+    assert!(stderr.contains("then plan and apply again"), "{stderr}");
     for name in ["a.pdf", "b.pdf", "e.pdf"] {
         assert!(f.base.join("root").join(name).is_file(), "{name} moved");
     }
