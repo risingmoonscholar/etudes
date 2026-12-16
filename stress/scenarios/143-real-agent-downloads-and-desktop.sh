@@ -38,7 +38,8 @@
 #    folder stored decomposed, where the volume treats the two as one name.
 # 6. An intent that matches no file is refused and saves no plan. `pdfs into
 #    Papers` takes the PDFs though a file holds the name of the PNG group's
-#    folder; that group and a recovery-codes file stay, a file is not put
+#    folder; that group, a recovery-codes file and PDFs named tax-return-2024
+#    and birth-certificate stay, a file is not put
 #    inside an app whose name shares a word with it, and undo restores.
 # 7. stash pop by name returns a file whose name holds an accent, typed
 #    composed where the volume treats both forms as one name, and etudes
@@ -451,6 +452,8 @@ for i in 1 2 3; do
   printf 'png %d\n' "$i" >"$D/shot-$i.png"
 done
 printf 'codes\n' >"$D/github-recovery-codes.txt"
+printf 'record\n' >"$D/tax-return-2024.pdf"
+printf 'record\n' >"$D/birth-certificate.pdf"
 printf 'a file, not a folder\n' >"$D/Images"
 mkdir -p "$D/Fake Tool.app/Contents"; printf 'x\n' >"$D/tool.xyz"
 D=$(cd "$D" && pwd -P)
@@ -471,8 +474,8 @@ ID8=$(field "$W/plan8.json" 'r["details"]["plan_id"]')
 "$SWEEP" apply --plan-id "$ID8" --yes --json >"$W/apply8.json" 2>"$W/apply8.err"; code=$?
 assert_eq 0 "$code" "and the plan applies"
 assert_eq "['scan-1.pdf', 'scan-2.pdf', 'scan-3.pdf']" "$(names "$D/Papers")" "the PDFs are in the folder the intent named"
-assert_eq "['Fake Tool.app', 'Images', 'Papers', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png', 'tool.xyz']" "$(names "$D")" \
-  "the recovery codes and the blocked group stay where they were"
+assert_eq "['Fake Tool.app', 'Images', 'Papers', 'birth-certificate.pdf', 'github-recovery-codes.txt', 'shot-1.png', 'shot-2.png', 'shot-3.png', 'tax-return-2024.pdf', 'tool.xyz']" "$(names "$D")" \
+  "the recovery codes, the hyphenated tax and identity records and the blocked group stay where they were"
 assert_eq "['Contents']" "$(names "$D/Fake Tool.app")" "and no file is put inside the app that shares a word with its name"
 U8=$(field "$W/apply8.json" 'r["recovery"]["operation"]')
 "$ETUDES" undo "$U8" --json >"$W/undo8.json" 2>"$W/undo8.err"; code=$?

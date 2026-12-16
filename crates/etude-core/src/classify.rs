@@ -181,10 +181,19 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     // "tax_return" inside a DCF-shaped stem is not something a camera wrote.
     let camera_named = DCF_IMAGE_EXTS.contains(&e.ext.as_str()) && is_dcf_camera_stem(stem);
 
+    // People join the words of a name with `_`, `-`, a space or a dot, and
+    // the markers spell only one of those, so each marker is also tried
+    // against the name with every joiner made `_`: `tax-return-2024.pdf` and
+    // `drivers.license.png` are the same records as their `_` spellings.
+    let joined: String = lower
+        .chars()
+        .map(|c| if matches!(c, '-' | ' ' | '.') { '_' } else { c })
+        .collect();
+
     // Longest marker wins, so "tax_return" beats a stray substring match.
     SENSITIVE_MARKERS
         .iter()
-        .filter(|(m, _)| lower.contains(m))
+        .filter(|(m, _)| lower.contains(m) || joined.contains(m))
         .filter(|(m, _)| !(camera_named && m.chars().all(|c| c.is_ascii_digit())))
         .max_by_key(|(m, _)| m.len())
         .map(|(_, c)| *c)
@@ -355,6 +364,23 @@ mod tests {
             sensitive(&entry("recovery_codes.txt")),
             Some(Category::Credential)
         );
+    }
+
+    #[test]
+    fn word_markers_are_caught_however_the_words_are_joined() {
+        for (name, category) in [
+            ("tax-return-2024.pdf", Category::Tax),
+            ("Tax.Return.2024.pdf", Category::Tax),
+            ("birth-certificate.pdf", Category::Identity),
+            ("Birth Certificate.pdf", Category::Identity),
+            ("drivers-license.png", Category::Identity),
+            ("drivers license.png", Category::Identity),
+            ("bank-statement.pdf", Category::Financial),
+            ("lab-result.pdf", Category::Medical),
+            ("will-and-testament.docx", Category::Legal),
+        ] {
+            assert_eq!(sensitive(&entry(name)), Some(category), "{name}");
+        }
     }
 
     #[test]
