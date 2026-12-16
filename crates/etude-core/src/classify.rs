@@ -33,7 +33,11 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("social_security", Category::Identity),
     ("passport", Category::Identity),
     ("drivers_license", Category::Identity),
+    ("drivers_licence", Category::Identity),
+    ("driver_license", Category::Identity),
+    ("driver_licence", Category::Identity),
     ("driving_licence", Category::Identity),
+    ("driving_license", Category::Identity),
     ("birth_certificate", Category::Identity),
     ("national_insurance", Category::Identity),
     ("green_card", Category::Identity),
@@ -54,7 +58,9 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("bank statement", Category::Financial),
     ("account_statement", Category::Financial),
     ("payslip", Category::Financial),
+    ("pay_slip", Category::Financial),
     ("paystub", Category::Financial),
+    ("pay_stub", Category::Financial),
     ("mortgage", Category::Financial),
     ("brokerage", Category::Financial),
     // Legal
@@ -181,10 +187,37 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     // "tax_return" inside a DCF-shaped stem is not something a camera wrote.
     let camera_named = DCF_IMAGE_EXTS.contains(&e.ext.as_str()) && is_dcf_camera_stem(stem);
 
+    // People join the words of a name with `_`, `-`, a dash, a space or a
+    // dot, often more than one (`bank - statement`), or with nothing
+    // (`BankStatement`), and write `driver's`; the markers spell `_`. So each
+    // marker is also tried against the name with apostrophes dropped and
+    // every run of joiners made one `_`, and a marker of more than one word
+    // against the name with no joiners at all. A one-word marker is not tried
+    // that way: `Class Notes` run together holds `ssn`.
+    let mut joined = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        if matches!(c, '\'' | '\u{2019}') {
+            continue;
+        }
+        if matches!(c, '_' | '-' | ' ' | '.' | '\u{2013}' | '\u{2014}') {
+            if !joined.ends_with('_') {
+                joined.push('_');
+            }
+        } else {
+            joined.push(c);
+        }
+    }
+    let run_together: String = joined.chars().filter(|&c| c != '_').collect();
+    let names = |m: &str| {
+        lower.contains(m)
+            || joined.contains(m)
+            || (m.contains(['_', ' ']) && run_together.contains(&m.replace(['_', ' ', '-'], "")))
+    };
+
     // Longest marker wins, so "tax_return" beats a stray substring match.
     SENSITIVE_MARKERS
         .iter()
-        .filter(|(m, _)| lower.contains(m))
+        .filter(|(m, _)| names(m))
         .filter(|(m, _)| !(camera_named && m.chars().all(|c| c.is_ascii_digit())))
         .max_by_key(|(m, _)| m.len())
         .map(|(_, c)| *c)
@@ -355,6 +388,41 @@ mod tests {
             sensitive(&entry("recovery_codes.txt")),
             Some(Category::Credential)
         );
+    }
+
+    #[test]
+    fn word_markers_are_caught_however_the_words_are_joined() {
+        for (name, category) in [
+            ("tax-return-2024.pdf", Category::Tax),
+            ("Tax.Return.2024.pdf", Category::Tax),
+            ("birth-certificate.pdf", Category::Identity),
+            ("Birth Certificate.pdf", Category::Identity),
+            ("drivers-license.png", Category::Identity),
+            ("drivers license.png", Category::Identity),
+            ("bank-statement.pdf", Category::Financial),
+            ("lab-result.pdf", Category::Medical),
+            ("will-and-testament.docx", Category::Legal),
+            ("bank - statement.pdf", Category::Financial),
+            ("Tax  Return 2024.pdf", Category::Tax),
+            ("tax\u{2013}return-2024.pdf", Category::Tax),
+            ("drivers - license.png", Category::Identity),
+            ("Lab - Results.pdf", Category::Medical),
+            ("BankStatement_March.pdf", Category::Financial),
+            ("BirthCertificate.pdf", Category::Identity),
+            ("DriversLicense.png", Category::Identity),
+            ("driver's license.pdf", Category::Identity),
+            ("Driver License.jpg", Category::Identity),
+            ("drivers-licence.jpg", Category::Identity),
+            ("SocialSecurityCard.png", Category::Identity),
+            ("Pay Stub.pdf", Category::Financial),
+            ("pay-slip-march.pdf", Category::Financial),
+        ] {
+            assert_eq!(sensitive(&entry(name)), Some(category), "{name}");
+        }
+        // A one-word marker is not read across words run together.
+        for name in ["Class Notes.pdf", "Glass Notes.png", "news night.pdf"] {
+            assert!(sensitive(&entry(name)).is_none(), "{name}");
+        }
     }
 
     #[test]
