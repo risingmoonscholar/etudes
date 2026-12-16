@@ -42,7 +42,7 @@
         "command": "etudes unpack photos.zip",
         "output": [
           "  Extracted to photos/",
-          "  Take it back while it is unchanged: etudes undo 1796269327249157000-17314-0-c002daca20f784d8"
+          "  Take it back while it is unchanged: etudes undo 1796438143049176000-13603-0-5733efe20e38766c"
         ],
         "exit": 0
       },
@@ -57,30 +57,30 @@
         "command": "etudes pack desk",
         "output": [
           "pack: packed 3 files (1 folder) into <scratch>/work/desk.tar.gz",
-          "  take it back while it is unchanged: etudes undo 1796269327319900000-17322-0-9ee0c3093f740860"
+          "  take it back while it is unchanged: etudes undo 1796438143112382000-13610-0-53e5fa697a4c5a8c"
         ],
         "exit": 0
       },
       {
         "command": "etudes history",
         "output": [
-          "1796269327319900000-17322-0-9ee0c3093f740860  pack    completed        planned=0 moved=1 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
-          "1796269327278739000-17321-0-8a66d896d2753da0  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
-          "1796269327249157000-17314-0-c002daca20f784d8  unpack  completed        planned=0 moved=4 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)"
+          "1796438143112382000-13610-0-53e5fa697a4c5a8c  pack    completed        planned=0 moved=1 reversed=0  reversible  2026-12-05T02:35:43Z (0s ago)",
+          "1796438143074936000-13609-0-b7c4e5fdc75372ec  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-05T02:35:43Z (0s ago)",
+          "1796438143049176000-13603-0-5733efe20e38766c  unpack  completed        planned=0 moved=4 reversed=0  reversible  2026-12-05T02:35:43Z (0s ago)"
         ],
         "exit": 0
       },
       {
         "command": "etudes undo",
         "output": [
-          "etudes: undid pack 1796269327319900000-17322-0-9ee0c3093f740860: removed 1 file and 0 folders. What it was made from is untouched."
+          "etudes: undid pack 1796438143112382000-13610-0-53e5fa697a4c5a8c: removed 1 file and 0 folders. What it was made from is untouched."
         ],
         "exit": 0
       },
       {
-        "command": "etudes undo 1796269327249157000-17314-0-c002daca20f784d8",
+        "command": "etudes undo 1796438143049176000-13603-0-5733efe20e38766c",
         "output": [
-          "etudes: undid unpack 1796269327249157000-17314-0-c002daca20f784d8: removed 3 files and 1 folder. What it was made from is untouched."
+          "etudes: undid unpack 1796438143049176000-13603-0-5733efe20e38766c: removed 3 files and 1 folder. What it was made from is untouched."
         ],
         "exit": 0
       },
@@ -134,9 +134,9 @@
     ],
     "command": "etudes history",
     "output": [
-      "1796269327319900000-17322-0-9ee0c3093f740860  pack    reversed         planned=0 moved=0 reversed=1  not reversible  2026-12-03T03:42:07Z (0s ago)",
-      "1796269327278739000-17321-0-8a66d896d2753da0  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-03T03:42:07Z (0s ago)",
-      "1796269327249157000-17314-0-c002daca20f784d8  unpack  reversed         planned=0 moved=0 reversed=4  not reversible  2026-12-03T03:42:07Z (0s ago)"
+      "1796438143112382000-13610-0-53e5fa697a4c5a8c  pack    reversed         planned=0 moved=0 reversed=1  not reversible  2026-12-05T02:35:43Z (0s ago)",
+      "1796438143074936000-13609-0-b7c4e5fdc75372ec  stash   completed        planned=0 moved=3 reversed=0  reversible  2026-12-05T02:35:43Z (0s ago)",
+      "1796438143049176000-13603-0-5733efe20e38766c  unpack  reversed         planned=0 moved=0 reversed=4  not reversible  2026-12-05T02:35:43Z (0s ago)"
     ],
     "exit": 0
   },
@@ -157,9 +157,9 @@
   },
   "builds": {
     "after": {
-      "commit": "bb9c6ab",
-      "rev": "bb9c6ab12cfaff9216958a47ae9af75d9e39bf44",
-      "sha256": "b20ff4ec2dc66b44ef3fb86f0b0b67c984611241b5a141ddb2f4dbe0c0e3f55e"
+      "commit": "9fe2522",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "sha256": "a10fe639aa9c747c5a306410e1ba32e901b094466a750031481425fca7c523bc"
     }
   },
   "runs_note": "The commands ran on a fresh copy of one synthetic folder, downloads: a ZIP, photos.zip, holding 3 small image files in a folder; a folder, desk, with 3 small text files; and tools-list.jsonl, one MCP request asking for the list of tools. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."

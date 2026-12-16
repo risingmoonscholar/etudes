@@ -2,7 +2,7 @@
 Stashed 3 items.
 The selected folder is clear.
 
-  Operation id: 1796254487492544000-79890-0-6789420357adb6e4. Restore with: stash pop --id 1796254487492544000-79890-0-6789420357adb6e4
+  Operation id: 1796438126142702000-13243-0-53b90dc49ec23ef2. Restore with: stash pop --id 1796438126142702000-13243-0-53b90dc49ec23ef2
   No deadline.
   Reason: clearing the desk
   Expires in 7 days. After that, `stash gc` deletes what this stash holds.

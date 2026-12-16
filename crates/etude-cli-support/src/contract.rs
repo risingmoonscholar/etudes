@@ -154,7 +154,7 @@ pub fn declaration(
         (
             "schema_version",
             j::num(match tool {
-                Tool::Sweep => SCHEMA_VERSION + 18,
+                Tool::Sweep => SCHEMA_VERSION + 19,
                 Tool::Stash => 17,
                 Tool::Unpack => SCHEMA_VERSION + 9,
                 // Pack's own declaration states PACK_SCHEMA_VERSION.
@@ -593,7 +593,7 @@ pub fn declaration(
             ("builtin_inputs", j::str("only the plan's eligible items; their names; at most the first 4096 bytes of an eligible regular file whose extension is plain text, Markdown, code, JSON, CSV or a log and whose bytes hold no NUL, opened without following a link; the intent's words; the names of the root's visible folders; the saved preferences")),
             ("builtin_decisions", j::str("deterministic counting, no model, weights, training or saved state: 3 for each keyword in a file's name and 1 for each time a keyword is in its opening bytes, up to 5; a clause WORDS into FOLDER (also to, in, under, inside) sends matches to FOLDER; a bare keyword is the existing folder of that name or a new one; a saved name_contains rule is matched in the opening bytes too; an existing folder takes only a file the plan had no place for; an unmatched file keeps the plan's own folder")),
             ("builtin_folders", j::str("every folder name comes from the intent, an existing folder or a saved preference, never from a file's contents; require_existing for a folder that is there, allow_create otherwise")),
-            ("builtin_result", j::str("checked by the same rules as sweep propose; details.proposer: name builtin, used, moves, skipped, created_folders, placed_differently, content_files_read, content_bytes_per_file 4096, note; when it changes nothing or its proposal does not pass the check, used is false and the saved plan is sweep's own; the plan summary then says contents of some text files were read when any were")),
+            ("builtin_result", j::str("checked by the same rules as sweep propose; details.proposer: name builtin, used, moves, skipped, created_folders, placed_differently, content_files_read, content_bytes_per_file 4096, note; when it changes nothing, used is false and the saved plan is sweep's own; a proposal that does not pass the check refuses the run with that check's reason and saves nothing when --intent was given, and without --intent leaves used false with sweep's own plan saved; the plan summary then says contents of some text files were read when any were")),
             ("process", j::str("the executable is run directly, never through a shell, with the inherited environment and standard error; stdin and stdout are pipes")),
             ("request", j::str("one JSON object on stdin: schema_version 1, plan_digest, intent (string or null), existing_folders (visible direct folders of the root), items (the plan's eligible items: id, name, size, group), preferences (the saved rules in use); never file contents; at most 8 MiB")),
             ("response", j::str("a proposal on stdout, at most 1 MiB, checked by the same rules as sweep propose; the checked plan is what is saved")),

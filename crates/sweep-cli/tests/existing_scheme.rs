@@ -814,3 +814,37 @@ fn the_below_floor_line_reads_right_for_a_vowel_name_and_a_link() {
     assert_eq!(fixture.source_count("pdf"), 2, "{applied:?}");
     assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
 }
+
+// A saved route is the person's own destination, and still never a package or
+// a project folder: each is one item.
+#[test]
+fn a_saved_route_into_a_package_or_a_project_is_refused() {
+    for folder in ["ledger", "Reading.app"] {
+        let fixture = Fixture::new();
+        std::fs::create_dir(fixture.root.join("ledger")).unwrap();
+        std::fs::write(fixture.root.join("ledger/Cargo.toml"), "[package]\n").unwrap();
+        fixture.profile(&route("pdf", folder));
+        fixture.add_files("pdf", 3);
+        let output = fixture.run(&[
+            "apply",
+            fixture.root.to_str().unwrap(),
+            "--scheme",
+            "existing",
+            "--since",
+            "0",
+            "--yes",
+            "--json",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(2), "{folder}: {stderr}");
+        assert!(stderr.contains("one item"), "{folder}: {stderr}");
+        assert_eq!(fixture.source_count("pdf"), 3, "{folder}");
+        assert_eq!(
+            std::fs::read_dir(fixture.root.join("ledger"))
+                .unwrap()
+                .count(),
+            1
+        );
+        assert!(!fixture.root.join("Reading.app").exists());
+    }
+}

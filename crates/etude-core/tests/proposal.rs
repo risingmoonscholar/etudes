@@ -404,6 +404,62 @@ fn a_file_or_a_link_holding_the_folder_name_is_refused() {
     }
 }
 
+// Rule: a package or a project folder is one item. No decision files into
+// one that is there, and none makes a folder with a package's name.
+#[test]
+fn a_package_or_a_project_folder_is_never_a_destination() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let before = tree_listing(&fixture.root);
+    for folder in ["Northwind Deck.app", "proj"] {
+        let err = refused(&plan, &proposal_json(&plan, &move_to(&id, folder)));
+        assert!(
+            matches!(
+                err,
+                Refusal::DestinationExists(_) | Refusal::DestinationOutsideRoot(_)
+            ),
+            "{folder}: {err}"
+        );
+        assert!(err.to_string().contains("one item"), "{folder}: {err}");
+    }
+    for folder in ["New Tool.app", "Deck.key"] {
+        let decision = format!(r#"{{"item":"{id}","folder":"{folder}","mode":"allow_create"}}"#);
+        let err = refused(&plan, &proposal_json(&plan, &decision));
+        assert!(
+            matches!(err, Refusal::DestinationOutsideRoot(_)),
+            "{folder}: {err}"
+        );
+    }
+    assert_eq!(tree_listing(&fixture.root), before);
+}
+
+// Rule: a folder sweep cannot list may hold a project, so no proposal files
+// into it, and the refusal says it could not be listed, not that it is a
+// project folder.
+#[cfg(unix)]
+#[test]
+fn a_folder_that_cannot_be_listed_is_refused_for_that_reason() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let id = id_of(&plan, "report.pdf");
+    let reading = fixture.root.join("Reading");
+    let before = tree_listing(&fixture.root);
+    std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&reading).is_ok() {
+        // Running as root: every folder can be listed.
+        std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let err = refused(&plan, &proposal_json(&plan, &move_to(&id, "Reading")));
+    std::fs::set_permissions(&reading, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(err, Refusal::DestinationExists(_)), "{err}");
+    assert!(err.to_string().contains("cannot be listed"), "{err}");
+    assert!(!err.to_string().contains("project folder,"), "{err}");
+    assert_eq!(tree_listing(&fixture.root), before);
+}
+
 // Rule: a folder made after the export is not the folder the plan observed.
 #[test]
 fn a_folder_created_after_the_export_is_stale() {
@@ -988,4 +1044,250 @@ fn saved_preferences_come_before_built_in_groups_in_file_order() {
             .iter()
             .any(|g| g.signal == plan::Signal::Remembered { count: 2 })
     );
+}
+
+// Rule: one folder is spelled one way. Two spellings are one folder on a
+// volume that ignores case, and the apply would stop part way. Where case is
+// kept they are two folders, and the proposal stands.
+#[test]
+fn two_spellings_of_one_new_folder_are_refused_where_case_is_ignored() {
+    let fixture = Fixture::new();
+    let plan = fixture.exported();
+    let create = |name: &str, folder: &str| {
+        format!(
+            r#"{{"item":"{}","folder":"{folder}","mode":"allow_create"}}"#,
+            id_of(&plan, name)
+        )
+    };
+    let text = proposal_json(
+        &plan,
+        &format!(
+            "{},{}",
+            create("report.pdf", "Keep"),
+            create("notes.xyz", "keep")
+        ),
+    );
+    if !fixture.root.join("READING").exists() {
+        assert!(
+            proposal::propose(&plan, text.as_bytes()).is_ok(),
+            "two folders where case is kept"
+        );
+        return;
+    }
+    let why = refused(&plan, &text);
+    assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
+}
+
+// Rule: a folder already there is named as it is spelled.
+#[test]
+fn another_spelling_of_an_existing_folder_is_refused_where_case_is_ignored() {
+    let fixture = Fixture::new();
+    let folds = fixture.root.join("READING").exists();
+    let plan = fixture.exported();
+    let text = proposal_json(&plan, &move_to(&id_of(&plan, "report.pdf"), "reading"));
+    let why = refused(&plan, &text);
+    if folds {
+        assert!(matches!(why, Refusal::DestinationExists(_)), "{why:?}");
+        assert!(why.to_string().contains("Reading"), "{why}");
+    } else {
+        // Where case is kept, `reading` is its own name and no folder has it.
+        assert!(matches!(why, Refusal::FolderMissing(_)), "{why:?}");
+    }
+}
+
+// Rule: apply finds a folded folder name before its first move, not when it
+// reaches that group.
+#[test]
+fn apply_refuses_two_spellings_of_one_folder_before_it_moves_anything() {
+    let fixture = Fixture::new();
+    if !fixture.root.join("READING").exists() {
+        // Where case is kept the same plans are two folders each, and apply
+        // makes both: see `apply_keeps_two_spellings_apart_where_case_is_kept`.
+        return;
+    }
+    for second in ["new", "reading"] {
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hand_built = plan::build(&outcome);
+        let mut group = hand_built.groups[0].clone();
+        group.accepted = true;
+        let mut other = group.clone();
+        other.members = vec![group.members.pop().unwrap()];
+        group.name = "New".into();
+        other.name = second.into();
+        hand_built.groups = vec![group, other];
+        let before = tree_listing(&fixture.root);
+        let refused =
+            apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+                .unwrap_err();
+        assert!(
+            matches!(refused, ApplyError::DestinationSpelling(_)),
+            "{refused:?}"
+        );
+        assert!(
+            refused.to_string().contains("differ only by spelling"),
+            "{refused}"
+        );
+        assert_eq!(tree_listing(&fixture.root), before, "{second}");
+    }
+}
+
+// Rule: a later group whose folder name a file holds refuses the apply before
+// the first group moves.
+#[test]
+fn apply_refuses_a_later_folder_name_held_by_a_file_before_it_moves_anything() {
+    let fixture = Fixture::new();
+    let outcome = scan::scan(
+        &fixture.root,
+        &ScanConfig {
+            grace: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut hand_built = plan::build(&outcome);
+    let mut group = hand_built.groups[0].clone();
+    group.accepted = true;
+    let mut later = group.clone();
+    later.members = vec![group.members.pop().unwrap()];
+    group.name = "First".into();
+    later.name = "Later".into();
+    hand_built.groups = vec![group, later];
+    std::fs::write(fixture.root.join("Later"), b"a file, not a folder").unwrap();
+    let before = tree_listing(&fixture.root);
+    let refused = apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+        .unwrap_err();
+    assert!(
+        matches!(refused, ApplyError::DestinationBlocked(_)),
+        "{refused:?}"
+    );
+    assert_eq!(tree_listing(&fixture.root), before);
+    assert!(
+        !fixture.root.join("First").exists(),
+        "the first group moved"
+    );
+}
+
+// Rule: a package or a project folder is one item. Apply refuses a plan that
+// names one, before the first group moves, whoever built the plan.
+#[test]
+fn apply_refuses_a_package_or_a_project_folder_before_it_moves_anything() {
+    for unit in ["proj", "Northwind Deck.app", "New Tool.app"] {
+        let fixture = Fixture::new();
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let mut hand_built = plan::build(&outcome);
+        let mut group = hand_built.groups[0].clone();
+        group.accepted = true;
+        let mut later = group.clone();
+        later.members = vec![group.members.pop().unwrap()];
+        group.name = "First".into();
+        later.name = unit.into();
+        hand_built.groups = vec![group, later];
+        let before = tree_listing(&fixture.root);
+        let refused =
+            apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {})
+                .unwrap_err();
+        assert!(
+            matches!(refused, ApplyError::DestinationIsUnit(_)),
+            "{unit}: {refused:?}"
+        );
+        assert_eq!(tree_listing(&fixture.root), before, "{unit}");
+    }
+}
+
+// Rule: a saved preference that names a package or a project folder places
+// nothing: its files stay, with no group.
+#[test]
+fn a_plan_never_groups_files_into_a_package_or_a_project_folder() {
+    for unit in ["proj", "Northwind Deck.app", "New Tool.app"] {
+        let fixture = Fixture::new();
+        let outcome = scan::scan(
+            &fixture.root,
+            &ScanConfig {
+                grace: Some(Duration::from_secs(86_400)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rule = plan::MemoryRule {
+            extension: Some("pdf".into()),
+            name_contains: None,
+            folder: Some(unit.into()),
+        };
+        let free = plan::MemoryRule {
+            folder: Some("Kept Papers".into()),
+            ..rule.clone()
+        };
+        let placed = plan::build_remembered(&outcome, None, &[], &[free]);
+        assert!(
+            placed
+                .groups
+                .iter()
+                .any(|group| group.name == "Kept Papers"),
+            "the rule places a file when its folder is plain"
+        );
+        let built = plan::build_remembered(&outcome, None, &[], &[rule]);
+        assert!(
+            built.groups.iter().all(|group| group.name != unit),
+            "{unit}: {:?}",
+            built.groups
+        );
+        assert!(
+            built
+                .untouched
+                .iter()
+                .any(|(path, reason)| path.ends_with("report.pdf")
+                    && *reason == etude_core::Untouched::NoClearGroup),
+            "{unit}: {:?}",
+            built.untouched
+        );
+    }
+}
+
+// Rule: where case is kept, two names that differ by case are two folders, and
+// apply makes both.
+#[test]
+fn apply_keeps_two_spellings_apart_where_case_is_kept() {
+    let fixture = Fixture::new();
+    if fixture.root.join("READING").exists() {
+        return;
+    }
+    let outcome = scan::scan(
+        &fixture.root,
+        &ScanConfig {
+            grace: Some(Duration::from_secs(86_400)),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut hand_built = plan::build(&outcome);
+    let mut group = hand_built.groups[0].clone();
+    group.accepted = true;
+    let mut other = group.clone();
+    other.members = vec![group.members.pop().unwrap()];
+    let (kept, moved) = (group.members.len(), other.members.len());
+    group.name = "New".into();
+    other.name = "new".into();
+    hand_built.groups = vec![group, other];
+    apply::apply_with_structured_progress(&hand_built, "sweep", None, None, |_| {}).unwrap();
+    let count = |folder: &str| {
+        std::fs::read_dir(fixture.root.join(folder))
+            .unwrap()
+            .count()
+    };
+    assert_eq!(count("New"), kept);
+    assert_eq!(count("new"), moved);
 }

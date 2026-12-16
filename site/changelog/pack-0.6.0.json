@@ -87,9 +87,9 @@
   },
   "builds": {
     "after": {
-      "commit": "c482622",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "sha256": "7dc92eda932a9b1cb27d9d235f850c3547758ae83d3de3b890fae29fa4d58573"
+      "commit": "9fe2522",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "sha256": "0b75326df7b9a0b2c1c452abac097294c4b580796ab86f4705340333f461aaed"
     }
   },
   "runs_note": "The commands ran on a fresh copy of one synthetic folder, project: a small source folder with a .gitignore that leaves out target/, a built file under target/, and a .env file. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."

@@ -85,7 +85,9 @@ pub fn request(
     ])
 }
 
-/// The visible real folders directly under `root`, sorted. Metadata only.
+/// The visible real folders directly under `root` that can take a file,
+/// sorted. A package or a project folder is one item, not a place to file
+/// things, so it is not offered. Metadata and folder listings only.
 pub fn existing_folders(root: &Path) -> Vec<String> {
     let mut out: Vec<String> = std::fs::read_dir(root)
         .map(|entries| {
@@ -94,6 +96,7 @@ pub fn existing_folders(root: &Path) -> Vec<String> {
                 .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
                 .filter_map(|entry| entry.file_name().into_string().ok())
                 .filter(|name| !name.starts_with('.'))
+                .filter(|name| !etude_core::scan::is_whole_unit(&root.join(name)))
                 .collect()
         })
         .unwrap_or_default();

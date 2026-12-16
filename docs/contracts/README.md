@@ -135,7 +135,7 @@ The original immutable declarations remain under `history/v1/`; their byte
 digests are checked by the witness. Canonical pins in `v2/` retain the preceding version-2 declarations; `v3/`
 pins the preceding version-3 declarations. `v4/` pins version-4 declarations;
 `v5/` pins version-5 declarations of all three tools. Later directories pin each
-later declaration: `v22/sweep.json`, `v17/stash.json` and `v13/unpack.json` are the
+later declaration: `v23/sweep.json`, `v17/stash.json` and `v13/unpack.json` are the
 current pins. Pack's current pin is `v4/pack.json`.
 They fix all fields, types and declared semantics. The published `v1/*.json` fixture
 locations mirror each tool's current canonical envelope for existing documentation
@@ -720,6 +720,14 @@ Recovery accounts for the filesystem's timestamp precision and range using
 the original fingerprint and the released three-field `done` frame.
 The result envelope stays at version 4. The current fixtures are
 `v22/sweep.json` and `v17/stash.json`, with mirrors under `v1/`.
+
+**Declaration version 23 (sweep)** changes `proposer.builtin_result`. With
+`--intent`, a built-in proposal that does not pass sweep's check now refuses the
+run with that check's reason, and no plan is saved. Before, `used` was `false`
+and sweep's own plan was saved with status `done`. Without `--intent`, and when
+the proposer changes nothing, the behaviour is as before. `v23/sweep.json` pins
+this declaration; `v22/sweep.json` remains retained. The result envelope stays
+at version 4.
 
 **Declaration version 16 (stash), second part,** adds two things. First, a `stash` or
 `stash select` that exits 0 with a journal ends by purging expired `--ttl`

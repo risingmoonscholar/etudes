@@ -26,12 +26,12 @@
     },
     "after": {
       "ref": "HEAD",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "commit": "c482622",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "commit": "9fe2522",
       "tag": null,
       "build": "cargo build --release --locked -p unpack-cli",
       "version_output": "unpack 0.6.0",
-      "sha256": "c8b5ff7e6bef6acc9c5039539c0b52fa583fde29a864e6711d1b7192054632d7"
+      "sha256": "7a8a4303e799cddfcebe0433b65b2eb7e51ae90cf9f8edf55f72ee5faf1cefe2"
     }
   },
   "sides": {
@@ -77,13 +77,13 @@
           "command": "unpack photos.zip",
           "exit": 0,
           "log": "after-1.txt",
-          "sha256": "d40da0063c627e5170bd527657faa916af7052a12d8e757cc6f8d3aa31b38e44"
+          "sha256": "33ca4809d0272aca4cc292d5030f5f64e728a033e9ff7f51212842324b796281"
         },
         {
           "command": "unpack photos.zip --only 'photos/*.txt' --into notes-only",
           "exit": 0,
           "log": "after-2.txt",
-          "sha256": "cc5438667a9f43d134736f5a6bff394f502daea74169ff9b4712e69fce2eafb5"
+          "sha256": "807b5661f6b26465182809818ef17bbbcf4c8da9210e451863cccfe3d86c7919"
         }
       ],
       "result_files": [

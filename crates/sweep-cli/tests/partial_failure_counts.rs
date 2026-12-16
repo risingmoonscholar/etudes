@@ -33,18 +33,25 @@ impl Fixture {
             base,
             key: random.iter().map(|b| format!("{b:02x}")).collect(),
         };
-        for dir in ["root/First", "root/Second", "state", "home"] {
+        for dir in ["root/First", "root/Second", "root/inbox", "state", "home"] {
             fs::create_dir_all(f.base.join(dir)).unwrap();
         }
         fs::write(f.base.join("state/sweep-existing-profile.toml"), "schema_version = 1\n[[routes]]\nextension = \"pdf\"\nfolder = \"First\"\n[[routes]]\nextension = \"png\"\nfolder = \"Second\"\n").unwrap();
-        for name in ["a.pdf", "b.pdf", "e.pdf", "c.png", "d.png", "f.png"] {
+        for name in ["a.pdf", "b.pdf", "e.pdf"] {
             fs::write(f.base.join("root").join(name), format!("payload {name}")).unwrap();
         }
-        fs::set_permissions(
-            f.base.join("root/Second"),
-            fs::Permissions::from_mode(0o555),
-        )
-        .unwrap();
+        // The PNGs sit in a folder that will not give them up: a move out of
+        // it fails part way, after the PDFs moved. (A read-only destination
+        // is refused before anything moves, so it cannot stop an apply part
+        // way any more.)
+        for name in ["c.png", "d.png", "f.png"] {
+            fs::write(
+                f.base.join("root/inbox").join(name),
+                format!("payload {name}"),
+            )
+            .unwrap();
+        }
+        fs::set_permissions(f.base.join("root/inbox"), fs::Permissions::from_mode(0o555)).unwrap();
         f
     }
     fn run(&self, args: &[&str], json: bool) -> Output {
@@ -64,7 +71,7 @@ impl Fixture {
 impl Drop for Fixture {
     fn drop(&mut self) {
         let _ = fs::set_permissions(
-            self.base.join("root/Second"),
+            self.base.join("root/inbox"),
             fs::Permissions::from_mode(0o755),
         );
         let _ = fs::remove_dir_all(&self.base);
@@ -73,7 +80,9 @@ impl Drop for Fixture {
 fn verify(json: bool) {
     let f = Fixture::new();
     let out = f.run(
-        &["apply", "--yes", "--scheme", "existing", "--since", "0"],
+        &[
+            "apply", "--yes", "--scheme", "existing", "--since", "0", "--depth", "2",
+        ],
         json,
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -94,7 +103,7 @@ fn verify(json: bool) {
     }
     for name in ["c.png", "d.png", "f.png"] {
         assert_eq!(
-            fs::read(f.base.join("root").join(name)).unwrap(),
+            fs::read(f.base.join("root/inbox").join(name)).unwrap(),
             format!("payload {name}").as_bytes()
         );
         assert!(!f.base.join("root/Second").join(name).exists());
@@ -109,9 +118,15 @@ fn verify(json: bool) {
         "undo: {undo_text}\n{}",
         String::from_utf8_lossy(&undo.stderr)
     );
-    for name in ["a.pdf", "b.pdf", "e.pdf", "c.png", "d.png", "f.png"] {
+    for name in ["a.pdf", "b.pdf", "e.pdf"] {
         assert_eq!(
             fs::read(f.base.join("root").join(name)).unwrap(),
+            format!("payload {name}").as_bytes()
+        );
+    }
+    for name in ["c.png", "d.png", "f.png"] {
+        assert_eq!(
+            fs::read(f.base.join("root/inbox").join(name)).unwrap(),
             format!("payload {name}").as_bytes()
         );
     }
@@ -150,7 +165,9 @@ fn a_stopped_apply_names_the_folder_it_created_and_undo_removes_it() {
     let f = Fixture::new();
     fs::remove_dir(f.base.join("root/First")).unwrap();
     let out = f.run(
-        &["apply", "--yes", "--scheme", "existing", "--since", "0"],
+        &[
+            "apply", "--yes", "--scheme", "existing", "--since", "0", "--depth", "2",
+        ],
         false,
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
@@ -175,9 +192,15 @@ fn a_stopped_apply_names_the_folder_it_created_and_undo_removes_it() {
         "{}",
         String::from_utf8_lossy(&undo.stderr)
     );
-    for name in ["a.pdf", "b.pdf", "e.pdf", "c.png", "d.png", "f.png"] {
+    for name in ["a.pdf", "b.pdf", "e.pdf"] {
         assert_eq!(
             fs::read(f.base.join("root").join(name)).unwrap(),
+            format!("payload {name}").as_bytes()
+        );
+    }
+    for name in ["c.png", "d.png", "f.png"] {
+        assert_eq!(
+            fs::read(f.base.join("root/inbox").join(name)).unwrap(),
             format!("payload {name}").as_bytes()
         );
     }
@@ -185,4 +208,51 @@ fn a_stopped_apply_names_the_folder_it_created_and_undo_removes_it() {
         !f.base.join("root/First").exists(),
         "undo left the folder the stopped apply created"
     );
+}
+
+/// A destination folder already there that takes no new file is refused
+/// before anything moves, so the apply never stops part way on it.
+#[test]
+fn a_read_only_destination_is_refused_before_anything_moves() {
+    let f = Fixture::new();
+    fs::set_permissions(
+        f.base.join("root/Second"),
+        fs::Permissions::from_mode(0o555),
+    )
+    .unwrap();
+    let out = f.run(
+        &[
+            "apply", "--yes", "--scheme", "existing", "--since", "0", "--depth", "2",
+        ],
+        true,
+    );
+    let _ = fs::set_permissions(
+        f.base.join("root/Second"),
+        fs::Permissions::from_mode(0o755),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if unsafe_is_root() {
+        return;
+    }
+    assert_eq!(out.status.code(), Some(2), "{stdout}\n{stderr}");
+    assert!(
+        stdout.contains("\"code\":\"permission_denied\""),
+        "{stdout}"
+    );
+    assert!(stderr.contains("Nothing was moved"), "{stderr}");
+    assert!(stderr.contains("then plan and apply again"), "{stderr}");
+    for name in ["a.pdf", "b.pdf", "e.pdf"] {
+        assert!(f.base.join("root").join(name).is_file(), "{name} moved");
+    }
+    assert_eq!(fs::read_dir(f.base.join("root/First")).unwrap().count(), 0);
+}
+
+/// Root may write to any folder, so the refusal cannot be shown as root.
+fn unsafe_is_root() -> bool {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+    }
+    // SAFETY: geteuid takes no arguments and cannot fail.
+    unsafe { geteuid() == 0 }
 }

@@ -70,7 +70,8 @@ A folder left with nothing in it because .gitignore or --exclude took all of
 its contents is left out too; a folder that is empty in SOURCE is kept.
 
 The new archive is recorded, encrypted, so `etudes undo` can take it back: it
-removes the archive only while its SHA-256 and identity are unchanged.
+removes the archive only while its device, inode, size, modified second and
+SHA-256 are unchanged.
 --no-journal keeps no record.";
 
 macro_rules! println {

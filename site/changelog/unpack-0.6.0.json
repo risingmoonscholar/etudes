@@ -67,7 +67,7 @@
         "output": [
           "  Extracted to photos/",
           "  5 entries",
-          "  Take it back while it is unchanged: etudes undo 1796254480222428000-79776-0-ace442d66e374224"
+          "  Take it back while it is unchanged: etudes undo 1796438133217259000-13328-0-27f9f23dc88038f0"
         ],
         "exit": 0
       },
@@ -121,9 +121,9 @@
       "sha256": "f3e8f24e3c975f3279678809c6ea0aad35138007fc15da17fc81d4387fcde150"
     },
     "after": {
-      "commit": "c482622",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "sha256": "c8b5ff7e6bef6acc9c5039539c0b52fa583fde29a864e6711d1b7192054632d7"
+      "commit": "9fe2522",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "sha256": "7a8a4303e799cddfcebe0433b65b2eb7e51ae90cf9f8edf55f72ee5faf1cefe2"
     }
   },
   "runs_note": "Each ran the same commands on a fresh copy of one synthetic archive, photos.zip: a ZIP holding one folder, photos, with 3 small image files and a text file. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."

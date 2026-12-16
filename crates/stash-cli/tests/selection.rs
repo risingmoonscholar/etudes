@@ -411,6 +411,15 @@ fn case_and_unicode_aliases_refuse_overlaps_without_changing_stored_names() {
     let source = f.file("CaseFolder/CAFÉ.txt", b"synthetic case");
     let folder_alias = f.root.join("casefolder");
     let child_alias = f.root.join("casefolder/cafe\u{301}.txt");
+    if !folder_alias.exists() {
+        // A volume that keeps case: the other spelling names nothing, so
+        // there is no alias to overlap.
+        let output = f.select(&[&folder_alias]);
+        assert_ne!(output.status.code(), Some(0));
+        assert!(source.exists());
+        f.holding_empty();
+        return;
+    }
     let output = f.select(&[&folder_alias, &child_alias]);
     assert_eq!(output.status.code(), Some(2));
     f.holding_empty();

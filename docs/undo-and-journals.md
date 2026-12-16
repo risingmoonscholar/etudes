@@ -11,6 +11,12 @@ file name, it changes nothing, and it never creates a key.
 `etudes history --tool unpack` shows one tool, and `--json` gives the same
 rows to a program.
 
+The state `completed` means every item in the record was moved or made. It
+does not mean nothing was left behind. A record holds only the items the run
+chose to move, so a stash that left a locked file or a project folder in place
+is `completed` too. The result of the run itself says what it left: for stash,
+`clear` is false and the counts say why.
+
 `etudes undo ID` reverses the operation with that id. `etudes undo` with no id
 reverses the newest operation of any tool that can still be reversed. If a
 newer record cannot be read, it stops and asks you to name an id.
@@ -191,9 +197,13 @@ and [v6.13](https://github.com/torvalds/linux/blob/v6.13/fs/inode.c#L2755-L2805)
 
 Undo deletes only what it can show is unchanged. When unpack or pack
 publishes, it records each file it made: the device, the inode, the size, the
-modified time and the SHA-256 of the whole file. Undo then checks every
-recorded item that is still there:
+modified time and the SHA-256 of the whole file. For each folder it made, it
+records the device and the inode. Undo then checks every recorded item that is
+still there:
 
+- A file matches only when its device, inode, size, modified second and
+  SHA-256 all match the record. A file whose bytes are the same but whose
+  modified time changed, for example after `touch`, does not match.
 - If a file was edited or replaced, or if a file that the tool did not make is
   in the extracted folder, undo removes nothing. It exits 3 with the reason
   `output_changed`, and it names up to five such paths.

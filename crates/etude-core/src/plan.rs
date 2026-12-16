@@ -209,6 +209,13 @@ pub struct Plan {
     /// The recent files would form a group if the window were ignored, so
     /// waiting can change the answer. Decided while planning; never stored.
     pub recent_would_group: bool,
+    /// Files a group would have taken, left out because the group's folder
+    /// here takes no files: by file, with that folder's name. Each is also in
+    /// `untouched` with no group. Decided while planning; never stored.
+    pub held_for_folder: Vec<(PathBuf, String)>,
+    /// Files a saved `skip` rule kept where they are. Each is also in
+    /// `untouched` with no group. Decided while planning; never stored.
+    pub kept_by_rule: Vec<PathBuf>,
     /// Entries refused by policy. See `ScanOutcome::skipped_system`.
     pub skipped_system: usize,
     /// Directories not entered because they hold a project marker.
@@ -292,6 +299,8 @@ impl Plan {
             locked_system: 0,
             locked_fat: 0,
             recent_would_group: false,
+            held_for_folder: Vec::new(),
+            kept_by_rule: Vec::new(),
             skipped_system: 0,
             skipped_project: 0,
             skipped_in_flight: 0,
@@ -330,6 +339,8 @@ impl Plan {
             locked_system: scan.locked_system,
             locked_fat: scan.locked_fat,
             recent_would_group: false,
+            held_for_folder: Vec::new(),
+            kept_by_rule: Vec::new(),
             skipped_system: scan.skipped_system,
             skipped_project: scan.skipped_project,
             skipped_in_flight: scan.skipped_in_flight,
@@ -437,10 +448,25 @@ impl Plan {
     /// They stay only because sweep would have had to make the folder and
     /// there were fewer than three of them: a folder of that name already
     /// here takes any number.
+    ///
+    /// Empty for a plan a proposal made: its groups are the proposal's, and
+    /// a file it left alone was left by the proposal, not by the floor.
     pub fn below_floor(&self) -> Vec<(&'static str, usize)> {
+        if self.is_proposed() {
+            return Vec::new();
+        }
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        // A file a folder or a saved skip rule kept has that reason instead.
+        let held: std::collections::HashSet<PathBuf> = self
+            .still_held()
+            .iter()
+            .map(|(path, _)| commit(path))
+            .chain(self.kept_by_rule.iter().map(|path| commit(path)))
+            .collect();
         let mut by_family: BTreeMap<&'static str, usize> = BTreeMap::new();
         for (path, reason) in &self.untouched {
             if *reason == Untouched::NoClearGroup
+                && !held.contains(&commit(path))
                 && let Some(family) = path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -450,6 +476,44 @@ impl Plan {
             }
         }
         by_family.into_iter().collect()
+    }
+
+    /// Whether a proposal made this plan's groups.
+    pub fn is_proposed(&self) -> bool {
+        self.groups
+            .iter()
+            .any(|group| matches!(group.signal, Signal::Proposed { .. }))
+    }
+
+    /// Files a group would have taken, by the folder that takes no files
+    /// here: a package or a project folder.
+    pub fn held_by_folder(&self) -> Vec<(&str, usize)> {
+        let mut by_folder: BTreeMap<&str, usize> = BTreeMap::new();
+        for (_, folder) in self.still_held() {
+            *by_folder.entry(folder).or_default() += 1;
+        }
+        by_folder.into_iter().collect()
+    }
+
+    /// The `held_for_folder` entries whose file is still left alone with no
+    /// group. A proposal made from this plan may since have placed one, and
+    /// a file that moves is not one that stays.
+    fn still_held(&self) -> Vec<(&std::path::Path, &str)> {
+        if self.held_for_folder.is_empty() {
+            return Vec::new();
+        }
+        let commit = crate::scan::TreeSnapshot::path_commitment;
+        let left: std::collections::HashSet<PathBuf> = self
+            .untouched
+            .iter()
+            .filter(|(_, reason)| *reason == Untouched::NoClearGroup)
+            .map(|(path, _)| commit(path))
+            .collect();
+        self.held_for_folder
+            .iter()
+            .filter(|(path, _)| left.contains(&commit(path)))
+            .map(|(path, folder)| (path.as_path(), folder.as_str()))
+            .collect()
     }
 
     /// Files already directly inside the folder their group moves files into.
@@ -630,11 +694,10 @@ impl Plan {
                         let mut by_ext: BTreeMap<String, usize> = BTreeMap::new();
                         for (p, u) in &self.untouched {
                             if *u == Untouched::NoClearGroup
-                                && let Some(e) = p.extension()
+                                && let Some(e) = p.extension().and_then(|e| e.to_str())
+                                && classify::plausible_extension(e)
                             {
-                                *by_ext
-                                    .entry(e.to_string_lossy().to_ascii_lowercase())
-                                    .or_default() += 1;
+                                *by_ext.entry(e.to_ascii_lowercase()).or_default() += 1;
                             }
                         }
                         let pairs: Vec<(String, String)> =
@@ -658,6 +721,14 @@ impl Plan {
                     ("in_place_paths", in_place),
                     ("no_clear_group", j::num(self.no_clear_group())),
                     ("no_clear_group_paths", no_group),
+                    // Why some of those files stayed: their group's folder
+                    // here is a package or a project folder.
+                    (
+                        "held_by_folder",
+                        j::arr(self.held_by_folder().into_iter().map(|(folder, n)| {
+                            j::obj(&[("folder", j::str(folder)), ("count", j::num(n))])
+                        })),
+                    ),
                 ]),
             ),
             (
@@ -705,6 +776,127 @@ fn folder_observed(scan: &ScanOutcome, name: &str) -> bool {
         .entries
         .iter()
         .any(|entry| entry.path == committed && entry.identity.kind == 2)
+}
+
+/// The name of the entry directly under `root` that the filesystem opens for
+/// `name`, when that entry is spelled differently. A volume that ignores case
+/// or Unicode composition (the macOS default) opens `images` for `Images`, so
+/// the two are one folder. `None` when nothing answers to `name`, or an entry
+/// is spelled exactly so. The filesystem is asked, so a case-sensitive volume
+/// keeps the two apart. A root that cannot be listed is an error, never "no
+/// other spelling": the caller cannot rule a clash out.
+pub(crate) fn other_spelling(
+    root: &std::path::Path,
+    name: &str,
+) -> std::io::Result<Option<String>> {
+    use std::os::unix::fs::MetadataExt;
+    let found = match std::fs::symlink_metadata(root.join(name)) {
+        Ok(found) => found,
+        Err(error) if crate::apply::is_absent(&error) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut other = None;
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let spelled = entry.file_name();
+        if spelled == name {
+            return Ok(None);
+        }
+        if other.is_none() {
+            match std::fs::symlink_metadata(entry.path()) {
+                Ok(m) if m.dev() == found.dev() && m.ino() == found.ino() => {
+                    other = spelled.into_string().ok();
+                }
+                Ok(_) => {}
+                // Gone since it was listed: it is not what `name` opened.
+                Err(error) if crate::apply::is_absent(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(other)
+}
+
+/// The spelling of the folder directly under `root` that the filesystem opens
+/// for `name`, when it is spelled differently there: `images` for `Images`
+/// where case is ignored, or a decomposed `Café` for a composed one. A caller
+/// that chose `name` itself takes this spelling, so no one has to type a name
+/// in a form their keyboard does not produce. `None` when nothing differs or
+/// the root cannot be listed.
+pub fn folder_spelled_on_disk(root: &std::path::Path, name: &str) -> Option<String> {
+    other_spelling(root, name)
+        .ok()
+        .flatten()
+        .filter(|other| root.join(other).is_dir())
+}
+
+/// Whether the folder `root` ignores letter case in the names it holds, found
+/// without writing: one entry already there is looked up under its name with
+/// the ASCII case flipped. The same file answering means case is ignored;
+/// nothing, or another file, means it is kept. `None` when no entry has an
+/// ASCII letter to flip or the folder cannot be read; callers then take the
+/// two names for one, which is what a volume that ignores case does.
+pub(crate) fn root_ignores_case(root: &std::path::Path) -> Option<bool> {
+    use std::os::unix::fs::MetadataExt;
+    for entry in std::fs::read_dir(root).ok()?.flatten() {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        let flipped: String = name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_lowercase() {
+                    c.to_ascii_uppercase()
+                } else {
+                    c.to_ascii_lowercase()
+                }
+            })
+            .collect();
+        if flipped == name {
+            continue;
+        }
+        let Ok(here) = std::fs::symlink_metadata(root.join(&name)) else {
+            continue;
+        };
+        return match std::fs::symlink_metadata(root.join(&flipped)) {
+            Ok(there) => Some(there.dev() == here.dev() && there.ino() == here.ino()),
+            Err(error) if crate::apply::is_absent(&error) => Some(false),
+            Err(_) => None,
+        };
+    }
+    None
+}
+
+/// The spelling a group's folder takes: that of the folder already there, as
+/// the scan observed it, or `name` as given. A root that cannot be listed
+/// keeps `name`; apply asks again before it moves anything and refuses then.
+fn folder_spelling(scan: &ScanOutcome, name: &str) -> String {
+    if !folder_observed(scan, name)
+        && let Ok(Some(other)) = other_spelling(&scan.root, name)
+        && folder_observed(scan, &other)
+    {
+        return other;
+    }
+    name.to_owned()
+}
+
+/// Whether two folder names are one folder under a root that ignores case
+/// (`ignores_case`), or the same name where case is kept.
+fn same_folder_name(a: &str, b: &str, ignores_case: bool) -> bool {
+    a == b || (ignores_case && a.to_lowercase() == b.to_lowercase())
+}
+
+/// Whether a group folder `name` under `root` is one item that takes no
+/// files: a package by its name, or a folder already there that is a package
+/// or is seen to hold a project. A name nothing holds yet is asked only about
+/// its spelling, and a folder that cannot be listed is not counted.
+pub fn is_unit_destination(root: &std::path::Path, name: &str) -> bool {
+    if crate::scan::is_package_name(name) {
+        return true;
+    }
+    let path = root.join(name);
+    std::fs::symlink_metadata(&path).is_ok_and(|found| found.is_dir())
+        && crate::scan::is_known_unit(&path)
 }
 
 /// Settle one group whose folder is `name`. When that folder is already here,
@@ -917,6 +1109,15 @@ fn validate_maps_impl(
                  there would fold them into a built-in group's count"
             ));
         }
+        // A package is one item, whatever its name is given to: nothing is
+        // filed inside `Tool.app` or `Deck.key`, and no folder is made with
+        // such a name.
+        if crate::scan::is_package_name(folder) {
+            return Err(format!(
+                "--map: {folder_shown} is the name of a package, which is one item; \
+                 files are not put inside it"
+            ));
+        }
         // Two extensions may not name the same folder: --only NAME targets
         // one group, and two groups wearing one name defeats it.
         if out
@@ -946,23 +1147,31 @@ fn validate_maps_impl(
             });
             continue;
         };
-        if let Ok(rd) = std::fs::read_dir(root) {
-            for e in rd.flatten() {
-                let existing = e.file_name().to_string_lossy().into_owned();
-                if existing != *folder
-                    && existing.to_lowercase() == folder.to_lowercase()
-                    && e.path().is_dir()
-                {
-                    let existing_shown = crate::shown_text(&existing);
-                    return Err(format!(
-                        "--map: {folder_shown} differs from the existing folder {existing_shown} \
-                         only by spelling; use the existing name"
-                    ));
-                }
+        match other_spelling(root, folder) {
+            Ok(Some(existing)) if root.join(&existing).is_dir() => {
+                let existing_shown = crate::shown_text(&existing);
+                return Err(format!(
+                    "--map: {folder_shown} differs from the existing folder {existing_shown} \
+                     only by spelling; use the existing name"
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => {
+                return Err(format!(
+                    "--map: cannot list the folder to check the name {folder_shown}: {error}"
+                ));
             }
         }
         let dest = root.join(folder);
         let created = match std::fs::symlink_metadata(&dest) {
+            // A folder that is a package or holds a project is one item. A
+            // file routed into it would become part of that item.
+            Ok(m) if m.is_dir() && crate::scan::is_known_unit(&dest) => {
+                return Err(format!(
+                    "--map: {folder_shown} is a package or a project folder here, which \
+                     sweep keeps as one item; files are not put inside it"
+                ));
+            }
             Ok(m) if m.is_dir() => false,
             Ok(_) => {
                 return Err(format!(
@@ -1265,7 +1474,9 @@ fn group_entries(
 
     // Saved preferences: after every refusal above, before any built-in
     // group. Regular files only; a package or folder is never matched.
+    let ignores_case = root_ignores_case(&scan.root).unwrap_or(true);
     let mut remembered: Vec<Group> = Vec::new();
+    let mut kept_by_rule: Vec<PathBuf> = Vec::new();
     if !memory.is_empty() {
         for e in remaining.iter().filter(|e| !e.is_dir) {
             if claimed.contains(&e.path) {
@@ -1277,15 +1488,20 @@ fn group_entries(
             claimed.push(e.path.clone());
             let Some(folder) = &rule.folder else {
                 untouched.push((e.path.clone(), Untouched::NoClearGroup));
+                kept_by_rule.push(e.path.clone());
                 continue;
             };
+            let folder = &folder_spelling(scan, folder);
             if folder_observed(scan, folder)
                 && e.path.parent() == Some(scan.root.join(folder).as_path())
             {
                 untouched.push((e.path.clone(), Untouched::AlreadyInDestination));
                 continue;
             }
-            match remembered.iter_mut().find(|group| &group.name == folder) {
+            match remembered
+                .iter_mut()
+                .find(|group| same_folder_name(&group.name, folder, ignores_case))
+            {
                 Some(group) => group.members.push(e.path.clone()),
                 None => remembered.push(Group {
                     name: folder.clone(),
@@ -1308,9 +1524,10 @@ fn group_entries(
         .copied()
         .filter(|e| classify::is_screenshot(e) && !claimed.contains(&e.path))
         .collect();
-    if let Some(shots) = settle(scan, "Screenshots", shots, &mut claimed, &mut untouched) {
+    let name = folder_spelling(scan, "Screenshots");
+    if let Some(shots) = settle(scan, &name, shots, &mut claimed, &mut untouched) {
         groups.push(Group {
-            name: "Screenshots".to_string(),
+            name,
             signal: Signal::Screenshot,
             members: shots.iter().map(|e| e.path.clone()).collect(),
             accepted: false,
@@ -1348,6 +1565,7 @@ fn group_entries(
         Some(r) => format!("Photos, {r}"),
         None => "Photos".to_string(),
     };
+    let name = folder_spelling(scan, &name);
     if !cams.is_empty()
         && let Some(cams) = settle(scan, &name, cams, &mut claimed, &mut untouched)
     {
@@ -1364,9 +1582,10 @@ fn group_entries(
         .copied()
         .filter(|e| classify::is_installer(e) && !claimed.contains(&e.path))
         .collect();
-    if let Some(inst) = settle(scan, "Installers", inst, &mut claimed, &mut untouched) {
+    let name = folder_spelling(scan, "Installers");
+    if let Some(inst) = settle(scan, &name, inst, &mut claimed, &mut untouched) {
         groups.push(Group {
-            name: "Installers".to_string(),
+            name,
             signal: Signal::Installer,
             members: inst.iter().map(|e| e.path.clone()).collect(),
             accepted: false,
@@ -1405,11 +1624,12 @@ fn group_entries(
             }
         }
         for (family, members) in by_family {
-            let Some(members) = settle(scan, family, members, &mut claimed, &mut untouched) else {
+            let name = folder_spelling(scan, family);
+            let Some(members) = settle(scan, &name, members, &mut claimed, &mut untouched) else {
                 continue;
             };
             groups.push(Group {
-                name: family.to_string(),
+                name,
                 signal: Signal::TypeFamily {
                     exts: members.iter().map(|e| e.ext.to_lowercase()).collect(),
                 },
@@ -1461,7 +1681,10 @@ fn group_entries(
     if !remembered.is_empty() {
         let mut rest = Vec::with_capacity(groups.len());
         for group in groups {
-            match remembered.iter_mut().find(|r| r.name == group.name) {
+            match remembered
+                .iter_mut()
+                .find(|r| same_folder_name(&r.name, &group.name, ignores_case))
+            {
                 Some(target) => target.members.extend(group.members),
                 None => rest.push(group),
             }
@@ -1469,6 +1692,22 @@ fn group_entries(
         remembered.extend(rest);
         groups = remembered;
     }
+
+    // A package or a project folder is one item, and nothing is filed inside
+    // one, whichever rule chose the name: a built-in group, a saved
+    // preference, a route or a mapping. Such a group is not planned, and its
+    // files stay where they are with no group.
+    let mut held_for_folder: Vec<(PathBuf, String)> = Vec::new();
+    groups.retain(|group| {
+        if !is_unit_destination(&scan.root, &group.name) {
+            return true;
+        }
+        for path in &group.members {
+            untouched.push((path.clone(), Untouched::NoClearGroup));
+            held_for_folder.push((path.clone(), group.name.clone()));
+        }
+        false
+    });
 
     // A destination folder that already exists and carries the immutable
     // flag cannot receive anything. Its group is held here, by name, and its
@@ -1527,6 +1766,8 @@ fn group_entries(
         locked_system,
         locked_fat,
         recent_would_group: false,
+        held_for_folder,
+        kept_by_rule,
         skipped_system: scan.skipped_system,
         skipped_project: scan.skipped_project,
         skipped_in_flight: scan.skipped_in_flight,
@@ -1643,6 +1884,8 @@ fn tag_entries(
 ) -> Plan {
     use std::collections::{BTreeMap, HashSet};
     let mut plan = group_entries(scan, inspector, &[], false, ignore_window, &[]);
+    // A tag plan moves nothing, so no folder keeps a file out of it.
+    plan.held_for_folder.clear();
     let refused: HashSet<PathBuf> = plan
         .untouched
         .iter()
@@ -1787,6 +2030,61 @@ fn civil_date(secs: i64) -> (i64, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spelling_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "etude-spelling-{name}-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root.canonicalize().unwrap()
+    }
+
+    // Rule: a root that cannot be listed is an error, never "no other
+    // spelling", so apply refuses before it moves anything.
+    #[test]
+    fn a_root_that_cannot_be_listed_is_an_error_not_no_other_spelling() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = spelling_root("unlisted");
+        std::fs::create_dir(root.join("images")).unwrap();
+        // Search but no read: the name opens, the listing does not.
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listed = std::fs::read_dir(&root).is_ok();
+        let found = other_spelling(&root, "images");
+        let missing = other_spelling(&root, "absent");
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        if listed {
+            // A user who may read any folder: the permission does not bind.
+            return;
+        }
+        assert!(found.is_err(), "{found:?}");
+        assert!(matches!(missing, Ok(None)), "{missing:?}");
+    }
+
+    // Rule: whether case is ignored is read from the folder, without writing.
+    #[test]
+    fn the_case_probe_agrees_with_the_volume_and_writes_nothing() {
+        let root = spelling_root("probe");
+        assert_eq!(root_ignores_case(&root), None, "no entry to ask about");
+        std::fs::write(root.join("1234"), b"").unwrap();
+        assert_eq!(root_ignores_case(&root), None, "no letter to flip");
+        std::fs::write(root.join("probe"), b"").unwrap();
+        let folds = root.join("PROBE").exists();
+        assert_eq!(root_ignores_case(&root), Some(folds));
+        let mut names: Vec<_> = std::fs::read_dir(&root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["1234", "probe"]);
+        assert!(same_folder_name("images", "images", false));
+        assert!(!same_folder_name("images", "Images", false));
+        assert!(same_folder_name("images", "Images", true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn map_messages_show_names_as_typed_without_debug_quotes() {

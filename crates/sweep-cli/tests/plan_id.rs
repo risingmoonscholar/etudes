@@ -747,6 +747,38 @@ fn an_intent_alone_is_answered_by_the_built_in_proposer_and_applies_with_undo() 
 }
 
 #[test]
+fn a_part_of_the_intent_that_chose_nothing_is_named_not_dropped() {
+    let fixture = Fixture::new();
+    with_notes(&fixture);
+    let intent = "kestrel into Reading, ptarmigan into Money";
+    let (stdout, _, _) = fixture.save_plan(&["--intent", intent]);
+    assert!(
+        stdout.contains("\"unused_intent\":[\"ptarmigan into Money\"]"),
+        "{stdout}"
+    );
+    let human = fixture.run(&[fixture.root(), "--plan", "--intent", intent]);
+    assert!(
+        text(&human.stderr).contains(
+            "this part of the intent chose no file and did nothing: ptarmigan into Money"
+        ),
+        "{}",
+        text(&human.stderr)
+    );
+    // Every part used: the list is there, and empty.
+    let (stdout, _, _) = fixture.save_plan(&["--intent", "kestrel into Reading"]);
+    assert!(stdout.contains("\"unused_intent\":[]"), "{stdout}");
+    // Without --plan nothing reads the intent, and sweep says so.
+    let before = listing(&fixture.root);
+    let out = fixture.run(&[fixture.root(), "--intent", "kestrel into Reading"]);
+    assert!(
+        text(&out.stderr).contains("the intent was recorded but not read"),
+        "{}",
+        text(&out.stderr)
+    );
+    assert_eq!(listing(&fixture.root), before);
+}
+
+#[test]
 fn the_built_in_proposer_is_named_bypassed_and_never_reaches_a_held_file() {
     let fixture = Fixture::new();
     with_notes(&fixture);

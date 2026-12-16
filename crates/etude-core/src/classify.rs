@@ -33,7 +33,11 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("social_security", Category::Identity),
     ("passport", Category::Identity),
     ("drivers_license", Category::Identity),
+    ("drivers_licence", Category::Identity),
+    ("driver_license", Category::Identity),
+    ("driver_licence", Category::Identity),
     ("driving_licence", Category::Identity),
+    ("driving_license", Category::Identity),
     ("birth_certificate", Category::Identity),
     ("national_insurance", Category::Identity),
     ("green_card", Category::Identity),
@@ -54,7 +58,9 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("bank statement", Category::Financial),
     ("account_statement", Category::Financial),
     ("payslip", Category::Financial),
+    ("pay_slip", Category::Financial),
     ("paystub", Category::Financial),
+    ("pay_stub", Category::Financial),
     ("mortgage", Category::Financial),
     ("brokerage", Category::Financial),
     // Legal
@@ -64,6 +70,43 @@ const SENSITIVE_MARKERS: &[(&str, Category)] = &[
     ("subpoena", Category::Legal),
     ("will_and_testament", Category::Legal),
 ];
+
+/// Account-recovery secrets, as two words: the second may follow the first
+/// with a space, `-`, `_`, `.` or nothing between, and may end in `s`. Each
+/// word must stand on its own, so `recovery-codec` is not `recovery code`
+/// and `disaster recovery plan` is nothing.
+const RECOVERY_PHRASES: &[(&str, &str)] = &[
+    ("recovery", "code"),
+    ("backup", "code"),
+    ("recovery", "key"),
+    ("seed", "phrase"),
+];
+
+/// Whether `lower` (a lowercase name) holds one of `RECOVERY_PHRASES` as
+/// words of its own.
+fn names_a_recovery_secret(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let letter = |at: usize| bytes.get(at).is_some_and(u8::is_ascii_alphabetic);
+    RECOVERY_PHRASES.iter().any(|(first, second)| {
+        lower.match_indices(first).any(|(start, _)| {
+            if start > 0 && letter(start - 1) {
+                return false;
+            }
+            let mut at = start + first.len();
+            while matches!(bytes.get(at), Some(b' ' | b'-' | b'_' | b'.')) {
+                at += 1;
+            }
+            if !lower[at..].starts_with(second) {
+                return false;
+            }
+            at += second.len();
+            if bytes.get(at) == Some(&b's') {
+                at += 1;
+            }
+            !letter(at)
+        })
+    })
+}
 
 /// Extensions and exact names that are credentials regardless of context.
 const CREDENTIAL_EXTS: &[&str] = &["pem", "key", "p12", "pfx", "keychain", "kdbx", "jks", "asc"];
@@ -134,6 +177,9 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     if CREDENTIAL_NAMES.iter().any(|n| stem == *n || lower == *n) {
         return Some(Category::Credential);
     }
+    if names_a_recovery_secret(&lower) {
+        return Some(Category::Credential);
+    }
 
     // A camera's own counter carries no information about content, so a
     // numeric marker matching only because it landed inside that counter is
@@ -141,10 +187,37 @@ pub fn sensitive(e: &Entry) -> Option<Category> {
     // "tax_return" inside a DCF-shaped stem is not something a camera wrote.
     let camera_named = DCF_IMAGE_EXTS.contains(&e.ext.as_str()) && is_dcf_camera_stem(stem);
 
+    // People join the words of a name with `_`, `-`, a dash, a space or a
+    // dot, often more than one (`bank - statement`), or with nothing
+    // (`BankStatement`), and write `driver's`; the markers spell `_`. So each
+    // marker is also tried against the name with apostrophes dropped and
+    // every run of joiners made one `_`, and a marker of more than one word
+    // against the name with no joiners at all. A one-word marker is not tried
+    // that way: `Class Notes` run together holds `ssn`.
+    let mut joined = String::with_capacity(lower.len());
+    for c in lower.chars() {
+        if matches!(c, '\'' | '\u{2019}') {
+            continue;
+        }
+        if matches!(c, '_' | '-' | ' ' | '.' | '\u{2013}' | '\u{2014}') {
+            if !joined.ends_with('_') {
+                joined.push('_');
+            }
+        } else {
+            joined.push(c);
+        }
+    }
+    let run_together: String = joined.chars().filter(|&c| c != '_').collect();
+    let names = |m: &str| {
+        lower.contains(m)
+            || joined.contains(m)
+            || (m.contains(['_', ' ']) && run_together.contains(&m.replace(['_', ' ', '-'], "")))
+    };
+
     // Longest marker wins, so "tax_return" beats a stray substring match.
     SENSITIVE_MARKERS
         .iter()
-        .filter(|(m, _)| lower.contains(m))
+        .filter(|(m, _)| names(m))
         .filter(|(m, _)| !(camera_named && m.chars().all(|c| c.is_ascii_digit())))
         .max_by_key(|(m, _)| m.len())
         .map(|(_, c)| *c)
@@ -155,6 +228,18 @@ pub fn is_screenshot(e: &Entry) -> bool {
     let l = e.name.to_ascii_lowercase();
     (l.starts_with("screenshot") || l.starts_with("screen shot") || l.starts_with("cleanshot"))
         && matches!(e.ext.as_str(), "png" | "jpg" | "jpeg" | "heic")
+}
+
+/// Whether the text after a name's last dot can be an extension at all, so a
+/// result that counts or suggests extensions leaves out a trailing dot (an
+/// empty suffix) and the tail of a sentence such as `notes. linear, jira`.
+/// The length limit is the one `--map` has.
+pub fn plausible_extension(ext: &str) -> bool {
+    !ext.is_empty()
+        && ext.len() <= 32
+        && ext
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'+' | b'_'))
 }
 
 /// Camera-style stems that indicate an unedited capture.
@@ -236,6 +321,26 @@ pub fn is_installer(e: &Entry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_plausible_suffix_counts_as_an_extension() {
+        for real in ["pdf", "7z", "tar-gz", "c++", "my_ext", "mobileprovision"] {
+            assert!(plausible_extension(real), "{real}");
+        }
+        let long = "x".repeat(33);
+        for junk in [
+            "",
+            " linear, jira, and notion",
+            "2 final",
+            "a,b",
+            "tab\there",
+            "bell\u{7}",
+            "caf\u{e9}",
+            long.as_str(),
+        ] {
+            assert!(!plausible_extension(junk), "{junk:?}");
+        }
+    }
     use std::path::PathBuf;
 
     fn entry(name: &str) -> Entry {
@@ -283,6 +388,89 @@ mod tests {
             sensitive(&entry("recovery_codes.txt")),
             Some(Category::Credential)
         );
+    }
+
+    #[test]
+    fn word_markers_are_caught_however_the_words_are_joined() {
+        for (name, category) in [
+            ("tax-return-2024.pdf", Category::Tax),
+            ("Tax.Return.2024.pdf", Category::Tax),
+            ("birth-certificate.pdf", Category::Identity),
+            ("Birth Certificate.pdf", Category::Identity),
+            ("drivers-license.png", Category::Identity),
+            ("drivers license.png", Category::Identity),
+            ("bank-statement.pdf", Category::Financial),
+            ("lab-result.pdf", Category::Medical),
+            ("will-and-testament.docx", Category::Legal),
+            ("bank - statement.pdf", Category::Financial),
+            ("Tax  Return 2024.pdf", Category::Tax),
+            ("tax\u{2013}return-2024.pdf", Category::Tax),
+            ("drivers - license.png", Category::Identity),
+            ("Lab - Results.pdf", Category::Medical),
+            ("BankStatement_March.pdf", Category::Financial),
+            ("BirthCertificate.pdf", Category::Identity),
+            ("DriversLicense.png", Category::Identity),
+            ("driver's license.pdf", Category::Identity),
+            ("Driver License.jpg", Category::Identity),
+            ("drivers-licence.jpg", Category::Identity),
+            ("SocialSecurityCard.png", Category::Identity),
+            ("Pay Stub.pdf", Category::Financial),
+            ("pay-slip-march.pdf", Category::Financial),
+        ] {
+            assert_eq!(sensitive(&entry(name)), Some(category), "{name}");
+        }
+        // A one-word marker is not read across words run together.
+        for name in ["Class Notes.pdf", "Glass Notes.png", "news night.pdf"] {
+            assert!(sensitive(&entry(name)).is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    fn account_recovery_codes_are_credentials_however_the_name_is_joined() {
+        for name in [
+            "github-recovery-codes.txt",
+            "Google backup codes.pdf",
+            "wallet_seed_phrase.txt",
+            "BitLocker Recovery Key 1234.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        assert!(sensitive(&entry("disaster recovery plan.docx")).is_none());
+    }
+
+    #[test]
+    fn recovery_secrets_are_caught_as_words_however_they_are_joined() {
+        for name in [
+            "backup code.pdf",
+            "seedphrase.txt",
+            "Seed.Phrase.txt",
+            "recoverycodes.txt",
+            "my backup_code 2.png",
+            "recovery-keys.txt",
+        ] {
+            assert_eq!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
+        for name in [
+            "recovery-codec.txt",
+            "backup codebook.pdf",
+            "seedphrasebook-recovery.png",
+            "reseed phrasebook.txt",
+            "keyboard recovery keynote.key.txt",
+        ] {
+            assert_ne!(
+                sensitive(&entry(name)),
+                Some(Category::Credential),
+                "{name}"
+            );
+        }
     }
 
     #[test]

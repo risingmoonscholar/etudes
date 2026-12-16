@@ -146,14 +146,20 @@ pub fn survey_as(
     sealer: &dyn Sealer,
     category: &'static str,
 ) -> Result<(Vec<Journal>, Vec<Unreadable>), JournalError> {
-    let candidates = match journal::candidates_unordered_as("stash", category) {
+    let candidates = match listed(|| journal::candidates_unordered_as("stash", category)) {
         Ok(value) => value,
         Err(JournalError::NotFound) => return Ok((vec![], vec![])),
         Err(error) => return Err(error),
     };
     let (mut output, mut unreadable) = (Vec::new(), Vec::new());
     for candidate in candidates {
-        let opened = candidate.load("stash", sealer).and_then(|journal| {
+        #[cfg(test)]
+        before_read(&candidate.id);
+        let loaded = candidate.load("stash", sealer);
+        if let Ok(journal) = &loaded {
+            note_root(&journal.id, &journal.root);
+        }
+        let opened = loaded.and_then(|journal| {
             if live(&journal) {
                 holding(&journal)?;
                 Ok(Some(journal))
@@ -164,6 +170,7 @@ pub fn survey_as(
         match opened {
             Ok(Some(journal)) => output.push(journal),
             Ok(None) => {}
+            Err(error) if gone(&candidate.id, &error) => note_gone(&candidate.id),
             Err(error) => unreadable.push(Unreadable {
                 id: candidate.id.clone(),
                 error,
@@ -171,6 +178,103 @@ pub fn survey_as(
         }
     }
     Ok((output, unreadable))
+}
+
+/// A listing of the store, taken again when a record was removed between
+/// reading the folder and looking at that record. The listing that follows
+/// no longer names it, as if it had been removed a moment earlier.
+pub fn listed<T>(mut list: impl FnMut() -> Result<T, JournalError>) -> Result<T, JournalError> {
+    let mut tries = 0;
+    loop {
+        match list() {
+            Err(JournalError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound && tries < 100 =>
+            {
+                tries += 1;
+            }
+            other => return other,
+        }
+    }
+}
+
+/// Whether reading the listed record `id` failed because it is no longer
+/// there: another run (a `stash gc`, or the prune of a popped stash) removed
+/// it after the store was listed. Such a record is not one that will not open.
+pub fn gone(id: &str, error: &JournalError) -> bool {
+    matches!(error, JournalError::Io(error) if error.kind() == std::io::ErrorKind::NotFound)
+        && record_path(id).is_ok_and(|path| {
+            path.symlink_metadata()
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        })
+}
+
+/// The records this run listed and then found gone, and the folder of every
+/// record it read. A pop weighs a gone record by its folder: one it never read
+/// has none.
+struct Seen {
+    roots: std::collections::BTreeMap<String, PathBuf>,
+    gone: Vec<String>,
+}
+
+static SEEN: std::sync::Mutex<Seen> = std::sync::Mutex::new(Seen {
+    roots: std::collections::BTreeMap::new(),
+    gone: Vec::new(),
+});
+
+fn note_root(id: &str, root: &Path) {
+    if let Ok(mut seen) = SEEN.lock() {
+        seen.roots.insert(id.to_owned(), root.to_path_buf());
+    }
+}
+
+fn note_gone(id: &str) {
+    if let Ok(mut seen) = SEEN.lock()
+        && !seen.gone.iter().any(|seen| seen == id)
+    {
+        seen.gone.push(id.to_owned());
+    }
+}
+
+/// The records found gone since the last call, each with its folder when this
+/// run read it before it went.
+pub fn take_gone() -> Vec<(String, Option<PathBuf>)> {
+    let Ok(mut seen) = SEEN.lock() else {
+        return Vec::new();
+    };
+    let gone = std::mem::take(&mut seen.gone);
+    gone.into_iter()
+        .map(|id| {
+            let root = seen.roots.get(&id).cloned();
+            (id, root)
+        })
+        .collect()
+}
+
+/// Forget every record noted as read or gone, for a test that starts afresh.
+#[cfg(test)]
+pub fn forget_seen() {
+    let mut seen = SEEN.lock().unwrap_or_else(|error| error.into_inner());
+    seen.roots.clear();
+    seen.gone.clear();
+}
+
+/// Called with each record's id after the store is listed and before that
+/// record is read, so a test can remove a record in exactly that gap.
+#[cfg(test)]
+pub static BEFORE_READ: std::sync::Mutex<Option<BeforeRead>> = std::sync::Mutex::new(None);
+
+#[cfg(test)]
+pub type BeforeRead = Box<dyn FnMut(&str) + Send>;
+
+#[cfg(test)]
+fn before_read(id: &str) {
+    if let Some(hook) = BEFORE_READ
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .as_mut()
+    {
+        hook(id);
+    }
 }
 /// What `select` reports when a folder pop matches more than one live batch.
 pub const AMBIGUOUS: &str = "multiple live batches match; use an id or --latest";
@@ -253,7 +357,7 @@ pub fn select(selector: Selector, sealer: &dyn Sealer) -> Result<Option<Journal>
     // stash with the same time is never a candidate, so it never ties.
     let mut previous: Vec<String> = Vec::new();
     let mut newest: Vec<String> = Vec::new();
-    for (candidate, same_time_as) in journal::candidates_with_ties("stash")? {
+    for (candidate, same_time_as) in listed(|| journal::candidates_with_ties("stash"))? {
         let in_group = previous.contains(&candidate.id);
         previous = same_time_as;
         if !newest.is_empty() && !in_group {

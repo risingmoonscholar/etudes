@@ -44,16 +44,19 @@ const COPY_MISMATCH: &str = "cross-device copy size mismatch";
 // https://github.com/torvalds/linux/blob/v6.14/fs/sync.c (vfs_fsync_range)
 fn supported_directory_sync(result: io::Result<()>) -> io::Result<()> {
     match result {
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) =>
-        {
-            Ok(())
-        }
+        Err(e) if directory_sync_unsupported(e.kind(), e.raw_os_error()) => Ok(()),
         other => other,
     }
+}
+
+/// Whether a failed folder sync means the filesystem has none. By kind, and
+/// on macOS also by number: Darwin sys/errno.h ENOTSUP (45) has no kind of
+/// its own in some Rust releases, as for the file flush below.
+fn directory_sync_unsupported(kind: io::ErrorKind, raw: Option<i32>) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || (cfg!(target_os = "macos") && raw == Some(45))
 }
 
 fn finish_copy(source_sync: io::Result<()>, mut outcome: MoveOutcome) -> MoveOutcome {
@@ -94,17 +97,22 @@ fn full_sync_or_fsync(
     fsync: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     match result {
-        // Darwin sys/errno.h: ENOTTY (25), for an unsupported control operation.
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
-            ) || e.raw_os_error() == Some(25) =>
-        {
-            fsync()
-        }
+        Err(e) if full_sync_unsupported(e.kind(), e.raw_os_error()) => fsync(),
         result => result,
     }
+}
+
+/// Whether a failed F_FULLFSYNC means the filesystem does not offer it.
+/// Darwin sys/errno.h: EINVAL (22), ENOTTY (25) for an unsupported control
+/// operation, and ENOTSUP (45). Matched by number as well as by kind: the
+/// kind std gives 45 differs between Rust releases, and where it is not
+/// `Unsupported` a copy to such a disk failed instead of falling back.
+#[cfg(target_os = "macos")]
+fn full_sync_unsupported(kind: io::ErrorKind, raw: Option<i32>) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    ) || matches!(raw, Some(22 | 25 | 45))
 }
 
 /// A Finder tag arrived on the original while it was copied to another
@@ -243,6 +251,19 @@ fn without_copy_left(error: io::Error) -> io::Error {
     }
 }
 
+/// Two folder names that are one folder on the volume: see
+/// [`ApplyError::DestinationSpelling`].
+#[derive(Debug)]
+pub struct SpellingClash {
+    /// The plan's destination folder.
+    pub folder: PathBuf,
+    /// The other name it is one folder with.
+    pub other: String,
+    /// `other` is an entry already in the root; otherwise it is another
+    /// folder of the same plan.
+    pub on_disk: bool,
+}
+
 #[derive(Debug)]
 pub enum ApplyError {
     Io(io::Error),
@@ -252,8 +273,20 @@ pub enum ApplyError {
     DestinationIsSynced(PathBuf),
     /// A file sits where a destination folder has to be made.
     DestinationBlocked(PathBuf),
+    /// A destination folder is a package or holds a project: one item, which
+    /// takes no files. Found before anything moves.
+    DestinationIsUnit(PathBuf),
+    /// A destination folder already there takes no new entry from this user
+    /// (no write or search permission, or a read-only volume). Found before
+    /// anything moves.
+    DestinationNotWritable(PathBuf),
     /// A folder was replaced or ceased to be a real directory after planning.
     DestinationDirectoryChanged(PathBuf),
+    /// A destination folder of the plan is one folder with `other` on this
+    /// volume, which ignores the difference in spelling: an entry already in
+    /// the root (`on_disk`), or another folder of the same plan. Found before
+    /// anything moves.
+    DestinationSpelling(Box<SpellingClash>),
     /// The folder an item was to be moved out of is not the folder that was
     /// checked: it is gone, it is a link now, or it is another folder under
     /// the same name. Nothing was moved for that item.
@@ -398,10 +431,32 @@ impl std::fmt::Display for ApplyError {
                 "a file holds the name of a destination folder: {}",
                 crate::redact::path(p)
             ),
+            ApplyError::DestinationNotWritable(p) => write!(
+                f,
+                "sweep cannot add files to a destination folder: {}",
+                crate::redact::path(p)
+            ),
+            ApplyError::DestinationIsUnit(p) => write!(
+                f,
+                "a destination folder is a package or a project folder, which is one item; files are not put inside it: {}",
+                crate::redact::path(p)
+            ),
             ApplyError::DestinationDirectoryChanged(p) => write!(
                 f,
                 "refused: destination folder identity changed or was unavailable: {}",
                 crate::redact::path(p)
+            ),
+            ApplyError::DestinationSpelling(clash) => write!(
+                f,
+                "refused: the destination folder {} is one folder with {} here, where the two \
+                 names differ only by spelling: {}; nothing moved",
+                crate::redact::path(&clash.folder),
+                if clash.on_disk {
+                    "an existing folder"
+                } else {
+                    "another folder of this plan"
+                },
+                crate::shown_text(&clash.other)
             ),
             ApplyError::SourceDirectoryChanged(p) => write!(
                 f,
@@ -1067,6 +1122,7 @@ fn apply_plan_with_structured_progress(
         // intended operation before any of it happens.
         // Ask the destination filesystem once, not once per file.
         let folds = folds_case(&plan.root);
+        check_destination_spellings(plan, folds)?;
         let mut planned_destinations = HashSet::new();
         let existing_destinations: HashSet<PathBuf> = plan
             .groups
@@ -2460,6 +2516,97 @@ fn create_destination_dirs_under_root(
     Ok(())
 }
 
+/// Refuse, before anything moves, a destination folder that the volume would
+/// open as something spelled differently (an entry already in the root, or
+/// another folder of this same plan), one whose name a file holds, and one
+/// this user cannot add files to. Found only at its own move, each would stop
+/// the apply with earlier groups already moved.
+fn check_destination_spellings(plan: &Plan, folds: bool) -> Result<(), ApplyError> {
+    let mut names: HashMap<String, &str> = HashMap::new();
+    for group in plan.groups.iter().filter(|group| group.accepted) {
+        // Nested names are not folded here: only sweep's single folder names
+        // are chosen without looking at what the root already holds.
+        if group.name.contains('/') {
+            continue;
+        }
+        let destination = plan.root.join(&group.name);
+        if let Some(other) =
+            crate::plan::other_spelling(&plan.root, &group.name).map_err(ApplyError::Io)?
+        {
+            return Err(if directory_identity(&destination).is_some() {
+                ApplyError::DestinationSpelling(Box::new(SpellingClash {
+                    folder: destination,
+                    other,
+                    on_disk: true,
+                }))
+            } else {
+                ApplyError::DestinationBlocked(plan.root.join(other))
+            });
+        }
+        // A package or a project folder is one item. Sweep's own planning
+        // never names one, so this folder became one after the plan was
+        // made, or a person or another program named it.
+        if crate::plan::is_unit_destination(&plan.root, &group.name) {
+            return Err(ApplyError::DestinationIsUnit(destination));
+        }
+        // What already holds the name must be a folder. Met only at its own
+        // group, a file or a link there would stop the apply with earlier
+        // groups already moved.
+        match fs::symlink_metadata(&destination) {
+            Ok(found) if found.file_type().is_symlink() => return Err(destination_outside_root()),
+            Ok(found) if !found.is_dir() => {
+                return Err(ApplyError::DestinationBlocked(destination));
+            }
+            // A folder already there that this user cannot add a file to
+            // (read-only, say mode 555, or on a read-only volume). Met only
+            // at its own group, it would stop the apply with earlier groups
+            // already moved.
+            Ok(_) if !can_add_entries(&destination) => {
+                return Err(ApplyError::DestinationNotWritable(destination));
+            }
+            Ok(_) => {}
+            Err(error) if is_absent(&error) => {}
+            Err(error) => return Err(ApplyError::Io(error)),
+        }
+        let key = dedupe_key(&destination, folds)?;
+        if let Some(first) = names.insert(key, &group.name)
+            && first != group.name
+        {
+            return Err(ApplyError::DestinationSpelling(Box::new(SpellingClash {
+                folder: destination,
+                other: first.to_owned(),
+                on_disk: false,
+            })));
+        }
+    }
+    Ok(())
+}
+
+/// Whether this process may add an entry to the folder `dir`: write and
+/// search permission, asked of the kernel with access(2), which applies the
+/// mode bits, any ACL and a read-only mount (EROFS). See access(2) on Linux
+/// (man7.org/linux/man-pages/man2/access.2.html) and on macOS. An error
+/// other than a denial counts as yes: the move itself then reports it, as
+/// before this check.
+fn can_add_entries(dir: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn access(path: *const std::ffi::c_char, mode: i32) -> i32;
+    }
+    // <unistd.h> on Linux and macOS: W_OK is 2 and X_OK is 1.
+    const W_OK_X_OK: i32 = 2 | 1;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return true;
+    };
+    // SAFETY: `path` is a valid NUL-terminated string for the whole call.
+    if unsafe { access(path.as_ptr(), W_OK_X_OK) } == 0 {
+        return true;
+    }
+    let error = io::Error::last_os_error();
+    !(error.kind() == io::ErrorKind::PermissionDenied
+        || error.kind() == io::ErrorKind::ReadOnlyFilesystem)
+}
+
 fn directory_identity(path: &Path) -> Option<(u64, u64)> {
     let metadata = fs::symlink_metadata(path).ok()?;
     if !metadata.is_dir() {
@@ -2541,6 +2688,21 @@ fn folds_case(dir: &Path) -> bool {
     let folds = upper.exists();
     let _ = fs::remove_file(&lower);
     folds
+}
+
+/// `name` in one accent form, so a name typed composed and the same name
+/// stored decomposed compare equal. macOS is asked for the composed form;
+/// when it cannot answer, and on other systems, the name is returned as it
+/// is, and only an exact match is a match.
+pub fn accent_form(name: &str) -> String {
+    #[cfg(target_os = "macos")]
+    {
+        macos_unicode::normalize_nfc(name).unwrap_or_else(|| name.to_owned())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        name.to_owned()
+    }
 }
 
 /// Case- and composition-insensitive dedupe key for a planned destination
@@ -5790,6 +5952,20 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn an_unsupported_full_sync_is_known_by_its_number_whatever_its_kind() {
+        // Some Rust releases give ENOTSUP (45) no kind of its own.
+        for errno in [22, 25, at::ENOTSUP] {
+            assert!(
+                full_sync_unsupported(io::ErrorKind::Other, Some(errno)),
+                "{errno}"
+            );
+        }
+        assert!(!full_sync_unsupported(io::ErrorKind::Other, Some(5)));
+        assert!(!full_sync_unsupported(io::ErrorKind::Other, None));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn unsupported_full_sync_falls_back_and_preserves_the_fsync_error() {
         for errno in [22, 25, at::ENOTSUP] {
             let fallback = || Err(io::Error::from_raw_os_error(5));
@@ -5806,6 +5982,17 @@ mod tests {
             ))
             .is_err()
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_unsupported_directory_sync_is_known_by_its_number_whatever_its_kind() {
+        assert!(directory_sync_unsupported(
+            io::ErrorKind::Other,
+            Some(at::ENOTSUP)
+        ));
+        assert!(!directory_sync_unsupported(io::ErrorKind::Other, Some(5)));
+        assert!(!directory_sync_unsupported(io::ErrorKind::Other, None));
     }
 
     #[test]

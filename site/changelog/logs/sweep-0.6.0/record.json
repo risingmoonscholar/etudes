@@ -26,12 +26,12 @@
     },
     "after": {
       "ref": "HEAD",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "commit": "c482622",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "commit": "9fe2522",
       "tag": null,
       "build": "cargo build --release --locked -p sweep-cli",
       "version_output": "sweep 0.6.0",
-      "sha256": "93e59aba5aff264e6195a998d7873fd05b41e0fa6a57a839efd3f44af878254c"
+      "sha256": "f71057f1cb469a75af360b7720b6e5286436d65641e93b08c714ea7c5808f82a"
     }
   },
   "sides": {
@@ -84,13 +84,13 @@
           "command": "sweep inbox --plan",
           "exit": 0,
           "log": "after-1.txt",
-          "sha256": "6b57aaf717688ee1d80504daee8142206746440b44514df3c0d479d362008ac6"
+          "sha256": "d6e089a02c2f9233393e4d8781a176ae1f026e7fa83bd6e216cbfc139d353053"
         },
         {
-          "command": "sweep apply --plan-id p-e2ac046229fd2f00 --yes",
+          "command": "sweep apply --plan-id p-19bf49397034d104 --yes",
           "exit": 0,
           "log": "after-2.txt",
-          "sha256": "dc9cdd10f2f5b9f0368fce146ccd93ba1090113e2e655c8d3298d57492973ae8"
+          "sha256": "34a237a52e330a57782e1fd6b2578b94316c55d8f605e3df7c123b4f44e80b4c"
         }
       ],
       "result_files": [

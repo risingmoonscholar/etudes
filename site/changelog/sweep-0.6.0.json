@@ -69,12 +69,12 @@
         "output": [
           "  Screenshots     4 files   named \"Screenshot ...\"",
           "Nothing has been moved.  Nothing left this machine.",
-          "Apply: sweep apply --plan-id p-e2ac046229fd2f00 --yes"
+          "Apply: sweep apply --plan-id p-19bf49397034d104 --yes"
         ],
         "exit": 0
       },
       {
-        "command": "sweep apply --plan-id p-e2ac046229fd2f00 --yes",
+        "command": "sweep apply --plan-id p-19bf49397034d104 --yes",
         "output": [
           "Moved 4 files."
         ],
@@ -119,9 +119,9 @@
       "sha256": "006ca4bca79891d3d14ecdb8b8e72f21429aab5b3762ba11a876489a4bf6d6d8"
     },
     "after": {
-      "commit": "c482622",
-      "rev": "c4826222791ddae76fa010fe9ef3a2b98cdb4765",
-      "sha256": "93e59aba5aff264e6195a998d7873fd05b41e0fa6a57a839efd3f44af878254c"
+      "commit": "9fe2522",
+      "rev": "9fe25223bb6c09fbaf2a19eb6855afd5538722e2",
+      "sha256": "f71057f1cb469a75af360b7720b6e5286436d65641e93b08c714ea7c5808f82a"
     }
   },
   "runs_note": "Each ran the same commands on a fresh copy of one synthetic folder, inbox: 4 screenshots, loose. Output is shortened to fit by cutting whole lines. Every command ran in a sandbox that let it write only inside its scratch folder and could not run /usr/bin/security."
